@@ -36,7 +36,15 @@ from .service import (
     shutdown_laya_ledger_writer,
     shutdown_laya_ledger_writer_async,
 )
-from .store import LayaSettingsStore, clear_laya_settings_cache
+from .store import (
+    DECISION_TIER_COMPACT_4B,
+    DECISION_TIER_GEMINI,
+    DECISION_TIER_OFFICIAL_JEV,
+    LayaSettingsStore,
+    clear_laya_settings_cache,
+    resolve_decision_capability_tier,
+    resolve_decision_context_limits,
+)
 from .turn_intent_bundle import (
     TurnIntentBundle,
     coerce_turn_intent_bundle,
@@ -49,6 +57,9 @@ from .turn_intent_bundle import (
 __all__ = [
     "ALL_LAYA_LANES",
     "DECISION_FIELDS",
+    "DECISION_TIER_COMPACT_4B",
+    "DECISION_TIER_GEMINI",
+    "DECISION_TIER_OFFICIAL_JEV",
     "DecisionContractError",
     "LANE_BACKGROUND_COMPANION",
     "LANE_BACKGROUND_MEMORY",
@@ -75,6 +86,8 @@ __all__ = [
     "parse_turn_intent_bundle",
     "register_laya_decision_port",
     "render_turn_intent_state",
+    "resolve_decision_capability_tier",
+    "resolve_decision_context_limits",
     "resolve_effective_timeout",
     "shutdown_laya_ledger_writer",
     "shutdown_laya_ledger_writer_async",

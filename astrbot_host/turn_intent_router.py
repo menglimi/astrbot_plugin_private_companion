@@ -34,8 +34,13 @@ from companion_v2.decision.turn_intent_bundle import (
 from companion_v2.foundation.refs import ScopeKind
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-from .core_reply_decision import core_decision_facts
-from .laya_client import _decision_from_result
+from .core_reply_decision import core_decision_facts, resolve_service_decision_context_limits
+from .laya_client import (
+    DECISION_TIER_GEMINI,
+    DECISION_TIER_OFFICIAL_JEV,
+    _decision_from_result,
+    resolve_decision_context_limits,
+)
 from .turn_semantics_bus import publish_turn_semantics
 
 
@@ -643,8 +648,14 @@ async def prepare_turn_intent_bundle(
                     synth_prepared.setdefault("group_admission", dict(group_admission))
                 if group_trigger is not None:
                     synth_prepared.setdefault("group_trigger", dict(group_trigger))
+                collect_limits = resolve_service_decision_context_limits(
+                    local_service if local_service is not None else client,
+                    fallback_values=store_vals,
+                )
                 try:
-                    facts_val = core_decision_facts(event, synth_prepared, application, at=now)
+                    facts_val = core_decision_facts(
+                        event, synth_prepared, application, at=now, context_limits=collect_limits,
+                    )
                 except Exception:
                     facts_val = {"scope_kind": scope_kind, "message_kind": "text", "user_text": user_text[:4000]}
             else:
@@ -770,6 +781,16 @@ async def prepare_turn_intent_bundle(
         else effective_memory_active
     )
 
+    ctx_limits = (
+        resolve_decision_context_limits(
+            store_values,
+            astrbot_context=getattr(service, "astrbot_context", None),
+        )
+        if isinstance(store_values, Mapping) and store_values
+        else resolve_service_decision_context_limits(service if service is not None else client)
+    )
+    active_tier = str(ctx_limits.get("tier") or "")
+
     limit = (service.turn_question_limit(store_values or {}) if isinstance(service, LayaDecisionService)
              else getattr(service or client, "max_questions", None))
     if type(limit) is not int or limit <= 0:
@@ -777,9 +798,9 @@ async def prepare_turn_intent_bundle(
 
     # Conditionally piggyback active lightweight micro-gates into the single
     # TurnIntentBundle call (0 extra HTTP requests) when backend has headroom
-    # (e.g. GD2 128-head) or caller explicitly opted in.
+    # (GD2 128-head, official Jev 64-head shared-prefix, or >=24q provider).
     has_piggyback_headroom = (
-        str((store_values or {}).get("mode") or getattr(client, "mode", "") or "").strip().lower() == "gemini_decision"
+        active_tier in {DECISION_TIER_GEMINI, DECISION_TIER_OFFICIAL_JEV}
         or (limit is not None and limit >= 24)
     )
     detected_piggyback = (
@@ -887,7 +908,9 @@ async def prepare_turn_intent_bundle(
         "pending_host_signals": list(host_signals) if isinstance(host_signals, (list, tuple, set, frozenset)) else [],
         **({"turn_images_attached": len(turn_images)} if turn_images else {}),
     }
-    model_state = render_turn_intent_state(facts, questions, bundle_context=bundle_context)
+    model_state = render_turn_intent_state(
+        facts, questions, bundle_context=bundle_context, context_limits=ctx_limits,
+    )
     started = perf_counter()
 
     def _build_classify_kwargs(classify_fn: Any, *, include_plan: bool, include_images: bool) -> dict[str, Any]:

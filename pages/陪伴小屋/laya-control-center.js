@@ -115,12 +115,73 @@ window.CompanionLayaControlCenter = (() => {
     return MODE_LABELS[lower] || ENGINE_LABELS[lower] || MC_WRITE_GATE_LABELS[lower] || clean;
   }
 
+  const LAYA_TIER_PROFILES = Object.freeze({
+    gemini_decision: {
+      tier: "gemini_decision", label: "Gemini Decision 2", shortLabel: "Gemini Decision",
+      maxQuestions: 128, maxBatchTokens: 64000,
+      privateMsgs: 16, groupMsgs: 28, debounceMsgs: 4, proactiveMsgs: 12, backgroundMsgs: 20,
+    },
+    official_jev: {
+      tier: "official_jev", label: "官方原研 Jev", shortLabel: "官方原研 Jev",
+      maxQuestions: 64, maxBatchTokens: 32000,
+      privateMsgs: 12, groupMsgs: 24, debounceMsgs: 4, proactiveMsgs: 10, backgroundMsgs: 16,
+    },
+    compact_4b: {
+      tier: "compact_4b", label: "紧凑 4B / 本地", shortLabel: "本地 4B",
+      maxQuestions: 16, maxBatchTokens: 24000,
+      privateMsgs: 6, groupMsgs: 18, debounceMsgs: 2, proactiveMsgs: 6, backgroundMsgs: 12,
+    },
+  });
+
+  function resolveActiveLayaTier(layaData) {
+    if (!layaData || typeof layaData !== "object") return LAYA_TIER_PROFILES.compact_4b;
+    if (layaData.capability_tier && LAYA_TIER_PROFILES[layaData.capability_tier]) {
+      return LAYA_TIER_PROFILES[layaData.capability_tier];
+    }
+    const mode = String(layaData.mode || "local").trim().toLowerCase();
+    const fmt = String(layaData.request_format || "native").trim().toLowerCase();
+    const endpoint = String(layaData.endpoint || "").trim().toLowerCase();
+    const pid = String(layaData.astrbot_provider_id || "").trim();
+    let model = String(layaData.remote_model || "").trim();
+    let prov = null;
+    if (mode === "astrbot") {
+      const providers = Array.isArray(layaData.astrbot_decision?.providers) ? layaData.astrbot_decision.providers : [];
+      const targetId = pid || String(layaData.astrbot_decision?.default_provider_id || "").trim();
+      prov = providers.find(p => String(p?.id || "") === targetId) || providers.find(p => p?.is_default) || providers[0] || null;
+      if (prov) model = String(prov.model || prov.model_name || model || "").trim();
+    }
+    const modelLower = model.toLowerCase();
+    const tail = modelLower.split("/").pop() || "";
+    const pType = String(prov?.type || prov?.provider_type || "").toLowerCase();
+    const origin = `${endpoint} ${String(prov?.api_base || prov?.endpoint || "").toLowerCase()} ${pid.toLowerCase()} ${String(prov?.id || "").toLowerCase()}`;
+    if (mode === "local" || mode === "workers_ai" || fmt === "cloudflare") return LAYA_TIER_PROFILES.compact_4b;
+    if (origin.includes("tokenrhythm") || modelLower.includes("tokenrhythm") || modelLower.includes("neohorse") || modelLower.includes("4b")) {
+      return LAYA_TIER_PROFILES.compact_4b;
+    }
+    if (mode === "gemini_decision" || modelLower.includes("gemini-decision") || modelLower.includes("gemini_decision") || pType.includes("gemini_decision") || prov?.supports_multimodal === true) {
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    const isOfficialJev = Boolean(tail) && !modelLower.includes("local") && !modelLower.includes("onnx") && tail !== "multilingual"
+      && (tail === "jev" || tail.startsWith("jev-") || tail === "decider" || tail.startsWith("decider-"));
+    if ((mode === "remote" || mode === "jev" || mode === "astrbot") && isOfficialJev) {
+      return LAYA_TIER_PROFILES.official_jev;
+    }
+    return LAYA_TIER_PROFILES.compact_4b;
+  }
+
   function advancedReadoutText(spec, value) {
     if (!spec) return "";
     if (!spec.unit) return formatAdvancedValue(spec, value);
     const num = Number(value);
     if (Number.isFinite(num) && num === 0) {
       if (spec.id === "laya.max_questions_per_request" || spec.id === "laya.max_batch_tokens") return "自动";
+      if (spec.autoTierKey) {
+        const layaData = state?.snapshots?.laya?.phase === "ready" ? state.snapshots.laya.data : null;
+        const profile = resolveActiveLayaTier(layaData);
+        const autoVal = profile[spec.autoTierKey];
+        if (Number.isFinite(Number(autoVal))) return `自动（${profile.shortLabel} ${autoVal} 条）`;
+        return "自动";
+      }
       if (spec.id === "laya.followup_confidence_threshold") return "已关闭";
     }
     return "";
@@ -1125,7 +1186,102 @@ window.CompanionLayaControlCenter = (() => {
       defaultValue: 0,
       unit: "tokens",
       title: "单次判断批量总 Token 预算",
-      description: "0 = 自动（问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为限制）；可按模型端点自定义 0–1000000。",
+      description: "0 = 按三档模型自动适配（Gemini Decision 64K / 官方原研 Jev 32K 共享前缀 / 本地与 4B 24K 防 422）；可按模型端点自定义 0–1000000。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.decision_private_context_messages",
+      section: "laya_runtime_limits",
+      source: "laya",
+      field: "decision_private_context_messages",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 40,
+      zeroAsAutoMin: 4,
+      autoTierKey: "privateMsgs",
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "条",
+      title: "私聊决策历史条数上限",
+      description: "0 = 自动按模型能力档位适配（Gemini Decision 16 条 / 官方原研 Jev 12 条 / 本地 4B 6 条）；手动范围 4–40 条，仅控制私聊主决策上下文。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.decision_group_context_messages",
+      section: "laya_runtime_limits",
+      source: "laya",
+      field: "decision_group_context_messages",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 60,
+      zeroAsAutoMin: 8,
+      autoTierKey: "groupMsgs",
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "条",
+      title: "群聊决策历史条数上限",
+      description: "0 = 自动按模型能力档位适配（Gemini Decision 28 条 / 官方原研 Jev 24 条 / 本地 4B 18 条）；手动范围 8–60 条，仅控制群聊主决策上下文。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.decision_debounce_context_messages",
+      section: "laya_subscene_context",
+      source: "laya",
+      field: "decision_debounce_context_messages",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 12,
+      zeroAsAutoMin: 2,
+      autoTierKey: "debounceMsgs",
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "条",
+      title: "私聊防抖补话上下文条数",
+      description: "0 = 自动（Gemini Decision 4 条 / 官方原研 Jev 4 条 / 本地 4B 2 条）；手动范围 2–12 条，独立覆盖不随私聊主旋钮联动。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.decision_proactive_context_messages",
+      section: "laya_subscene_context",
+      source: "laya",
+      field: "decision_proactive_context_messages",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 24,
+      zeroAsAutoMin: 4,
+      autoTierKey: "proactiveMsgs",
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "条",
+      title: "主动消息预筛上下文条数",
+      description: "0 = 自动（Gemini Decision 12 条 / 官方原研 Jev 10 条 / 本地 4B 6 条）；手动范围 4–24 条，独立覆盖不随私聊主旋钮联动。",
+      jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
+    },
+    {
+      id: "laya.decision_background_context_messages",
+      section: "laya_subscene_context",
+      source: "laya",
+      field: "decision_background_context_messages",
+      scopeType: "global",
+      kind: "int",
+      min: 0,
+      max: 40,
+      zeroAsAutoMin: 6,
+      autoTierKey: "backgroundMsgs",
+      step: 1,
+      decimals: 0,
+      defaultValue: 0,
+      unit: "条",
+      title: "后台状态与干预上下文条数",
+      description: "0 = 自动（Gemini Decision 20 条 / 官方原研 Jev 16 条 / 本地 4B 12 条）；手动范围 6–40 条，独立覆盖后台状态预筛与角色干预窗口。",
       jump: { next: "manage", tab: "models", subtab: "laya", label: "连接与日志" },
     },
     {
@@ -1706,14 +1862,16 @@ window.CompanionLayaControlCenter = (() => {
     return text;
   }
 
-  function normalizeAdvancedValue(spec, raw) {
+  function normalizeAdvancedValue(spec, raw, { snapMin = true } = {}) {
     if (!spec) return raw;
     if (spec.kind === "bool") return raw !== false;
     if (spec.kind === "str") return String(raw ?? "").trim().slice(0, spec.maxLen || 512);
     const parsed = Number(raw);
     const fallback = spec.defaultValue;
     const num = Number.isFinite(parsed) ? parsed : fallback;
-    const clamped = Math.min(spec.max, Math.max(spec.min, num));
+    if (spec.zeroAsAutoMin && num <= 0) return 0;
+    const minBound = (spec.zeroAsAutoMin && snapMin) ? spec.zeroAsAutoMin : spec.min;
+    const clamped = Math.min(spec.max, Math.max(minBound, num));
     if (spec.kind === "int") return Math.round(clamped);
     const factor = Math.pow(10, spec.decimals || 2);
     return Math.round(clamped * factor) / factor;
@@ -2732,6 +2890,7 @@ window.CompanionLayaControlCenter = (() => {
       collapsibleOpen: {
         advanced_thresholds: false,
         bundle_subsystems: false,
+        subscene_context: false,
       },
       pendingPreset: null,
       failedChanges: null,
@@ -3203,6 +3362,13 @@ window.CompanionLayaControlCenter = (() => {
           if (currentGeneration === mountGeneration && root) {
             state.snapshots.laya = { phase: "ready", data: updated, route: snap.route };
           }
+          if (typeof window !== "undefined") {
+            if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+              window.CompanionProduct.emitConfigChanged({ source: "laya-control-center", domain: "laya", group: "laya" });
+            } else {
+              window.CompanionProduct?.invalidateGetCache?.();
+            }
+          }
         } else if (bucketKey === "reply_role") {
           const snap = state.snapshots.replyRole || state.snapshots.reply;
           if (!snap?.route || !snap.editToken) throw new Error("角色默认回复配置令牌未就绪");
@@ -3607,6 +3773,13 @@ window.CompanionLayaControlCenter = (() => {
       });
       if (currentGeneration !== mountGeneration || !root) return;
       state.snapshots.laya = { phase: "ready", data: updated, route: snap.route };
+      if (typeof window !== "undefined") {
+        if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+          window.CompanionProduct.emitConfigChanged({ source: "laya-control-center", domain: "laya", group: "laya" });
+        } else {
+          window.CompanionProduct?.invalidateGetCache?.();
+        }
+      }
       state.bad = false;
       state.notice = enabled ? "全局 Laya 决策模型已开启。" : "全局 Laya 决策模型已关闭，各模块将自动回退本地规则。";
       notifyToast(state.notice);
@@ -4458,6 +4631,18 @@ window.CompanionLayaControlCenter = (() => {
     const fgConcEntry = resolvedAdv["laya.foreground_max_concurrency"];
     const maxQuestionsEntry = resolvedAdv["laya.max_questions_per_request"];
     const maxBatchTokensEntry = resolvedAdv["laya.max_batch_tokens"];
+    const ctxPrivateEntry = resolvedAdv["laya.decision_private_context_messages"];
+    const ctxGroupEntry = resolvedAdv["laya.decision_group_context_messages"];
+    const ctxDebounceEntry = resolvedAdv["laya.decision_debounce_context_messages"];
+    const ctxProactiveEntry = resolvedAdv["laya.decision_proactive_context_messages"];
+    const ctxBackgroundEntry = resolvedAdv["laya.decision_background_context_messages"];
+    const subctxOpen = Boolean(
+      state.collapsibleOpen?.subscene_context
+      || window.CompanionCollapsibleState?.isOpen?.("laya.hub.subscene_context", false)
+    );
+    const layaTierProfile = resolveActiveLayaTier(
+      state.snapshots.laya?.phase === "ready" ? state.snapshots.laya.data : null
+    );
     const debMaxWait = resolvedAdv["private_debounce_semantic.maximum_wait_ms"];
     const debThreshold = resolvedAdv["private_debounce_semantic.threshold"];
     const debTimeout = resolvedAdv["private_debounce_semantic.inference_timeout_ms"];
@@ -4519,6 +4704,25 @@ window.CompanionLayaControlCenter = (() => {
             ${fgConcEntry ? renderAdvancedNumericRow(fgConcEntry) : ""}
             ${maxQuestionsEntry ? renderAdvancedNumericRow(maxQuestionsEntry) : ""}
             ${maxBatchTokensEntry ? renderAdvancedNumericRow(maxBatchTokensEntry) : ""}
+            ${ctxPrivateEntry ? renderAdvancedNumericRow(ctxPrivateEntry) : ""}
+            ${ctxGroupEntry ? renderAdvancedNumericRow(ctxGroupEntry) : ""}
+            <details class="laya-hub-bundle-strip laya-hub-subctx-fold" data-laya-collapsible="subscene_context" data-collapsible-id="laya.hub.subscene_context" data-wb-group="laya_subscene_context"${subctxOpen ? " open" : ""}>
+              <summary class="laya-hub-bundle-summary">
+                <span class="laya-hub-bundle-copy">
+                  ${icon("sliders-horizontal")}
+                  <strong>细分场景上下文覆盖（默认按模型自动）</strong>
+                  <small>当前档位：${esc(layaTierProfile.label)}（防抖 ${layaTierProfile.debounceMsgs} / 主动 ${layaTierProfile.proactiveMsgs} / 后台 ${layaTierProfile.backgroundMsgs} 条）</small>
+                </span>
+                <span class="laya-hub-bundle-meta">
+                  <span class="laya-hub-chevron" aria-hidden="true">${icon("chevron-down")}</span>
+                </span>
+              </summary>
+              <div class="laya-hub-adv-list laya-hub-subctx-body">
+                ${ctxDebounceEntry ? renderAdvancedNumericRow(ctxDebounceEntry) : ""}
+                ${ctxProactiveEntry ? renderAdvancedNumericRow(ctxProactiveEntry) : ""}
+                ${ctxBackgroundEntry ? renderAdvancedNumericRow(ctxBackgroundEntry) : ""}
+              </div>
+            </details>
             ${debMaxWait ? renderAdvancedNumericRow(debMaxWait) : ""}
             ${debThreshold ? renderAdvancedNumericRow(debThreshold) : ""}
             ${debTimeout ? renderAdvancedNumericRow(debTimeout) : ""}
@@ -4993,17 +5197,18 @@ window.CompanionLayaControlCenter = (() => {
     if (countEl) countEl.textContent = String(count);
   }
 
-  function applyAdvancedDraft(id, rawValue, { repaint = false } = {}) {
+  function applyAdvancedDraft(id, rawValue, { repaint = false, snapMin = true } = {}) {
     const spec = ADVANCED_BY_ID[id];
     if (!spec || state.busy) return;
     const resolvedAdv = resolveAdvancedStates(state.snapshots, {}, currentContext());
     const entry = resolvedAdv[id];
     if (!entry || entry.status !== "available") return;
-    const nextVal = normalizeAdvancedValue(spec, rawValue);
-    if (nextVal === entry.savedValue) {
+    const nextVal = normalizeAdvancedValue(spec, rawValue, { snapMin });
+    const persistedVal = normalizeAdvancedValue(spec, rawValue, { snapMin: true });
+    if (persistedVal === entry.savedValue) {
       delete state.draft[id];
     } else {
-      state.draft[id] = nextVal;
+      state.draft[id] = persistedVal;
     }
     state.failedChanges = null;
     state.notice = "";
@@ -5067,7 +5272,7 @@ window.CompanionLayaControlCenter = (() => {
     }
     const advNumber = event.target?.closest?.("[data-laya-adv-number]");
     if (advNumber && advNumber.value !== "") {
-      applyAdvancedDraft(advNumber.dataset.layaAdvNumber, advNumber.value, { repaint: false });
+      applyAdvancedDraft(advNumber.dataset.layaAdvNumber, advNumber.value, { repaint: false, snapMin: false });
       return;
     }
     const advText = event.target?.closest?.("[data-laya-adv-text]");
@@ -5185,6 +5390,7 @@ window.CompanionLayaControlCenter = (() => {
     const clean = String(groupId || "").trim();
     if (clean === "advanced_thresholds" || clean === "laya_advanced_thresholds") return "advanced_thresholds";
     if (clean === "bundle_subsystems" || clean === "laya_bundle_subsystems") return "bundle_subsystems";
+    if (clean === "subscene_context" || clean === "laya_subscene_context") return "subscene_context";
     return "";
   }
 
@@ -5192,6 +5398,9 @@ window.CompanionLayaControlCenter = (() => {
     const key = normalizeCollapsibleKey(groupId);
     if (!key) return false;
     state.collapsibleOpen = { ...(state.collapsibleOpen || {}), [key]: true };
+    if (key === "subscene_context") {
+      window.CompanionCollapsibleState?.setOpen?.("laya.hub.subscene_context", true);
+    }
     const details = root?.querySelector?.(`[data-laya-collapsible="${key}"]`);
     if (details && !details.open) details.open = true;
     return true;
@@ -5202,6 +5411,9 @@ window.CompanionLayaControlCenter = (() => {
     const key = normalizeCollapsibleKey(details?.dataset?.layaCollapsible || details?.getAttribute?.("data-laya-collapsible"));
     if (!key) return;
     state.collapsibleOpen = { ...(state.collapsibleOpen || {}), [key]: Boolean(details.open) };
+    if (key === "subscene_context") {
+      window.CompanionCollapsibleState?.setOpen?.("laya.hub.subscene_context", Boolean(details.open));
+    }
   }
 
   function trapOverlayFocus(event, container) {
@@ -5426,7 +5638,9 @@ window.CompanionLayaControlCenter = (() => {
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: `[data-search-key="${spec.id}"], [data-laya-adv-field="${spec.id}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`,
+          selector: spec.section === "laya_subscene_context"
+            ? `[data-search-key="${spec.id}"], [data-laya-adv-field="${spec.id}"], [data-laya-collapsible="subscene_context"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`
+            : `[data-search-key="${spec.id}"], [data-laya-adv-field="${spec.id}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`,
         },
       }));
 

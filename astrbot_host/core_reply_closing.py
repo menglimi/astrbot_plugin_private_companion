@@ -108,12 +108,27 @@ def _has_heavy_content(event):
     return bool(kinds & _HEAVY_CONTENT)
 
 
-def _read_dialogue(application, context, at):
+def _read_dialogue(application, context, at, *, limit: int | None = None, max_chars: int | None = None):
     messages = getattr(application, "messages", None)
     if messages is None:
         raise RuntimeError("private closing guard has no message owner")
     require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
-    return dialogue(messages, context, at, limit=8, max_chars=4000)
+    if limit is None or max_chars is None:
+        from .core_reply_decision import resolve_application_decision_context_limits
+
+        ctx_limits = resolve_application_decision_context_limits(application, context)
+        eff_private = max(6, int(ctx_limits.get("private_messages") or 6))
+        eff_chars = max(360, int(ctx_limits.get("private_msg_chars") or 360))
+        resolved_limit = max(8, eff_private + 2) if limit is None else max(1, int(limit))
+        resolved_max_chars = (
+            max(4000, eff_private * max(480, eff_chars + 120))
+            if max_chars is None
+            else max(256, int(max_chars))
+        )
+    else:
+        resolved_limit = max(1, int(limit))
+        resolved_max_chars = max(256, int(max_chars))
+    return dialogue(messages, context, at, limit=resolved_limit, max_chars=resolved_max_chars)
 
 
 def _settings(application, context, at):
@@ -253,10 +268,19 @@ async def evaluate_closing_laya_semantic(
     if not callable(classify_fn):
         return {"status": "skipped", "suppress_reply": False, "intent": "continue_chat", "reason": "laya_unavailable"}
     try:
+        from .core_reply_decision import resolve_service_decision_context_limits
+
+        ctx_limits = (
+            resolve_service_decision_context_limits(laya_service)
+            if (getattr(laya_service, "context_limits", None) is not None
+                or getattr(laya_service, "store", None) is not None)
+            else None
+        )
         state = render_private_closing_state(
             text,
             recent_dialogue=recent_dialogue,
             last_assistant_closing=last_assistant_closing,
+            context_limits=ctx_limits,
         )
         questions = private_closing_question()
         result = await asyncio.wait_for(

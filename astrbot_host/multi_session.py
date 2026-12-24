@@ -2163,9 +2163,17 @@ class MultiHostSession:
                 and debounce.semantic_mode == "laya"
             ):
                 try:
+                    from .core_reply_decision import resolve_application_decision_context_limits
                     from .private_debounce_prewarm import read_recent_private_dialogue
+
+                    deb_limits = resolve_application_decision_context_limits(self.application, context)
                     recent_dialogue = await asyncio.to_thread(
-                        read_recent_private_dialogue, self.application, context, at=self.now(), limit=2,
+                        read_recent_private_dialogue,
+                        self.application,
+                        context,
+                        at=self.now(),
+                        limit=max(2, int(deb_limits.get("debounce_messages") or 2)),
+                        max_chars_per_msg=max(150, int(deb_limits.get("debounce_msg_chars") or 150)),
                     )
                 except Exception:
                     recent_dialogue = ()

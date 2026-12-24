@@ -695,11 +695,19 @@ def fit_turn_questions(questions: dict, limit: int | None, *, recent_sticker: bo
     ordered = dict.fromkeys((*priority, *questions))
     keep = set([name for name in ordered if name in questions][:limit])
     return {name: question for name, question in questions.items() if name in keep}
+def _bundle_ctx_int(context_limits: Mapping[str, Any] | None, key: str, default: int) -> int:
+    if not isinstance(context_limits, Mapping):
+        return default
+    raw = context_limits.get(key)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return default
 def render_turn_intent_state(
     facts: Mapping[str, Any],
     questions: Mapping[str, Any],
     *,
     bundle_context: Mapping[str, Any] | None = None,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a bounded, secret-free JSON state compatible with all Laya transports."""
     model_facts: dict[str, Any] = {
@@ -776,24 +784,32 @@ def render_turn_intent_state(
     if isinstance(facts.get("question_reference"), Mapping):
         model_facts["question_reference"] = {"score": facts["question_reference"].get("score", 0)}
     if isinstance(facts.get("recent_private_messages"), (list, tuple)):
+        priv_limit = _bundle_ctx_int(context_limits, "private_messages", 4)
+        priv_chars = _bundle_ctx_int(context_limits, "private_msg_chars", 360)
         model_facts["recent_private_messages"] = [
             {
                 "role": item.get("role"),
-                "text": str(item.get("text") or "")[:360],
+                "text": str(item.get("text") or "")[:priv_chars],
             }
-            for item in facts["recent_private_messages"][-4:]
+            for item in facts["recent_private_messages"][-priv_limit:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
     if isinstance(facts.get("speaker_display_name"), str) and facts["speaker_display_name"].strip():
         model_facts["speaker_display_name"] = facts["speaker_display_name"].strip()[:48]
     if isinstance(facts.get("recent_group_messages"), (list, tuple)):
+        grp_limit = _bundle_ctx_int(
+            context_limits,
+            "group_member_messages",
+            _bundle_ctx_int(context_limits, "group_messages", 18),
+        )
+        grp_chars = _bundle_ctx_int(context_limits, "group_msg_chars", 260)
         recent_group_items = []
-        for item in facts["recent_group_messages"][-18:]:
+        for item in facts["recent_group_messages"][-grp_limit:]:
             if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
                 continue
             cleaned_item = {
                 "speaker_id": item.get("speaker_id"),
-                "text": str(item.get("text") or "")[:260],
+                "text": str(item.get("text") or "")[:grp_chars],
                 "received_at": str(item.get("received_at") or "")[:64],
             }
             dn = str(item.get("display_name") or "").strip()[:48]
@@ -802,12 +818,14 @@ def render_turn_intent_state(
             recent_group_items.append(cleaned_item)
         model_facts["recent_group_messages"] = recent_group_items
     if isinstance(facts.get("recent_group_bot_messages"), (list, tuple)):
+        bot_limit = _bundle_ctx_int(context_limits, "group_bot_messages", 8)
+        bot_chars = _bundle_ctx_int(context_limits, "group_msg_chars", 260)
         model_facts["recent_group_bot_messages"] = [
             {
-                "text": str(item.get("text") or "")[:260],
+                "text": str(item.get("text") or "")[:bot_chars],
                 "returned_at": str(item.get("returned_at") or "")[:64],
             }
-            for item in facts["recent_group_bot_messages"][-8:]
+            for item in facts["recent_group_bot_messages"][-bot_limit:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
     if isinstance(facts.get("role_state_summary"), Mapping) and facts["role_state_summary"]:

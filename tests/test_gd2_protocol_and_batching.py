@@ -17,6 +17,7 @@ from astrbot_host import astrbot_decision_compat, laya_client
 from astrbot_host.laya_client import (
     AUTO_DEFAULT_MAX_BATCH_TOKENS,
     AUTO_DEFAULT_MAX_QUESTIONS,
+    AUTO_GD2_MAX_BATCH_TOKENS,
     GEMINI_DECISION_AUTO_MAX_QUESTIONS,
     GEMINI_DECISION_SAFE_STATE_TOKENS,
     LayaDecisionClient,
@@ -264,20 +265,20 @@ class GD2SharedPrefixBatchingAndProxyTests(unittest.IsolatedAsyncioTestCase):
         asyncio.run(close_laya_http_pool())
 
     def test_shared_prefix_accounting_and_128_auto_chunking(self) -> None:
-        # Auto mode for gemini_decision defaults to 128 questions & no artificial 24K cap.
+        # Auto mode for gemini_decision defaults to 128 questions & 64K shared-prefix batch ceiling.
         self.assertEqual(
             resolve_chunking_limits(mode="gemini_decision"),
-            (GEMINI_DECISION_AUTO_MAX_QUESTIONS, None),
+            (GEMINI_DECISION_AUTO_MAX_QUESTIONS, AUTO_GD2_MAX_BATCH_TOKENS),
         )
         # Legacy default stays 16 / 24_000.
         self.assertEqual(
             resolve_chunking_limits(),
             (AUTO_DEFAULT_MAX_QUESTIONS, AUTO_DEFAULT_MAX_BATCH_TOKENS),
         )
-        # Multimodal AstrBot provider lifts auto cap to 128.
+        # Multimodal AstrBot provider lifts auto cap to 128 / 64K.
         self.assertEqual(
             resolve_chunking_limits(supports_multimodal=True),
-            (GEMINI_DECISION_AUTO_MAX_QUESTIONS, None),
+            (GEMINI_DECISION_AUTO_MAX_QUESTIONS, AUTO_GD2_MAX_BATCH_TOKENS),
         )
 
         # Shared-prefix token estimate charges state ONCE instead of N * state.

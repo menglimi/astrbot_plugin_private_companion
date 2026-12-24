@@ -417,9 +417,39 @@ async def _run_jev_state_delta_gate(
     set_trace = getattr(service, "set_trace", None)
     if callable(set_trace):
         set_trace(event_ref=request_id, source="state_background_gate")
+    bg_items = 12
+    bg_chars = 400
+    ctx_getter = getattr(service, "context_limits", None)
+    ctx_limits = None
+    if callable(ctx_getter):
+        try:
+            cand = ctx_getter()
+            if isinstance(cand, dict):
+                ctx_limits = cand
+        except Exception:
+            ctx_limits = None
+    elif isinstance(ctx_getter, dict):
+        ctx_limits = ctx_getter
+    if ctx_limits is None:
+        raw_store = getattr(service, "store", None)
+        raw_fn = getattr(raw_store, "raw", None)
+        if callable(raw_fn):
+            try:
+                from companion_v2.decision.store import resolve_decision_context_limits
+
+                raw_cfg = raw_fn()
+                if isinstance(raw_cfg, dict):
+                    ctx_limits = resolve_decision_context_limits(
+                        raw_cfg, astrbot_context=getattr(service, "astrbot_context", None)
+                    )
+            except Exception:
+                ctx_limits = None
+    if isinstance(ctx_limits, dict):
+        bg_items = max(6, int(ctx_limits.get("background_messages") or 12))
+        bg_chars = max(400, int(ctx_limits.get("background_msg_chars") or 400))
     facts: dict[str, Any] = {
         "scope_kind": "private",
-        "dialogue": _compact_dialogue_slice(dialogue_slice),
+        "dialogue": _compact_dialogue_slice(dialogue_slice, max_items=bg_items, max_chars=bg_chars),
     }
     prev_summary = _compact_previous_state(previous)
     if prev_summary is not None:

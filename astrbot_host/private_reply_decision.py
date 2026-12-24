@@ -11,6 +11,7 @@ import unicodedata
 from companion_v2.conversation import private_closing
 
 from .core_reply_closing import _read_dialogue, prepare_private_closing_decision_async
+from .core_reply_decision import resolve_service_decision_context_limits
 from .private_debounce import PrivateDebounce
 
 
@@ -80,7 +81,26 @@ class PrivateReplyDecision:
 
     async def _assess(self, event, plan, application, text, event_ref):
         context, native = plan.context, plan.captured
-        recent = await asyncio.to_thread(_read_dialogue, application, context, native.at)
+        resolver = getattr(application, "laya_decision_resolver", None)
+        service = resolver(context) if callable(resolver) else None
+        ctx_limits = (
+            resolve_service_decision_context_limits(service)
+            if (service is not None and (
+                getattr(service, "context_limits", None) is not None
+                or getattr(service, "store", None) is not None
+            ))
+            else None
+        )
+        eff_private = max(4, int(ctx_limits["private_messages"])) if isinstance(ctx_limits, dict) else 4
+        eff_chars = max(360, int(ctx_limits["private_msg_chars"])) if isinstance(ctx_limits, dict) else 360
+        recent = await asyncio.to_thread(
+            _read_dialogue,
+            application,
+            context,
+            native.at,
+            limit=max(8, eff_private + 2),
+            max_chars=max(4000, eff_private * max(480, eff_chars + 120)),
+        )
         assistant_index = next(
             (index for index in range(len(recent) - 1, -1, -1) if recent[index]["speaker"] == "assistant"), None)
         if assistant_index is None:
@@ -92,8 +112,6 @@ class PrivateReplyDecision:
         if closing["suppress_reply"] or closing.get("laya_closing"):
             return Assessment(context.key, "reply", "existing_closing_guard", closing)
 
-        resolver = getattr(application, "laya_decision_resolver", None)
-        service = resolver(context) if callable(resolver) else None
         classify = getattr(service, "classify_questions", None)
         if not callable(classify):
             return Assessment(context.key, "reply", "laya_unavailable", closing)
@@ -106,9 +124,9 @@ class PrivateReplyDecision:
         facts = {
             "current_message": text,
             "observed_at": native.at.isoformat(),
-            "last_assistant": {"at": last_assistant["at"], "text": last_assistant["text"][:360]},
+            "last_assistant": {"at": last_assistant["at"], "text": last_assistant["text"][:eff_chars]},
             "unanswered_user_message": unanswered,
-            "dialogue": [{"speaker": item["speaker"], "text": item["text"][:360]} for item in recent[-4:]],
+            "dialogue": [{"speaker": item["speaker"], "text": item["text"][:eff_chars]} for item in recent[-eff_private:]],
         }
         result = await classify(json.dumps(facts, ensure_ascii=False), QUESTIONS,
                                 logical_source="private_reply_decision", timeout_seconds=TIMEOUT_SECONDS)

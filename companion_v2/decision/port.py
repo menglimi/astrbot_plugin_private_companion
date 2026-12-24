@@ -25,6 +25,7 @@ from .client import (
     resolve_effective_timeout,
 )
 from .service import _default_breaker_snapshot, _default_health_24h
+from .store import resolve_decision_context_limits
 
 
 LAYA_DECISION_PORT_ATTR = "_companion_v2_laya_decision_port"
@@ -95,11 +96,14 @@ class LayaDecisionPort:
         """Return a secret-free status snapshot from the underlying LayaDecisionService."""
         service = self._resolve_service()
         if service is None:
+            default_limits = resolve_decision_context_limits({})
             return {
                 "enabled": False,
                 "mode": "",
                 "endpoint_configured": False,
                 "supports_multimodal": False,
+                "capability_tier": default_limits["tier"],
+                "context_limits": default_limits,
                 "onnx_available": False,
                 "breaker": _default_breaker_snapshot(),
                 "health_24h": _default_health_24h(),
@@ -109,18 +113,55 @@ class LayaDecisionPort:
             if isinstance(raw, Mapping):
                 cleaned = dict(raw)
                 cleaned.pop("api_key", None)
+                if "context_limits" not in cleaned or "capability_tier" not in cleaned:
+                    limits = self.context_limits()
+                    cleaned.setdefault("capability_tier", limits["tier"])
+                    cleaned.setdefault("context_limits", limits)
                 return cleaned
         except Exception:
             pass
+        default_limits = resolve_decision_context_limits({})
         return {
             "enabled": False,
             "mode": "",
             "endpoint_configured": False,
             "supports_multimodal": False,
+            "capability_tier": default_limits["tier"],
+            "context_limits": default_limits,
             "onnx_available": False,
             "breaker": self.breaker_state(),
             "health_24h": _default_health_24h(),
         }
+
+    def capability_tier(self) -> str:
+        """Return the active 3-tier decision capability profile for sibling plugins."""
+        return str(self.context_limits().get("tier") or "compact_4b")
+
+    def context_limits(self) -> dict[str, Any]:
+        """Return effective 3-tier + manual override decision context limits (zero I/O fast path)."""
+        service = self._resolve_service()
+        if service is None:
+            return resolve_decision_context_limits({})
+        getter = getattr(service, "context_limits", None)
+        if callable(getter):
+            try:
+                res = getter()
+                if isinstance(res, Mapping):
+                    return dict(res)
+            except Exception:
+                pass
+        raw_store = getattr(service, "store", None)
+        raw_reader = getattr(raw_store, "raw", None)
+        if callable(raw_reader):
+            try:
+                cfg = raw_reader()
+                if isinstance(cfg, Mapping):
+                    return resolve_decision_context_limits(
+                        cfg, astrbot_context=getattr(service, "astrbot_context", None)
+                    )
+            except Exception:
+                pass
+        return resolve_decision_context_limits({})
 
     def is_ready(self, *, lane: str | None = None) -> bool:
         """Return True iff Laya is enabled, backend-ready, and the requested lane breaker is not open.

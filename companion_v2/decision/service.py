@@ -31,7 +31,13 @@ from .client import (
     resolve_effective_timeout,
 )
 from .contract import LayaDecision
-from .store import MODE_MODELS, LayaSettingsStore
+from .store import (
+    DECISION_CONTEXT_KNOB_LIMITS,
+    MODE_MODELS,
+    LayaSettingsStore,
+    resolve_decision_capability_tier,
+    resolve_decision_context_limits,
+)
 from companion_v2.foundation.refs import ScopeRef
 from companion_v2.sources.privacy import redact_secret_text
 
@@ -980,6 +986,9 @@ class LayaDecisionService:
         mm_caps = self._backend_multimodal_capabilities(raw_values)
         status["multimodal_capabilities"] = mm_caps
         status["supports_multimodal"] = self._backend_supports_multimodal(raw_values)
+        ctx_limits = self.context_limits(raw_values)
+        status["capability_tier"] = ctx_limits["tier"]
+        status["context_limits"] = ctx_limits
         status["onnx_available"] = self._onnx_available()
         status["endpoint_configured"] = self._endpoint_configured(status)
         status["breaker"] = self.breaker_state(lane=LANE_REALTIME_CHAT)
@@ -1063,6 +1072,10 @@ class LayaDecisionService:
             if isinstance(max_bt, int) and not isinstance(max_bt, bool):
                 kwargs["max_batch_tokens"] = max_bt
         if getattr(self.client_factory, "supports_extended_transport", False):
+            for knob_key in DECISION_CONTEXT_KNOB_LIMITS:
+                knob_val = values.get(knob_key, 0)
+                if isinstance(knob_val, int) and not isinstance(knob_val, bool):
+                    kwargs[knob_key] = knob_val
             kwargs["multimodal_image_enabled"] = bool(values.get("multimodal_image_enabled", True))
             bg_conc = values.get("background_max_concurrency", 2)
             if isinstance(bg_conc, int) and not isinstance(bg_conc, bool):
@@ -1817,6 +1830,26 @@ class LayaDecisionService:
         await self._record_async(active_values, "ok", round((perf_counter() - started) * 1000),
                                  decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
+
+    def capability_tier(self, values: dict | None = None) -> str:
+        """Resolve the active 3-tier decision capability profile for this service."""
+        cfg = values
+        if cfg is None:
+            try:
+                cfg = self.store.raw()
+            except Exception:
+                cfg = {}
+        return resolve_decision_capability_tier(cfg, astrbot_context=self.astrbot_context)
+
+    def context_limits(self, values: dict | None = None) -> dict:
+        """Resolve effective 3-tier + manual override decision context limits."""
+        cfg = values
+        if cfg is None:
+            try:
+                cfg = self.store.raw()
+            except Exception:
+                cfg = {}
+        return resolve_decision_context_limits(cfg, astrbot_context=self.astrbot_context)
 
     def turn_question_limit(self, values: dict) -> int | None:
         inspect_limit = getattr(self.client_factory, "question_limit", None)

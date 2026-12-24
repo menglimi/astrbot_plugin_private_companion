@@ -141,8 +141,33 @@ async def prescreen_proactive_draft(
     if not callable(classify_fn):
         return PrescreenVerdict(False, "unavailable", 0, "laya_unavailable")
     wait_budget = _resolve_prescreen_wait_budget(laya_service, timeout_seconds)
+    ctx_limits = None
+    ctx_getter = getattr(laya_service, "context_limits", None)
+    if callable(ctx_getter):
+        try:
+            cand = ctx_getter()
+            if isinstance(cand, dict):
+                ctx_limits = cand
+        except Exception:
+            ctx_limits = None
+    elif isinstance(ctx_getter, dict):
+        ctx_limits = dict(ctx_getter)
+    if ctx_limits is None:
+        raw_store = getattr(laya_service, "store", None)
+        raw_fn = getattr(raw_store, "raw", None)
+        if callable(raw_fn):
+            try:
+                from companion_v2.decision.store import resolve_decision_context_limits
+
+                raw_cfg = raw_fn()
+                if isinstance(raw_cfg, dict):
+                    ctx_limits = resolve_decision_context_limits(
+                        raw_cfg, astrbot_context=getattr(laya_service, "astrbot_context", None)
+                    )
+            except Exception:
+                ctx_limits = None
     try:
-        state = render_proactive_judge_prescreen_state(entry)
+        state = render_proactive_judge_prescreen_state(entry, context_limits=ctx_limits)
         questions = proactive_judge_prescreen_questions(multi_head=True)
         result = await asyncio.wait_for(
             classify_fn(
