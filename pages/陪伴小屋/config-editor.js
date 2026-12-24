@@ -866,7 +866,7 @@ window.CompanionConfigEditors = (() => {
     },
     role_profile: {
       title: "角色稳定档案",
-      note: "按角色保存；姓名、外貌、性格与世界设定会进入新对话，并在该角色的窗口共享。",
+      note: "按角色保存；供主动联系、日记、日程、出图与复盘等后台任务参考（生日也会用于对话日期感知）。日常对话的人格设定请在 AstrBot「人格设定」中维护，此处内容不会重复注入主对话。",
       labels: {
         name: "姓名",
         avatar_data_url: "角色头像",

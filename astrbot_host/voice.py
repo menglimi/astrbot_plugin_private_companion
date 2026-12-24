@@ -4,6 +4,7 @@ import asyncio
 import base64
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import hashlib
 import inspect
 import io
 import os
@@ -13,7 +14,8 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-from time import perf_counter
+import threading
+from time import monotonic, perf_counter
 from typing import Any
 import wave
 
@@ -461,6 +463,156 @@ _FAILOVER_TRANSPORT_ERRORS = frozenset({
     "StreamReadIdleTimeoutError", "ServerDisconnectedError", "ClientPayloadError",
 })
 DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS = 0.5
+DEFAULT_TTS_QUOTA_COOLDOWN_SECONDS = 1800.0
+TTS_QUOTA_COOLDOWN_BACKOFF_STEPS = (1800.0, 3600.0, 7200.0)
+_TTS_QUOTA_EXHAUSTION_RE = re.compile(
+    r"(?:insufficient[_\s-]?(?:quota|balance|credit|funds?)|payment\s+required|"
+    r"quota[_\s-]?(?:exceeded|exhausted|depleted)|out\s+of\s+credits?|credit\s+balance|"
+    r"余额不足|额度不足|额度已用完|欠费)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class _TtsCooldownEntry:
+    provider_id: str
+    http_status: int | None
+    detail: str
+    strikes: int
+    cooldown_until: float
+    cooldown_seconds: float
+
+
+_TTS_COOLDOWN_LOCK = threading.Lock()
+_TTS_PROVIDER_COOLDOWNS: dict[tuple[str, str], _TtsCooldownEntry] = {}
+
+
+def _tts_provider_cooldown_fingerprint(provider: Any) -> str:
+    """Identify one loaded TTS provider instance + credential/endpoint binding."""
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        endpoint = str(
+            cfg.get("api_base")
+            or cfg.get("base_url")
+            or cfg.get("url")
+            or cfg.get("endpoint")
+            or ""
+        ).strip()
+        secret = str(cfg.get("api_key") or cfg.get("key") or cfg.get("token") or "").strip()
+        secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12] if secret else ""
+        return f"obj:{id(provider)}:{type(provider).__name__}:{endpoint}:{secret_hash}"
+    return f"obj:{id(provider)}:{type(provider).__name__}"
+
+
+def _tts_provider_cooldown_key(provider_id: str, provider: Any) -> tuple[str, str]:
+    return (str(provider_id or "default").strip() or "default", _tts_provider_cooldown_fingerprint(provider))
+
+
+def _is_tts_quota_exhaustion(error: BaseException, *, http_status: int | None = None) -> bool:
+    """Detect billing / HTTP 402 quota exhaustion that warrants instant failover cooldown."""
+    status = _http_status_code(error) if http_status is None else http_status
+    if status == 402:
+        return True
+    detail = str(error or "")
+    if not detail:
+        return False
+    if status in (None, 401, 403, 429):
+        return bool(_TTS_QUOTA_EXHAUSTION_RE.search(detail))
+    return False
+
+
+def _mark_tts_provider_cooldown(
+    provider_id: str,
+    provider: Any,
+    *,
+    http_status: int | None = None,
+    detail: str = "",
+    now: float | None = None,
+    backoff_steps: tuple[float, ...] = TTS_QUOTA_COOLDOWN_BACKOFF_STEPS,
+) -> _TtsCooldownEntry:
+    ts = monotonic() if now is None else float(now)
+    key = _tts_provider_cooldown_key(provider_id, provider)
+    steps = tuple(float(s) for s in backoff_steps if float(s) > 0) or (DEFAULT_TTS_QUOTA_COOLDOWN_SECONDS,)
+    with _TTS_COOLDOWN_LOCK:
+        prev = _TTS_PROVIDER_COOLDOWNS.get(key)
+        strikes = (prev.strikes + 1) if prev is not None else 1
+        duration = steps[min(strikes - 1, len(steps) - 1)]
+        entry = _TtsCooldownEntry(
+            provider_id=key[0],
+            http_status=http_status,
+            detail=detail,
+            strikes=strikes,
+            cooldown_until=ts + duration,
+            cooldown_seconds=duration,
+        )
+        _TTS_PROVIDER_COOLDOWNS[key] = entry
+        return entry
+
+
+def _active_tts_provider_cooldown(
+    provider_id: str,
+    provider: Any,
+    *,
+    now: float | None = None,
+) -> tuple[float, _TtsCooldownEntry] | None:
+    ts = monotonic() if now is None else float(now)
+    key = _tts_provider_cooldown_key(provider_id, provider)
+    with _TTS_COOLDOWN_LOCK:
+        entry = _TTS_PROVIDER_COOLDOWNS.get(key)
+        if entry is None:
+            return None
+        remaining = entry.cooldown_until - ts
+        if remaining <= 0:
+            _TTS_PROVIDER_COOLDOWNS.pop(key, None)
+            return None
+        return remaining, entry
+
+
+def _clear_tts_provider_cooldown(provider_id: str, provider: Any) -> None:
+    key = _tts_provider_cooldown_key(provider_id, provider)
+    with _TTS_COOLDOWN_LOCK:
+        _TTS_PROVIDER_COOLDOWNS.pop(key, None)
+
+
+def reset_tts_provider_cooldowns(provider_id: str | None = None) -> int:
+    """Clear active TTS provider quota cooldowns (all or for one provider_id)."""
+    with _TTS_COOLDOWN_LOCK:
+        if provider_id is None:
+            count = len(_TTS_PROVIDER_COOLDOWNS)
+            _TTS_PROVIDER_COOLDOWNS.clear()
+            return count
+        target = str(provider_id or "").strip()
+        keys = [k for k in _TTS_PROVIDER_COOLDOWNS if k[0] == target]
+        for k in keys:
+            _TTS_PROVIDER_COOLDOWNS.pop(k, None)
+        return len(keys)
+
+
+def get_tts_provider_cooldown_status(
+    provider_id: str | None = None,
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return active secret-free TTS provider cooldown snapshots."""
+    ts = monotonic() if now is None else float(now)
+    result: dict[str, dict[str, Any]] = {}
+    with _TTS_COOLDOWN_LOCK:
+        expired = [k for k, v in _TTS_PROVIDER_COOLDOWNS.items() if v.cooldown_until <= ts]
+        for k in expired:
+            _TTS_PROVIDER_COOLDOWNS.pop(k, None)
+        for key, entry in _TTS_PROVIDER_COOLDOWNS.items():
+            if provider_id is not None and key[0] != str(provider_id).strip():
+                continue
+            remaining = max(0.0, entry.cooldown_until - ts)
+            result[key[0]] = {
+                "provider_id": key[0],
+                "http_status": entry.http_status,
+                "strikes": entry.strikes,
+                "cooldown_remaining_seconds": round(remaining, 1),
+                "cooldown_seconds": entry.cooldown_seconds,
+                "detail": entry.detail,
+            }
+    return result
 
 
 def _is_valid_voice_override_token(voice: Any) -> bool:
@@ -1342,6 +1494,39 @@ class NativeVoiceReply:
                 failure_report.setdefault("stage", "resolve")
                 failure_report.setdefault("detail", f"missing_providers={','.join(missing_ids)}")
 
+            cooled_skips: list[tuple[str, float, _TtsCooldownEntry]] = []
+            if candidates and not singing:
+                active_candidates: list[tuple[str, object]] = []
+                for cand_id, raw_provider in candidates:
+                    cooled = _active_tts_provider_cooldown(cand_id, raw_provider)
+                    if cooled is not None:
+                        cooled_skips.append((cand_id, cooled[0], cooled[1]))
+                        continue
+                    active_candidates.append((cand_id, raw_provider))
+                if cooled_skips:
+                    skipped_summary = ",".join(
+                        f"{cid}(http={entry.http_status or 'quota'},rem={int(rem)}s)"
+                        for cid, rem, entry in cooled_skips
+                    )
+                    logger.info(
+                        "[CompanionV2] 跳过配额冷却中的 TTS Provider skipped=%s active_count=%d",
+                        skipped_summary,
+                        len(active_candidates),
+                    )
+                if not active_candidates and cooled_skips:
+                    first_id, first_rem, first_entry = cooled_skips[0]
+                    if isinstance(failure_report, dict):
+                        failure_report.update(
+                            error_type="TTSProviderCooldown",
+                            stage="cooldown",
+                            provider_id=first_id or "default",
+                            cooldown_remaining_seconds=round(first_rem, 1),
+                            **({"http_status": first_entry.http_status} if first_entry.http_status is not None else {}),
+                            **({"detail": first_entry.detail} if first_entry.detail else {}),
+                        )
+                    return None
+                candidates = active_candidates
+
             instructions, base_text = _replay_note_for_payload(text, instructions)
             resolved_asmr_cfg = None
             if not singing:
@@ -1489,22 +1674,33 @@ class NativeVoiceReply:
                     except Exception as error:
                         elapsed_ms = int((perf_counter() - started) * 1000)
                         http_status = _http_status_code(error)
-                        safe_retry = not singing and (
+                        sanitized_detail = _sanitize_tts_error_detail(error)
+                        quota_exhausted = not singing and _is_tts_quota_exhaustion(error, http_status=http_status)
+                        cooldown_entry = (
+                            _mark_tts_provider_cooldown(
+                                cand_id,
+                                raw_provider,
+                                http_status=http_status,
+                                detail=sanitized_detail,
+                            )
+                            if quota_exhausted
+                            else None
+                        )
+                        safe_retry = not singing and not quota_exhausted and (
                             _can_retry_connection(error)
                             or (int(chunk_count or 1) > 1 and _is_transient_tts_error(error))
                         )
                         has_next_candidate = attempt_index < len(candidates)
-                        backoff = max(0.0, float(retry_backoff_seconds))
+                        backoff = 0.0 if quota_exhausted else max(0.0, float(retry_backoff_seconds))
                         within_budget = attempts < max_total_attempts and perf_counter() + backoff < deadline
                         can_retry_same = safe_retry and same_attempt < max_same_provider_attempts and within_budget
                         can_failover = (
                             not singing
                             and has_next_candidate
                             and within_budget
-                            and _can_failover_provider(error, http_status=http_status)
+                            and (quota_exhausted or _can_failover_provider(error, http_status=http_status))
                         )
                         if isinstance(failure_report, dict):
-                            sanitized_detail = _sanitize_tts_error_detail(error)
                             failure_report.pop("http_status", None)
                             failure_report.pop("detail", None)
                             failure_report.update(
@@ -1514,11 +1710,16 @@ class NativeVoiceReply:
                                 provider_id=cand_id or "default",
                                 **({"http_status": http_status} if http_status is not None else {}),
                                 **({"detail": sanitized_detail} if sanitized_detail else {}),
+                                **(
+                                    {"cooldown_seconds": cooldown_entry.cooldown_seconds}
+                                    if cooldown_entry is not None
+                                    else {}
+                                ),
                             )
                         logger.warning(
                             "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d "
                             "chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s "
-                            "http_status=%s retry=%s failover=%s detail=%s",
+                            "http_status=%s retry=%s failover=%s cooldown_s=%s detail=%s",
                             cand_id or "default",
                             type(error).__name__,
                             elapsed_ms,
@@ -1530,7 +1731,8 @@ class NativeVoiceReply:
                             http_status,
                             can_retry_same,
                             can_failover,
-                            _sanitize_tts_error_detail(error),
+                            int(cooldown_entry.cooldown_seconds) if cooldown_entry is not None else 0,
+                            sanitized_detail,
                         )
                         if can_retry_same:
                             if backoff > 0:
@@ -1543,7 +1745,8 @@ class NativeVoiceReply:
                             break
                         return None
                 if audio is not None:
-                    if switched_from_failure or attempt_index > 1:
+                    _clear_tts_provider_cooldown(cand_id, raw_provider)
+                    if switched_from_failure or attempt_index > 1 or cooled_skips:
                         elapsed_ms = int((perf_counter() - started) * 1000)
                         logger.info(
                             "[CompanionV2] 语音合成已切换至备选 Provider provider_id=%s attempt=%d elapsed_ms=%d",

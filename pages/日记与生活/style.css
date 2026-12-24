@@ -768,6 +768,23 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
 
 .section-head { margin-bottom: 14px; }
 .section-head p { margin-top: 4px; }
+.section-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+#backfill-diary { display: inline-flex; align-items: center; gap: 7px; }
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
 
 .archive-layout {
   display: grid;
@@ -858,6 +875,66 @@ aside {
   font-size: 12px;
   font-weight: 600;
 }
+.badge[data-tone="warn"] { color: var(--warning); background: var(--warning-soft); }
+.badge[data-tone="danger"] { color: var(--danger); background: var(--danger-soft); }
+.badge[data-tone="accent"] { color: var(--accent-strong); background: var(--accent-soft); }
+.badge[data-tone="muted"] { color: var(--muted); background: var(--surface-muted); border: 1px solid var(--line); }
+.receipt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.receipt-head strong { font-size: 14.5px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.receipt-time { margin-top: 5px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.receipt-actions { margin-top: 12px; }
+.backfill-field { display: grid; gap: 12px; margin: 12px 0 4px; }
+.backfill-chips-wrap { display: grid; gap: 8px; }
+.backfill-sublabel { font-size: 12px; font-weight: 600; color: var(--muted); }
+.backfill-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.backfill-chip {
+  min-height: 32px;
+  padding: 4px 11px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-muted);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.backfill-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  filter: none;
+}
+.backfill-chip[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--line));
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.backfill-chip[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--line));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.backfill-chip.is-selected,
+.backfill-chip[aria-pressed="true"] {
+  border-color: var(--accent-strong);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 650;
+  box-shadow: 0 0 0 1px var(--accent-strong);
+}
+.backfill-match-note {
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm, 8px);
+  background: var(--surface-muted);
+  line-height: 1.55;
+}
 .activity {
   padding: 16px 18px;
   border: 1px solid var(--line);
@@ -887,14 +964,22 @@ aside {
 
 dialog {
   width: min(660px, calc(100% - 28px));
-  max-height: 90dvh;
+  max-height: calc(var(--host-vh, 100dvh) - 32px);
   padding: 22px 24px;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-xl, 20px);
   color: var(--ink);
   background: var(--surface);
   overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: var(--shadow-lift, var(--shadow));
+}
+:root[data-embedded="true"] dialog.is-positioned {
+  position: fixed;
+  inset-block: var(--dialog-top, 16px) auto;
+  inset-inline: 0;
+  margin: 0 auto;
+  max-height: calc(var(--host-vh, 100dvh) - 32px);
 }
 dialog::backdrop { background: var(--backdrop); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
@@ -968,6 +1053,7 @@ dialog::backdrop { background: var(--backdrop); }
 @media (max-width: 430px) {
   :root[data-density] .config-grid { gap: 0; }
 }
+:root.is-theme-switching *, :root.is-theme-switching *::before, :root.is-theme-switching *::after { transition: none !important; }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { transition-duration: .06s !important; }
 :root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after {
   animation: none !important; transition: none !important; scroll-behavior: auto !important;
@@ -1007,12 +1093,13 @@ dialog::backdrop { animation: fade .25s both; }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { animation-duration: .06s !important; }
 @media (max-width: 760px), (pointer: coarse) {
   body { overflow-x: clip; }
-  dialog { padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
+  dialog { padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
   .tabs button,
   .retry-form button,
   .actions button,
   .life-toolbar button,
   .section-head button,
+  .backfill-chip,
   .pagination button,
   .form-footer button,
   dialog button,

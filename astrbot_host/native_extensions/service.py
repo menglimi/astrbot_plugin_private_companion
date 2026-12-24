@@ -28,7 +28,15 @@ class NativeService:
     def v2_api(self):
         from ..integration_registry import UnifiedCompanionExtensionAPI
         if not hasattr(self, "_v2_api"):
-            self._v2_api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            canonical = getattr(self.controller, "_canonical_extension_api", None)
+            if (
+                self.controller is not None
+                and isinstance(canonical, UnifiedCompanionExtensionAPI)
+                and canonical.controller is self.controller
+            ):
+                self._v2_api = canonical
+            else:
+                self._v2_api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
         return self._v2_api
 
     def v2_host_api(self):

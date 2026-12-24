@@ -640,3 +640,23 @@ test("self-relationship.js 运行时：职业字段通栏消除孤儿空洞并�
     assert.match(root.innerHTML, new RegExp(`data-self-contact-field="${field}"`));
   }
 });
+
+test("自我页角色档案说明准确反映前后台分工（#1511）：不再误导声称设定会进入新对话", () => {
+  const configEditorJs = fs.readFileSync(
+    path.join(__dirname, "..", "pages", "陪伴小屋", "config-editor.js"),
+    "utf8",
+  );
+  const roleProfileBlockStart = configEditorJs.indexOf("role_profile: {");
+  assert.ok(roleProfileBlockStart > 0, "config-editor.js 缺少 role_profile 配置块");
+  const roleProfileHead = configEditorJs.slice(roleProfileBlockStart, roleProfileBlockStart + 320);
+
+  assert.doesNotMatch(roleProfileHead, /进入新对话/, "role_profile.note 不得误导声称设定会进入新对话");
+  assert.match(roleProfileHead, /后台任务/, "role_profile.note 应明确用于后台任务参考");
+  assert.match(roleProfileHead, /AstrBot/, "role_profile.note 应指明日常对话人格在 AstrBot 中维护");
+
+  const identityCopyMatch = appJs.match(/identity:\['第 01 章','基础身份','([^']+)'\]/);
+  assert.ok(identityCopyMatch, "app.js 缺少 SELF_CHAPTER_COPY.identity");
+  assert.doesNotMatch(identityCopyMatch[1], /进入新对话/, "SELF_CHAPTER_COPY.identity 不得误导声称设定会进入新对话");
+  assert.match(identityCopyMatch[1], /后台任务/, "SELF_CHAPTER_COPY.identity 应明确供后台任务参考");
+  assert.match(identityCopyMatch[1], /AstrBot/, "SELF_CHAPTER_COPY.identity 应指明日常对话人格在 AstrBot 中维护");
+});

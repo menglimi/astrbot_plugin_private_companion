@@ -1479,25 +1479,87 @@ async def _noop_async_lock():
     yield
 
 
+async def _finish_shielded_task(task: asyncio.Task[Any]) -> bool:
+    """Wait until *task* settles even if the outer task receives CancelledError."""
+    outer_cancelled = False
+    current = asyncio.current_task()
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done() and task.cancelled() and not (
+                current is not None and getattr(current, "cancelling", lambda: 0)() > 0
+            ):
+                break
+            outer_cancelled = True
+        except BaseException:
+            break
+    return outer_cancelled
+
+
+async def _exit_session_lock_safely(
+    cm: Any, exc_type: Any, exc_val: Any, exc_tb: Any
+) -> tuple[bool, bool]:
+    """Run ``cm.__aexit__`` to completion even under outer cancellation.
+
+    Returns ``(suppressed, outer_cancelled)``.
+    """
+    async def _run_exit() -> Any:
+        return await cm.__aexit__(exc_type, exc_val, exc_tb)
+
+    exit_task = asyncio.create_task(_run_exit())
+    outer_cancelled = await _finish_shielded_task(exit_task)
+    if exit_task.cancelled():
+        return False, outer_cancelled
+    exc = exit_task.exception()
+    if exc is not None:
+        raise exc
+    return bool(exit_task.result()), outer_cancelled
+
+
 @asynccontextmanager
 async def _bounded_session_lock(umo: str, *, timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS):
     """Acquire AstrBot's per-UMO session lock with a bounded timeout to prevent deadlocks."""
     cm = _acquire_session_lock(umo)
+
+    async def _run_enter() -> Any:
+        return await cm.__aenter__()
+
+    enter_task = asyncio.create_task(_run_enter())
     entered = False
     try:
-        await asyncio.wait_for(cm.__aenter__(), timeout=timeout)
+        await asyncio.wait_for(asyncio.shield(enter_task), timeout=timeout)
         entered = True
     except BaseException:
+        if not enter_task.done():
+            enter_task.cancel()
+        outer_cancelled = await _finish_shielded_task(enter_task)
+        # If __aenter__() completed and acquired the lock on the exact timeout or
+        # cancellation tick, guarantee __aexit__(None, None, None) releases it.
+        if not enter_task.cancelled() and enter_task.exception() is None:
+            entered = True
         if entered:
-            await cm.__aexit__(*sys.exc_info())
+            try:
+                _, exit_cancelled = await _exit_session_lock_safely(cm, None, None, None)
+                outer_cancelled = outer_cancelled or exit_cancelled
+            except Exception:
+                logger.debug("[CompanionV2] 会话锁超时或取消后的兜底释放异常", exc_info=True)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
         raise
     try:
         yield
     except BaseException:
-        if not await cm.__aexit__(*sys.exc_info()):
+        exc_type, exc_val, exc_tb = sys.exc_info()
+        suppressed, outer_cancelled = await _exit_session_lock_safely(cm, exc_type, exc_val, exc_tb)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
+        if not suppressed:
             raise
     else:
-        await cm.__aexit__(None, None, None)
+        _, outer_cancelled = await _exit_session_lock_safely(cm, None, None, None)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
 
 
 def _acquire_session_lock(umo: str):
@@ -3511,6 +3573,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     perception_parts: dict[str, str] = {}
     wire_details = details
+    delta_metrics: dict[str, Any] = {}
     text = ""
     if details or (use_scene and reply_temp_hint):
         if details:
@@ -3546,6 +3609,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 wire_details,
                 reply_temperature_hint=reply_temp_hint,
                 turn_notes=turn_notes if isinstance(turn_notes, Mapping) else None,
+                elide_temporal=bool(delta_metrics.get("temporal_elided")),
+                elide_somatic=bool(delta_metrics.get("role_state_somatic_elided")),
             )
         else:
             try:
@@ -3833,6 +3898,35 @@ def _maybe_apply_group_banter_fast_path(
             parts[:] = replacement_parts
         state.pop("_extension_prefix", None)
         state["_perception_policy"] = fast_block
+    elif isinstance(details, Mapping) and isinstance(parts, list):
+        # Mode 1 (same_model_low_thinking): keep system_prompt, func_tool, and contexts
+        # 100% untouched for KV-cache prefix stability, while slimming heavy somatic/schedule/
+        # almanac payloads out of the uncached Zone-C tail when present.
+        slimmed = slim_group_banter_details(details)
+        if slimmed != dict(details):
+            from astrbot.core.agent.message import TextPart
+            previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+            replacement_parts = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
+            rebuilt = ""
+            if slimmed:
+                if use_scene:
+                    from .core_reply_zone_c_delta import render_companion_scene
+                    rebuilt = render_companion_scene(
+                        slimmed,
+                        reply_temperature_hint=reply_temp_hint,
+                        turn_notes=None,
+                        elide_temporal=True,
+                        elide_somatic=True,
+                    )
+                else:
+                    rebuilt = (
+                        _CONTEXT_PREFIX
+                        + json.dumps(slimmed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        + _CONTEXT_SUFFIX
+                    )
+            if rebuilt:
+                replacement_parts.append(TextPart(text=rebuilt).mark_as_temp())
+            parts[:] = replacement_parts
 
     if steering_handle is not None and not is_steering_rerun:
         try:

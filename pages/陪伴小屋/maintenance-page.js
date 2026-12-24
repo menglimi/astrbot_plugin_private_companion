@@ -4680,7 +4680,7 @@ window.CompanionMaintenancePage = (() => {
         '<option value="' + value + '"' + (state.logLevel === value ? " selected" : "") + '>' + label + '</option>').join("") + '</select>' +
       '<input type="search" data-log-query aria-label="搜索日志" placeholder="搜索消息或 logger" value="' + escapeHtml(state.logQuery) + '">' +
       '<button type="button" class="maint-text-action" data-log-search>搜索</button>' +
-      '<button type="button" class="maint-refresh" data-log-refresh ' + (state.logsLoading ? "disabled" : "") + '><i data-lucide="refresh-cw"></i><span>' + (state.logsLoading ? "读取中" : "刷新") + '</span></button></div>';
+      '<button type="button" class="maint-refresh" data-log-refresh aria-label="刷新最近日志" ' + (state.logsLoading ? "disabled" : "") + '><i data-lucide="refresh-cw"></i><span>' + (state.logsLoading ? "读取中" : "刷新") + '</span></button></div>';
     const body = state.logsError ? '<div class="maint-error" role="alert"><i data-lucide="cloud-off"></i><div><strong>日志暂不可用</strong><p>' + escapeHtml(state.logsError) + '</p></div></div>'
       : !records.length ? '<div class="maint-log-empty">当前筛选下没有日志。插件运行后再刷新即可看到最近记录。</div>'
         : '<div class="maint-log-list" role="log">' + records.map(row =>
