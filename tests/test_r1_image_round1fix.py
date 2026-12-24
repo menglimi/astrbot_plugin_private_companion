@@ -354,6 +354,82 @@ class GptImageProjectionTests(LegacyConfigurationFixture):
         self.assertEqual(projected["response_format"], "b64_json")
         self.assertFalse(projected["legacy_protocol_defaults"])
 
+    def test_save_configuration_strips_whitespace_and_bearer_prefix_on_credentials_and_model(self):
+        ep1 = saved_endpoint(
+            id="relay",
+            name="Relay",
+            model="gpt-image-2.6-flare-1k",
+            base_url="https://api.example.com/v1",
+            api_key="old-key",
+            quality="",
+            response_format="",
+        )
+        ep2 = saved_endpoint(
+            id="official",
+            name="Official",
+            model="gpt-image-1",
+            base_url="https://api.openai.com/v1",
+            api_key="old-official",
+            quality="",
+            response_format="",
+        )
+        api, path = self.open_api(saved_document(
+            ep1, ep2, routes={"generate": ["online:relay", "online:official"], "edit": []}
+        ))
+
+        current = api.output_configuration()
+        changes = dict(current["settings"])
+        changes["endpoints"] = [
+            {
+                **changes["endpoints"][0],
+                "name": "  Relay Endpoint  ",
+                "api_key": "  Bearer sk-test-123  \n",
+                "base_url": "  https://api.example.com/v1  ",
+                "model": "  gpt-image-2.6-flare-1k  ",
+            },
+            {
+                **changes["endpoints"][1],
+                "api_key": "bearer   sk-official-456\t",
+                "base_url": "\thttps://api.openai.com/v1 ",
+                "model": "  gpt-image-1  ",
+                "response_format": "b64_json",
+            },
+        ]
+        changes["sd_webui"] = {
+            **changes["sd_webui"],
+            "base_url": "  http://127.0.0.1:7860  ",
+            "api_key": "  BEARER sd-secret  ",
+        }
+        api.save_output_configuration(current["revision"], changes)
+
+        raw_doc = json.loads(path.read_text(encoding="utf-8"))["native_v2"]["output"]
+        raw = {item["id"]: item for item in raw_doc["endpoints"]}
+        self.assertEqual(raw["relay"]["name"], "Relay Endpoint")
+        self.assertEqual(raw["relay"]["api_key"], "sk-test-123")
+        self.assertEqual(raw["relay"]["base_url"], "https://api.example.com/v1")
+        self.assertEqual(raw["relay"]["model"], "gpt-image-2.6-flare-1k")
+        self.assertEqual(raw["official"]["api_key"], "sk-official-456")
+        self.assertEqual(raw["official"]["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(raw["official"]["model"], "gpt-image-1")
+        self.assertEqual(raw["official"]["response_format"], "",
+                         "stripped official OpenAI host must still project response_format=''")
+        self.assertEqual(raw_doc["sd_webui"]["base_url"], "http://127.0.0.1:7860")
+        self.assertEqual(raw_doc["sd_webui"]["api_key"], "sd-secret")
+
+        # Whitespace-only or bare "Bearer " keeps existing key; keys starting with
+        # "bearer_" (no space) are preserved intact.
+        second = api.output_configuration()
+        changes2 = dict(second["settings"])
+        changes2["endpoints"] = [
+            {**changes2["endpoints"][0], "api_key": "   Bearer   "},
+            {**changes2["endpoints"][1], "api_key": "  bearer_real_key_789  "},
+        ]
+        api.save_output_configuration(second["revision"], changes2)
+
+        raw2 = {item["id"]: item for item in self.raw_endpoints(path)}
+        self.assertEqual(raw2["relay"]["api_key"], "sk-test-123")
+        self.assertEqual(raw2["official"]["api_key"], "bearer_real_key_789")
+
     def test_projection_flag_is_off_when_nothing_legacy_was_saved(self):
         missing_quality = saved_endpoint(quality="", response_format="")
         missing_quality.pop("quality")
