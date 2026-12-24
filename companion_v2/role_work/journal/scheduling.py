@@ -6,7 +6,7 @@ The host must re-register after restart; elapsed dates are never backfilled.
 
 import asyncio
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta, timezone as utc_timezone
+from datetime import date, datetime, time, timedelta, timezone as utc_timezone
 from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.models import InboundConversationEvent
@@ -15,8 +15,20 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.worker_reaping import reap_done_workers
 
+from .triggers import MAX_DIARY_BACKFILL_DAYS
+
 
 CROSS_MIDNIGHT_GRACE = timedelta(hours=2)
+
+
+def is_within_backfill_window(local_date: str, *, today: str, max_days: int = MAX_DIARY_BACKFILL_DAYS) -> bool:
+    """Return True when *local_date* is a valid ISO date within ``[today - max_days, today]``."""
+    try:
+        target_day = date.fromisoformat(str(local_date))
+        today_day = date.fromisoformat(str(today))
+    except ValueError:
+        return False
+    return today_day - timedelta(days=max(0, int(max_days))) <= target_day <= today_day
 
 
 def next_daily(now, timezone, local_time):
