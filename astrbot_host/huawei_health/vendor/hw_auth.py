@@ -120,6 +120,7 @@ def browser_launch_args(browser_path: str, profile_dir: str, headless: bool, por
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-blink-features=AutomationControlled",
+        "--disable-extensions",
     ]
     if headless:
         args.append("--headless=new")
