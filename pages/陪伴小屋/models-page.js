@@ -5206,16 +5206,14 @@ window.CompanionModelsPage = (() => {
         <section class="model-laya-section model-laya-resilience-bar" aria-label="多模态图文与熔断韧性状态">
           <div class="model-laya-resilience-item">
             <div class="model-laya-resilience-copy">
-              <strong>多模态图文能力</strong>
-              ${mmStatusBadge}
+              <div class="model-laya-resilience-head"><strong>多模态图文能力</strong>${mmStatusBadge}</div>
               <small>${mmNegCached ? "此前图文探测失败已进入 30 分钟冷却，更换端点或模型后可立即清除缓存重测。" : mmSupported ? "可在群聊成图预审与图文语境判断中直传内联图片（零输出 Token）。" : "切换 Google Gemini Decision 或支持原生图文的判断端点即可启用毫秒图文预审。"}</small>
             </div>
             <button type="button" class="button small" data-laya-mm-reset ${disabled ? "disabled" : ""}>${mmNegCached ? "清除 30m 冷却并重测" : "重测多模态缓存"}</button>
           </div>
           <div class="model-laya-resilience-item">
             <div class="model-laya-resilience-copy">
-              <strong>熔断器保护</strong>
-              ${breakerBadge}
+              <div class="model-laya-resilience-head"><strong>熔断器保护</strong>${breakerBadge}</div>
               <small>${breakerObj?.last_error_code ? `最近异常：${esc(breakerObj.last_error_code)}` : "连续失败达阈值时自动短暂熔断并零延迟回退本地规则，绝不阻塞聊天。"}</small>
             </div>
             <button type="button" class="button small" data-laya-breaker-reset ${disabled ? "disabled" : ""}>重置熔断</button>
@@ -5227,9 +5225,9 @@ window.CompanionModelsPage = (() => {
           </header>
           <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
           <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-advanced-resilience", false) : ""}>
-            <summary>进阶传输、熔断阈值、并发与备用 Laya 容错通道</summary>
+            <summary class="model-laya-advanced-summary"><span>进阶传输、熔断阈值、并发与备用 Laya 容错通道</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
             <div class="model-laya-fields model-laya-advanced-grid">
-              ${layaSelect(l, "fallback_mode", "备用 Laya 容错通道", "主通道熔断或超时时自动无缝切至备用通道，保障群聊与记忆门控不掉线", fallbackModeOptions)}
+              ${layaSelect(l, "fallback_mode", "备用 Laya 容错通道", "主通道熔断或超时时自动无缝切至备用通道，保障群聊与记忆门控不掉线", fallbackModeOptions, !l.draft?.fallback_mode ? "model-laya-fd-wide" : "")}
               <div class="model-laya-fallback-slot" data-laya-fallback-slot style="display:contents">${fallbackConnFields}</div>
               ${layaField(l, "breaker_failure_threshold", "熔断触发连续失败次数", "连续失败达到此次数后进入熔断冷却（2–10 次，默认 3）", "number", "", "", {min: 2, max: 10, step: 1, inputmode: "numeric"})}
               ${layaField(l, "breaker_cooldown_seconds", "熔断初始冷却秒数", "触发熔断后的首轮退避冷却时长（5–120 秒，默认 15）", "number", "", "", {min: 5, max: 120, step: 1, inputmode: "numeric"})}
@@ -5334,6 +5332,7 @@ window.CompanionModelsPage = (() => {
     if (event.type !== "change") return;
     l.bad = false;
     if (key === "fallback_mode") {
+      t.closest?.(".model-laya-fd")?.classList?.toggle?.("model-laya-fd-wide", !l.draft.fallback_mode);
       const slot = root?.querySelector?.("[data-laya-fallback-slot]");
       if (slot) {
         slot.innerHTML = layaFallbackConnFieldsMarkup(l);
