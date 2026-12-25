@@ -756,8 +756,14 @@ class RoleLifeRuntime:
         if clock.active(self.context, "reading"):
             raise TaskError("life_reading_active", "wait for the current reading or cancel it before sleeping")
         now = self.app.now()
-        base_need = self.settings["sleep_minutes"] if self.settings else minutes
-        sleep_enabled = self.settings["sleep_enabled"] if self.settings else None
+        effective_settings = self.settings or clock.sleep_settings(self.context)
+        if effective_settings and effective_settings.get("sleep_minutes"):
+            base_need = int(effective_settings["sleep_minutes"])
+        elif sleep_kind == "manual":
+            base_need = 480
+        else:
+            base_need = minutes
+        sleep_enabled = effective_settings["sleep_enabled"] if effective_settings else None
         profile = clock.profile(self.context, now=now, sleep_enabled=sleep_enabled)
         target = (25 if sleep_kind == "nap" else recommended_sleep_minutes(base_need,
             profile["sleep_debt_minutes"], profile["workload_score"])) if sleep_kind != "manual" else minutes

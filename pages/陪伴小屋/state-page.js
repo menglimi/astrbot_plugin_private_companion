@@ -607,7 +607,15 @@ window.CompanionStatePage = (() => {
       const physParts=[];
       if(debtMin>0||phys.has_sleep_history||execution)physParts.push(`欠睡 ${debtMin} 分钟`);
       if(typeof rawPressure==="number"&&Number.isFinite(rawPressure))physParts.push(`睡眠压力 ${Math.round(rawPressure)}/100`);
-      if(typeof execution?.interruptions==="number"&&execution.interruptions>0)physParts.push(`中断 ${execution.interruptions} 次`);
+      if(typeof execution?.slept_minutes==="number"&&Number.isFinite(execution.slept_minutes)&&(execution.slept_minutes>0||execution.state==="sleeping"||execution.state==="interrupted")){
+        const sleptMin=Math.max(0,Math.round(execution.slept_minutes));
+        const targetMin=typeof execution?.target_minutes==="number"&&Number.isFinite(execution.target_minutes)&&execution.target_minutes>0?Math.round(execution.target_minutes):0;
+        physParts.push(targetMin>0?`实睡 ${sleptMin} / 目标 ${targetMin} 分钟`:`实睡 ${sleptMin} 分钟`);
+      }
+      if(typeof execution?.interruptions==="number"&&execution.interruptions>0){
+        const earlyIntr=typeof execution?.early_interruptions==="number"&&Number.isFinite(execution.early_interruptions)?Math.max(0,Math.round(execution.early_interruptions)):0;
+        physParts.push(earlyIntr>0?`中断 ${execution.interruptions} 次（早醒 ${earlyIntr} 次）`:`中断 ${execution.interruptions} 次`);
+      }
       const rhythmDetail=plan.rhythm?.phase
         ? `${rhythmNames[plan.rhythm.phase]||"节律观察中"} · ${plan.rhythm.basis==="execution_receipt"?"执行回执":"作息参考"}${debtMin>0?` · 欠睡 ${debtMin} 分钟`:""}`
         : "尚无节律参考";

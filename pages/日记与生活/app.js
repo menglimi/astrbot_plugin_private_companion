@@ -543,9 +543,12 @@
           }
           const targetMin = Math.max(0, Math.round(Number(item.sleep.target_minutes) || 0));
           const interruptions = Math.max(0, Math.round(Number(item.sleep.interruptions) || 0));
+          const earlyInterruptions = Math.max(0, Math.round(Number(item.sleep.early_interruptions) || 0));
           const parts = [`实睡 ${formatSleepDuration(sleptMin)}`];
           if (targetMin > 0) parts[0] += ` / 目标 ${formatSleepDuration(targetMin)}`;
-          parts.push(`中断 ${interruptions} 次`);
+          parts.push(earlyInterruptions > 0
+            ? `中断 ${interruptions} 次（早醒 ${earlyInterruptions} 次）`
+            : `中断 ${interruptions} 次`);
           if (item.state === "paused" && item.sleep.wake_until) {
             parts.push(`清醒宽限至 ${formatClockTime(item.sleep.wake_until)}`);
           }

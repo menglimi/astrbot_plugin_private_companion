@@ -43,11 +43,13 @@ from companion_v2.role_work.life.coordinator import (
     _SUSTAINED_WAKE_MIN_SLEPT_RATIO,
     _should_finish_sleep_on_wakeup,
 )
+from companion_v2.role_work.life import rest_gate
 from companion_v2.role_work.life.physiology import (
     SLEEP_DEBT_HEALTHY_NIGHT_DECAY,
     SLEEP_DEBT_HORIZON_DAYS,
     SLEEP_PRESSURE_DEBT_MAX,
     sleep_profile,
+    sleep_quality_range,
 )
 from companion_v2.role_work.models import RoleActivityState as State, RoleSleepReceipt
 from companion_v2.role_work.state.service import frame_active_sleep_state
@@ -66,7 +68,7 @@ def _ep(
     state: State = State.COMPLETED,
     base: int = 480,
     target: int = 480,
-    slept: int = 480,
+    slept: float = 480,
     quality: tuple[int, int] = (84, 94),
     workload: int = 0,
     interruptions: int = 0,
@@ -77,7 +79,7 @@ def _ep(
         kind=kind,
         base_need_minutes=base,
         target_minutes=target,
-        slept_seconds=slept * 60,
+        slept_seconds=round(slept * 60),
         workload_score=workload,
         quality_min=quality[0],
         quality_max=quality[1],
@@ -226,6 +228,72 @@ class PureSleepPhysiologyDebtAndDecayTests(unittest.TestCase):
             interruptions=2,
         )
         self.assertTrue(_should_finish_sleep_on_wakeup(mid_76, NOW, explicit_awake=False))
+
+    def test_issue_1559_exact_four_episode_repro_reduces_debt_and_bounds_pressure(self):
+        # Exact sequence from issue #1559 (UTC+8 converted to UTC):
+        # 1) 12-22 23:38 night   target=525 base=510 slept=713.7m intr=0/0 workload=72
+        # 2) 12-23 23:38 night   target=540 base=510 slept=63.6m  intr=2/2 workload=100
+        # 3) 12-24 12:46 manual  target=300 base=510 slept=316.6m intr=0/0 workload=100
+        # 4) 12-24 21:32 manual  target=630 base=630 slept=633.1m intr=0/0 workload=74
+        ep1 = _ep(
+            "daily-sleep-2026-12-22",
+            start=datetime(2026, 12, 22, 15, 38, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 23, 3, 31, 42, tzinfo=timezone.utc),
+            kind="night",
+            base=510,
+            target=525,
+            slept=713.7,
+            quality=sleep_quality_range(72, 0),
+            workload=72,
+        )
+        ep2 = _ep(
+            "daily-sleep-2026-12-23",
+            start=datetime(2026, 12, 23, 15, 38, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc),
+            kind="night",
+            base=510,
+            target=540,
+            slept=63.6,
+            quality=sleep_quality_range(100, 0, 2, 2),
+            workload=100,
+            interruptions=2,
+            early=2,
+        )
+        after_ep2 = sleep_profile((ep1, ep2), workload_score=100, now=ep2.updated_at)
+        self.assertEqual(after_ep2["sleep_debt_minutes"], 446)
+
+        # Row 3: 12-24 12:46 manual 300m (slept 316.6m, base=510) MUST reduce debt (never inflate to 640m!).
+        ep3 = _ep(
+            "life-command-1224-1246",
+            start=datetime(2026, 12, 24, 4, 46, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 24, 10, 2, 36, tzinfo=timezone.utc),
+            kind="manual",
+            base=510,
+            target=300,
+            slept=316.6,
+            quality=sleep_quality_range(100, after_ep2["sleep_debt_minutes"]),
+            workload=100,
+        )
+        after_ep3 = sleep_profile((ep1, ep2, ep3), workload_score=100, now=ep3.updated_at)
+        self.assertLess(after_ep3["sleep_debt_minutes"], after_ep2["sleep_debt_minutes"] - 90)
+
+        # Row 4: 12-24 21:32 manual 630m (slept 633.1m, even with legacy inflated base=630)
+        # MUST keep reducing debt substantially and NEVER pin post-wake sleep_pressure at 100/100!
+        ep4 = _ep(
+            "life-command-1224-2132",
+            start=datetime(2026, 12, 24, 13, 32, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 25, 0, 5, 6, tzinfo=timezone.utc),
+            kind="manual",
+            base=630,
+            target=630,
+            slept=633.1,
+            quality=sleep_quality_range(74, after_ep3["sleep_debt_minutes"]),
+            workload=74,
+        )
+        after_ep4 = sleep_profile((ep1, ep2, ep3, ep4), workload_score=74, now=ep4.updated_at)
+        self.assertLess(after_ep4["sleep_debt_minutes"], after_ep3["sleep_debt_minutes"] - 80)
+        self.assertLess(after_ep4["sleep_debt_minutes"], 260)
+        self.assertLess(after_ep4["sleep_pressure"], 40)
 
     def test_frame_active_sleep_state_preserves_credited_slept_minutes_and_falls_back_when_absent(self):
         started = datetime(2026, 12, 24, 16, 33, tzinfo=timezone.utc)
@@ -461,6 +529,104 @@ class GroupIsolationAndRuntimeSleepTests(StateFixture, unittest.IsolatedAsyncioT
         with patch.object(app.role_state.body_clock, "read", side_effect=spy_read):
             app.role_state.read(context, at=custom_at)
         self.assertEqual(seen_nows, [custom_at])
+
+    async def test_rest_gate_deferral_ignores_group_scope_without_interrupt_or_state_write(self):
+        host, app, context, manager = self.setup_state()
+        self.configure(manager, enabled=True)
+        await self.start(host)
+        self.grant(context.actor, context.scope, "role.life.run")
+        self.grant(context.actor, context.scope, "role.life.read")
+
+        routine = app.life_runtime.bind(context, "测试角色")
+        t0 = datetime(2026, 12, 24, 16, 0, tzinfo=timezone.utc)
+        self.clock.set(t0)
+        act = routine.start_sleep("daily-sleep-rest-gate-group", 480, sleep_kind="night")
+        group_ctx = _make_group_context(context, "group-rest-gate-1")
+
+        t_msg = t0 + timedelta(minutes=25)
+        self.clock.set(t_msg)
+        interrupt_calls = []
+
+        class SpyClock:
+            def interrupt(self, *args, **kwargs):
+                interrupt_calls.append((args, kwargs))
+                return app.role_state.body_clock.interrupt(*args, **kwargs)
+
+        # Both enable_rest_reply_simulation=False and True must short-circuit for GROUP scope!
+        for sim_enabled in (False, True):
+            settings = rest_gate.Settings.from_values({
+                **rest_gate.DEFAULTS,
+                "enable_rest_reply_simulation": sim_enabled,
+                "rest_reply_probability": 0,
+                "rest_reply_awake_grace_minutes": 30,
+                "sleep_enabled": True,
+            })
+            delay = rest_gate.deferral(
+                app.runtime,
+                group_ctx,
+                text="快醒醒",
+                now=t_msg,
+                event_key=f"grp-ev-{sim_enabled}",
+                settings=settings,
+                body_clock=SpyClock(),
+            )
+            self.assertEqual(delay, 0.0)
+
+        self.assertEqual(interrupt_calls, [])
+        self.assertEqual(rest_gate.document(app.runtime, group_ctx), rest_gate.empty_document())
+        reloaded = app.role_life.activity(act.activity_id, owner=routine.owner)
+        self.assertIs(reloaded.state, State.ACTIVE)
+        self.assertEqual(reloaded.sleep.interruptions, 0)
+
+    async def test_manual_sleep_preserves_base_need_and_evening_catchup_does_not_suppress_night_sleep(self):
+        host, app, context, manager = self.setup_state()
+        self.configure(manager, enabled=True)
+        await self.start(host)
+        self.grant(context.actor, context.scope, "role.life.run")
+        self.grant(context.actor, context.scope, "role.life.read")
+
+        routine = app.life_runtime.bind(context, "测试角色")
+        # 1. Even if routine.settings is None, starting a 630m manual sleep must NOT inflate base_need_minutes to 630.
+        routine.settings = None
+        t_start = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+        self.clock.set(t_start)
+        long_manual = routine.start_sleep("manual-630-no-inflate", 630, sleep_kind="manual")
+        self.assertEqual(long_manual.sleep.target_minutes, 630)
+        self.assertEqual(long_manual.sleep.base_need_minutes, 480)
+        self.clock.set(t_start + timedelta(minutes=5))
+        routine.wake(long_manual.activity_id, expected_revision=long_manual.revision, operation_id="cancel-630")
+
+        # 2. A 180m evening manual catch-up sleep (started at due - 3h) must NOT suppress tonight's auto night sleep,
+        #    whereas a 420m manual overnight sleep DOES cover tonight's schedule.
+        due_at = datetime(2026, 12, 24, 15, 30, tzinfo=timezone.utc)
+        t_evening = due_at - timedelta(hours=3)
+        self.clock.set(t_evening)
+        evening_catchup = routine.start_sleep("manual-evening-180", 180, sleep_kind="manual")
+        self.assertEqual(evening_catchup.sleep.base_need_minutes, 480)
+        self.clock.set(t_evening + timedelta(minutes=180))
+        app.role_state.body_clock.finish_due(context, allow_oversleep=False)
+        self.assertFalse(
+            app.role_state.body_clock.night_sleep_covered(
+                context,
+                "daily-sleep-2026-12-24",
+                due_at=due_at,
+                window_minutes=120,
+                sleep_minutes=480,
+            )
+        )
+
+        self.clock.set(due_at + timedelta(minutes=5))
+        overnight_manual = routine.start_sleep("manual-overnight-420", 420, sleep_kind="manual")
+        self.assertTrue(
+            app.role_state.body_clock.night_sleep_covered(
+                context,
+                "daily-sleep-2026-12-24",
+                due_at=due_at,
+                window_minutes=120,
+                sleep_minutes=480,
+            )
+        )
+        self.assertEqual(overnight_manual.sleep.base_need_minutes, 480)
 
 
 if __name__ == "__main__":

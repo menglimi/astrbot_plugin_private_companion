@@ -168,6 +168,7 @@ test("日记与生活：渲染 item.sleep 实睡/中断/宽限、interrupted 状
           target_minutes: 600,
           slept_seconds: 338 * 60,
           interruptions: 3,
+          early_interruptions: 2,
           wake_until: "2026-12-24T18:10:00Z",
         },
         view_token: "vt-s1",
@@ -196,9 +197,9 @@ test("日记与生活：渲染 item.sleep 实睡/中断/宽限、interrupted 状
   assert.equal(interrupted.elements.get("sleep-debt").textContent, "5 小时 20 分（320 分钟）");
   assert.equal(interrupted.elements.get("sleep-debt-card").dataset.tone, "danger");
 
-  // Sleep card displays credited slept duration, target, interruption count, and checkpoint!
+  // Sleep card displays credited slept duration, target, interruption + early-interruption count, and checkpoint!
   const sleepCardText = collectText(interrupted.elements.get("sleep-list"));
-  assert.match(sleepCardText, /实睡 5 小时 38 分 \/ 目标 10 小时 · 中断 3 次/);
+  assert.match(sleepCardText, /实睡 5 小时 38 分 \/ 目标 10 小时 · 中断 3 次（早醒 2 次）/);
   assert.match(sleepCardText, /清醒宽限至/);
   assert.match(sleepCardText, /用户消息打断睡眠/);
 
@@ -301,7 +302,9 @@ test("陪伴小屋 state-page：interrupted 节律映射为睡眠中断，并用
       started_at: "2026-12-24T16:30:00Z",
       wake_until: "2026-12-25T00:40:00Z",
       slept_minutes: 330,
+      target_minutes: 510,
       interruptions: 2,
+      early_interruptions: 2,
       sleep_debt_minutes: 140,
       sleep_pressure: 52,
     },
@@ -343,7 +346,8 @@ test("陪伴小屋 state-page：interrupted 节律映射为睡眠中断，并用
   assert.doesNotMatch(root.innerHTML, /上次睡眠偏短/);
   assert.match(root.innerHTML, /欠睡 140 分钟/);
   assert.match(root.innerHTML, /睡眠压力 52\/100/);
-  assert.match(root.innerHTML, /中断 2 次/);
+  assert.match(root.innerHTML, /实睡 330 \/ 目标 510 分钟/);
+  assert.match(root.innerHTML, /中断 2 次（早醒 2 次）/);
   page.unmount();
 });
 
