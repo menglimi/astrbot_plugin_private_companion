@@ -579,6 +579,8 @@ class RoleBodyClock:
         max_total_pause_minutes: int = MAX_ACTIVE_CHAT_PAUSE_MINUTES,
     ):
         """Slide ``wake_until`` forward during active chat while preserving pause start & safety cap."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
         at = normalize_utc(now, field="sleep pause extend time")
         effective_grace = max(1, int(grace_minutes))
         max_pause = max(effective_grace, int(max_total_pause_minutes))

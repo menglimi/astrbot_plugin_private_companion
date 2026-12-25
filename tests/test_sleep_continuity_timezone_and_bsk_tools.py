@@ -222,6 +222,58 @@ class SlidingWakeGraceAndMaintenanceTests(StateFixture, unittest.IsolatedAsyncio
         self.assertEqual(res["action"], "sleep.wake")
         self.assertIs(app.role_life.activity(sleep_act.activity_id, owner=routine.owner).state, State.COMPLETED)
 
+    async def test_group_context_never_extends_paused_private_sleep(self):
+        host, app, context, manager = self.setup_state()
+        self.configure(manager, enabled=True)
+        await self.start(host)
+        self.grant(context.actor, context.scope, "role.life.run")
+        self.grant(context.actor, context.scope, "role.life.read")
+
+        sleep_start = datetime(2026, 12, 24, 16, 33, tzinfo=timezone.utc)
+        self.clock.set(sleep_start)
+        routine = app.life_runtime.bind(context, "测试角色")
+        sleep_act = routine.start_sleep("daily-sleep-group-guard", 480, sleep_kind="night")
+
+        # Private chat interrupts night sleep -> PAUSED with initial wake_until.
+        t1 = sleep_start + timedelta(minutes=30)
+        self.clock.set(t1)
+        res1 = app.life_runtime.notify_active_reply_wakeup(context, t1, grace_minutes=30)
+        self.assertTrue(res1["transitioned"])
+        paused = app.role_life.activity(sleep_act.activity_id, owner=routine.owner)
+        self.assertIs(paused.state, State.PAUSED)
+        original_wake_until = paused.sleep.wake_until
+        original_revision = paused.revision
+
+        # Build a GROUP context for the same role.
+        group_scope = ScopeRef(
+            context.scope.installation_id,
+            context.scope.platform,
+            ScopeKind.GROUP,
+            "group-sleep-guard",
+            context.scope.bot_id,
+            context.scope.account_id,
+            "conv-group-sleep-guard",
+            "sess-group-sleep-guard",
+        )
+        group_ctx = TaskContext(
+            context.actor,
+            RoleBinding(group_scope, context.role_binding.role, 1),
+            AudienceRef(group_scope, (context.actor.subject,)),
+        )
+
+        # Group reply while private sleep is PAUSED must NOT extend wake_until or finish sleep.
+        t2 = t1 + timedelta(minutes=15)
+        self.clock.set(t2)
+        direct_ext = app.role_state.body_clock.extend_pause_if_active_chat(group_ctx, t2, 30)
+        self.assertIsNone(direct_ext)
+        res_group = app.life_runtime.notify_active_reply_wakeup(group_ctx, t2, grace_minutes=30)
+        self.assertFalse(res_group["transitioned"])
+        self.assertEqual(res_group["action"], "noop")
+        after = app.role_life.activity(sleep_act.activity_id, owner=routine.owner)
+        self.assertIs(after.state, State.PAUSED)
+        self.assertEqual(after.revision, original_revision)
+        self.assertEqual(after.sleep.wake_until, original_wake_until)
+
     async def test_intervention_maintenance_preserves_recent_assistant_replies_and_mid_chat_lease(self):
         from companion_v2.conversation.native_observations import NativeConversationObservations
 

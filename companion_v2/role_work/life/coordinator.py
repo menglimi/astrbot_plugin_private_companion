@@ -289,6 +289,8 @@ def coordinate_active_reply_wakeup(
     if active_sleeps:
         activity = active_sleeps[0]
     else:
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return noop
         paused_sleeps = tuple(
             item for item in body_clock.pending_sleep(context)
             if item.state is State.PAUSED
