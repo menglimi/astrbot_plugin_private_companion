@@ -1213,7 +1213,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       state:alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
       tag:alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
     });
-    const daysText = days => days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`;
+    const daysText = days => days < 0 ? `${Math.abs(days)} 天前` : days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`;
     const datesLookahead = Number.isInteger(snapshot?.contact?.lookahead_days)
       ? snapshot.contact.lookahead_days
       : Number.isInteger(snapshot?.contact?.lookaheadDays) ? snapshot.contact.lookaheadDays : 7;

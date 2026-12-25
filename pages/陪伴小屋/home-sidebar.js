@@ -257,8 +257,10 @@ window.CompanionHomeSidebar = (() => {
   function sleepSnapshotInfo(input) {
     const sleep = sleepOf(input || {});
     const activeSleepAct = activities(input?.life).find(item => item.kind === "sleep" && item.state === "active");
+    const pausedSleepAct = activities(input?.life).find(item => item.kind === "sleep" && item.state === "paused");
     const sleeping = sleep?.state === "sleeping" || Boolean(activeSleepAct);
-    const sleepStart = stamp(sleep?.started_at) ?? stamp(activeSleepAct?.started_at);
+    const interrupted = !sleeping && (sleep?.state === "interrupted" || Boolean(pausedSleepAct));
+    const sleepStart = stamp(sleep?.started_at) ?? stamp(activeSleepAct?.started_at) ?? stamp(pausedSleepAct?.started_at);
     const stateUpdated = stamp(input?.state?.state?.updated_at);
     const displayProjection = input?.state?.state?.sleep_display_projection || sleep?.display_projection || null;
     const preBedtimeStale = Boolean(
@@ -269,7 +271,7 @@ window.CompanionHomeSidebar = (() => {
         || (sleepStart != null && stateUpdated != null && stateUpdated < sleepStart)
       )
     );
-    return {sleep, activeSleepAct, sleeping, sleepStart, stateUpdated, preBedtimeStale, displayProjection};
+    return {sleep, activeSleepAct, pausedSleepAct, sleeping, interrupted, sleepStart, stateUpdated, preBedtimeStale, displayProjection};
   }
   const CLAUSE_SPLIT = /[，。；,;!！?？\n]+|(?=(?:但是|但|不过|可是|只是|就是|却|然而|反而|反倒|倒是))/;
   // 固定表达与“不+正向词”习语中的“不/没/无”不构成外层否定作用域（模糊表达单独由 UNCERTAIN_NEGATOR 处理）。
@@ -505,9 +507,9 @@ window.CompanionHomeSidebar = (() => {
     const now = input.now ?? Date.now(), zone = zoneOf(input);
     const runtimeMissing = input.unavailableCode?.("state") === "staging_not_initialized";
     const values = state?.state?.values || {}, settings = state?.settings || {};
-    const {sleeping, sleepStart, preBedtimeStale, displayProjection} = sleepSnapshotInfo(input);
+    const {sleep, activeSleepAct, pausedSleepAct, sleeping, interrupted, sleepStart, preBedtimeStale, displayProjection} = sleepSnapshotInfo(input);
     const sleepPlan = state?.sleep_schedule || life?.sleep_schedule;
-    const rhythmLabels = {awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",recovering:"醒来恢复"};
+    const rhythmLabels = {awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",interrupted:"睡眠中断",recovering:"醒来恢复"};
     const rhythm = sleepPlan?.rhythm;
     const energy = typeof values.energy === "number" && Number.isFinite(values.energy) && values.energy >= 0 && values.energy <= 100 ? values.energy : null;
     const unreadable = !state || state.state?.state === "unavailable";
@@ -522,7 +524,7 @@ window.CompanionHomeSidebar = (() => {
     const candidates = [["energy","精力",energy,settings.energy_enabled===false],["health","健康",text(values.health),settings.health_enabled===false],
       ["hunger","饥饿",text(values.hunger),settings.hunger_enabled===false],
       ["mood","心情",mood,settings.mood_enabled===false],
-      ["sleep","睡眠",sleeping ? "睡眠中 · 活动确认" : text(values.sleep) || rhythmLabels[rhythm?.phase],settings.sleep_enabled===false],
+      ["sleep","睡眠",sleeping ? "睡眠中 · 活动确认" : interrupted ? "睡眠中断" : text(values.sleep) || rhythmLabels[rhythm?.phase],settings.sleep_enabled===false],
       ["cycle","生理期",cycle,settings.cycle_enabled===false],["busy","忙碌",busy,settings.busy_enabled===false],
       ["location","位置",text(values.location),settings.location_enabled===false]];
     const levels = {
@@ -545,14 +547,38 @@ window.CompanionHomeSidebar = (() => {
     const laidOut = [...rows.filter(item => !item.wide), ...rows.filter(item => item.wide)];
     const states = laidOut.map(({row, options, wide}) => renderStateRow(row[0],row[1],row[2],options,wide)).join("");
     const sleepRaw = sleepEntry?.[2] || "";
-    const sleepMinutes = sleeping && sleepStart != null ? Math.max(0, (now - sleepStart) / 60000) : null;
-    const sleepDuration = sleepMinutes == null ? "" : durationLabel(sleepMinutes).replace(/(\d)(小时|分)/g, "$1 $2");
-    const heroLoading = loading && unreadable && !sleeping && !sleepRaw;
-    const heroTitle = heroLoading ? "正在读取" : sleeping ? `睡眠中${sleepDuration ? ` · 已睡 ${sleepDuration}` : ""}` : sleepRaw && !/^清醒$/.test(sleepRaw) ? sleepRaw : "清醒";
+    let sleepMinutes = null;
+    if (sleeping) {
+      if (typeof sleep?.slept_minutes === "number" && Number.isFinite(sleep.slept_minutes)) {
+        const sleepAnchor = stamp(sleep.updated_at) ?? stamp(sleep.observed_at);
+        const liveDelta = sleepAnchor != null ? Math.max(0, (now - sleepAnchor) / 60000) : 0;
+        sleepMinutes = Math.max(0, sleep.slept_minutes + liveDelta);
+      } else if (activeSleepAct?.sleep && typeof activeSleepAct.sleep.slept_seconds === "number" && Number.isFinite(activeSleepAct.sleep.slept_seconds)) {
+        const actAnchor = stamp(activeSleepAct.updated_at);
+        const liveDelta = actAnchor != null ? Math.max(0, (now - actAnchor) / 60000) : 0;
+        sleepMinutes = Math.max(0, activeSleepAct.sleep.slept_seconds / 60 + liveDelta);
+      } else if (sleepStart != null) {
+        sleepMinutes = Math.max(0, (now - sleepStart) / 60000);
+      }
+    } else if (interrupted) {
+      if (typeof sleep?.slept_minutes === "number" && Number.isFinite(sleep.slept_minutes)) {
+        sleepMinutes = Math.max(0, sleep.slept_minutes);
+      } else if (pausedSleepAct?.sleep && typeof pausedSleepAct.sleep.slept_seconds === "number" && Number.isFinite(pausedSleepAct.sleep.slept_seconds)) {
+        sleepMinutes = Math.max(0, pausedSleepAct.sleep.slept_seconds / 60);
+      }
+    }
+    const sleepDuration = sleepMinutes == null ? "" : durationLabel(sleepMinutes).replace(/(\d)(小时|分)/g, "$1 $2").replace(/小时(\d)/g, "小时 $1");
+    const heroLoading = loading && unreadable && !sleeping && !interrupted && !sleepRaw;
+    const heroTitle = heroLoading ? "正在读取"
+      : sleeping ? `睡眠中${sleepDuration ? ` · 已睡 ${sleepDuration}` : ""}`
+      : interrupted ? `睡眠中断${sleepDuration ? ` · 已睡 ${sleepDuration}` : ""}`
+      : sleepRaw && !/^清醒$/.test(sleepRaw) ? sleepRaw : "清醒";
     const fallback = loading && unreadable ? "正在读取角色状态…" : settings.enabled === false ? "状态维护未启用" : visible.length ? "" : "暂无已启用的首页状态";
     const accessible = visible.map(([kind,label,raw,disabled]) => `${label} ${disabled ? "未启用" : kind === "energy" && typeof raw === "number" ? `${raw} / 100` : raw || "尚未记录"}`).join("；");
-    const hero = sleepEntry ? `<span class="home-state-hero" data-tone="${heroLoading ? "loading" : sleeping ? "rest" : "quiet"}"${heroLoading ? ' data-visual="loading"' : ""} title="${e("睡眠 · " + heroTitle)}">
-      <span class="home-state-hero-icon" aria-hidden="true"><i data-lucide="${heroLoading ? "loader-circle" : sleeping ? "moon-star" : "sun"}"></i></span>
+    const heroTone = heroLoading ? "loading" : sleeping ? "rest" : interrupted ? "warn" : "quiet";
+    const heroIcon = heroLoading ? "loader-circle" : sleeping ? "moon-star" : interrupted ? "moon" : "sun";
+    const hero = sleepEntry ? `<span class="home-state-hero" data-tone="${heroTone}"${heroLoading ? ' data-visual="loading"' : ""} title="${e("睡眠 · " + heroTitle)}">
+      <span class="home-state-hero-icon" aria-hidden="true"><i data-lucide="${heroIcon}"></i></span>
       <span class="home-state-hero-copy"><small>当前</small><strong>${e(heroTitle)}</strong></span></span>` : "";
     return `<button type="button" class="home-state-board is-b2"${loading && unreadable ? ' data-loading="true"' : ""} data-go="life" data-life-target="state" aria-label="查看并更新角色状态。${e(accessible || fallback)}" title="查看并更新角色状态">
       ${hero}<span class="home-state-grid">${states}</span>${!hero && !states ? `<span class="home-state-empty">${e(fallback)}</span>` : ""}<span class="home-state-open" aria-hidden="true"><i data-lucide="arrow-up-right"></i></span></button>

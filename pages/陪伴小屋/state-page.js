@@ -332,15 +332,22 @@ window.CompanionStatePage = (() => {
     const plan=status.sleep_schedule||{}, execution=status.body_sleep;
     const variation=Number(plan.variation_minutes||0);
     const planned=plan.enabled ? `${e(plan.time||"未设定")}${variation?` · 自然浮动 ±${e(variation)} 分钟`:""} · ${e(plan.timezone||"")} · ${e(plan.duration_minutes)} 分钟` : "自动睡眠日程未启用";
-    const rhythmLabels={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
+    const rhythmLabels={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",interrupted:"睡眠中断",recovering:"醒来恢复"};
     const rhythm=plan.rhythm;
-    const rhythmText=rhythm?.phase ? `${rhythmLabels[rhythm.phase]||"节律观察中"}${rhythm.basis==="execution_receipt"?" · 执行回执":" · 作息参考"}${rhythm.sleep_debt_minutes>0?" · 上次睡眠偏短":""}` : "尚无节律参考";
+    const phys=plan.physiology||{};
+    const rawDebt=rhythm?.sleep_debt_minutes ?? phys.sleep_debt_minutes ?? execution?.sleep_debt_minutes;
+    const debtMin=typeof rawDebt==="number"&&Number.isFinite(rawDebt)?Math.max(0,Math.round(rawDebt)):0;
+    const rawPressure=rhythm?.sleep_pressure ?? phys.sleep_pressure ?? execution?.sleep_pressure;
+    const physParts=[];
+    if(debtMin>0)physParts.push(`欠睡 ${debtMin} 分钟`);
+    if(typeof rawPressure==="number"&&Number.isFinite(rawPressure))physParts.push(`睡眠压力 ${Math.round(rawPressure)}/100`);
+    const rhythmText=rhythm?.phase ? `${rhythmLabels[rhythm.phase]||"节律观察中"}${rhythm.basis==="execution_receipt"?" · 执行回执":" · 作息参考"}${physParts.length?` · ${physParts.join(" · ")}`:""}` : "尚无节律参考";
     const executor=!plan.enabled ? "未安排" : plan.executor_state === "available"
       ? `${e(window.CompanionProduct?.executorLabel?.(plan) || "已选定私聊窗口")}${plan.executor_is_current?"（当前窗口）":""}`
       : "暂无有效授权窗口";
     const actual=execution?.state === "sleeping" ? `睡眠中 · 计划醒来 ${when(execution.planned_wake_at)}`
       : execution?.state === "awake" ? `最近一次睡眠已结束 · ${when(execution.ended_at)}`
-        : execution?.state === "interrupted" ? "最近一次睡眠已中断" : "当前没有进行中的睡眠";
+        : execution?.state === "interrupted" ? `睡眠中断${execution.wake_until?` · 清醒宽限至 ${when(execution.wake_until)}`:""}` : "当前没有进行中的睡眠";
     return `<section id="state-sleep-schedule" class="state-sleep-summary"><header><h4>睡眠作息</h4></header>
       <dl><div><dt>日程</dt><dd>${planned}</dd></div><div><dt>执行窗口</dt><dd>${executor}</dd></div>
       <div><dt>下次入睡 / 计划醒来</dt><dd>${plan.next_sleep_at?`${when(plan.next_sleep_at)} / ${when(plan.next_wake_at)}`:"未安排"}</dd></div>
@@ -584,12 +591,27 @@ window.CompanionStatePage = (() => {
     }
     else if(feature==="sleep") {
       const plan=status.sleep_schedule||{},execution=status.body_sleep;
-      const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
-      const current=execution?.state==="sleeping"?"睡眠中":execution?.state==="interrupted"?"最近一次睡眠已中断":valueLabel(values.sleep,settings.enabled!==false&&settings.sleep_enabled!==false);
-      const details=execution?.state==="sleeping"?`计划醒来 ${when(execution.planned_wake_at)}；这是实际睡眠回执。`:"状态模拟负责更新困意与主观睡眠感受；自动入睡按单独的角色作息执行，并记录睡眠回执。";
+      const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",interrupted:"睡眠中断",recovering:"醒来恢复"};
+      const current=execution?.state==="sleeping"?"睡眠中":execution?.state==="interrupted"?"睡眠中断":valueLabel(values.sleep,settings.enabled!==false&&settings.sleep_enabled!==false);
+      const details=execution?.state==="sleeping"
+        ? `计划醒来 ${when(execution.planned_wake_at)}；这是实际睡眠回执。`
+        : execution?.state==="interrupted"
+          ? `${execution.wake_until?`清醒宽限至 ${when(execution.wake_until)}；`:""}当前处于夜间中断宽限，宽限结束后按剩余睡眠时间决定续睡或结束。`
+          : "状态模拟负责更新困意与主观睡眠感受；自动入睡按单独的角色作息执行，并记录睡眠回执。";
       const simulation=settings.enabled===false?"后台状态维护已关闭":settings.sleep_enabled===false?"未启用":"已启用";
       const schedule=plan.enabled?`${plan.time||"未设时刻"} 入睡 · ${plan.duration_minutes??"未提供"} 分钟`:"未启用";
-      body=overviewMarkup(feature,"当前睡眠",current,details,[["睡眠状态模拟",simulation],["按角色作息自动入睡",schedule],["执行窗口",plan.executor_state==="available"?`${window.CompanionProduct?.executorLabel?.(plan)||"已选定私聊窗口"}${plan.executor_is_current?"（当前窗口）":""}`:plan.enabled?"暂无有效授权窗口":"自动作息未启用"],["时区与自然浮动",`${plan.timezone||"未提供"} · ±${plan.variation_minutes??0} 分钟`],["节律阶段",plan.rhythm?.phase?`${rhythmNames[plan.rhythm.phase]||"节律观察中"} · ${plan.rhythm.basis==="execution_receipt"?"执行回执":"作息参考"}`:"尚无节律参考"]]);
+      const phys=plan.physiology||{};
+      const rawDebt=plan.rhythm?.sleep_debt_minutes ?? phys.sleep_debt_minutes ?? execution?.sleep_debt_minutes;
+      const debtMin=typeof rawDebt==="number"&&Number.isFinite(rawDebt)?Math.max(0,Math.round(rawDebt)):0;
+      const rawPressure=plan.rhythm?.sleep_pressure ?? phys.sleep_pressure ?? execution?.sleep_pressure;
+      const physParts=[];
+      if(debtMin>0||phys.has_sleep_history||execution)physParts.push(`欠睡 ${debtMin} 分钟`);
+      if(typeof rawPressure==="number"&&Number.isFinite(rawPressure))physParts.push(`睡眠压力 ${Math.round(rawPressure)}/100`);
+      if(typeof execution?.interruptions==="number"&&execution.interruptions>0)physParts.push(`中断 ${execution.interruptions} 次`);
+      const rhythmDetail=plan.rhythm?.phase
+        ? `${rhythmNames[plan.rhythm.phase]||"节律观察中"} · ${plan.rhythm.basis==="execution_receipt"?"执行回执":"作息参考"}${debtMin>0?` · 欠睡 ${debtMin} 分钟`:""}`
+        : "尚无节律参考";
+      body=overviewMarkup(feature,"当前睡眠",current,details,[["睡眠状态模拟",simulation],["按角色作息自动入睡",schedule],["执行窗口",plan.executor_state==="available"?`${window.CompanionProduct?.executorLabel?.(plan)||"已选定私聊窗口"}${plan.executor_is_current?"（当前窗口）":""}`:plan.enabled?"暂无有效授权窗口":"自动作息未启用"],["时区与自然浮动",`${plan.timezone||"未提供"} · ±${plan.variation_minutes??0} 分钟`],["节律阶段",rhythmDetail],["生理负荷与欠睡",physParts.join(" · ")||"暂无生理记录"]]);
       body+=`<section class="state-config-group"><header><span class="state-config-index">01</span><div><h4>作息概览</h4><p>以下是当前生效的作息参数；就寝时刻与时长在「日记与生活」编辑。</p></div></header><dl class="state-config-readonly">${[["就寝时刻",plan.time||"尚未配置"],["睡眠时长",plan.duration_minutes!=null?`${plan.duration_minutes} 分钟`:"尚未配置"],["自然浮动",plan.variation_minutes!=null?`±${plan.variation_minutes} 分钟`:"尚未配置"],["作息时区",plan.timezone||"尚未配置"]].map(([label,value])=>`<div><dt>${label}</dt><dd>${e(value)}</dd></div>`).join("")}</dl><details class="state-config-sleep-timing" data-collapsible-id="state.sleep-timing"${window.CompanionCollapsibleState?.openAttr?.("state.sleep-timing",false)||""}><summary>查看下次入睡与执行详情</summary>${sleepMarkup(status)}</details></section>`;
       body+=relatedSettings([["日记与生活 · 睡眠与休息","编辑就寝时刻、睡眠时长与自然浮动。","book-open","data-state-open-life-sleep"],["开口闸门 · 睡眠时是否回复","睡眠中是否回复、如何回复，在「主动联系」里设置。","message-square",'data-state-gate="sleep"']]);
     } else if(feature==="busy") {

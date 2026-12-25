@@ -2197,13 +2197,16 @@ html:has(dialog[open]){overflow:hidden;overscroll-behavior:none}
 .home-state-hero{position:relative;display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2) calc(var(--sp-3) + var(--sp-3)) var(--sp-2) calc(var(--sp-3) + 6px);border:1px solid color-mix(in srgb,var(--t-ok) 18%,var(--t-line));border-radius:var(--r-sm);background:var(--t-ok-quiet);--accent-bar:var(--t-ok)}
 .home-state-hero::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--accent-bar,var(--t-ok));pointer-events:none}
 .home-state-hero[data-tone="rest"]{--accent-bar:var(--t-accent);border-color:color-mix(in srgb,var(--t-accent) 22%,var(--t-line));background:var(--t-accent-quiet)}
+.home-state-hero[data-tone="warn"]{--accent-bar:var(--t-warn);border-color:color-mix(in srgb,var(--t-warn) 28%,var(--t-line));background:var(--t-warn-quiet)}
 .home-state-hero-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:color-mix(in srgb,var(--t-surface) 82%,transparent);color:var(--t-ok-ink)}
 .home-state-hero[data-tone="rest"] .home-state-hero-icon{color:var(--t-accent-ink)}
+.home-state-hero[data-tone="warn"] .home-state-hero-icon{color:var(--t-warn-ink)}
 .home-state-hero-icon svg{width:16px;height:16px}
 .home-state-hero-copy{display:grid;gap:1px;min-width:0}
 .home-state-hero-copy small{font-size:var(--fs-micro);line-height:1.35;color:var(--t-text-faint)}
 .home-state-hero-copy strong{font-size:var(--fs-tiny);line-height:1.4;font-weight:650;color:var(--t-ok-ink);overflow-wrap:anywhere}
 .home-state-hero[data-tone="rest"] .home-state-hero-copy strong{color:var(--t-accent-ink)}
+.home-state-hero[data-tone="warn"] .home-state-hero-copy strong{color:var(--t-warn-ink)}
 .home-state-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-1)}
 .home-state-row{display:grid;grid-template-columns:22px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);text-align:left}
 .home-state-row.is-wide{grid-column:1/-1}

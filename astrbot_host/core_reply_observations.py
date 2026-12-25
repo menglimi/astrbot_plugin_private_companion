@@ -561,7 +561,7 @@ class CoreReplyObservations:
                 # derives the summary from the privacy-filtered, delivered source.
                 mood = state_delta.get("mood_shift") if isinstance(state_delta, dict) else None
                 focus_meta = {"active_mood": mood[:24] if isinstance(mood, str) else ""}
-        if state == "send_returned":
+        if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
             should_notify_sleep_wakeup = not prepared.get("_active_reply_wakeup_notified")
             if should_notify_sleep_wakeup:
                 prepared["_active_reply_wakeup_notified"] = True
@@ -581,7 +581,7 @@ class CoreReplyObservations:
                 context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
                 text=text, at=at, state=state, focus_meta=focus_meta,
             )
-            if should_notify_sleep_wakeup:
+            if should_notify_sleep_wakeup and context.scope.kind is ScopeKind.PRIVATE:
                 notify_wakeup = getattr(self.session, "notify_active_reply_wakeup", None)
                 if callable(notify_wakeup):
                     try:

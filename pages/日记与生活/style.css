@@ -660,6 +660,11 @@ details.settings-card > summary:hover {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
 }
 .plan-card[data-tone="active"] strong { color: var(--accent-strong); }
+.plan-card[data-tone="warn"] {
+  background: color-mix(in srgb, var(--warning-soft) 60%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--line));
+}
+.plan-card[data-tone="warn"] strong { color: var(--warning); }
 
 #notice {
   position: relative;

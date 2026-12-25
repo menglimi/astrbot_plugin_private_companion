@@ -292,9 +292,14 @@ def frame_active_sleep_state(result, sleep, *, at):
         return {**result, "values": values}, framed_sleep
 
     framed_sleep = dict(sleep)
-    slept_minutes = None
+    existing_slept = sleep.get("slept_minutes")
+    slept_minutes = (
+        max(0, int(round(existing_slept)))
+        if isinstance(existing_slept, (int, float)) and not isinstance(existing_slept, bool)
+        else None
+    )
     minutes_until_wake = None
-    if anchor is not None and started is not None:
+    if slept_minutes is None and anchor is not None and started is not None:
         slept_minutes = max(0, int((anchor - started).total_seconds() // 60))
         framed_sleep["slept_minutes"] = slept_minutes
     if anchor is not None and planned_wake is not None:
@@ -531,7 +536,7 @@ class RoleStateService:
                 result = {"state": "unknown", "revision": 0, "values": {key: [] if key == "conditions" else None for key in FIELDS}}
             else:
                 result = self._project(record, values, at, context=context, cycle_at=cycle_at, control_validated=True)
-            sleep = self.body_clock.read(context)
+            sleep = self.body_clock.read(context, now=at)
             if injection and sleep:
                 result, sleep = frame_active_sleep_state(result, sleep, at=cycle_at or at)
             from .continuity import read_active_life_lease

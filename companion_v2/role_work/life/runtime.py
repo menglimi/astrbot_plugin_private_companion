@@ -26,6 +26,7 @@ from companion_v2.sources.models import SourceRecord
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State
 from companion_v2.role_work.life.physiology import (
     LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES,
+    actual_sleep_seconds,
     in_nap_window,
     nap_ready,
     night_sleep_ready,
@@ -996,9 +997,32 @@ class RoleLifeRuntime:
         if a.work.kind != "sleep" or self.app.now() <= a.started_at:
             raise TaskError("life_sleep_invalid", "sleep must actually have started before waking")
         now = self.app.now()
-        saved = self.app.role_state.body_clock.finish(self.context, a, operation_id=operation_id,
-            observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
-        self._reconcile_wake_schedule(self.context, (saved,), now)
+        receipt = a.sleep
+        slept_seconds = actual_sleep_seconds(a, now)
+        wall_seconds = max(0, round((now - a.started_at).total_seconds()))
+        target_seconds = (
+            receipt.target_minutes * 60
+            if receipt is not None
+            else max(60, round((a.work.due_at - a.started_at).total_seconds()))
+        )
+        is_brief_abort = (
+            wall_seconds < 20 * 60
+            and slept_seconds < 20 * 60
+            and slept_seconds < target_seconds
+            and (receipt is None or receipt.kind in ("manual", "night"))
+        )
+        end_state = State.CANCELLED if is_brief_abort else State.COMPLETED
+        checkpoint = (
+            "睡眠时间过短已提前结束，不计入欠睡"
+            if is_brief_abort
+            else "已醒来，梦境由独立任务记录"
+        )
+        saved = self.app.role_state.body_clock.finish(
+            self.context, a, operation_id=operation_id,
+            observed_at=now, checkpoint=checkpoint, state=end_state,
+        )
+        if saved.state is State.COMPLETED:
+            self._reconcile_wake_schedule(self.context, (saved,), now)
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
         emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
