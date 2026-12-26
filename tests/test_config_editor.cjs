@@ -1979,7 +1979,7 @@ test('a group participation refusal is translated instead of shown raw', async (
   await drains();
   const markup = harnessed.painted.group_participation;
   assert.doesNotMatch(markup, /group_participation_configuration_invalid/);
-  assert.match(markup, /打断语只能是一行/);
+  assert.match(markup, /打断语支持 1–20 句/);
 });
 
 /* ==== 主动联系偏好（proactive.contact）：175 个页面可编辑项、四层、24 段 ====

@@ -280,7 +280,7 @@ window.CompanionWorkbench = (() => {
     library_configuration_invalid: "请核对开关与两项数量上限的取值范围。",
     group_participation_scope_invalid: "群聊参与按会话生效，请选择一个已初始化的私聊对象。",
     group_participation_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    group_participation_configuration_invalid: "请核对群聊参与设置：概率需在 0 到 1 之间，数字项需在各自范围内；打断语只能是一行、不超过 80 字。",
+    group_participation_configuration_invalid: "请核对群聊参与设置：概率需在 0 到 1 之间，数字项需在各自范围内；打断语支持 1–20 句、单句不超过 80 字（总长不超过 1600 字）。",
     group_participation_configuration: "群聊参与设置未通过校验，请核对概率、时间窗与打断语格式。",
     group_participation_settings: "群聊参与设置未通过校验，请核对各项开关与数值范围。",
     group_behavior_command_invalid: "群聊互动习惯操作参数无效，请刷新列表后重试。",
@@ -815,6 +815,14 @@ window.CompanionWorkbench = (() => {
       const rawParts = value.split(TTS_FALLBACK_SPLIT).map(part => part.trim()).filter(Boolean);
       return rawParts.length <= maxItems && new Set(rawParts).size === rawParts.length;
     }
+    if (item.input === "quotes" && item.listPolicy) {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy;
+      const lines = parseQuoteLines(value).map(line => line.trim()).filter(Boolean);
+      if (policy.minItems != null && lines.length < policy.minItems) return false;
+      if (policy.maxItems != null && lines.length > policy.maxItems) return false;
+      if (policy.lineMaxChars != null && lines.some(line => Array.from(line).length > policy.lineMaxChars)) return false;
+    }
     /* 有档位的字段只接受档位内的值；数字字段的草稿已是数字，比较前先归一成字符串。 */
     if (item.choices) return Object.hasOwn(item.choices, String(value));
     if (item.kind === "int") {
@@ -1321,20 +1329,30 @@ window.CompanionWorkbench = (() => {
     }
     /* 台词气泡：口吻示例一句一行；每一句都是发给模型的样本。 */
     if (item.kind === "text" && item.input === "quotes") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? null;
+      const lineMaxChars = policy.lineMaxChars ?? null;
+      const lineMaxAttr = lineMaxChars != null ? ` maxlength="${e(lineMaxChars)}"` : "";
       const lines = parseQuoteLines(value).map(line => line.trim()).filter(Boolean);
       const count = Array.from(String(value ?? "")).length;
+      const atMax = maxItems != null && lines.length >= maxItems;
       const bubbles = lines.map((line, index) =>
         `<div class="wb-quote" data-wb-quote><span class="wb-quote-no" aria-hidden="true">${index + 1}</span>`
-        + `<textarea data-wb-quote-line="${e(item.name)}" rows="1" aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"${dis}>${e(line)}</textarea>`
+        + `<textarea data-wb-quote-line="${e(item.name)}" rows="1"${lineMaxAttr} aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"${dis}>${e(line)}</textarea>`
         + `<button type="button" class="wb-quote-remove" data-wb-quote-remove="${e(item.name)}"`
         + ` data-wb-quote-index="${index}" aria-label="删除第 ${index + 1} 句" title="删除这句"${dis}>${icon("x")}</button></div>`).join("");
       return `<div class="wb-quotes" data-wb-quotes="${e(item.name)}">`
         + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
-        + `<div class="wb-quote-list">${bubbles || `<span class="wb-empty-list">还没有示例；新增一句试试。</span>`}</div>`
-        + `<div class="wb-quote-tools"><button type="button" class="wb-keyword-add" data-wb-quote-add="${e(item.name)}"${dis}>`
+        + `<div class="wb-quote-list">${bubbles || `<span class="wb-empty-list">还没有句子；新增一句试试。</span>`}</div>`
+        + `<div class="wb-quote-tools"><button type="button" class="wb-keyword-add" data-wb-quote-add="${e(item.name)}"${dis || atMax ? " disabled" : ""}>`
         + icon("plus") + "<span>新增一句</span></button>"
-        + (item.maximumChars != null
-          ? `<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span>` : "")
+        + (maxItems != null || item.maximumChars != null
+          ? `<span class="wb-quote-meta">`
+            + (maxItems != null
+              ? `<span class="wb-text-length${lines.length > maxItems ? " is-over-limit" : ""}" data-wb-quote-count="${e(item.name)}">${lines.length} / ${e(maxItems)} 句</span>` : "")
+            + (item.maximumChars != null
+              ? `<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span>` : "")
+            + `</span>` : "")
         + `</div></div>`;
     }
     if (item.kind === "text") {
@@ -1381,7 +1399,8 @@ window.CompanionWorkbench = (() => {
     /* 0–1 的概率在界面上按百分数编辑：步长与上下界也必须换算，
        否则输入框写着 100%，下面却提示 0–1、每次只能加减 0.01。 */
     const percent = item.kind === "float" && item.maximum === 1 && item.minimum === 0;
-    const step = percent ? "1" : item.kind === "int" ? "1" : String(1 / Math.pow(10, item.decimals));
+    const step = item.step != null ? String(item.step)
+      : percent ? "1" : item.kind === "int" ? "1" : String(1 / Math.pow(10, item.decimals));
     const minRaw = toDisplay(item, item.minimum);
     const maxRaw = toDisplay(item, item.maximum);
     const minShown = percent ? minRaw : formatBoundDisplay(item.minimum);
@@ -1573,8 +1592,11 @@ window.CompanionWorkbench = (() => {
     const overrideClass = windowOverridden ? " is-window-override" : "";
     const pausedClass = pausedMeta ? " is-policy-paused" : "";
     const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
-    const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
-      .every(([field, expected]) => state.draft?.[field] === expected);
+    const matchesVisibleWhen = (visibleWhen, draft) => !visibleWhen || Object.entries(visibleWhen)
+      .every(([field, expected]) => Array.isArray(expected)
+        ? expected.includes(draft?.[field])
+        : draft?.[field] === expected);
+    const visible = matchesVisibleWhen(item.visibleWhen, state.draft);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
        （见 wireFieldDescriptions）。只写 aria-invalid 不告诉读屏「为什么无效」。 */
     const helpId = `${state.instanceId}-help-${name}`;
@@ -1658,7 +1680,9 @@ window.CompanionWorkbench = (() => {
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
         return !item?.visibleWhen || Object.entries(item.visibleWhen)
-          .every(([field, expected]) => s.draft?.[field] === expected);
+          .every(([field, expected]) => Array.isArray(expected)
+            ? expected.includes(s.draft?.[field])
+            : s.draft?.[field] === expected);
       });
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
@@ -1874,7 +1898,7 @@ window.CompanionWorkbench = (() => {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, placeholders = {}, softMaxChars = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
-      visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
+      visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, steps = {}, navigationLimit = 8,
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
       quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
@@ -2059,6 +2083,7 @@ window.CompanionWorkbench = (() => {
         if (visibility[name]) fields[name].visibleWhen = {...visibility[name]};
         if (pausedWhen[name]) fields[name].pausedWhen = {...pausedWhen[name]};
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
+        if (steps[name] != null) fields[name].step = steps[name];
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
         if (Array.isArray(quotaNoZero) && quotaNoZero.includes(name)) fields[name].quotaAllowZero = false;
@@ -3638,6 +3663,21 @@ window.CompanionWorkbench = (() => {
       if (supportsFieldSizing()) return;
       scope?.querySelectorAll?.("[data-wb-autogrow]")?.forEach(growAutoField);
     }
+    function syncQuoteTools(set, name) {
+      const item = state.container?.fields[name];
+      const maxItems = item?.listPolicy?.maxItems ?? null;
+      if (maxItems == null) return;
+      const nonEmpty = [...set.querySelectorAll("[data-wb-quote-line]")]
+        .map(node => node.value.replace(/\s*\n+\s*/g, " ").trim()).filter(Boolean).length;
+      const total = set.querySelectorAll("[data-wb-quote-line]").length;
+      const badge = set.querySelector(`[data-wb-quote-count="${name}"]`);
+      if (badge) {
+        badge.textContent = `${nonEmpty} / ${maxItems} 句`;
+        badge.classList.toggle("is-over-limit", nonEmpty > maxItems);
+      }
+      const addBtn = set.querySelector(`[data-wb-quote-add="${name}"]`);
+      if (addBtn) addBtn.disabled = locked() || total >= maxItems;
+    }
     function composeQuotes(name) {
       if (!state.draft || locked()) return;
       const set = mountPoint()?.querySelector(`[data-wb-quotes="${name}"]`);
@@ -3647,6 +3687,7 @@ window.CompanionWorkbench = (() => {
       const lines = [...set.querySelectorAll("[data-wb-quote-line]")]
         .map(node => node.value.replace(/\s*\n+\s*/g, " ").trim()).filter(Boolean);
       field.value = lines.join("\n");
+      syncQuoteTools(set, name);
       fireInput(field);
     }
     function addQuote(name) {
@@ -3655,18 +3696,22 @@ window.CompanionWorkbench = (() => {
       if (!set) return;
       const item = state.container?.fields[name];
       if (!item || item.input !== "quotes") return;
-      set.querySelector(".wb-empty-list")?.remove();
+      const policy = item.listPolicy || {};
       const list = set.querySelector(".wb-quote-list");
+      const index = list.querySelectorAll("[data-wb-quote-line]").length;
+      if (policy.maxItems != null && index >= policy.maxItems) return;
+      set.querySelector(".wb-empty-list")?.remove();
       const node = document.createElement("div");
       node.className = "wb-quote";
       node.dataset.wbQuote = "";
-      const index = list.querySelectorAll("[data-wb-quote-line]").length;
+      const lineMaxAttr = policy.lineMaxChars != null ? ` maxlength="${e(policy.lineMaxChars)}"` : "";
       node.innerHTML = `<span class="wb-quote-no" aria-hidden="true">${index + 1}</span>`
-        + `<textarea data-wb-quote-line="${e(name)}" rows="1" aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"></textarea>`
+        + `<textarea data-wb-quote-line="${e(name)}" rows="1"${lineMaxAttr} aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"></textarea>`
         + `<button type="button" class="wb-quote-remove" data-wb-quote-remove="${e(name)}"`
         + ` data-wb-quote-index="${index}" aria-label="删除第 ${index + 1} 句" title="删除这句">${icon("x")}</button>`;
       list.appendChild(node);
       window.lucide?.createIcons({nodes: node.querySelectorAll("[data-lucide]")});
+      syncQuoteTools(set, name);
       const line = node.querySelector("textarea");
       line.focus();
     }
@@ -3678,7 +3723,7 @@ window.CompanionWorkbench = (() => {
       if (!Number.isInteger(index) || index < 0 || index >= nodes.length) return;
       nodes[index].remove();
       if (!set.querySelector("[data-wb-quote-line]")) {
-        set.querySelector(".wb-quote-list").innerHTML = `<span class="wb-empty-list">还没有示例；新增一句试试。</span>`;
+        set.querySelector(".wb-quote-list").innerHTML = `<span class="wb-empty-list">还没有句子；新增一句试试。</span>`;
       }
       renumberQuotes(set, state.container?.fields[name]?.label || name);
       composeQuotes(name);
@@ -4025,6 +4070,9 @@ window.CompanionWorkbench = (() => {
         ];
         const voiceChanged = group === "conversation.presentation"
           && touchedFields.some(name => String(name || "").startsWith("voice_"));
+        const nextSettingsSnapshot = state.status?.settings
+          ? {...state.status.settings, ...(request.changes || {})}
+          : {...(request.changes || {})};
         const changeDetail = {
           source: "workbench",
           instanceId: state.instanceId,
@@ -4032,7 +4080,8 @@ window.CompanionWorkbench = (() => {
           endpoint,
           layer: saveLayer || state.container?.writeLayer || "",
           changedFields: touchedFields,
-          editToken: state.status?.edit_token || "",
+          settings: nextSettingsSnapshot,
+          editToken: receipt.edit_token || state.status?.edit_token || "",
           voice: voiceChanged,
         };
         if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
@@ -4257,6 +4306,18 @@ window.CompanionWorkbench = (() => {
       clearReadCache(group);
       if (mountPoint()?.isConnected === false) return;
       if (state.busy || state.loading || state.pending || dirty()) return;
+      if (detail.settings && typeof detail.settings === "object" && state.status?.settings && detail.group === group) {
+        const merged = {...state.status.settings, ...detail.settings};
+        state.status = {
+          ...state.status,
+          settings: merged,
+          ...(typeof detail.editToken === "string" && detail.editToken ? {edit_token: detail.editToken} : {}),
+        };
+        if (state.base) state.base = {...state.base, ...detail.settings};
+        if (state.draft) state.draft = draftFrom(merged, state.status);
+        if (onStatus) onStatus(state.status);
+        paint();
+      }
       void refresh({force: true, allowCache: false, quiet: true});
     };
 

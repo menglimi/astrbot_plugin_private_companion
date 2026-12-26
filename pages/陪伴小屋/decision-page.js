@@ -473,6 +473,16 @@ window.CompanionDecisionPage = (() => {
     }
     const atmosphere = ["enable_group_mood_detection", "enable_group_roleplay_strength",
       "enable_group_moments", "enable_group_moment_portrait"].filter(key => on(g, key)).length;
+    const repeatModeLabels = {pool: "多句轮换", llm: "人设即兴", hybrid: "混合模式"};
+    const repeatModeText = g.group_repeat_interrupt_mode
+      ? (repeatModeLabels[g.group_repeat_interrupt_mode] || g.group_repeat_interrupt_mode)
+      : "";
+    const repeatQuoteCount = typeof g.group_repeat_interrupt_text === "string"
+      ? g.group_repeat_interrupt_text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).length
+      : 0;
+    const repeatDetailSuffix = repeatModeText || repeatQuoteCount
+      ? ` · ${repeatModeText || "多句轮换"}${repeatQuoteCount ? `（${repeatQuoteCount} 句）` : ""}`
+      : "";
     /* 四张卡各自的来源（与配置分区声明一致）：话题线、氛围、复读来自角色层
        默认挂载点；主动插话整段挂在本群窗口挂载点（那里只上报 5 个插话键）。 */
     return `${groupMasterCardMarkup()}
@@ -488,7 +498,7 @@ window.CompanionDecisionPage = (() => {
           : "该能力未开启")}
       ${card("复读跟读", "role", flag(g, "enable_group_repeat_follow"),
         on(g, "enable_group_repeat_follow")
-          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}`
+          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}${repeatDetailSuffix}`
           : "该能力未开启")}
     </div>`;
   }

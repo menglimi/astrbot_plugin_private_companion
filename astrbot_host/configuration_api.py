@@ -987,6 +987,29 @@ class ConfigurationWebAPI:
         section["knowledge_sources"] = sources
         section["knowledge_sources_available"] = sources_available
 
+    @staticmethod
+    def _enrich_group_participation_section(sections, *, host_context=None):
+        section = sections.get("group_participation")
+        if section is None:
+            return
+        providers = []
+        if host_context is not None:
+            try:
+                from .live_provider_catalog import list_live_text_providers, provider_id_of, _provider_model_name
+
+                seen: set[str] = set()
+                for prov in list_live_text_providers(host_context):
+                    pid = provider_id_of(prov)
+                    if not pid or pid in seen:
+                        continue
+                    seen.add(pid)
+                    model_name = _provider_model_name(prov)
+                    label = f"{pid}（{model_name}）" if model_name and model_name != pid else pid
+                    providers.append({"id": pid, "label": label, "model": model_name})
+            except Exception:
+                providers = []
+        section["chat_providers"] = providers
+
     async def _status(self, app, context, operator, query, *, host_context=None, section_names=None):
         requested = tuple(section_names) if section_names is not None else self._requested(query)
         # 多分区读取放进同一工作线程与同一 MVCC 读快照，并结合写入令牌做轻量读缓存；
@@ -995,6 +1018,7 @@ class ConfigurationWebAPI:
             self._read_sections_sync, app, context, operator, requested
         )
         await self._enrich_knowledge_section(sections, host_context=host_context)
+        self._enrich_group_participation_section(sections, host_context=host_context)
         return {"sections": sections, "section_errors": section_errors}
 
     async def status(self):
