@@ -387,14 +387,18 @@ class StateWebAPI:
         from .web_api import outcome_response
         query = request.query
         try:
-            if set(query.keys()) - {"after_id", "limit"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
+            if set(query.keys()) - {"after_id", "limit", "include_history"} or any(
+                    len(query.getlist(k)) != 1 for k in query.keys()):
                 raise ValueError("unknown or repeated query fields")
+            history = query.get("include_history", "0")
+            if history not in ("0", "1"):
+                raise ValueError("invalid history selection")
             limit = int(query.get("limit", "30"))
             if not 1 <= limit <= 100:
                 raise ValueError("invalid page size")
         except (TypeError, ValueError):
             return outcome_response(Outcome.failed("state_query_invalid", "invalid state query"))
-        return await self._run(after_id=query.get("after_id", ""), limit=limit)
+        return await self._run(after_id=query.get("after_id", ""), limit=limit, include_history=history == "1")
 
     @staticmethod
     def _read_weather_context(session, runtime, username, observed_at):

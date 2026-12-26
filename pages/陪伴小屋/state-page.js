@@ -129,7 +129,7 @@ window.CompanionStatePage = (() => {
     stateByScope.set(stateScopeKey, {...data, loading:false, error:false, notice:""});
   }
 
-  function blank() { return {catalog:null,target:-1,role:-1,windowSelected:false,status:null,cursor:"",loading:false,manualRefreshing:false,error:false,notice:"",ready:false,
+  function blank() { return {catalog:null,target:-1,role:-1,windowSelected:false,status:null,cursor:"",includeHistory:false,loading:false,manualRefreshing:false,error:false,notice:"",ready:false,
     pendingMaintenance:null,maintenanceSubmitting:false,planningSubmitting:false}; }
   function target() { return data?.catalog?.targets[data.target]; }
   function role() { return target()?.roles[data.role]; }
@@ -1038,7 +1038,7 @@ window.CompanionStatePage = (() => {
   async function directory() {
     const ticket=++version; stopTimer(); backgroundLoading=false;
     const cached=stateByScope.get(stateScopeKey), fresh=blank();
-    if(cached){fresh.catalog=cached.catalog;fresh.target=cached.target;fresh.role=cached.role;fresh.status=cached.status;fresh.cursor=cached.cursor;
+    if(cached){fresh.catalog=cached.catalog;fresh.target=cached.target;fresh.role=cached.role;fresh.status=cached.status;fresh.cursor=cached.cursor;fresh.includeHistory=!!cached.includeHistory;
       fresh.windowSelected=cached.windowSelected;fresh.pendingMaintenance=cached.pendingMaintenance;fresh.ready=!!cached.catalog;}
     data=fresh; data.loading=true; render();
     try {
@@ -1068,7 +1068,9 @@ window.CompanionStatePage = (() => {
     if(silent)backgroundLoading=true;
     else {backgroundLoading=false;data.loading=true;data.manualRefreshing=Boolean(manual);render();}
     try {
-      const result=await api("GET",endpoint(),{after_id:data.cursor});
+      const query={after_id:data.cursor};
+      if(data.includeHistory)query.include_history="1";
+      const result=await api("GET",endpoint(),query);
       if(!live(ticket))return;
       if(!result.state||!result.settings||!result.sleep_schedule)throw Object.assign(new Error("invalid_response"),{code:"invalid_response"});
       data.status=visibleStatus({...result,request_cursor:data.cursor});
@@ -1294,6 +1296,12 @@ window.CompanionStatePage = (() => {
     if(maintain){if(data.status?.settings?.enabled===false)openSettings(maintain);else requestMaintenance();return;}
     if(event.target.closest("[data-state-regenerate-plan]")){requestRegenerateSchedule();return;}
     if(event.target.closest("#state-refresh, #state-home-settings-refresh")&&!editor?.busy){if(data.ready)load(data.cursor,{manual:true});else directory();}
+    const history=event.target.closest("[data-calendar-history]");
+    if(history&&!history.disabled&&!data.loading&&(!editor||editor.discardIfPristine())){
+      data.includeHistory=!data.includeHistory;
+      load("");
+      return;
+    }
     const page=event.target.closest("[data-state-page]");
     if(page&&!page.disabled&&(!editor||editor.discardIfPristine()))load(page.dataset.statePage);
   }

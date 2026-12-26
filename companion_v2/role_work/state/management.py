@@ -157,7 +157,7 @@ class StateManagement:
             raise TaskError("state_command_invalid", "provide a stable operation key")
 
     @outcome
-    def status(self, operator, *, after_id="", limit=30):
+    def status(self, operator, *, after_id="", limit=30, include_history=False):
         now = self.app.now()
         self.life.authorize(operator)
         try:
@@ -177,6 +177,7 @@ class StateManagement:
             operator.subject.subject_id,
             after_id,
             limit,
+            include_history,
             self.app.state,
             int(now.timestamp() // _STATE_STATUS_CACHE_BUCKET_SECONDS),
         )
@@ -185,7 +186,9 @@ class StateManagement:
             with self.app.runtime.read_snapshot():
                 snap_now = self.app.now()
                 with validation_batch(self.app.runtime, snap_now):
-                    return self._status_in_snapshot(operator, snap_now, after_id=after_id, limit=limit)
+                    return self._status_in_snapshot(
+                        operator, snap_now, after_id=after_id, limit=limit, include_history=include_history,
+                    )
 
         return deepcopy(
             cached_dual_read(
@@ -197,7 +200,7 @@ class StateManagement:
             )
         )
 
-    def _status_in_snapshot(self, operator, now, *, after_id, limit):
+    def _status_in_snapshot(self, operator, now, *, after_id, limit, include_history=False):
         access = self.life.authorize(operator)
         role_snapshot = require(self.app.configuration.read(operator, target=role_target_for(self.context),
                                 group_id=GROUP, observed_at=now))
@@ -228,10 +231,11 @@ class StateManagement:
             after_id=after_id,
             limit=limit,
             operator=operator,
-            active_since=now - timedelta(days=1),
+            active_since=None if include_history else now - timedelta(days=1),
             include_cancelled=False,
             order_by="proposed_first",
         )
+        calendar["include_history"] = include_history
         for item in calendar["items"]:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
         schedule = self.app.runtime.read_one("SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",

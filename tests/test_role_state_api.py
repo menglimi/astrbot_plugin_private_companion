@@ -197,6 +197,32 @@ class StateAPITests(unittest.IsolatedAsyncioTestCase):
         stored = (await self.request())["data"]["calendar"]["items"][0]
         self.assertNotEqual(stored["accepted_by"][0]["subject_id"], self.target.actor.subject.subject_id)
 
+    async def test_calendar_history_has_separate_pagination_and_cache(self):
+        from urllib.parse import urlencode
+
+        await self.initialize()
+        for day in (4, 3):
+            before = (await self.request())["data"]
+            plan = calendar_data()
+            plan["schedule"]["anchor"] = (NOW - timedelta(days=day)).isoformat()
+            key = f"older-{day}"
+            response = await self.request(data=dict(
+                action="calendar.create", operation_key=key, id=key, expected_revision=0,
+                view_token=before["create_token"], data=plan,
+            ))
+            self.assertEqual(response["status"], "ok", response)
+        self.assertEqual((await self.request(query="limit=1"))["data"]["calendar"]["items"], [])
+        first = (await self.request(query="limit=1&include_history=1"))["data"]["calendar"]
+        self.assertTrue(first["include_history"])
+        self.assertEqual(first["items"][0]["id"], "older-4")
+        second = (await self.request(query=urlencode({
+            "limit": 1, "include_history": 1, "after_id": first["next_cursor"],
+        })))["data"]["calendar"]
+        self.assertEqual(second["items"][0]["id"], "older-3")
+        self.assertEqual((await self.request(query="limit=1"))["data"]["calendar"]["items"], [])
+        for invalid in ("include_history=2", "include_history=1&include_history=0"):
+            self.assertEqual((await self.request(query=invalid))["data"]["code"], "state_query_invalid")
+
     async def test_calendar_public_wording_uses_original_version_and_exact_fields(self):
         await self.initialize()
         before = (await self.request())["data"]
