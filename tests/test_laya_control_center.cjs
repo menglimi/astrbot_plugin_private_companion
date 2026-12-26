@@ -622,14 +622,9 @@ test("readiness truth checks eliminate fake green badges, flag disabled parents,
   assert.match(h.root.innerHTML, /纯群聊角色不适用空间配置/);
   assert.doesNotMatch(h.root.innerHTML, /unknown configuration section|group_only_role_unavailable/);
 
-  // Unavailable ONNX guard blocks selecting onnx
+  // Unavailable ONNX guard blocks selecting onnx; when mode is "off"/"laya", no false yellow warning renders
   assert.match(h.root.innerHTML, /data-laya-hub-unready="onnx"/);
-  // Screenshot 5 regression: the ONNX prose notice (with 3 inline <code>) must render as a block-flow
-  // .laya-hub-subnote, never inside the inline-flex .laya-hub-subchip that crushed CJK runs to 1-char columns.
-  assert.match(
-    h.root.innerHTML,
-    /<p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic\.model_dir<\/code> 指定含 <code>model\.onnx<\/code> 与 <code>tokenizer\.json<\/code> 的目录/,
-  );
+  assert.doesNotMatch(h.root.innerHTML, /data-laya-onnx-note="true"/, "must not show false yellow ONNX warning when mode is not onnx");
   assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip"[^>]*>[^<]*本地 ONNX/);
   assert.doesNotMatch(h.root.innerHTML, /class="laya-hub-subchip[^"]*"[^>]*>(?:(?!<\/span>)[\s\S])*<code>/, "subchip must never host prose with <code>");
   h.root.click("[data-laya-hub-switch]", {
@@ -644,6 +639,38 @@ test("readiness truth checks eliminate fake green badges, flag disabled parents,
   assert.match(h.root.innerHTML, /近 24h 暂无 Laya 决策调用记录/);
 
   h.hub.unmount();
+
+  // 1b) When private_debounce_semantic_mode IS "onnx" while onnx_available is false, the block-flow .laya-hub-subnote renders
+  const onnxWarnH = createHubHarness({
+    scopeKind: "private",
+    responses: {
+      "targets/t1/roles/r1/model/laya": {
+        enabled: true,
+        mode: "gemini_decision",
+        endpoint_configured: true,
+        supports_multimodal: true,
+        onnx_available: false,
+        turn_intent_bundle_enabled: true,
+        breaker: { state: "closed", cooldown_remaining_seconds: 0, consecutive_failures: 0, last_error_code: "" },
+        health_24h: { window_hours: 24, total_calls: 0, ok_calls: 0, error_rate: 0, p50_ms: 0, p95_ms: 0, top_modules: [] },
+        revision: 4,
+      },
+      "targets/t1/roles/r1/reply": {
+        edit_token: "r".repeat(64),
+        settings: {
+          private_debounce_enabled: true,
+          private_debounce_semantic_mode: "onnx",
+        },
+      },
+    },
+  });
+  onnxWarnH.hub.mount(onnxWarnH.root, { scopeKind: "private", harassmentApi: "" });
+  await drain();
+  assert.match(
+    onnxWarnH.root.innerHTML,
+    /<p class="laya-hub-subnote" role="note" data-laya-onnx-note="true">本地 ONNX 目录未就绪：请在插件配置 <code>private_debounce_semantic\.model_dir<\/code> 指定含 <code>model\.onnx<\/code> 与 <code>tokenizer\.json<\/code> 的目录/,
+  );
+  onnxWarnH.hub.unmount();
 
   // 2) Circuit breaker open overrides green state to warm amber cooldown
   const openH = createHubHarness({
@@ -1298,7 +1325,8 @@ test("all 6 scattered subpages include lightweight jump banners and new assets s
   }
   assert.doesNotMatch(hubCss, /#[0-9a-fA-F]{3,8}\b/, "laya-control-center.css must not hardcode hex colors");
   assert.doesNotMatch(hubCss, /\b(?:rgba?|hsla?)\(/, "laya-control-center.css must not hardcode rgb/hsl colors");
-  assert.match(hubCss, /\.laya-hub-status-chip\{[^}]*border-radius:var\(--r-md\)/, "multi-line-capable status chip must use card radius var(--r-md)");
+  assert.match(hubCss, /\.laya-hub-status-chip\{[^}]*border-radius:var\(--r-xs\)/, "status chip inside --r-md hero must use concentric radius var(--r-xs)");
+  assert.match(hubCss, /\.laya-hub-origin-link\{[^}]*opacity:1\b/, "origin link must keep opacity:1 for WCAG AA contrast inside passive rows");
   assert.doesNotMatch(hubJs, /icon:\s*["']sparkles["']|✨/, "laya-control-center.js must use crisp geometric icons instead of AI sparkles");
 });
 
@@ -1675,6 +1703,22 @@ test("375px 移动端 Laya Hero 4 按钮零裁切折行且沙盒长裁决零横�
                 <button type="button" class="button small">刷新</button>
               </div>
             </div>
+            <div class="laya-hub-status-strip">
+              <span class="laya-hub-status-chip is-ok" data-test-chip><b>Laya 已就绪</b></span>
+              <span class="laya-hub-status-chip">能力档位：<b>Gemini Decision</b></span>
+            </div>
+            <div class="laya-hub-pulse" data-test-pulse>
+              <div class="laya-hub-pulse-modules">
+                <div class="laya-hub-pulse-bar" data-test-pulse-bar>
+                  <span class="laya-hub-pulse-seg is-rank-1" style="flex:65 0 0%"></span>
+                  <span class="laya-hub-pulse-seg is-rank-2" style="flex:35 0 0%"></span>
+                </div>
+                <div class="laya-hub-pulse-legend" data-test-pulse-legend>
+                  <span class="laya-hub-pulse-mod"><i class="is-rank-1"></i><span>memory_companion.write_gate.unlocalized_super_long_fallback_key_name</span><b>65%</b></span>
+                  <span class="laya-hub-pulse-mod"><i class="is-rank-2"></i><span>记忆摘要叙事框架门控（外部记忆插件）</span><b>35%</b></span>
+                </div>
+              </div>
+            </div>
           </section>
           <section class="laya-hub-group">
             <div class="laya-hub-rows">
@@ -1692,6 +1736,16 @@ test("375px 移动端 Laya Hero 4 按钮零裁切折行且沙盒长裁决零横�
                   </div>
                 </div>
               </article>
+              <div class="laya-hub-adv-item">
+                <div class="laya-hub-adv-control">
+                  <div class="laya-hub-adv-slider-wrap">
+                    <label class="laya-hub-adv-num-box" data-test-adv-box>
+                      <input type="number" class="laya-hub-adv-num" value="12" data-test-adv-num>
+                      <span class="laya-hub-adv-unit">秒</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
             </div>
           </section>
           <div class="laya-hub-drawer-backdrop">
@@ -1736,7 +1790,15 @@ test("375px 移动端 Laya Hero 4 按钮零裁切折行且沙盒长裁决零横�
       const sbCardRect = sbCard.getBoundingClientRect();
       const sbVerdictRect = document.querySelector("[data-test-sb-verdict]").getBoundingClientRect();
       const segBtnH = Math.round(document.querySelector(".laya-hub-seg-btn").getBoundingClientRect().height);
-      const originH = Math.round(document.querySelector(".laya-hub-origin-link").getBoundingClientRect().height);
+      const originEl = document.querySelector(".laya-hub-origin-link");
+      const originH = Math.round(originEl.getBoundingClientRect().height);
+      const originOpacity = Number.parseFloat(getComputedStyle(originEl).opacity);
+      const heroR = Number.parseFloat(getComputedStyle(document.querySelector("[data-test-hero]")).borderTopLeftRadius);
+      const chipR = Number.parseFloat(getComputedStyle(document.querySelector("[data-test-chip]")).borderTopLeftRadius);
+      const pulseRight = Math.round(document.querySelector("[data-test-pulse]").getBoundingClientRect().right * 10) / 10;
+      const pulseBarRight = Math.round(document.querySelector("[data-test-pulse-bar]").getBoundingClientRect().right * 10) / 10;
+      const pulseLegendRight = Math.round(document.querySelector("[data-test-pulse-legend]").getBoundingClientRect().right * 10) / 10;
+      const advNumH = Math.round(document.querySelector("[data-test-adv-num]").getBoundingClientRect().height);
       return {
         docOverflow: document.documentElement.scrollWidth > innerWidth,
         panelRight: Math.round(panelRect.right * 10) / 10,
@@ -1746,10 +1808,22 @@ test("375px 移动端 Laya Hero 4 按钮零裁切折行且沙盒长裁决零横�
         sbOverflow: sbCard.scrollWidth > sbCard.clientWidth + 1 || sbVerdictRect.right > sbCardRect.right + 1,
         segBtnH,
         originH,
+        originOpacity,
+        heroR,
+        chipR,
+        pulseRight,
+        pulseBarRight,
+        pulseLegendRight,
+        advNumH,
       };
     });
     assert.equal(result.docOverflow, false, "375px 文档不得横向溢出");
     assert.ok(result.actionsRight <= result.heroRight + 1, `Hero 操作栏(${result.actionsRight}) 不得超出 Hero 右缘(${result.heroRight})`);
+    assert.ok(result.pulseRight <= result.heroRight + 1 && result.pulseBarRight <= result.heroRight + 1 && result.pulseLegendRight <= result.heroRight + 1,
+      `375px 健康脉搏长 key 必须自动折行不撑破 Hero (hero=${result.heroRight}, pulse=${result.pulseRight}, bar=${result.pulseBarRight}, legend=${result.pulseLegendRight})`);
+    assert.ok(result.chipR < result.heroR, `状态芯片圆角(${result.chipR})必须严格小于 Hero 外框(${result.heroR})`);
+    assert.equal(result.originOpacity, 1, "行内跳转链静态 opacity 必须为 1");
+    assert.ok(result.advNumH >= 40, `375px 进阶数字输入框高度应 >= 40px，实际 ${result.advNumH}`);
     for (const child of result.actionChildren) {
       assert.ok(child.right <= result.heroRight + 1 && child.right <= 375, `375px Hero 子控件 "${child.text}" 右缘 ${child.right} 超出 Hero ${result.heroRight}`);
     }
@@ -1760,4 +1834,110 @@ test("375px 移动端 Laya Hero 4 按钮零裁切折行且沙盒长裁决零横�
   } finally {
     await browser.close();
   }
+});
+
+test("Laya Control Center polish: localized write_gate & video_watch labels, tier/fallback hero chips, dynamic intentHeadCount tooltip, <label> adv-num-box, and mobile pulse wrap", async () => {
+  const h = createHubHarness({
+    scopeKind: "private",
+    responses: {
+      "targets/t1/roles/r1/model/laya": {
+        enabled: true,
+        mode: "gemini_decision",
+        remote_model: "gemini-decision-2",
+        capability_tier: "gemini_decision",
+        fallback_remote_model: "jev-latest",
+        endpoint_configured: true,
+        supports_multimodal: true,
+        onnx_available: false,
+        turn_intent_bundle_enabled: true,
+        timeout_seconds: 12,
+        intent_bundle_manifest: { head_count: 21 },
+        breaker: { state: "closed", cooldown_remaining_seconds: 0, consecutive_failures: 0, last_error_code: "" },
+        health_24h: {
+          window_hours: 24,
+          total_calls: 100,
+          ok_calls: 99,
+          error_rate: 0.01,
+          p50_ms: 82,
+          p95_ms: 190,
+          top_modules: [
+            { source: "memory_companion.write_gate.summary_narrative_frame", share: 0.5, count: 50 },
+            { source: "memory_companion.write_gate.write_salience", share: 0.3, count: 30 },
+            { source: "memory_companion.write_gate.unknown_future_gate", share: 0.2, count: 20 },
+          ],
+        },
+        ecosystem_laya: {
+          video_watch: {
+            detected: true,
+            provider_id: "gemini-main",
+            enabled_scenes: [
+              "role_gate",
+              "candidate_triage",
+              "taste_and_gate",
+              "comment_gate",
+              "memory_recall",
+              "digest_refresh",
+            ],
+          },
+        },
+        revision: 9,
+      },
+      "targets/t1/roles/r1/reply": {
+        edit_token: "r".repeat(64),
+        settings: {
+          private_debounce_enabled: true,
+          private_debounce_semantic_mode: "laya",
+        },
+      },
+    },
+  });
+  h.hub.mount(h.root, { scopeKind: "private", harassmentApi: "" });
+  await drain();
+
+  const html = h.root.innerHTML;
+  // 1. Sub-gate Chinese labels + prefix fallback (no raw memory_companion.write_gate.*)
+  assert.match(html, /记忆摘要叙事框架门控（外部记忆插件）/);
+  assert.match(html, /记忆写入显著度门控（外部记忆插件）/);
+  assert.match(html, /记忆写入微门控（外部记忆插件）/);
+  assert.doesNotMatch(html, /memory_companion\.write_gate\./);
+  assert.equal(h.hub._helpers.sourceLabel("memory_companion.write_gate.scar_scene_policy"), "敏感心事留痕门控（外部记忆插件）");
+  assert.equal(h.hub._helpers.sourceLabel("memory_companion.write_gate.any_new_gate"), "记忆写入微门控（外部记忆插件）");
+
+  // 2. All 6 video_watch scenes localized cleanly
+  for (const label of [
+    "作息与状态门禁",
+    "候选批排与封面预审",
+    "喜好校准与记忆门禁",
+    "评论前置分流",
+    "看片记忆召回",
+    "历史摘要刷新选优",
+  ]) {
+    assert.ok(html.includes(label), `Missing localized video_watch scene: ${label}`);
+  }
+  assert.doesNotMatch(html, /role gate|candidate triage|taste and gate|comment gate|memory recall|digest refresh/i);
+
+  // 3. Hero tier & fallback model chips
+  assert.match(html, /data-laya-hub-tier-chip>能力档位：<b>Gemini Decision<\/b>/);
+  assert.match(html, /data-laya-hub-fallback-chip>备用模型：<b>jev-latest<\/b>/);
+
+  // 4. No false yellow ONNX warning when "laya" is selected
+  assert.doesNotMatch(html, /data-laya-onnx-note="true"/);
+
+  // 5. <label class="laya-hub-adv-num-box"> wraps numeric inputs
+  assert.match(html, /<label class="laya-hub-adv-num-box">/);
+  assert.doesNotMatch(html, /<div class="laya-hub-adv-num-box">/);
+
+  // 6. Dynamic intentHeadCount in tooltip (21 from manifest, not hardcoded 17)
+  assert.match(html, /按场景一次合并完成最多 21 项轻量语义判断/);
+  assert.doesNotMatch(html, /按场景一次合并完成最多 17 项轻量语义判断/);
+
+  // CSS rules for pulse mobile wrap & 40px mobile numeric inputs
+  const hubCss = readPage("laya-control-center.css");
+  assert.match(hubCss, /\.laya-hub-pulse-modules\{[^}]*grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(hubCss, /\.laya-hub-pulse-legend\{[^}]*min-width:0[^}]*max-width:100%/);
+  assert.match(hubCss, /\.laya-hub-pulse-mod\{[^}]*max-width:100%/);
+  assert.match(hubCss, /\.laya-hub-pulse-mod>span\{[^}]*min-width:0[^}]*overflow-wrap:anywhere/);
+  assert.match(hubCss, /\.laya-hub-adv-num,\.laya-hub-talk-num\{min-height:40px\}/);
+
+  h.hub.unmount();
 });

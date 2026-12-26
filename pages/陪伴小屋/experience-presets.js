@@ -2932,10 +2932,49 @@ window.CompanionExperiencePresets = (() => {
         const row = diff.allRows.find(item => matchExperienceRow(item, field));
         if (row) {
           const node = one(`[data-exp-row="${row.itemKey}"]`);
-          if (node?.closest("details")) node.closest("details").open = true;
+          const details = node?.closest?.("details") || null;
+          if (details) details.open = true;
           node?.classList?.add?.("is-search-focus");
-          node?.scrollIntoView({ block: "nearest" });
-          node?.querySelector("input,button")?.focus({ preventScroll: true });
+          const scrollTarget = () => {
+            if (!dialog.open || node?.isConnected === false) return;
+            node?.scrollIntoView?.({ block: "center", behavior: "instant" });
+          };
+          scrollTarget();
+          node?.querySelector?.("input,button")?.focus?.({ preventScroll: true });
+          const raf = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+            ? window.requestAnimationFrame.bind(window)
+            : null;
+          if (raf) {
+            raf(() => {
+              raf(scrollTarget);
+            });
+          }
+          if (details && typeof setTimeout === "function") {
+            let settled = false;
+            const onTransitionEnd = event => {
+              if (settled) return;
+              if (event?.target && event.target !== details) return;
+              if (event?.propertyName && event.propertyName !== "height") return;
+              settled = true;
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+              scrollTarget();
+            };
+            details.addEventListener?.("transitionend", onTransitionEnd);
+            const settleId = setTimeout(() => {
+              copyTimers.delete(settleId);
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+              if (!settled) {
+                settled = true;
+                scrollTarget();
+              }
+            }, 260);
+            settleId?.unref?.();
+            copyTimers.add(settleId);
+            dialog.addEventListener?.("close", () => {
+              settled = true;
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+            }, { once: true });
+          }
         }
       }
     });
