@@ -297,6 +297,7 @@ class SmartGroupRepeatRuntimeHostTests(GroupFixture, unittest.IsolatedAsyncioTes
             "group_repeat_follow_probability": 0.0,
             "group_repeat_interrupt_probability": 0.9,
             "group_repeat_interrupt_probability_step": 0.12,
+            "group_repeat_interrupt_cooldown_minutes": 0,
             "group_interject_max_daily": 20,
             **changes,
         }

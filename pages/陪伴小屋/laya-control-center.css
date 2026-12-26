@@ -383,6 +383,8 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-eco-row code{font-family:var(--numeric-font);color:var(--t-text-faint);font-size:var(--fs-micro)}
 .laya-hub-eco-empty{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
 .laya-hub-auto-toggle{font-size:var(--fs-micro)}
+.laya-hub-auto-seg{margin-top:var(--sp-2);width:100%;display:flex;flex-wrap:wrap;gap:2px}
+.laya-hub-auto-seg .laya-hub-seg-btn{flex:1 1 auto;font-size:var(--fs-micro);padding:var(--sp-1) var(--sp-2);text-align:center}
 @media (max-width:960px){.laya-hub-eco-grid{grid-template-columns:minmax(0,1fr)}}
 
 @keyframes laya-fade-in{from{opacity:0}to{opacity:1}}

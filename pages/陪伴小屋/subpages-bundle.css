@@ -6823,6 +6823,11 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
   /* 移动端保存条始终随内容排在底部，避免浮条遮挡字段。 */
   .wb-actions,.wb-actions.is-dirty{position:static;bottom:auto;margin-inline:0;padding:var(--sp-3)}
 }
+@media(max-width:480px){
+  .wb-segmented:has(> .wb-segmented-option:nth-child(3):last-child) .wb-segmented-option span{
+    white-space:normal;text-align:center;line-height:1.25;font-size:var(--fs-micro);padding:var(--sp-1);
+  }
+}
 
 /* === 轻结构文本控件（自我页）：生日 / 词条快选 / 词条小片 / 台词气泡 ===
    四种的真源都是 data-wb-field 那一个控件；这里只画辅助件。
@@ -6954,24 +6959,24 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
 #replyWorkspace .wb-field-main>.wb-label{min-width:12em}
 
 /* 复杂长控件统一采用全宽上下结构（:where 保持低优先级，不与页面专有规则争抢）。 */
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main,
-#replyWorkspace :where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main,
+#replyWorkspace :where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main{
   grid-template-columns:minmax(0,1fr);
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-label{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main>.wb-label{
   grid-column:1;grid-row:auto;min-width:0;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-help{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main>.wb-help{
   grid-column:1;grid-row:auto;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-control{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main>.wb-control{
   grid-column:1;grid-row:auto;justify-self:stretch;justify-content:flex-start;
   width:100%;max-width:none;margin-top:var(--sp-1);
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-field-error{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main>.wb-field-error{
   grid-column:1;grid-row:auto;
 }
-:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset))>.wb-field-main>.wb-control>*{
+:where(.wb-field:has(textarea,.wb-word-editor,.wb-keywords,.wb-replacement-editor,.wb-source-picker,.wb-order-editor,.wb-tts-fallback,.wb-date,.wb-tagset,.wb-quotes,.wb-chipset,.wb-gallery,.wb-legacy-path-fold))>.wb-field-main>.wb-control>*{
   width:100%;max-width:none;
 }
 
@@ -7117,9 +7122,226 @@ body.reduce-motion .wb-tts-fb-manual-toggle{transition:none}
 }
 :root[data-motion="off"] .wb-glossary-btn,
 :root[data-motion="off"] .wb-tz-callout,
-:root[data-motion="off"] .wb-field.is-policy-paused{transition:none}
+:root[data-motion="off"] .wb-field.is-policy-paused,
+:root[data-motion="off"] .wb-gallery-btn,
+:root[data-motion="off"] .wb-gallery-card,
+:root[data-motion="off"] .wb-sticker-tile{transition:none}
 @media (prefers-reduced-motion: reduce){
-  .wb-glossary-btn,.wb-tz-callout,.wb-field.is-policy-paused{transition:none}
+  .wb-glossary-btn,.wb-tz-callout,.wb-field.is-policy-paused,.wb-gallery-btn,.wb-gallery-card,.wb-sticker-tile{transition:none}
+}
+
+/* 图形化打断图库（5 级同心圆角、暖纸表面、桌面 4 列 / 移动 2 列、WCAG AA 对比度） */
+.wb-gallery{
+  display:flex;flex-direction:column;gap:var(--sp-3);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-md);
+  background:var(--t-surface-soft);
+  min-width:0;max-width:100%;box-sizing:border-box;
+}
+.wb-gallery-bar{
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  gap:var(--sp-2);min-width:0;
+}
+.wb-gallery-actions{
+  display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0;
+}
+.wb-gallery-btn{
+  appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-2);
+  min-height:36px;padding:var(--sp-1) var(--sp-3);
+  border:1px solid var(--t-line-firm);border-radius:var(--r-sm);
+  background:var(--t-surface-raised);color:var(--t-text-strong);
+  font:inherit;font-size:var(--fs-tiny);font-weight:600;cursor:pointer;
+  transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease;
+}
+.wb-gallery-btn svg{width:15px;height:15px;flex:none}
+.wb-gallery-btn:hover:not(:disabled){
+  border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+.wb-gallery-btn.is-primary{
+  border-color:var(--t-accent-solid);background:var(--t-accent-solid);color:var(--t-on-solid);
+}
+.wb-gallery-btn.is-primary:hover:not(:disabled){
+  border-color:var(--t-accent-solid-hover);background:var(--t-accent-solid-hover);color:var(--t-on-solid);
+}
+.wb-gallery-btn.is-active{
+  border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+.wb-gallery-btn:disabled{opacity:.52;cursor:not-allowed}
+.wb-gallery-btn:focus-visible,.wb-gallery-remove:focus-visible,.wb-sticker-tile:focus-visible,.wb-sticker-close:focus-visible{
+  outline:2px solid var(--t-focus);outline-offset:2px;
+}
+.wb-gallery-status{
+  margin:0;padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-accent) 30%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+  font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
+}
+.wb-gallery-status.is-error{
+  border-color:color-mix(in srgb,var(--t-risk) 42%,var(--t-line));
+  background:var(--t-risk-quiet);color:var(--t-risk-ink);
+}
+.wb-gallery-empty{
+  display:flex;align-items:center;gap:var(--sp-2);
+  padding:var(--sp-4) var(--sp-3);
+  border:1px dashed var(--t-line-firm);border-radius:var(--r-sm);
+  background:var(--t-surface);color:var(--t-text-soft);
+  font-size:var(--fs-tiny);line-height:1.55;
+}
+.wb-gallery-empty svg{width:18px;height:18px;flex:none;color:var(--t-accent-ink)}
+.wb-gallery-grid{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:var(--sp-3);min-width:0;
+}
+.wb-gallery-card{
+  display:flex;flex-direction:column;gap:var(--sp-2);
+  padding:var(--sp-2);
+  border:1px solid var(--t-line-firm);border-radius:var(--r-sm);
+  background:var(--t-surface-raised);
+  min-width:0;box-sizing:border-box;
+  transition:border-color var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
+}
+.wb-gallery-card:hover{border-color:var(--t-accent);box-shadow:var(--t-shadow)}
+.wb-gallery-thumb{
+  position:relative;aspect-ratio:1/1;width:100%;
+  border-radius:var(--r-xs);overflow:hidden;
+  background:var(--t-surface-sunken);
+  border:1px solid var(--t-line);
+  display:grid;place-items:center;
+}
+.wb-gallery-thumb img{
+  width:100%;height:100%;object-fit:cover;display:block;
+}
+.wb-gallery-placeholder{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-1);
+  color:var(--t-text-faint);font-size:var(--fs-micro);
+}
+.wb-gallery-placeholder svg{width:20px;height:20px}
+.wb-gallery-source-pill{
+  position:absolute;left:var(--sp-1);bottom:var(--sp-1);
+  padding:2px var(--sp-2);border-radius:var(--r-pill);
+  border:1px solid var(--t-line-firm);
+  background:var(--t-surface-raised);color:var(--t-text-strong);
+  font-size:var(--fs-micro);font-weight:600;line-height:1.2;
+}
+.wb-gallery-remove{
+  position:absolute;top:var(--sp-1);right:var(--sp-1);
+  display:grid;place-items:center;width:28px;height:28px;padding:0;
+  border:1px solid var(--t-line-firm);border-radius:var(--r-pill);
+  background:var(--t-surface-raised);color:var(--t-text-strong);
+  cursor:pointer;
+}
+.wb-gallery-remove svg{width:14px;height:14px}
+.wb-gallery-remove:hover:not(:disabled){
+  border-color:var(--t-risk);background:var(--t-risk-quiet);color:var(--t-risk-ink);
+}
+.wb-gallery-label{
+  width:100%;min-width:0;box-sizing:border-box;
+  padding:var(--sp-1) var(--sp-2);
+  border:1px solid var(--t-line-firm);border-radius:var(--r-xs);
+  background:var(--t-surface);color:var(--t-text-strong);
+  font:inherit;font-size:var(--fs-micro);line-height:1.4;
+}
+.wb-gallery-label::placeholder{color:var(--t-text-faint)}
+.wb-gallery-label:focus{outline:none;border-color:var(--t-focus);box-shadow:var(--focus-ring)}
+
+.wb-sticker-picker{
+  display:flex;flex-direction:column;gap:var(--sp-2);
+  padding:var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--t-line-firm));
+  border-radius:var(--r-sm);
+  background:var(--t-surface);min-width:0;
+}
+.wb-sticker-picker[hidden]{display:none}
+.wb-sticker-picker-head{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);
+  font-size:var(--fs-tiny);color:var(--t-text-strong);
+}
+.wb-sticker-picker-head strong{min-width:0;flex:1 1 auto;line-height:1.4}
+.wb-sticker-close{
+  appearance:none;display:inline-flex;align-items:center;gap:var(--sp-1);flex:none;white-space:nowrap;
+  padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);
+  background:var(--t-surface-soft);color:var(--t-text-soft);
+  font:inherit;font-size:var(--fs-micro);cursor:pointer;
+}
+.wb-sticker-close svg{width:13px;height:13px}
+.wb-sticker-close:hover{border-color:var(--t-accent);color:var(--t-accent-ink)}
+.wb-sticker-grid{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:var(--sp-2);max-height:280px;overflow-y:auto;padding-right:2px;
+}
+.wb-sticker-tile{
+  appearance:none;display:flex;flex-direction:column;gap:var(--sp-1);
+  padding:var(--sp-1);text-align:left;min-width:0;
+  border:1px solid var(--t-line-firm);border-radius:var(--r-xs);
+  background:var(--t-surface-soft);color:var(--t-text-strong);
+  font:inherit;cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease;
+}
+.wb-sticker-tile:hover:not(:disabled){
+  border-color:var(--t-accent);background:var(--t-accent-quiet);
+}
+.wb-sticker-tile.is-selected{
+  border-color:var(--t-ok);background:var(--t-ok-quiet);color:var(--t-ok-ink);cursor:default;
+}
+.wb-sticker-thumb{
+  position:relative;aspect-ratio:1/1;width:100%;
+  border-radius:var(--r-2xs);overflow:hidden;
+  background:var(--t-surface-sunken);display:grid;place-items:center;
+}
+.wb-sticker-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.wb-sticker-check{
+  position:absolute;right:var(--sp-1);bottom:var(--sp-1);
+  display:inline-flex;align-items:center;gap:2px;
+  padding:2px var(--sp-1);border-radius:var(--r-pill);
+  background:var(--t-ok);color:var(--t-on-solid);
+  font-size:var(--fs-micro);font-weight:600;
+}
+.wb-sticker-check svg{width:12px;height:12px}
+.wb-sticker-caption{
+  font-size:var(--fs-micro);color:var(--t-text-soft);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.wb-sticker-empty{
+  margin:0;padding:var(--sp-3);text-align:center;
+  color:var(--t-text-soft);font-size:var(--fs-tiny);
+}
+.wb-sticker-empty.is-error{color:var(--t-risk-ink)}
+
+/* 兼容旧配置的可折叠手动路径 */
+.wb-legacy-path-fold{
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);min-width:0;
+}
+.wb-legacy-path-fold summary{
+  display:flex;align-items:center;gap:var(--sp-2);
+  padding:var(--sp-2) var(--sp-3);
+  color:var(--t-text-soft);font-size:var(--fs-tiny);font-weight:500;
+  cursor:pointer;user-select:none;
+}
+.wb-legacy-path-fold summary svg{width:14px;height:14px;flex:none;color:var(--t-text-faint)}
+.wb-legacy-path-fold summary:hover{color:var(--t-text-strong)}
+.wb-legacy-badge{
+  margin-left:auto;padding:2px var(--sp-2);border-radius:var(--r-pill);
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;
+}
+.wb-legacy-path-body{
+  padding:0 var(--sp-3) var(--sp-3);
+}
+.wb-legacy-path-body input[type="text"]{
+  width:100%;min-width:0;box-sizing:border-box;
+}
+
+@container wb-field (max-width:560px){
+  .wb-gallery-grid,.wb-sticker-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:760px){
+  .wb-gallery-grid,.wb-sticker-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wb-gallery-btn,.wb-sticker-close{min-height:44px}
+  .wb-gallery-remove{width:32px;height:32px}
+  .wb-gallery-label{min-height:36px}
+  .wb-legacy-path-fold summary{min-height:44px}
 }
 
 /* 搜索与校验滚动留白：跟随顶部吸顶导航高度，移动端与带吸顶子栏页面绝不裁切首行。 */
@@ -9526,6 +9748,8 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-eco-row code{font-family:var(--numeric-font);color:var(--t-text-faint);font-size:var(--fs-micro)}
 .laya-hub-eco-empty{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
 .laya-hub-auto-toggle{font-size:var(--fs-micro)}
+.laya-hub-auto-seg{margin-top:var(--sp-2);width:100%;display:flex;flex-wrap:wrap;gap:2px}
+.laya-hub-auto-seg .laya-hub-seg-btn{flex:1 1 auto;font-size:var(--fs-micro);padding:var(--sp-1) var(--sp-2);text-align:center}
 @media (max-width:960px){.laya-hub-eco-grid{grid-template-columns:minmax(0,1fr)}}
 
 @keyframes laya-fade-in{from{opacity:0}to{opacity:1}}

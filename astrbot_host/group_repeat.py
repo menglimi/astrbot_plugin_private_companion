@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
 from io import BytesIO
 import json
 import logging
 import math
 from pathlib import Path
+import random
 import re
 import time
 from typing import Any
@@ -25,14 +28,19 @@ from companion_v2.conversation.native_participation import _speech_record
 from companion_v2.conversation.participation import (
     group_participation_settings,
     parse_interrupt_text_pool,
+    resolve_interrupt_image_candidates,
 )
 from companion_v2.conversation.repeat_actions import (
     GroupRepeatActions,
     PREWARM_MAX_LINES,
+    choose_non_repeating_image,
     choose_non_repeating_line,
 )
 from companion_v2.decision.prompt import (
+    GROUP_REPEAT_BURST_KIND_CHOICES,
+    GROUP_REPEAT_MEDIA_CHOICE_CHOICES,
     GROUP_REPEAT_WORTHY_CHOICES,
+    build_group_repeat_questions,
     group_repeat_worthy_question,
     render_group_repeat_worthy_state,
 )
@@ -42,11 +50,13 @@ from companion_v2.memory.group.access import owner_key
 
 logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
-GROUP_REPEAT_LAYA_MIN_CONFIDENCE = 0.7
+GROUP_REPEAT_LAYA_MIN_CONFIDENCE = 0.60
 GROUP_REPEAT_LAYA_TIMEOUT_SECONDS = 1.0
 PREFETCH_TTL_SECONDS = 20.0
 PREWARM_TARGET_LINES = 14
 _DEFAULT_INTERRUPT_TIMEOUT_SECONDS = 8.0
+TEXT_THEN_IMAGE_PAUSE_MIN_SECONDS = 0.8
+TEXT_THEN_IMAGE_PAUSE_MAX_SECONDS = 1.4
 _REPEAT_ROUTER_TASK_KINDS = ("conversation.poke_reply", "conversation.reply")
 _LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•·]+|\d+[.)、:：])\s*")
 _SURROUNDING_QUOTES = "\"'「」『』“”‘’`"
@@ -492,7 +502,8 @@ class GroupRepeatRuntime:
             return False
         if not settings.get("enable_group_repeat_follow", True):
             return False
-        if (
+        decision_engine = str(settings.get("group_repeat_decision_engine") or "probability")
+        if decision_engine == "probability" and (
             float(settings.get("group_repeat_interrupt_probability") or 0.0) <= 0.0
             and float(settings.get("group_repeat_interrupt_probability_step") or 0.0) <= 0.0
         ):
@@ -844,6 +855,118 @@ class GroupRepeatRuntime:
         self._tasks.clear()
 
 
+def _supports_classify_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
+def _laya_supports_multimodal(laya_service: Any) -> bool:
+    if laya_service is None:
+        return False
+    for attr in ("supports_multimodal_images", "supports_multimodal"):
+        val = getattr(laya_service, attr, None)
+        if isinstance(val, bool):
+            return val
+    client = getattr(laya_service, "client", None)
+    if client is not None:
+        for attr in ("supports_multimodal_images", "supports_multimodal"):
+            val = getattr(client, attr, None)
+            if isinstance(val, bool):
+                return val
+    return False
+
+
+def _text_then_image_pause_seconds() -> float:
+    return random.uniform(TEXT_THEN_IMAGE_PAUSE_MIN_SECONDS, TEXT_THEN_IMAGE_PAUSE_MAX_SECONDS)
+
+
+def _read_interrupt_image_bytes(path: str, *, application: Any = None, context: Any = None) -> tuple[bytes, str] | None:
+    """Read and validate raw bytes + MIME for a local interrupt image or ``sticker:<id>`` ref."""
+    if not path or type(path) is not str:
+        return None
+    cleaned = path.strip()
+    if not cleaned:
+        return None
+    payload: bytes | None = None
+    if cleaned.startswith("sticker:"):
+        from .group_repeat_gallery import load_sticker_image_bytes
+
+        payload = load_sticker_image_bytes(application, context, cleaned)
+        if not payload or len(payload) > MAX_IMAGE_BYTES:
+            return None
+    else:
+        try:
+            source = Path(cleaned).expanduser()
+            with source.open("rb") as stream:
+                payload = stream.read(MAX_IMAGE_BYTES + 1)
+        except OSError:
+            return None
+        if not payload or len(payload) > MAX_IMAGE_BYTES:
+            return None
+    try:
+        with PillowImage.open(BytesIO(payload)) as image:
+            fmt = str(image.format or "").upper()
+            if fmt not in {"PNG", "JPEG", "GIF", "WEBP", "BMP"}:
+                return None
+            image.verify()
+        mime_map = {
+            "PNG": "image/png",
+            "JPEG": "image/jpeg",
+            "GIF": "image/gif",
+            "WEBP": "image/webp",
+            "BMP": "image/bmp",
+        }
+        return payload, mime_map[fmt]
+    except (OSError, ValueError, SyntaxError, PillowImage.DecompressionBombError):
+        return None
+
+
+def _build_gd2_lowres_image_blocks(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    application: Any = None,
+    context: Any = None,
+    limit: int = 4,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Attach up to 4 candidate images at ``low`` resolution for GD2 multimodal single-call picking."""
+    blocks: list[dict[str, Any]] = []
+    valid_candidates: list[dict[str, Any]] = []
+    for item in candidates or ():
+        if len(blocks) >= max(1, int(limit)):
+            break
+        if not isinstance(item, Mapping):
+            continue
+        raw_info = _read_interrupt_image_bytes(
+            str(item.get("path") or ""), application=application, context=context,
+        )
+        if raw_info is None:
+            continue
+        raw_bytes, mime_type = raw_info
+        blocks.append({
+            "type": "image",
+            "mime_type": mime_type,
+            "data": base64.b64encode(raw_bytes).decode("ascii"),
+            "resolution": "low",
+        })
+        valid_candidates.append(dict(item))
+    return blocks, valid_candidates
+
+
+def _parse_confidence(answer: Any) -> float | None:
+    if not isinstance(answer, Mapping):
+        return None
+    raw_conf = answer.get("answer_confidence")
+    if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf):
+        return float(raw_conf)
+    return None
+
+
 async def evaluate_group_repeat_worthiness(
     text: str,
     *,
@@ -853,87 +976,243 @@ async def evaluate_group_repeat_worthiness(
     turn_intent_bundle=None,
     min_confidence: float = GROUP_REPEAT_LAYA_MIN_CONFIDENCE,
     timeout_seconds: float = GROUP_REPEAT_LAYA_TIMEOUT_SECONDS,
+    candidate_lines: Sequence[str] = (),
+    candidate_images: Sequence[Mapping[str, Any]] = (),
+    include_media_choice: bool = False,
+    recent_interrupt_minutes_ago: float | None = None,
+    interrupt_cooldown_minutes: int | None = None,
+    recent_interrupts: Sequence[str] = (),
+    application: Any = None,
+    context: Any = None,
+    force_single_call: bool = False,
 ) -> dict:
-    """Optional lightweight Laya meme/repeat-worthiness check before sending a repeat.
+    """Single-call Laya/GD2 evaluation: worthiness + burst_kind + semantic line/image/media pick.
 
-    Reuse the turn's group_repeat_worthy verdict when present. Skip serious bursts,
-    expose playful interruption, and allow the planned action when Laya is unavailable.
+    - Consumes a fresh piggybacked ``TurnIntentBundle.group_repeat_worthy`` with 0 extra RTT
+      when no extra semantic selection or live single-call evaluation is needed.
+    - Otherwise makes **strictly 1** batched ``classify_questions`` call (0 extra per-request fee)
+      piggybacking ``group_repeat_worthy`` + ``group_repeat_burst_kind`` + optional
+      ``group_repeat_best_line`` + optional ``group_repeat_best_image`` (labeled text OR GD2
+      multimodal ``low`` up to 4 unlabeled images) + optional ``group_repeat_media_choice``.
     """
-    if turn_intent_bundle is not None:
+    needs_semantic_pick = (
+        len([line for line in (candidate_lines or ()) if str(line).strip()]) >= 2
+        or len([img for img in (candidate_images or ()) if isinstance(img, Mapping) and str(img.get("path") or "").strip()]) >= 2
+        or bool(include_media_choice)
+    )
+    classify_fn = getattr(laya_service, "classify_questions", None)
+
+    if turn_intent_bundle is not None and not (force_single_call and callable(classify_fn)) and not (needs_semantic_pick and callable(classify_fn)):
         from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 
         coerced = coerce_turn_intent_bundle(turn_intent_bundle)
+        bundle_verdict = getattr(coerced, "group_repeat_worthy", None) if coerced is not None else None
         if (
             coerced is not None
             and coerced.has_head("group_repeat_worthy")
-            and coerced.group_repeat_worthy in GROUP_REPEAT_WORTHY_CHOICES
+            and bundle_verdict in GROUP_REPEAT_WORTHY_CHOICES
         ):
-            verdict = coerced.group_repeat_worthy
+            verdict = bundle_verdict
             confidence = coerced.confidence_for("group_repeat_worthy")
             skip = verdict == "skip_serious" and (confidence is None or confidence >= float(min_confidence))
-            return {"status": "ok", "verdict": verdict, "allow": not skip, "confidence": confidence, "source": "laya_bundle"}
-    classify_fn = getattr(laya_service, "classify_questions", None)
+            return {
+                "status": "ok",
+                "verdict": verdict,
+                "burst_kind": None,
+                "burst_kind_confidence": None,
+                "allow": not skip,
+                "confidence": confidence,
+                "selected_line": None,
+                "selected_image": None,
+                "media_choice": None,
+                "source": "laya_bundle",
+            }
     if not callable(classify_fn):
-        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+        return {
+            "status": "skipped",
+            "verdict": "join_meme",
+            "burst_kind": None,
+            "burst_kind_confidence": None,
+            "allow": True,
+            "confidence": None,
+            "selected_line": None,
+            "selected_image": None,
+            "media_choice": None,
+        }
+
     recent_lines = [
         str(item.get("text") or "").strip()
         for item in (visible or ())[-6:]
         if isinstance(item, dict) and str(item.get("text") or "").strip()
     ]
+
+    valid_img_candidates = [
+        dict(item) for item in (candidate_images or ())
+        if isinstance(item, Mapping) and str(item.get("path") or "").strip()
+    ]
+    can_multimodal = (
+        len(valid_img_candidates) >= 2
+        and _laya_supports_multimodal(laya_service)
+        and _supports_classify_kwarg(classify_fn, "images")
+    )
+    has_unlabeled_images = any(not str(item.get("label") or "").strip() for item in valid_img_candidates)
+    image_blocks: list[dict[str, Any]] = []
+    effective_img_candidates: Sequence[Mapping[str, Any]] = valid_img_candidates
+    use_multimodal = False
+    if can_multimodal and has_unlabeled_images:
+        image_blocks, loaded_candidates = await asyncio.to_thread(
+            _build_gd2_lowres_image_blocks,
+            valid_img_candidates,
+            application=application,
+            context=context,
+            limit=4,
+        )
+        if len(loaded_candidates) >= 2:
+            effective_img_candidates = loaded_candidates
+            use_multimodal = True
+        else:
+            image_blocks = []
+
+    questions, line_map, image_map = build_group_repeat_questions(
+        include_burst_kind=True,
+        candidate_lines=candidate_lines,
+        candidate_images=effective_img_candidates,
+        multimodal_images=use_multimodal,
+        include_media_choice=bool(include_media_choice),
+    )
+
     try:
         state = render_group_repeat_worthy_state(
-            text, planned_action=planned_action, recent_lines=recent_lines,
+            text,
+            planned_action=planned_action,
+            recent_lines=recent_lines,
+            recent_interrupt_minutes_ago=recent_interrupt_minutes_ago,
+            interrupt_cooldown_minutes=interrupt_cooldown_minutes,
+            recent_interrupts=recent_interrupts,
+            decision_fields=list(questions.keys()),
         )
-        questions = group_repeat_worthy_question()
+        call_kwargs: dict[str, Any] = {
+            "logical_source": "group_repeat",
+            "timeout_seconds": timeout_seconds,
+        }
+        if _supports_classify_kwarg(classify_fn, "allow_partial"):
+            call_kwargs["allow_partial"] = True
+        if use_multimodal and image_blocks:
+            call_kwargs["images"] = image_blocks
+            if _supports_classify_kwarg(classify_fn, "image_resolution"):
+                call_kwargs["image_resolution"] = "low"
         result = await asyncio.wait_for(
-            classify_fn(
-                state,
-                questions,
-                logical_source="group_repeat",
-                timeout_seconds=timeout_seconds,
-            ),
+            classify_fn(state, questions, **call_kwargs),
             timeout=max(0.2, float(timeout_seconds) + 0.2),
         )
     except asyncio.CancelledError:
         raise
     except Exception as error:
         logger.debug("[CompanionV2] 群复读 Laya 玩梗判断降级 error_type=%s", type(error).__name__)
-        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+        return {
+            "status": "skipped",
+            "verdict": "join_meme",
+            "burst_kind": None,
+            "burst_kind_confidence": None,
+            "allow": True,
+            "confidence": None,
+            "selected_line": None,
+            "selected_image": None,
+            "media_choice": None,
+        }
     if not isinstance(result, dict) or result.get("status") != "ok":
-        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
-    answer = (result.get("answers") or {}).get("group_repeat_worthy")
+        return {
+            "status": "skipped",
+            "verdict": "join_meme",
+            "burst_kind": None,
+            "burst_kind_confidence": None,
+            "allow": True,
+            "confidence": None,
+            "selected_line": None,
+            "selected_image": None,
+            "media_choice": None,
+        }
+    answers = result.get("answers") or {}
+    answer = answers.get("group_repeat_worthy")
     if not isinstance(answer, dict):
-        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
+        return {
+            "status": "skipped",
+            "verdict": "join_meme",
+            "burst_kind": None,
+            "burst_kind_confidence": None,
+            "allow": True,
+            "confidence": None,
+            "selected_line": None,
+            "selected_image": None,
+            "media_choice": None,
+        }
     verdict = str(answer.get("choice") or "").strip()
     if verdict not in GROUP_REPEAT_WORTHY_CHOICES:
-        return {"status": "skipped", "verdict": "join_meme", "allow": True, "confidence": None}
-    raw_conf = answer.get("answer_confidence")
-    confidence = (
-        float(raw_conf)
-        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
-        else None
-    )
-    skip = verdict == "skip_serious" and (confidence is None or confidence >= float(min_confidence))
-    return {"status": "ok", "verdict": verdict, "allow": not skip, "confidence": confidence}
+        return {
+            "status": "skipped",
+            "verdict": "join_meme",
+            "burst_kind": None,
+            "burst_kind_confidence": None,
+            "allow": True,
+            "confidence": None,
+            "selected_line": None,
+            "selected_image": None,
+            "media_choice": None,
+        }
+    confidence = _parse_confidence(answer)
+
+    burst_kind_ans = answers.get("group_repeat_burst_kind")
+    burst_kind = None
+    burst_kind_conf = None
+    if isinstance(burst_kind_ans, Mapping):
+        raw_kind = str(burst_kind_ans.get("choice") or "").strip()
+        if raw_kind in GROUP_REPEAT_BURST_KIND_CHOICES:
+            burst_kind = raw_kind
+            burst_kind_conf = _parse_confidence(burst_kind_ans)
+
+    selected_line = None
+    best_line_ans = answers.get("group_repeat_best_line")
+    if isinstance(best_line_ans, Mapping):
+        line_key = str(best_line_ans.get("choice") or "").strip()
+        if line_key in line_map:
+            selected_line = line_map[line_key]
+
+    selected_image = None
+    best_img_ans = answers.get("group_repeat_best_image")
+    if isinstance(best_img_ans, Mapping):
+        img_key = str(best_img_ans.get("choice") or "").strip()
+        if img_key in image_map:
+            selected_image = dict(image_map[img_key])
+
+    media_choice = None
+    media_ans = answers.get("group_repeat_media_choice")
+    if isinstance(media_ans, Mapping):
+        mc = str(media_ans.get("choice") or "").strip()
+        if mc in GROUP_REPEAT_MEDIA_CHOICE_CHOICES:
+            media_choice = mc
+
+    skip_by_worthy = verdict == "skip_serious" and (confidence is None or confidence >= float(min_confidence))
+    skip_by_kind = burst_kind == "serious_or_notice"
+    return {
+        "status": "ok",
+        "verdict": verdict,
+        "burst_kind": burst_kind,
+        "burst_kind_confidence": burst_kind_conf,
+        "allow": not (skip_by_worthy or skip_by_kind),
+        "confidence": confidence,
+        "selected_line": selected_line,
+        "selected_image": selected_image,
+        "media_choice": media_choice,
+    }
 
 
-def interrupt_image(path):
-    """Use only the administrator's configured, readable local image."""
-    if not path:
+def interrupt_image(path, *, application: Any = None, context: Any = None):
+    """Use only the administrator's configured, readable local image or owned sticker reference."""
+    raw_info = _read_interrupt_image_bytes(path, application=application, context=context)
+    if raw_info is None:
         return None
-    try:
-        source = Path(path.strip()).expanduser()
-        with source.open("rb") as stream:
-            payload = stream.read(MAX_IMAGE_BYTES + 1)
-        if not payload or len(payload) > MAX_IMAGE_BYTES:
-            return None
-        with PillowImage.open(BytesIO(payload)) as image:
-            if image.format not in {"PNG", "JPEG", "GIF", "WEBP", "BMP"}:
-                return None
-            image.verify()
-        return Image.fromBytes(payload)
-    except (OSError, ValueError, SyntaxError, PillowImage.DecompressionBombError):
-        return None
+    payload, _mime = raw_info
+    return Image.fromBytes(payload)
 
 
 def _observe(operation, *args, **kwargs):
@@ -994,9 +1273,28 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     burst = repeat_burst(repeat_signature(text), visible, at=native.at,
                          window_seconds=settings["group_repeat_window_seconds"])
     actions = GroupRepeatActions(participation.runtime)
+    decision_engine = str(settings.get("group_repeat_decision_engine") or "probability")
+    confidence_threshold = float(settings.get("group_repeat_laya_confidence_threshold", GROUP_REPEAT_LAYA_MIN_CONFIDENCE))
+    cooldown_minutes = int(settings.get("group_repeat_interrupt_cooldown_minutes", 5) or 0)
+    media_strategy = str(settings.get("group_repeat_interrupt_media_strategy") or "image_only")
+
+    turn_bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, dict) else None
+    laya_service = None
+    laya_resolver = getattr(session.application, "laya_decision_resolver", None)
+    if callable(laya_resolver):
+        try:
+            laya_service = laya_resolver(context)
+        except Exception:
+            laya_service = None
+    laya_available = bool(
+        (laya_service is not None and callable(getattr(laya_service, "classify_questions", None)))
+        or turn_bundle is not None
+    )
+
     operation = await asyncio.to_thread(
         actions.plan, context, native.event_id, text, at=native.at, burst=burst, settings=settings,
         used_today=used_today, timezone_name=participation.messages.timezone_name,
+        laya_available=laya_available,
     )
     owner = owner_key(context)
     repeat_runtime: GroupRepeatRuntime | None = getattr(session, "group_repeat_runtime", None)
@@ -1004,77 +1302,304 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         if repeat_runtime is not None:
             repeat_runtime._cancel_prefetch(owner)
         return {"action": operation["action"], "state": operation["state"], "reason": operation["reason"]}
-    turn_bundle = prepared.get("laya_turn_bundle") if isinstance(prepared, dict) else None
+
+    # Prepare non-recently-used candidate lines & images for single-call piggybacked semantic selection.
+    custom_pool = parse_interrupt_text_pool(settings["group_repeat_interrupt_text"])
+    recent_lines_used = await asyncio.to_thread(actions.recent_interrupts, context)
+    recent_images_used = await asyncio.to_thread(actions.recent_interrupt_images, context)
+    recent_interrupt_age = await asyncio.to_thread(actions.last_interrupt_age_minutes, context, at=native.at)
+    interrupt_cooled = cooldown_minutes <= 0 or recent_interrupt_age is None or recent_interrupt_age >= float(cooldown_minutes)
+
+    non_echo_lines = [line for line in custom_pool if repeat_signature(line) != operation["signature"]] or list(custom_pool)
+    fresh_lines = [line for line in non_echo_lines if line not in set(recent_lines_used)] or non_echo_lines
+
+    all_image_candidates = resolve_interrupt_image_candidates(settings)
+    recent_img_set = set(recent_images_used)
+    fresh_images = [
+        item for item in all_image_candidates
+        if str(item.get("id") or item.get("path")) not in recent_img_set
+        and str(item.get("path") or "") not in recent_img_set
+    ] or list(all_image_candidates)
+
     laya_verdict = None
-    laya_resolver = getattr(session.application, "laya_decision_resolver", None)
-    laya_service = None
-    if callable(laya_resolver):
-        try:
-            laya_service = laya_resolver(context)
-        except Exception:
-            laya_service = None
+    laya_burst_kind = None
+    laya_selected_line = None
+    laya_selected_image = None
+    laya_media_choice = None
+
     if turn_bundle is not None or laya_service is not None:
+        want_line_pick = len(fresh_lines) >= 2 and str(settings.get("group_repeat_interrupt_mode") or "pool") == "pool"
+        want_image_pick = len(fresh_images) >= 2
+        want_media_choice = media_strategy == "mixed" and bool(all_image_candidates)
         worthiness = await evaluate_group_repeat_worthiness(
             text,
             planned_action=operation["action"],
             visible=visible,
             laya_service=laya_service,
             turn_intent_bundle=turn_bundle,
+            min_confidence=confidence_threshold,
+            candidate_lines=fresh_lines if want_line_pick else (),
+            candidate_images=fresh_images if want_image_pick else (),
+            include_media_choice=want_media_choice,
+            recent_interrupt_minutes_ago=recent_interrupt_age,
+            interrupt_cooldown_minutes=cooldown_minutes,
+            recent_interrupts=recent_lines_used,
+            application=session.application,
+            context=context,
+            force_single_call=operation["action"] == "pending_laya",
         )
-        laya_verdict = worthiness.get("verdict")
-        if not worthiness.get("allow", True):
-            if repeat_runtime is not None:
-                repeat_runtime._cancel_prefetch(owner)
-            await asyncio.to_thread(
-                _observe, actions.skip, context, native.event_id, reason="laya_repeat_skip_serious",
+        laya_status = worthiness.get("status")
+        laya_verdict = worthiness.get("verdict") if laya_status == "ok" else None
+        laya_burst_kind = worthiness.get("burst_kind") if laya_status == "ok" else None
+        laya_selected_line = worthiness.get("selected_line") if laya_status == "ok" else None
+        laya_selected_image = worthiness.get("selected_image") if laya_status == "ok" else None
+        laya_media_choice = worthiness.get("media_choice") if laya_status == "ok" else None
+        conf = worthiness.get("confidence") if laya_status == "ok" else None
+
+        # Handle pending_laya (auto_jev / laya_only) when Laya call did not succeed.
+        if operation["action"] == "pending_laya" and laya_status != "ok":
+            if decision_engine == "auto_jev":
+                fallback_op = await asyncio.to_thread(
+                    actions.fallback_probability_draw,
+                    context,
+                    native.event_id,
+                    text,
+                    at=native.at,
+                    burst=burst,
+                    settings=settings,
+                )
+                if fallback_op is None or fallback_op.get("state") != "planned":
+                    if repeat_runtime is not None:
+                        repeat_runtime._cancel_prefetch(owner)
+                    return {
+                        "action": (fallback_op or {}).get("action", ""),
+                        "state": "skipped",
+                        "reason": (fallback_op or {}).get("reason", "repeat_probability_skip"),
+                    }
+                operation = fallback_op
+            else:
+                if repeat_runtime is not None:
+                    repeat_runtime._cancel_prefetch(owner)
+                await asyncio.to_thread(
+                    _observe, actions.skip, context, native.event_id,
+                    reason="repeat_laya_unavailable", release_burst=True,
+                )
+                return {
+                    "action": "",
+                    "state": "skipped",
+                    "reason": "repeat_laya_unavailable",
+                }
+        elif laya_status == "ok":
+            # Idea C: Hard social etiquette guard — serious_or_notice / skip_serious -> strictly silent skip.
+            if not worthiness.get("allow", True) or laya_burst_kind == "serious_or_notice":
+                if repeat_runtime is not None:
+                    repeat_runtime._cancel_prefetch(owner)
+                await asyncio.to_thread(
+                    _observe, actions.skip, context, native.event_id, reason="laya_repeat_skip_serious",
+                )
+                logger.info(
+                    "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s burst_kind=%s",
+                    native.event_id, operation["action"], laya_verdict, laya_burst_kind,
+                )
+                return {
+                    "action": operation["action"],
+                    "state": "skipped",
+                    "reason": "laya_repeat_skip_serious",
+                    "laya_verdict": laya_verdict,
+                    **({"burst_kind": laya_burst_kind} if laya_burst_kind else {}),
+                }
+
+            # Idea C: Hard social etiquette guard — celebration_blessing NEVER interrupts!
+            if laya_burst_kind == "celebration_blessing":
+                can_warm_follow = laya_verdict == "join_meme" and (conf is None or conf >= confidence_threshold)
+                if can_warm_follow:
+                    updated = await asyncio.to_thread(
+                        actions.update_planned_action,
+                        context,
+                        native.event_id,
+                        action="follow",
+                        text=text,
+                        image_path="",
+                        image_id="",
+                        reason="repeat_follow_celebration",
+                    )
+                    if updated is not None:
+                        operation = updated
+                else:
+                    if repeat_runtime is not None:
+                        repeat_runtime._cancel_prefetch(owner)
+                    await asyncio.to_thread(
+                        _observe, actions.skip, context, native.event_id,
+                        reason="laya_repeat_celebration_no_interrupt",
+                    )
+                    return {
+                        "action": "skip",
+                        "state": "skipped",
+                        "reason": "laya_repeat_celebration_no_interrupt",
+                        "laya_verdict": laya_verdict,
+                        "burst_kind": laya_burst_kind,
+                    }
+            elif operation["action"] == "pending_laya":
+                # Idea D: Pure Laya / Auto-JEV semantic trigger gated by user confidence threshold.
+                meets_conf = conf is None or conf >= confidence_threshold
+                if not meets_conf:
+                    if repeat_runtime is not None:
+                        repeat_runtime._cancel_prefetch(owner)
+                    await asyncio.to_thread(
+                        _observe, actions.skip, context, native.event_id,
+                        reason="laya_repeat_low_confidence", release_burst=True,
+                    )
+                    return {
+                        "action": "",
+                        "state": "skipped",
+                        "reason": "laya_repeat_low_confidence",
+                        "laya_verdict": laya_verdict,
+                        **({"burst_kind": laya_burst_kind} if laya_burst_kind else {}),
+                    }
+                if laya_verdict == "interrupt_playful":
+                    if not interrupt_cooled:
+                        if repeat_runtime is not None:
+                            repeat_runtime._cancel_prefetch(owner)
+                        await asyncio.to_thread(
+                            _observe, actions.skip, context, native.event_id,
+                            reason="repeat_interrupt_cooldown", release_burst=True,
+                        )
+                        return {
+                            "action": "interrupt",
+                            "state": "skipped",
+                            "reason": "repeat_interrupt_cooldown",
+                            "laya_verdict": laya_verdict,
+                        }
+                    picked_text = (
+                        laya_selected_line
+                        or choose_non_repeating_line(custom_pool, recent_lines_used, burst_signature=operation["signature"])
+                        or settings["group_repeat_interrupt_text"].strip()
+                    )
+                    picked_img_entry = laya_selected_image or choose_non_repeating_image(all_image_candidates, recent_images_used)
+                    updated = await asyncio.to_thread(
+                        actions.update_planned_action,
+                        context,
+                        native.event_id,
+                        action="interrupt",
+                        text=picked_text,
+                        image_path=str((picked_img_entry or {}).get("path") or ""),
+                        image_id=str((picked_img_entry or {}).get("id") or (picked_img_entry or {}).get("path") or ""),
+                        reason="repeat_interrupt_laya",
+                    )
+                    if updated is not None:
+                        operation = updated
+                else:
+                    updated = await asyncio.to_thread(
+                        actions.update_planned_action,
+                        context,
+                        native.event_id,
+                        action="follow",
+                        text=text,
+                        image_path="",
+                        image_id="",
+                        reason="repeat_follow_laya",
+                    )
+                    if updated is not None:
+                        operation = updated
+            else:
+                # Probability mode: bias follow -> playful interrupt when allowed & cooled.
+                if (
+                    laya_verdict == "interrupt_playful"
+                    and operation["action"] == "follow"
+                    and float(settings.get("group_repeat_interrupt_probability") or 0.0) > 0.0
+                    and (conf is None or conf >= confidence_threshold)
+                    and interrupt_cooled
+                ):
+                    biased_text = (
+                        laya_selected_line
+                        or choose_non_repeating_line(custom_pool, recent_lines_used, burst_signature=operation["signature"])
+                        or settings["group_repeat_interrupt_text"].strip()
+                    )
+                    picked_img_entry = laya_selected_image or choose_non_repeating_image(all_image_candidates, recent_images_used)
+                    updated = await asyncio.to_thread(
+                        actions.update_planned_action,
+                        context,
+                        native.event_id,
+                        action="interrupt",
+                        text=biased_text,
+                        image_path=str((picked_img_entry or {}).get("path") or ""),
+                        image_id=str((picked_img_entry or {}).get("id") or (picked_img_entry or {}).get("path") or ""),
+                        reason="repeat_interrupt_laya_playful",
+                    )
+                    if updated is not None:
+                        operation = updated
+                elif operation["action"] == "interrupt":
+                    # Apply piggybacked semantic line/image picks when available.
+                    patch_kwargs: dict[str, Any] = {}
+                    if laya_selected_line and str(settings.get("group_repeat_interrupt_mode") or "pool") == "pool":
+                        patch_kwargs["text"] = laya_selected_line
+                    if laya_selected_image is not None:
+                        patch_kwargs["image_path"] = str(laya_selected_image.get("path") or "")
+                        patch_kwargs["image_id"] = str(laya_selected_image.get("id") or laya_selected_image.get("path") or "")
+                    if patch_kwargs:
+                        updated = await asyncio.to_thread(
+                            actions.update_planned_action, context, native.event_id, **patch_kwargs,
+                        )
+                        if updated is not None:
+                            operation = updated
+
+    # Resolve candidate interrupt image (honoring GD2 pick -> non-repeating ring -> legacy path).
+    chosen_image_entry: dict[str, Any] | None = None
+    image = None
+    if operation["action"] == "interrupt":
+        ordered_candidates: list[dict[str, Any]] = []
+        if laya_selected_image is not None:
+            ordered_candidates.append(dict(laya_selected_image))
+        if operation.get("image_path"):
+            ordered_candidates.append({
+                "id": operation.get("image_id") or operation["image_path"],
+                "path": operation["image_path"],
+                "source": "upload",
+                "label": "",
+            })
+        ring_pick = choose_non_repeating_image(all_image_candidates, recent_images_used)
+        if ring_pick is not None:
+            ordered_candidates.append(ring_pick)
+        for item in all_image_candidates:
+            ordered_candidates.append(item)
+
+        seen_try_paths: set[str] = set()
+        for cand in ordered_candidates:
+            cand_path = str(cand.get("path") or "").strip()
+            if not cand_path or cand_path in seen_try_paths:
+                continue
+            seen_try_paths.add(cand_path)
+            loaded_img = await asyncio.to_thread(
+                interrupt_image, cand_path, application=session.application, context=context,
             )
-            logger.info(
-                "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s",
-                native.event_id, operation["action"], laya_verdict,
-            )
-            return {
-                "action": operation["action"],
-                "state": "skipped",
-                "reason": "laya_repeat_skip_serious",
-                "laya_verdict": laya_verdict,
-            }
-        # Consume Laya `interrupt_playful` signal: gently bias follow -> playful interrupt
-        # whenever the user allows interruption (interrupt_probability > 0).
-        conf = worthiness.get("confidence")
-        if (
-            laya_verdict == "interrupt_playful"
-            and operation["action"] == "follow"
-            and float(settings.get("group_repeat_interrupt_probability") or 0.0) > 0.0
-            and (conf is None or conf >= GROUP_REPEAT_LAYA_MIN_CONFIDENCE)
-        ):
-            recent = await asyncio.to_thread(actions.recent_interrupts, context)
-            custom_pool = parse_interrupt_text_pool(settings["group_repeat_interrupt_text"])
-            biased_text = choose_non_repeating_line(
-                custom_pool, recent, burst_signature=operation["signature"],
-            ) or settings["group_repeat_interrupt_text"].strip()
-            updated = await asyncio.to_thread(
-                actions.update_planned_action,
-                context,
-                native.event_id,
-                action="interrupt",
-                text=biased_text,
-                image_path=settings["group_repeat_interrupt_image_path"],
-                reason="repeat_interrupt_laya_playful",
-            )
-            if updated is not None:
-                operation = updated
-    image = await asyncio.to_thread(interrupt_image, operation["image_path"])
-    if operation["image_path"] and image is None:
-        logger.info("[CompanionV2] 群复读打断图不可用，采用配置的打断语 event_ref=%s", native.event_id)
+            if loaded_img is not None:
+                image = loaded_img
+                chosen_image_entry = dict(cand)
+                break
+        if all_image_candidates and image is None:
+            logger.info("[CompanionV2] 群复读打断图均不可用，回落打断语 event_ref=%s", native.event_id)
+
+    # Idea B: Resolve delivery mode (image_only / mixed / text_then_image).
+    effective_media = "text"
+    if operation["action"] == "interrupt" and image is not None:
+        if media_strategy == "text_then_image":
+            effective_media = "text_then_image"
+        elif media_strategy == "mixed":
+            if laya_media_choice in GROUP_REPEAT_MEDIA_CHOICE_CHOICES:
+                effective_media = laya_media_choice
+            else:
+                effective_media = "image" if random.random() < 0.5 else "text"
+        else:
+            effective_media = "image"
+    need_text_interrupt = operation["action"] == "interrupt" and effective_media in ("text", "text_then_image")
 
     interrupt_source = "pool"
     quoted_message_id = ""
     final_text = operation["text"]
 
-    if operation["action"] == "interrupt" and image is None:
+    if need_text_interrupt:
         mode = str(settings.get("group_repeat_interrupt_mode") or "pool")
-        custom_pool = parse_interrupt_text_pool(settings["group_repeat_interrupt_text"])
-        recent = await asyncio.to_thread(actions.recent_interrupts, context)
+        recent = recent_lines_used
         if mode in ("llm", "hybrid"):
             if repeat_runtime is None:
                 repeat_runtime = GroupRepeatRuntime()
@@ -1171,7 +1696,8 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
                     interrupt_source = "prewarm_pool"
                 else:
                     final_text = (
-                        choose_non_repeating_line(custom_pool, recent, burst_signature=operation["signature"])
+                        laya_selected_line
+                        or choose_non_repeating_line(custom_pool, recent, burst_signature=operation["signature"])
                         or operation["text"]
                     )
                     interrupt_source = "custom_pool_fallback"
@@ -1211,15 +1737,34 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         else:
             if repeat_runtime is not None:
                 repeat_runtime._cancel_prefetch(owner)
-            interrupt_source = "pool"
+            if laya_selected_line:
+                final_text = laya_selected_line
+                interrupt_source = "laya_pool_pick"
+                if final_text != operation["text"]:
+                    updated = await asyncio.to_thread(
+                        actions.update_planned_action, context, native.event_id, text=final_text,
+                    )
+                    if updated is not None:
+                        operation = updated
+            else:
+                interrupt_source = "pool"
+    elif repeat_runtime is not None:
+        repeat_runtime._cancel_prefetch(owner)
 
-    if image is not None:
-        chain = [image]
-    elif quoted_message_id:
-        chain = [Reply(id=quoted_message_id), Plain(final_text)]
+    used_image_key = ""
+    if effective_media == "image" and image is not None:
+        primary_message = MessageEventResult(chain=[image])
+        followup_image_message = None
+        used_image_key = str((chosen_image_entry or {}).get("id") or (chosen_image_entry or {}).get("path") or "")
+    elif effective_media == "text_then_image" and image is not None:
+        text_chain = [Reply(id=quoted_message_id), Plain(final_text)] if quoted_message_id else [Plain(final_text)]
+        primary_message = MessageEventResult(chain=text_chain)
+        followup_image_message = MessageEventResult(chain=[image])
+        used_image_key = str((chosen_image_entry or {}).get("id") or (chosen_image_entry or {}).get("path") or "")
     else:
-        chain = [Plain(final_text)]
-    message = MessageEventResult(chain=chain)
+        text_chain = [Reply(id=quoted_message_id), Plain(final_text)] if quoted_message_id else [Plain(final_text)]
+        primary_message = MessageEventResult(chain=text_chain)
+        followup_image_message = None
 
     ledger = participation.admission
     await asyncio.to_thread(
@@ -1246,9 +1791,9 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         _observe, ledger.mark_core_reply, context, native.event_id, stage="send_started", at=controller.now(),
     )
     try:
-        await event.send(message)
+        await event.send(primary_message)
     except BaseException as error:
-        await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="unknown")
+        await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="unknown", at=controller.now())
         await asyncio.to_thread(
             _observe, ledger.mark_core_reply, context, native.event_id, stage="send_unknown", at=controller.now(),
         )
@@ -1258,10 +1803,32 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         if isinstance(error, Exception):
             raise TaskError("group_repeat_send_unknown", "repeat send outcome is unknown; it will not be replayed") from error
         raise
+
+    followup_sent = False
+    if followup_image_message is not None:
+        pause_sec = _text_then_image_pause_seconds()
+        try:
+            if pause_sec > 0:
+                await asyncio.sleep(pause_sec)
+            await event.send(followup_image_message)
+            followup_sent = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 群复读先字后图连击补发图片降级 event_ref=%s error_type=%s",
+                native.event_id, type(error).__name__,
+            )
+            used_image_key = ""
+            effective_media = "text"
+
     courtesy = getattr(session, "group_courtesy", None)
     if courtesy is not None:
         courtesy.note_sent(event)
-    await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="returned")
+    await asyncio.to_thread(
+        _observe, actions.finish, context, native.event_id,
+        state="returned", at=controller.now(), image_used=used_image_key,
+    )
     await asyncio.to_thread(
         _observe, ledger.mark_core_reply, context, native.event_id, stage="send_returned", at=controller.now(),
     )
@@ -1271,22 +1838,25 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     observer = session.core_reply_observations
     if observer is not None:
         # observer.output schedules an asyncio task on the running loop; keep it on the loop thread.
-        _observe(observer.output, prepared, "" if image is not None else final_text, state="send_returned")
+        _observe(observer.output, prepared, "" if effective_media == "image" else final_text, state="send_returned")
     logger.info(
         "[CompanionV2] 群复读动作 event_ref=%s action=%s source=%s quoted=%s media=%s send_state=returned platform_confirmed=false",
         native.event_id,
         operation["action"],
         interrupt_source if operation["action"] == "interrupt" else "follow",
         bool(quoted_message_id),
-        "image" if image is not None else "text",
+        effective_media,
     )
     return {
         "action": operation["action"],
         "state": "returned",
         "reason": operation["reason"],
-        "media": "image" if image is not None else "text",
-        "text": "" if image is not None else final_text,
+        "media": effective_media,
+        "text": "" if effective_media == "image" else final_text,
+        **({"image_id": used_image_key, "image_path": str((chosen_image_entry or {}).get("path") or "")} if used_image_key else {}),
+        **({"followup_image_sent": True} if followup_sent else {}),
         **({"interrupt_source": interrupt_source} if operation["action"] == "interrupt" else {}),
         **({"quoted": True, "quoted_message_id": quoted_message_id} if quoted_message_id else {}),
         **({"laya_verdict": laya_verdict} if laya_verdict else {}),
+        **({"burst_kind": laya_burst_kind} if laya_burst_kind else {}),
     }

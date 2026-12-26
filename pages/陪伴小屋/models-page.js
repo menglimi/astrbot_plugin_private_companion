@@ -864,7 +864,7 @@ window.CompanionModelsPage = (() => {
     }
     const selProvider = draft.group_repeat_interrupt_provider_id;
     const providerOpts = [
-      `<option value="" ${!selProvider ? "selected" : ""}>跟随默认（快聊/戳一戳/主聊）</option>`,
+      `<option value="" ${!selProvider ? "selected" : ""}>跟随默认（快聊/主聊）</option>`,
       ...catalog.map(p => `<option value="${esc(p.id)}" ${selProvider === p.id ? "selected" : ""}>${esc(p.label)}</option>`),
       ...(selProvider && !seen.has(selProvider)
         ? [`<option value="${esc(selProvider)}" selected>${esc(selProvider)} · 当前未加载</option>`] : []),

@@ -60,11 +60,16 @@ class RepeatPolicy:
     window_seconds: int = 120
     cooldown_seconds: int = 10800
     max_daily: int = 2
+    interrupt_media_strategy: str = "image_only"
+    decision_engine: str = "probability"
+    laya_confidence_threshold: float = 0.60
+    interrupt_cooldown_minutes: int = 5
+    interrupt_images: tuple = ()
 
     def __post_init__(self):
         if type(self.enabled) is not bool or type(self.distinct_users_only) is not bool:
             raise ValueError("repeat switches must be boolean")
-        for name in ("threshold", "window_seconds", "cooldown_seconds", "max_daily"):
+        for name in ("threshold", "window_seconds", "cooldown_seconds", "max_daily", "interrupt_cooldown_minutes"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
@@ -74,6 +79,14 @@ class RepeatPolicy:
             value = getattr(self, name)
             if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError(f"{name} must be a fraction between 0 and 1")
+        if (type(self.laya_confidence_threshold) not in (int, float)
+                or isinstance(self.laya_confidence_threshold, bool)
+                or not 0.30 <= float(self.laya_confidence_threshold) <= 0.95):
+            raise ValueError("laya_confidence_threshold must be between 0.30 and 0.95")
+        if self.interrupt_media_strategy not in ("image_only", "mixed", "text_then_image"):
+            raise ValueError("interrupt_media_strategy must be one of: image_only, mixed, text_then_image")
+        if self.decision_engine not in ("probability", "auto_jev", "laya_only"):
+            raise ValueError("decision_engine must be one of: probability, auto_jev, laya_only")
         if (type(self.interrupt_text) is not str
                 or len(self.interrupt_text) > MAX_INTERRUPT_TOTAL_CHARS
                 or any((ord(char) < 32 and char not in ("\n", "\r")) or ord(char) == 127

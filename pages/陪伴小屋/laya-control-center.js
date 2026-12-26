@@ -974,6 +974,18 @@ window.CompanionLayaControlCenter = (() => {
       title: "启用群聊复读跟读",
       normalize: raw => raw === true,
     }),
+    "group_repeat_decision_engine": Object.freeze({
+      id: "group_repeat_decision_engine",
+      source: "group_participation",
+      field: "group_repeat_decision_engine",
+      scopeType: "role",
+      kind: "enum",
+      title: "群复读触发决策方式",
+      normalize: raw => {
+        const text = String(raw || "").trim().toLowerCase();
+        return ["probability", "auto_jev", "laya_only"].includes(text) ? text : "probability";
+      },
+    }),
     "group_nsfw_image_review_enabled": Object.freeze({
       id: "group_nsfw_image_review_enabled",
       source: "image_review",
@@ -1513,6 +1525,40 @@ window.CompanionLayaControlCenter = (() => {
       title: "群聊敏感图审核超时上限",
       description: "多模态审图门控等待超时后按安全兜底策略转私聊或拦截（3.0–30.0 秒，默认 8.0 秒）。",
       jump: { next: "manage", tab: "output", outputTab: "visual", pageAnchor: "imageControlWorkspace", label: "成图审核" },
+    },
+    {
+      id: "group_repeat_laya_confidence_threshold",
+      section: "group_repeat",
+      source: "group_participation",
+      field: "group_repeat_laya_confidence_threshold",
+      scopeType: "role",
+      kind: "float",
+      min: 0.30,
+      max: 0.95,
+      step: 0.05,
+      decimals: 2,
+      defaultValue: 0.60,
+      unit: "",
+      title: "群复读 Laya 触发置信门槛",
+      description: "Laya 判定把握达到该门槛才允许跟读或打断，保持自然克制（0.30–0.95，默认 0.60）。",
+      jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与 · 复读" },
+    },
+    {
+      id: "group_repeat_interrupt_cooldown_minutes",
+      section: "group_repeat",
+      source: "group_participation",
+      field: "group_repeat_interrupt_cooldown_minutes",
+      scopeType: "role",
+      kind: "int",
+      min: 0,
+      max: 60,
+      step: 1,
+      decimals: 0,
+      defaultValue: 5,
+      unit: "分钟",
+      title: "群复读打断冷却间隔",
+      description: "本群刚打断过一次复读后，至少间隔多少分钟才允许再次打断（0–60 分钟，0 为不限冷却，默认 5 分钟）。",
+      jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与 · 复读" },
     },
     ...DECISION_FIELD_SPECS.map(dim => ({
       id: dim.id,
@@ -2456,6 +2502,15 @@ window.CompanionLayaControlCenter = (() => {
           fieldPresent = true;
           rawVal = baseSettings[spec.field];
         }
+      } else if (spec.source === "group_participation") {
+        const snap = snapshots.groupParticipation;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.settings || null;
+        sourceReason = snap?.reason || "";
+        if (baseSettings && Object.hasOwn(baseSettings, spec.field)) {
+          fieldPresent = true;
+          rawVal = baseSettings[spec.field];
+        }
       }
 
       if (sourcePhase === "loading") {
@@ -2730,8 +2785,16 @@ window.CompanionLayaControlCenter = (() => {
       }
       if (gate.id === "group_repeat") {
         if (!groupSettings) return { ...gate, state: "unknown", pill: "随主开关联动", actionJump: null };
+        const engineMap = { probability: "固定概率", auto_jev: "自动优先 Laya", laya_only: "仅 Laya 语义" };
+        const engineVal = String(groupSettings.group_repeat_decision_engine || "probability");
+        const engineText = engineMap[engineVal] || engineVal;
+        const confVal = Number(groupSettings.group_repeat_laya_confidence_threshold);
+        const cdVal = Number(groupSettings.group_repeat_interrupt_cooldown_minutes);
+        const metaParts = [gate.requirement, engineText];
+        if (Number.isFinite(confVal) && engineVal !== "probability") metaParts.push(`门槛 ${confVal.toFixed(2)}`);
+        if (Number.isFinite(cdVal)) metaParts.push(`冷却 ${Math.round(cdVal)} 分`);
         return groupSettings.enable_group_repeat_follow === true
-          ? { ...gate, state: "active", pill: "自动生效中", actionJump: null }
+          ? { ...gate, requirement: metaParts.join(" · "), state: "active", pill: "自动生效中", actionJump: null }
           : { ...gate, state: "parent_off", pill: "复读跟读未开", actionJump: gate.jump };
       }
       if (gate.id === "image_review_gate") {
@@ -3441,12 +3504,23 @@ window.CompanionLayaControlCenter = (() => {
         } else if (bucketKey === "group_participation") {
           const snap = state.snapshots.groupParticipation;
           if (!snap?.route || !snap.editToken) throw new Error("群聊参与配置令牌未就绪");
-          await apiRequest("POST", snap.route + "/configure", {
+          const savedResp = await apiRequest("POST", snap.route + "/configure", {
             section: "group_participation",
             operation_key: createOperationKey("laya-hub-group-part"),
             edit_token: snap.editToken,
             changes: fields,
           });
+          if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+            window.CompanionProduct.emitConfigChanged({
+              source: "laya-control-center",
+              domain: "group_participation",
+              group: "group_participation",
+              section: "group_participation",
+              fields: Object.keys(fields),
+              settings: fields,
+              editToken: savedResp?.status?.sections?.group_participation?.edit_token || "",
+            });
+          }
         } else if (bucketKey === "proactive") {
           const snap = state.snapshots.proactive;
           if (!snap?.route || !snap.editToken) throw new Error("主动联系令牌未就绪");
@@ -4657,6 +4731,8 @@ window.CompanionLayaControlCenter = (() => {
     const proactiveJudge = resolvedAdv["proactive_persona_judge_threshold"];
     const imgMinConf = resolvedAdv["group_nsfw_image_review_min_confidence"];
     const imgTimeout = resolvedAdv["group_nsfw_image_review_timeout_seconds"];
+    const repeatConf = resolvedAdv["group_repeat_laya_confidence_threshold"];
+    const repeatCooldown = resolvedAdv["group_repeat_interrupt_cooldown_minutes"];
     const prdConf = resolvedAdv["private_reply_decision_min_confidence"];
     const prdWait = resolvedAdv["private_reply_decision_wait_seconds"];
     const prdSilent = resolvedAdv["private_reply_decision_max_silent_per_hour"];
@@ -4766,6 +4842,16 @@ window.CompanionLayaControlCenter = (() => {
             ${prdConf ? renderAdvancedNumericRow(prdConf) : ""}
             ${prdWait ? renderAdvancedNumericRow(prdWait) : ""}
             ${prdSilent ? renderAdvancedNumericRow(prdSilent) : ""}
+          </div>
+        </section>
+        <section class="laya-hub-adv-block" aria-label="群聊复读触发与冷却参数">
+          <header class="laya-hub-adv-block-head">
+            <h4>群聊复读触发与冷却参数</h4>
+            <small>与「群聊参与 → 复读」及「灵动升级」双向同步，控制 Laya 复读置信门槛与本群连续打断冷却间隔</small>
+          </header>
+          <div class="laya-hub-adv-list">
+            ${repeatConf ? renderAdvancedNumericRow(repeatConf) : ""}
+            ${repeatCooldown ? renderAdvancedNumericRow(repeatCooldown) : ""}
           </div>
         </section>
         <section class="laya-hub-adv-block" aria-label="Laya 7 维核心分类开关">
@@ -4902,6 +4988,17 @@ window.CompanionLayaControlCenter = (() => {
               const inlineToggle = inlineSub?.available
                 ? `<button type="button" class="laya-hub-subtoggle laya-hub-auto-toggle" data-laya-sub-toggle="${esc(inlineSubId)}" data-laya-sub-next="${esc(String(!inlineSub.value))}" ${state.busy ? "disabled" : ""}>${inlineSub.value ? "已开启" : "去开启"}${inlineSub.dirty ? " *" : ""}</button>`
                 : "";
+              const repeatEngineSub = gate.id === "group_repeat" ? resolveCompanionSubValue("group_repeat_decision_engine") : null;
+              const repeatEngineSeg = repeatEngineSub?.available
+                ? `<div class="laya-hub-seg laya-hub-auto-seg" role="radiogroup" aria-label="群复读触发决策方式" data-search-key="group_repeat_decision_engine">${[
+                    ["probability", "固定概率"],
+                    ["auto_jev", "自动优先 Laya"],
+                    ["laya_only", "仅 Laya 语义"],
+                  ].map(([val, lbl]) => {
+                    const active = repeatEngineSub.value === val;
+                    return `<button type="button" role="radio" class="laya-hub-seg-btn${active ? " is-active" : ""}" aria-checked="${active}" data-laya-sub-toggle="group_repeat_decision_engine" data-laya-sub-next="${esc(val)}" ${state.busy ? "disabled" : ""}>${esc(lbl)}${active && repeatEngineSub.dirty ? " *" : ""}</button>`;
+                  }).join("")}</div>`
+                : "";
               const jumpAction = gate.state === "parent_off"
                 ? (gate.actionJump
                     ? renderJumpButton(gate.actionJump, inlineToggle ? "前往原页" : "去开启", "laya-hub-auto-jump")
@@ -4921,6 +5018,7 @@ window.CompanionLayaControlCenter = (() => {
                   <small>${esc(gate.requirement)}</small>
                   ${gateAction}
                 </div>
+                ${repeatEngineSeg}
               </div>`;
             }).join("")}
             </div>
@@ -5482,7 +5580,12 @@ window.CompanionLayaControlCenter = (() => {
     if (!root?.isConnected || !state) return;
     const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
     if (detail.source === "laya-control-center") return;
-    const relevant = !detail.domain || detail.domain === "laya" || detail.group === "conversation.presentation";
+    const relevant = !detail.domain
+      || detail.domain === "laya"
+      || detail.domain === "group_participation"
+      || detail.group === "conversation.presentation"
+      || detail.group === "group_participation"
+      || detail.group === "conversation.group_participation";
     if (!relevant || isDirty() || state.loading || state.saving) return;
     void loadAll({ preserveDraft: false });
   }
@@ -5726,6 +5829,24 @@ window.CompanionLayaControlCenter = (() => {
         },
       },
       ...switchEntries,
+      {
+        group: "decision.laya",
+        groupTitle: "决策 · Laya 控制中心",
+        section: "laya",
+        sectionTitle: "互动与自动联动",
+        field: "group_repeat_decision_engine",
+        label: "群复读触发决策方式（Laya 控制中心）",
+        help: "在固定概率、自动优先 Laya 与仅 Laya 语义间切换，与「群聊参与 → 复读」和「灵动升级」双向同步。",
+        aliases: ["触发决策方式", "复读决策方式", "群复读触发决策方式", "group_repeat_decision_engine", "laya", "jev", "决策模型"],
+        location: {
+          next: "manage",
+          tab: "decision",
+          subtab: "laya",
+          decisionView: "laya",
+          root: "#layaControlCenter",
+          selector: '[data-search-key="group_repeat_decision_engine"], [data-laya-auto-gate="group_repeat"], #layaControlCenter',
+        },
+      },
       {
         group: "decision.harassment",
         groupTitle: "决策 · 防骚扰",
