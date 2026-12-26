@@ -569,15 +569,24 @@ def _build_system_one_payload(
             }
             criteria = spec.get("criteria")
             if isinstance(criteria, Mapping) and criteria:
-                if any(str(k) not in {"true", "false"} for k in criteria):
+                allowed_noul_keys = {"true", "false", "true_description", "false_description"}
+                if any(str(k) not in allowed_noul_keys for k in criteria):
                     raise LayaClientError("laya_contract_invalid", f"noul 问题 criteria 仅支持 true/false：{head}")
-                entry["criteria"] = {str(k): str(v) for k, v in criteria.items()}
+                normalized_noul: dict[str, str] = {}
+                true_val = criteria.get("true") if criteria.get("true") is not None else criteria.get("true_description")
+                false_val = criteria.get("false") if criteria.get("false") is not None else criteria.get("false_description")
+                if true_val is not None and str(true_val).strip():
+                    normalized_noul["true"] = str(true_val).strip()
+                if false_val is not None and str(false_val).strip():
+                    normalized_noul["false"] = str(false_val).strip()
+                if normalized_noul:
+                    entry["criteria"] = normalized_noul
             payload_questions[str(head)] = entry
         elif qtype == "score":
             criteria = spec.get("criteria")
             if (
                 not isinstance(criteria, (list, tuple))
-                or not (2 <= len(criteria) <= 10)
+                or not (2 <= len(criteria) <= 255)
                 or not all(isinstance(level, str) and level.strip() for level in criteria)
             ):
                 raise LayaClientError("laya_contract_invalid", f"判断评分问题无效：{head}")
@@ -735,11 +744,14 @@ async def ask_system_one_tolerant(
     async def _post_once() -> Any:
         if _can_reuse_provider_client(provider, conn):
             return await _send_with_client(provider.client, pass_timeout=True)
-        async with httpx.AsyncClient(
-            timeout=attempt_timeout,
-            proxy=conn["proxy"],
-            headers=conn["headers"],
-        ) as temp_client:
+        client_kwargs: dict[str, Any] = {
+            "timeout": attempt_timeout,
+            "headers": conn["headers"],
+            "trust_env": False,
+        }
+        if conn["proxy"]:
+            client_kwargs["proxy"] = conn["proxy"]
+        async with httpx.AsyncClient(**client_kwargs) as temp_client:
             return await _send_with_client(temp_client, pass_timeout=False)
 
     semaphore = getattr(provider, "request_semaphore", None)

@@ -489,9 +489,15 @@ def _is_image_unsupported_error(error: object, *, question_count: int = 1) -> bo
 
 
 AUTO_DEFAULT_MAX_QUESTIONS = 16
+GEMINI_DECISION_AUTO_MAX_QUESTIONS = 128
 AUTO_DEFAULT_MAX_BATCH_TOKENS = 24_000
 QUESTION_TEMPLATE_OVERHEAD_TOKENS = 120
 SINGLE_QUESTION_SAFE_STATE_TOKENS = 6_500
+GEMINI_DECISION_SAFE_STATE_TOKENS = 120_000
+GEMINI_DECISION_MAX_STATE_CHARS = 240_000
+GEMINI_DECISION_CLASSIFY_CHOICE_CHARS = 64_000
+DECISION_SCORE_MAX_LEVELS = 255
+DECISION_MEDIA_RESOLUTIONS = frozenset({"low", "medium", "high", "ultra_high"})
 ADAPTIVE_CAP_TTL_SECONDS = 1800.0
 MAX_ADAPTIVE_BISECTION_DEPTH = 4
 _ADAPTIVE_CAP_LOCK = threading.Lock()
@@ -568,9 +574,24 @@ def _estimate_question_spec_tokens(spec: Any) -> int:
     return estimate_decision_tokens(serialized) + QUESTION_TEMPLATE_OVERHEAD_TOKENS
 
 
-def estimate_chunk_batch_tokens(state_text: str, questions: Mapping[str, Any]) -> int:
-    """Estimate total batched tokens ``sum(state_tokens + question_i_tokens + overhead)``."""
+def estimate_chunk_batch_tokens(
+    state_text: str,
+    questions: Mapping[str, Any],
+    *,
+    shared_prefix: bool = True,
+) -> int:
+    """Estimate chunk input tokens.
+
+    By default uses shared-prefix accounting (``state_tokens + sum(q_tokens)``),
+    matching Gemini Decision 2 and prefix-sharing engines where ``input`` is
+    prefilled once across all questions in a request. Pass ``shared_prefix=False``
+    for legacy non-shared-prefix vLLM batches (``sum(state_tokens + q_tokens)``).
+    """
+    if not questions:
+        return 0
     state_tokens = estimate_decision_tokens(state_text)
+    if shared_prefix:
+        return state_tokens + sum(_estimate_question_spec_tokens(spec) for spec in questions.values())
     return sum(state_tokens + _estimate_question_spec_tokens(spec) for spec in questions.values())
 
 
@@ -580,28 +601,36 @@ def resolve_chunking_limits(
     configured_max_batch_tokens: int = 0,
     provider_max_questions: int | None = None,
     learned_cap: tuple[int | None, int | None] | None = None,
+    mode: str = "",
+    supports_multimodal: bool = False,
 ) -> tuple[int, int | None]:
     """Resolve ``(effective_max_questions, effective_max_batch_tokens)`` honoring ``0 = auto``.
 
-    When ``configured_max_questions > 16`` (or the provider advertises ``> 16``) and
-    ``configured_max_batch_tokens == 0``, do not impose an artificial 24K batch ceiling so
-    high-capacity decision models (e.g. Google decision-2) pack freely and rely on adaptive
-    422 bisection only if an endpoint actually rejects a batch.
+    For ``gemini_decision`` (or providers advertising multimodal / ``max_questions >= 64``),
+    auto defaults to 128 questions per request with no artificial 24K Jev-4B batch ceiling
+    so multi-head bundles always fire in one shared-prefix HTTP request.
     """
     cfg_q = int(configured_max_questions) if isinstance(configured_max_questions, int) and not isinstance(configured_max_questions, bool) else 0
     cfg_bt = int(configured_max_batch_tokens) if isinstance(configured_max_batch_tokens, int) and not isinstance(configured_max_batch_tokens, bool) else 0
     prov_q = provider_max_questions if isinstance(provider_max_questions, int) and not isinstance(provider_max_questions, bool) and provider_max_questions > 0 else None
+    high_cap_backend = (
+        str(mode or "").strip().lower() == "gemini_decision"
+        or bool(supports_multimodal)
+        or (prov_q is not None and prov_q >= 64)
+    )
 
     if cfg_q > 0:
         eff_q = cfg_q
     elif prov_q is not None:
         eff_q = prov_q
+    elif high_cap_backend:
+        eff_q = GEMINI_DECISION_AUTO_MAX_QUESTIONS
     else:
         eff_q = AUTO_DEFAULT_MAX_QUESTIONS
 
     if cfg_bt > 0:
         eff_bt: int | None = cfg_bt
-    elif cfg_q > AUTO_DEFAULT_MAX_QUESTIONS or (cfg_q == 0 and prov_q is not None and prov_q > AUTO_DEFAULT_MAX_QUESTIONS):
+    elif eff_q > AUTO_DEFAULT_MAX_QUESTIONS:
         eff_bt = None
     else:
         eff_bt = AUTO_DEFAULT_MAX_BATCH_TOKENS
@@ -622,8 +651,13 @@ def pack_question_chunks(
     *,
     max_questions: int,
     max_batch_tokens: int | None,
+    shared_prefix: bool = False,
 ) -> list[dict[str, Any]]:
-    """Partition ``questions`` into ordered chunks obeying both head-count and batch-token caps."""
+    """Partition ``questions`` into ordered chunks obeying both head-count and batch-token caps.
+
+    When ``shared_prefix=True`` (e.g. ``gemini_decision``), ``state_tokens`` is charged once
+    per chunk rather than multiplied by every question head.
+    """
     if not questions:
         return []
     cap_q = max(1, int(max_questions))
@@ -635,16 +669,21 @@ def pack_question_chunks(
     current: dict[str, Any] = {}
     current_tokens = 0
     for head, spec in questions.items():
-        per_q = state_tokens + _estimate_question_spec_tokens(spec)
+        q_tokens = _estimate_question_spec_tokens(spec)
+        if shared_prefix:
+            added_tokens = (state_tokens + q_tokens) if not current else q_tokens
+        else:
+            added_tokens = state_tokens + q_tokens
         if current and (
             len(current) >= cap_q
-            or (cap_bt is not None and current_tokens + per_q > cap_bt)
+            or (cap_bt is not None and current_tokens + added_tokens > cap_bt)
         ):
             chunks.append(current)
             current = {}
             current_tokens = 0
+            added_tokens = state_tokens + q_tokens
         current[head] = spec
-        current_tokens += per_q
+        current_tokens += added_tokens
     if current:
         chunks.append(current)
     return chunks
@@ -1208,48 +1247,166 @@ def _validate_score_answer_float32_safe(
     return entry
 
 
-def _normalize_multimodal_images(images) -> list[dict]:
-    """Normalize optional inline base64 images into Gemini inline_data parts."""
+def _infer_media_block_type(explicit_type: str, mime_type: str) -> str:
+    norm_type = str(explicit_type or "").strip().lower()
+    if norm_type in {"image", "audio", "video", "document", "text"}:
+        return norm_type
+    if norm_type == "image_url":
+        return "image"
+    norm_mime = str(mime_type or "").strip().lower()
+    if norm_mime.startswith("image/"):
+        return "image"
+    if norm_mime.startswith("audio/"):
+        return "audio"
+    if norm_mime.startswith("video/"):
+        return "video"
+    if norm_mime and (
+        norm_mime == "application/pdf"
+        or norm_mime.startswith("application/vnd.")
+        or norm_mime in {"application/msword", "text/csv"}
+    ):
+        return "document"
+    return ""
+
+
+def _parse_data_uri(value: str) -> tuple[str, str]:
+    text = str(value or "").strip()
+    if text.startswith("data:") and ";base64," in text:
+        header, b64_data = text.split(";base64,", 1)
+        return header[5:].strip(), b64_data.strip()
+    return "", ""
+
+
+def _coerce_media_resolution(raw: Any) -> str | None:
+    val = str(raw or "").strip().lower()
+    return val if val in DECISION_MEDIA_RESOLUTIONS else None
+
+
+def _normalize_multimodal_images(images, *, default_resolution: str | None = None) -> list[dict]:
+    """Normalize inline media items into official Gemini Interactions ``DecisionInputContent`` blocks.
+
+    Supports ``image``, ``audio``, ``video``, ``document``, and ``text`` blocks as well as
+    legacy ``data:`` URIs, ``inline_data`` dicts, and OpenAI ``image_url`` shapes.
+    Smart default image resolution: ``"low"`` (256 tok) for multi-image batches (>=2 images)
+    or stickers, and ``"medium"`` (529 tok) for single non-sticker images unless overridden.
+    """
     if not images:
         return []
-    parts: list[dict] = []
-    for item in images:
+    raw_items = list(images)
+    resolved_default_res = _coerce_media_resolution(default_resolution)
+    parsed_entries: list[dict[str, Any]] = []
+    image_count = 0
+
+    for item in raw_items:
+        block_type = ""
         mime_type = ""
         b64_data = ""
+        uri = ""
+        explicit_res: str | None = None
+        is_sticker = False
+        text_val: str | None = None
+
         if isinstance(item, str):
-            text = item.strip()
-            if text.startswith("data:") and ";base64," in text:
-                header, b64_data = text.split(";base64,", 1)
-                mime_type = header[5:].strip()
-        elif isinstance(item, dict):
-            inline = item.get("inline_data")
-            if isinstance(inline, dict):
-                mime_type = str(inline.get("mime_type") or inline.get("mimeType") or "").strip()
-                b64_data = str(inline.get("data") or "").strip()
-            elif isinstance(item.get("data_url"), str) and ";base64," in item["data_url"]:
-                header, b64_data = item["data_url"].split(";base64,", 1)
-                mime_type = header[5:].strip() if header.startswith("data:") else ""
+            mime_type, b64_data = _parse_data_uri(item)
+            block_type = _infer_media_block_type("", mime_type)
+        elif isinstance(item, Mapping):
+            raw_type = str(item.get("type") or "").strip().lower()
+            if raw_type == "text":
+                text_val = str(item.get("text") or "")
+                block_type = "text"
             else:
-                mime_type = str(item.get("mime_type") or item.get("mimeType") or "image/jpeg").strip()
-                b64_data = str(item.get("data") or item.get("base64") or "").strip()
-        if not mime_type.startswith("image/") or not b64_data:
+                explicit_res = _coerce_media_resolution(item.get("resolution"))
+                kind_hint = str(item.get("kind") or item.get("role") or "").strip().lower()
+                is_sticker = bool(item.get("is_sticker")) or kind_hint == "sticker"
+                inline = item.get("inline_data")
+                image_url = item.get("image_url")
+                if isinstance(inline, Mapping):
+                    mime_type = str(inline.get("mime_type") or inline.get("mimeType") or "").strip()
+                    b64_data = str(inline.get("data") or "").strip()
+                    if explicit_res is None:
+                        explicit_res = _coerce_media_resolution(inline.get("resolution"))
+                elif raw_type == "image_url" and (isinstance(image_url, Mapping) or isinstance(image_url, str)):
+                    url_str = image_url if isinstance(image_url, str) else str(image_url.get("url") or "")
+                    mime_type, b64_data = _parse_data_uri(url_str)
+                    if not b64_data and url_str.strip().startswith(("http://", "https://")):
+                        uri = url_str.strip()
+                        mime_type = str(item.get("mime_type") or item.get("mimeType") or "image/jpeg").strip()
+                elif isinstance(item.get("data_url"), str) and ";base64," in item["data_url"]:
+                    mime_type, b64_data = _parse_data_uri(item["data_url"])
+                else:
+                    raw_uri = str(item.get("uri") or "").strip()
+                    if raw_uri.startswith("data:") and ";base64," in raw_uri:
+                        mime_type, b64_data = _parse_data_uri(raw_uri)
+                    else:
+                        if raw_uri:
+                            uri = raw_uri
+                        mime_type = str(item.get("mime_type") or item.get("mimeType") or "").strip()
+                        b64_data = str(item.get("data") or item.get("base64") or "").strip()
+                        if not mime_type and b64_data and raw_type in {"", "image"}:
+                            mime_type = "image/jpeg"
+                block_type = _infer_media_block_type(raw_type, mime_type)
+
+        if block_type == "text":
+            if text_val is None or not text_val:
+                raise LayaClientError("laya_facts_invalid", "多模态文本内容块不能为空")
+            parsed_entries.append({"block_type": "text", "text": text_val})
+            continue
+        if block_type not in {"image", "audio", "video", "document"} or not mime_type or (not b64_data and not uri):
+            raise LayaClientError("laya_facts_invalid", "多模态决策媒体必须提供有效的 MIME 类型与 base64 数据")
+        if block_type == "image" and not mime_type.lower().startswith("image/"):
             raise LayaClientError("laya_facts_invalid", "多模态决策图片必须提供有效的 image/* MIME 与 base64 数据")
-        parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+        if block_type == "image":
+            image_count += 1
+        parsed_entries.append({
+            "block_type": block_type,
+            "mime_type": mime_type,
+            "data": b64_data,
+            "uri": uri,
+            "resolution": explicit_res,
+            "is_sticker": is_sticker,
+        })
+
+    parts: list[dict] = []
+    for entry in parsed_entries:
+        btype = entry["block_type"]
+        if btype == "text":
+            parts.append({"type": "text", "text": entry["text"]})
+            continue
+        block: dict[str, Any] = {
+            "type": btype,
+            "mime_type": entry["mime_type"],
+        }
+        if entry["data"]:
+            block["data"] = entry["data"]
+        else:
+            block["uri"] = entry["uri"]
+        if btype == "image":
+            if entry["resolution"] is not None:
+                res = entry["resolution"]
+            elif resolved_default_res is not None:
+                res = resolved_default_res
+            elif image_count >= 2 or entry["is_sticker"]:
+                res = "low"
+            else:
+                res = "medium"
+            block["resolution"] = res
+        elif btype in {"video", "document"} and entry["resolution"] is not None:
+            block["resolution"] = entry["resolution"]
+        parts.append(block)
     return parts
 
 
 def _normalize_systemone_image(images) -> str:
     """Normalize a single static PNG/JPEG/WebP image into SystemOne's top-level data URL."""
     parts = _normalize_multimodal_images(images)
-    if len(parts) != 1:
+    if len(parts) != 1 or parts[0].get("type") != "image" or not parts[0].get("data"):
         raise LayaClientError("laya_facts_invalid", "SystemOne 多模态判断每次仅支持 1 张静态图片")
-    inline = parts[0]["inline_data"]
-    mime = str(inline.get("mime_type") or "").strip().lower()
+    mime = str(parts[0].get("mime_type") or "").strip().lower()
     if mime == "image/jpg":
         mime = "image/jpeg"
     if mime not in _SYSTEMONE_ALLOWED_IMAGE_MIMES:
         raise LayaClientError("laya_facts_invalid", f"SystemOne 多模态判断仅支持 PNG/JPEG/WebP 静态图（当前：{mime}）")
-    return f"data:{mime};base64,{inline['data']}"
+    return f"data:{mime};base64,{parts[0]['data']}"
 
 
 def _redact_astrbot_error(error: object) -> str:
@@ -1822,8 +1979,39 @@ class _SystemOneTransport:
     def __init__(self, model: str):
         self.model = model
 
+    @staticmethod
+    def _normalize_questions(questions: dict) -> dict:
+        if not isinstance(questions, dict):
+            return questions
+        normalized: dict[str, Any] = {}
+        for head, spec in questions.items():
+            if isinstance(spec, dict) and str(spec.get("type") or "").strip().lower() in {"noul", "boolean"}:
+                entry = dict(spec)
+                entry["type"] = "noul"
+                raw_criteria = spec.get("criteria")
+                if isinstance(raw_criteria, Mapping) and raw_criteria:
+                    mapped: dict[str, str] = {}
+                    t_val = raw_criteria.get("true") if raw_criteria.get("true") is not None else raw_criteria.get("true_description")
+                    f_val = raw_criteria.get("false") if raw_criteria.get("false") is not None else raw_criteria.get("false_description")
+                    if t_val is not None and str(t_val).strip():
+                        mapped["true"] = str(t_val).strip()
+                    if f_val is not None and str(f_val).strip():
+                        mapped["false"] = str(f_val).strip()
+                    if mapped:
+                        entry["criteria"] = mapped
+                    else:
+                        entry.pop("criteria", None)
+                normalized[head] = entry
+            else:
+                normalized[head] = spec
+        return normalized
+
     def payload(self, model_state: str, questions: dict, *, images=None) -> dict:
-        doc: dict[str, Any] = {"state": model_state, "questions": questions, "model": self.model}
+        doc: dict[str, Any] = {
+            "state": model_state,
+            "questions": self._normalize_questions(questions),
+            "model": self.model,
+        }
         if images:
             if not isinstance(questions, dict) or len(questions) != 1:
                 raise LayaClientError("laya_contract_invalid", "SystemOne 图片判断请求只能包含一个问题")
@@ -2024,29 +2212,48 @@ class _GeminiDecisionTransport:
         if qtype in {"noul", "boolean"}:
             entry: dict = {"type": "noul", "instructions": instructions}
             criteria = spec.get("criteria")
-            if isinstance(criteria, dict) and criteria:
-                entry["criteria"] = {str(k): str(v) for k, v in criteria.items()}
+            if isinstance(criteria, Mapping) and criteria:
+                normalized_noul: dict[str, str] = {}
+                true_val = (
+                    criteria.get("true_description")
+                    if criteria.get("true_description") is not None
+                    else criteria.get("true")
+                )
+                false_val = (
+                    criteria.get("false_description")
+                    if criteria.get("false_description") is not None
+                    else criteria.get("false")
+                )
+                if true_val is not None and str(true_val).strip():
+                    normalized_noul["true_description"] = str(true_val).strip()
+                if false_val is not None and str(false_val).strip():
+                    normalized_noul["false_description"] = str(false_val).strip()
+                if normalized_noul:
+                    entry["criteria"] = normalized_noul
             return entry
         if qtype == "score":
             criteria = spec.get("criteria")
-            if not isinstance(criteria, (list, tuple)) or not 2 <= len(criteria) <= 10:
-                raise LayaClientError("laya_contract_invalid", f"score 问题需要 2-10 个评分档位：{head}")
+            if not isinstance(criteria, (list, tuple)) or not 2 <= len(criteria) <= DECISION_SCORE_MAX_LEVELS:
+                raise LayaClientError(
+                    "laya_contract_invalid",
+                    f"score 问题需要 2-{DECISION_SCORE_MAX_LEVELS} 个评分档位：{head}",
+                )
             levels = [str(item).strip() for item in criteria]
             if any(not item for item in levels):
                 raise LayaClientError("laya_contract_invalid", f"score 问题档位不能为空：{head}")
             return {"type": "score", "instructions": instructions, "criteria": levels}
         raise LayaClientError("laya_contract_invalid", f"不支持的 Gemini Decision 问题类型：{head}={qtype}")
 
-    def payload(self, model_state: str, questions: dict, *, images=None) -> dict:
+    def payload(self, model_state: str, questions: dict, *, images=None, image_resolution: str | None = None) -> dict:
         if not isinstance(questions, dict) or not questions:
             raise LayaClientError("laya_contract_invalid", "Gemini Decision 请求缺少 questions")
         normalized_questions = {
             str(head): self._normalize_question(str(head), spec)
             for head, spec in questions.items()
         }
-        image_parts = _normalize_multimodal_images(images)
+        media_parts = _normalize_multimodal_images(images, default_resolution=image_resolution)
         input_value: object = (
-            [{"text": model_state}, *image_parts] if image_parts else model_state
+            [{"type": "text", "text": model_state}, *media_parts] if media_parts else model_state
         )
         return {
             "model": self.model,
@@ -2081,7 +2288,7 @@ class _GeminiDecisionTransport:
                     effective_type = "score"
                 elif "choice" in ans:
                     effective_type = "choice"
-                elif "probability" in ans or "value" in ans:
+                elif "probability" in ans or "value" in ans or "noul" in ans:
                     effective_type = "noul"
             try:
                 if effective_type in {"noul", "boolean"}:
@@ -2207,6 +2414,26 @@ class LayaDecisionClient:
         self.custom_headers = cleaned_headers
         self.last_trace = {}
 
+    @staticmethod
+    def question_limit(values: dict, context=None) -> int | None:
+        """Respect advertised limits. The 16-head default is specific to NeoHorse Jev."""
+        mode = str(values.get("mode") or "").strip().lower()
+        if mode == "gemini_decision":
+            cfg_q = values.get("max_questions_per_request")
+            if type(cfg_q) is int and cfg_q > 0:
+                return cfg_q
+            return GEMINI_DECISION_AUTO_MAX_QUESTIONS
+        model = values.get("remote_model") or ""
+        if mode == "astrbot":
+            provider = resolve_astrbot_decision_provider(context, values.get("astrbot_provider_id") or None)
+            config = getattr(provider, "provider_config", None)
+            config = config if isinstance(config, Mapping) else {}
+            capacity = getattr(provider, "max_questions", None) or config.get("max_questions")
+            if type(capacity) is int and capacity > 0:
+                return capacity
+            model = config.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "")
+        name = str(model).rsplit("/", 1)[-1].casefold()
+        return 16 if name == "neohorse-jev-4b" else None
     @property
     def multimodal_image_capabilities(self) -> dict[str, Any]:
         """Return structured image-decision capabilities for the active backend."""
@@ -2286,6 +2513,7 @@ class LayaDecisionClient:
 
     async def _astrbot_ask(self, model_state: str, questions: dict, *,
                            timeout_seconds: float | None = None, images=None,
+                           image_resolution: str | None = None,
                            allow_partial: bool = False) -> dict:
         """Dispatch ``choice``, ``noul`` (boolean), and ``score`` heads via AstrBot DecisionService."""
         decision_svc = getattr(self.astrbot_context, "decision", None)
@@ -2330,11 +2558,20 @@ class LayaDecisionClient:
                 criteria = spec.get("criteria")
                 clean_criteria = None
                 if criteria is not None:
-                    if not isinstance(criteria, dict) or any(
-                        str(k) not in {"true", "false"} for k in criteria
+                    allowed_noul_keys = {"true", "false", "true_description", "false_description"}
+                    if not isinstance(criteria, Mapping) or any(
+                        str(k) not in allowed_noul_keys for k in criteria
                     ):
                         raise LayaClientError("laya_contract_invalid", f"noul 问题 criteria 仅支持 true/false：{head_key}")
-                    clean_criteria = {str(k): str(v) for k, v in criteria.items()}
+                    clean_criteria = {}
+                    t_val = criteria.get("true") if criteria.get("true") is not None else criteria.get("true_description")
+                    f_val = criteria.get("false") if criteria.get("false") is not None else criteria.get("false_description")
+                    if t_val is not None and str(t_val).strip():
+                        clean_criteria["true"] = str(t_val).strip()
+                    if f_val is not None and str(f_val).strip():
+                        clean_criteria["false"] = str(f_val).strip()
+                    if not clean_criteria:
+                        clean_criteria = None
                 if clean_criteria and "criteria" in getattr(DecisionBooleanQuestion, "__dataclass_fields__", {}):
                     typed_questions[head_key] = DecisionBooleanQuestion(
                         instructions=instructions,
@@ -2356,8 +2593,11 @@ class LayaDecisionClient:
                 question_types[head_key] = "noul"
             elif qtype == "score":
                 criteria = spec.get("criteria")
-                if not isinstance(criteria, (list, tuple)) or not 2 <= len(criteria) <= 10:
-                    raise LayaClientError("laya_contract_invalid", f"score 问题需要 2-10 个评分档位：{head_key}")
+                if not isinstance(criteria, (list, tuple)) or not 2 <= len(criteria) <= DECISION_SCORE_MAX_LEVELS:
+                    raise LayaClientError(
+                        "laya_contract_invalid",
+                        f"score 问题需要 2-{DECISION_SCORE_MAX_LEVELS} 个评分档位：{head_key}",
+                    )
                 levels = [str(item).strip() for item in criteria]
                 if any(not item for item in levels):
                     raise LayaClientError("laya_contract_invalid", f"score 问题档位不能为空：{head_key}")
@@ -2370,20 +2610,22 @@ class LayaDecisionClient:
                 raise LayaClientError("laya_contract_invalid", f"不支持的判断问题类型：{head_key}")
         effective_timeout = self._effective_timeout(timeout_seconds)
         target_pid = self.astrbot_provider_id or None
-        image_parts = _normalize_multimodal_images(images)
+        image_parts = _normalize_multimodal_images(images, default_resolution=image_resolution)
         resolved_provider = resolve_astrbot_decision_provider(self.astrbot_context, target_pid)
         if image_parts:
             cap_key = self._adaptive_cap_key()
             if is_multimodal_image_unsupported(cap_key):
                 raise LayaClientError("laya_multimodal_unsupported", "当前判断端点不支持图片输入，已缓存跳过")
             ask_accepts_images = False
+            ask_accepts_resolution = False
             try:
                 sig = inspect.signature(ask)
-                ask_accepts_images = "images" in sig.parameters or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
+                has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                ask_accepts_images = "images" in sig.parameters or has_var_kw
+                ask_accepts_resolution = "image_resolution" in sig.parameters or has_var_kw
             except (TypeError, ValueError):
                 ask_accepts_images = False
+                ask_accepts_resolution = False
             provider_native_images = bool(
                 resolved_provider is not None
                 and (
@@ -2393,13 +2635,25 @@ class LayaDecisionClient:
                 )
             )
             if ask_accepts_images and provider_native_images:
-                data_uris = [
-                    f"data:{part['inline_data']['mime_type']};base64,{part['inline_data']['data']}"
+                all_inline_images = all(
+                    part.get("type") == "image" and bool(part.get("data"))
                     for part in image_parts
-                ]
+                )
+                ask_kwargs: dict[str, Any] = {"provider_id": target_pid}
+                if all_inline_images:
+                    ask_kwargs["images"] = [
+                        f"data:{part['mime_type']};base64,{part['data']}"
+                        for part in image_parts
+                    ]
+                    if ask_accepts_resolution:
+                        resolutions = {part.get("resolution") for part in image_parts if part.get("resolution")}
+                        if len(resolutions) == 1:
+                            ask_kwargs["image_resolution"] = next(iter(resolutions))
+                else:
+                    ask_kwargs["images"] = image_parts
                 try:
                     raw_answers = await asyncio.wait_for(
-                        ask(typed_questions, model_state, provider_id=target_pid, images=data_uris),
+                        ask(typed_questions, model_state, **ask_kwargs),
                         timeout=effective_timeout,
                     )
                 except asyncio.TimeoutError as error:
@@ -2461,7 +2715,7 @@ class LayaDecisionClient:
                         ) from error
                     raise
         state_payload: object = (
-            [{"text": model_state}, *image_parts] if image_parts else model_state
+            [{"type": "text", "text": model_state}, *image_parts] if image_parts else model_state
         )
         can_use_tolerant = not image_parts and all(qtype == "choice" for qtype in question_types.values())
         if (
@@ -2571,16 +2825,14 @@ class LayaDecisionClient:
         *,
         lane: str | None = None,
     ) -> float:
-        """Resolve per-call timeout without clamping an explicit child to a shorter parent.
-
-        Honors the explicit-child-timeout-first rule across all lanes (realtime foreground and background):
-        - ``parent=6.0, child=8.0 -> 8.0`` (never clamped by shorter parent)
-        - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout respected)
-        - ``parent=6.0, child=None -> 6.0`` (inherits parent timeout)
-        """
+        """Resolve per-call timeout with remote floor protection while keeping local sub-second snappy."""
         from companion_v2.decision.client import resolve_effective_timeout
 
-        return resolve_effective_timeout(self.timeout_seconds, timeout_seconds)
+        return resolve_effective_timeout(
+            self.timeout_seconds,
+            timeout_seconds,
+            mode=self.mode,
+        )
 
     def _lane_concurrency_limit(self, lane: str) -> int:
         if lane == LANE_REALTIME_CHAT:
@@ -2622,7 +2874,33 @@ class LayaDecisionClient:
         scope = "" if active_urlopen is _DEFAULT_URLOPEN else f"stub:{id(active_urlopen)}"
         return (self.mode, origin, self.model, scope)
 
+    def _is_high_capacity_decision_backend(self) -> bool:
+        """Return True for Gemini Decision / shared-prefix high-capacity decision backends."""
+        if self.mode == "gemini_decision":
+            return True
+        if self.mode == "astrbot":
+            provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+            if provider is None:
+                return False
+            cfg = getattr(provider, "provider_config", None)
+            cfg = cfg if isinstance(cfg, Mapping) else {}
+            cap = getattr(provider, "max_questions", None) or cfg.get("max_questions")
+            if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 64:
+                return True
+            if bool(
+                getattr(provider, "supports_multimodal", False)
+                or getattr(provider, "supports_image_decisions", False)
+            ):
+                return True
+            p_type = str(cfg.get("type") or getattr(provider, "provider_type", "") or "").strip().lower()
+            model = str(cfg.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "") or "").strip().lower()
+            if "gemini_decision" in p_type or "gemini-decision" in model:
+                return True
+        return False
+
     def _provider_advertised_max_questions(self) -> int | None:
+        if self.mode == "gemini_decision":
+            return GEMINI_DECISION_AUTO_MAX_QUESTIONS
         if self.mode != "astrbot":
             return None
         provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
@@ -2631,7 +2909,11 @@ class LayaDecisionClient:
         cfg = getattr(provider, "provider_config", None)
         cfg = cfg if isinstance(cfg, Mapping) else {}
         cap = getattr(provider, "max_questions", None) or cfg.get("max_questions")
-        return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else None
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return cap
+        if self._is_high_capacity_decision_backend():
+            return GEMINI_DECISION_AUTO_MAX_QUESTIONS
+        return None
 
     def _lane_semaphore(self, lane: str) -> asyncio.Semaphore | None:
         if self.mode == "local" or not self.lane_isolation_enabled:
@@ -2646,6 +2928,7 @@ class LayaDecisionClient:
         raw_state: bool = False,
         timeout_seconds: float | None = None,
         images=None,
+        image_resolution: str | None = None,
         timeout_label: str = "Laya 判断超时",
         trace_state_limit: int | None = None,
         trace_extra_request: dict | None = None,
@@ -2658,9 +2941,18 @@ class LayaDecisionClient:
         """Unified dispatch across all 6 modes with adaptive parallel chunking, 422 bisection, lane isolation, and circuit breaker."""
         resolved_lane = normalize_laya_lane(lane) or self.lane
         effective_timeout = self._effective_timeout(timeout_seconds, lane=resolved_lane)
+        high_cap_backend = self._is_high_capacity_decision_backend()
         rendered_state = model_state if raw_state else render_model_state(model_state)
         if self.mode != "local":
-            rendered_state = trim_oversized_state_for_single_question(rendered_state)
+            safe_state_tokens = (
+                GEMINI_DECISION_SAFE_STATE_TOKENS
+                if high_cap_backend
+                else SINGLE_QUESTION_SAFE_STATE_TOKENS
+            )
+            rendered_state = trim_oversized_state_for_single_question(
+                rendered_state,
+                max_state_tokens=safe_state_tokens,
+            )
         trace_state = (
             rendered_state[:trace_state_limit]
             if trace_state_limit is not None
@@ -2740,12 +3032,15 @@ class LayaDecisionClient:
             configured_max_batch_tokens=self.max_batch_tokens,
             provider_max_questions=self._provider_advertised_max_questions(),
             learned_cap=get_laya_adaptive_cap(cap_key),
+            mode=self.mode,
+            supports_multimodal=high_cap_backend,
         )
         planned_chunks = pack_question_chunks(
             rendered_state,
             questions,
             max_questions=eff_max_q,
             max_batch_tokens=eff_max_bt,
+            shared_prefix=high_cap_backend,
         )
         chunk_stats = {
             "chunks_planned": len(planned_chunks),
@@ -2761,21 +3056,31 @@ class LayaDecisionClient:
             if self.mode == "astrbot" or (self.astrbot_context is not None and self.transport is None):
                 self.last_trace["request"]["sent"] = True
                 self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
+                ask_opts: dict[str, Any] = {
+                    "timeout_seconds": call_timeout,
+                    "images": images,
+                    "allow_partial": allow_partial,
+                }
+                if image_resolution is not None:
+                    ask_opts["image_resolution"] = image_resolution
                 result = await self._astrbot_ask(
                     rendered_state,
                     chunk_questions,
-                    timeout_seconds=call_timeout,
-                    images=images,
-                    allow_partial=allow_partial,
+                    **ask_opts,
                 )
                 return result, "astrbot_decision", None
             self.last_trace["request"]["sent"] = True
             if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
+                post_opts: dict[str, Any] = {
+                    "timeout_seconds": call_timeout,
+                    "images": images,
+                }
+                if image_resolution is not None:
+                    post_opts["image_resolution"] = image_resolution
                 post_coro = self._post(
                     rendered_state,
                     chunk_questions,
-                    timeout_seconds=call_timeout,
-                    images=images,
+                    **post_opts,
                 )
             else:
                 post_coro = self._post(rendered_state, chunk_questions)
@@ -2823,7 +3128,11 @@ class LayaDecisionClient:
                     left = dict(items[:mid])
                     right = dict(items[mid:])
                     chunk_stats["bisected"] = True
-                    chunk_est = estimate_chunk_batch_tokens(rendered_state, chunk_questions)
+                    chunk_est = estimate_chunk_batch_tokens(
+                        rendered_state,
+                        chunk_questions,
+                        shared_prefix=high_cap_backend,
+                    )
                     if _is_question_count_limit_error(error):
                         record_laya_adaptive_cap(cap_key, max_questions=max(1, mid))
                     else:
@@ -3239,7 +3548,12 @@ class LayaDecisionClient:
         if not allowed:
             raise LayaClientError("laya_facts_invalid", "choice classification requires allowed choices")
         questions = {head: question}
-        model_state = str(state or "")[:8000]
+        choice_char_cap = (
+            GEMINI_DECISION_CLASSIFY_CHOICE_CHARS
+            if self._is_high_capacity_decision_backend()
+            else 8000
+        )
+        model_state = str(state or "")[:choice_char_cap]
         raw_result, local_runtime = await self._invoke(
             model_state,
             questions,
@@ -3375,6 +3689,7 @@ class LayaDecisionClient:
         raw_state: bool = True,
         timeout_seconds: float | None = None,
         images=None,
+        image_resolution: str | None = None,
         allow_partial=False,
         lane: str | None = None,
     ) -> dict:
@@ -3384,7 +3699,12 @@ class LayaDecisionClient:
         if images and not self.supports_multimodal_images:
             raise LayaClientError("laya_multimodal_unsupported", "当前判断后端不支持原生图片输入")
         state_text = str(model_state or "")
-        if not state_text.strip() or len(state_text) > 24000:
+        state_char_cap = (
+            GEMINI_DECISION_MAX_STATE_CHARS
+            if self._is_high_capacity_decision_backend()
+            else 24000
+        )
+        if not state_text.strip() or len(state_text) > state_char_cap:
             raise LayaClientError("laya_facts_invalid", "判断材料为空或超过预算")
         raw_result, local_runtime = await self._invoke(
             state_text,
@@ -3392,6 +3712,7 @@ class LayaDecisionClient:
             raw_state=bool(raw_state),
             timeout_seconds=timeout_seconds,
             images=images,
+            image_resolution=image_resolution,
             timeout_label="Laya 判断超时",
             trace_state_limit=4000,
             trace_extra_request={"has_images": bool(images)},
@@ -3566,13 +3887,21 @@ class LayaDecisionClient:
         return await asyncio.to_thread(send)
 
     async def _post(self, model_state: str, questions: dict, *,
-                    timeout_seconds: float | None = None, images=None) -> str:
+                    timeout_seconds: float | None = None, images=None,
+                    image_resolution: str | None = None) -> str:
         effective_timeout = self._effective_timeout(timeout_seconds)
         if self._cloudflare_request:
             # Cloudflare Workers AI wraps the model payload under ``input``.
             payload = {"model": self.model,
                        "input": {"state": model_state, "questions": questions}}
-        elif isinstance(self.transport, (_GeminiDecisionTransport, _SystemOneTransport)):
+        elif isinstance(self.transport, _GeminiDecisionTransport):
+            payload = self.transport.payload(
+                model_state,
+                questions,
+                images=images,
+                image_resolution=image_resolution,
+            )
+        elif isinstance(self.transport, _SystemOneTransport):
             payload = self.transport.payload(model_state, questions, images=images)
         elif self.transport is not None:
             payload = self.transport.payload(model_state, questions)
@@ -3606,13 +3935,18 @@ class LayaDecisionClient:
                     clear_multimodal_image_unsupported(self._adaptive_cap_key())
                 return raw_body
             except LayaClientError as error:
-                if images and isinstance(self.transport, _SystemOneTransport) and _is_image_unsupported_error(
+                if images and isinstance(self.transport, (_SystemOneTransport, _GeminiDecisionTransport)) and _is_image_unsupported_error(
                     error, question_count=len(questions),
                 ):
                     mark_multimodal_image_unsupported(self._adaptive_cap_key())
+                    transport_label = (
+                        "Gemini Decision"
+                        if isinstance(self.transport, _GeminiDecisionTransport)
+                        else "SystemOne"
+                    )
                     raise LayaClientError(
                         "laya_multimodal_unsupported",
-                        f"SystemOne 端点不支持图片输入，已缓存降级：{error.reason}",
+                        f"{transport_label} 端点不支持图片输入，已缓存降级：{error.reason}",
                         http_status=error.http_status,
                     ) from error
                 status = error_http_status(error)

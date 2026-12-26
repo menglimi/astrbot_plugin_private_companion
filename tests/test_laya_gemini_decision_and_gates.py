@@ -175,12 +175,12 @@ class _StubLayaService:
 
 class GeminiDecisionAndAstrBotParityTests(unittest.IsolatedAsyncioTestCase):
     def test_store_accepts_gemini_decision_mode_and_rejects_mismatched_protocols(self):
-        self.assertEqual(MODE_MODELS["gemini_decision"], "gemini-decision-1")
+        self.assertEqual(MODE_MODELS["gemini_decision"], "gemini-decision-2")
         with tempfile.TemporaryDirectory() as tmp:
             store = LayaSettingsStore(Path(tmp), "t", "r")
             saved = store.update(store.raw()["revision"], {"mode": "gemini_decision", "enabled": True})
             self.assertEqual(saved["mode"], "gemini_decision")
-            self.assertEqual(saved["default_model"], "gemini-decision-1")
+            self.assertEqual(saved["default_model"], "gemini-decision-2")
 
             for bad_endpoint in (
                 "https://example.test/v1/systemone",
@@ -276,10 +276,12 @@ class GeminiDecisionAndAstrBotParityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["url"], "https://generativelanguage.googleapis.com/v1beta/decisions")
         self.assertEqual(captured["headers"].get("x-goog-api-key"), "test-google-key")
         self.assertNotIn("authorization", captured["headers"])
-        self.assertEqual(captured["body"]["model"], "gemini-decision-1")
+        self.assertEqual(captured["body"]["model"], "gemini-decision-2")
         self.assertIsInstance(captured["body"]["input"], list)
-        self.assertEqual(captured["body"]["input"][0]["text"], '{"facts":{"note":"check"}}')
-        self.assertEqual(captured["body"]["input"][1]["inline_data"]["mime_type"], "image/png")
+        self.assertEqual(captured["body"]["input"][0], {"type": "text", "text": '{"facts":{"note":"check"}}'})
+        self.assertEqual(captured["body"]["input"][1]["type"], "image")
+        self.assertEqual(captured["body"]["input"][1]["mime_type"], "image/png")
+        self.assertEqual(captured["body"]["input"][1]["resolution"], "medium")
         self.assertEqual(res["answers"]["route"]["choice"], "pass")
         self.assertTrue(res["answers"]["is_urgent"]["value"])
         self.assertAlmostEqual(res["answers"]["is_urgent"]["probability"], 0.84)
