@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import inspect
 import json
 import logging
+import time
 
 from companion_v2.adapters.astrbot.discord_private import bot_id as discord_bot_id, resolve_dm
 from companion_v2.adapters.astrbot.group import group_event_route
@@ -32,6 +34,37 @@ from .display_names import configured_platform_families, event_person_names, pla
 
 
 logger = logging.getLogger(__name__)
+_UNSUPPORTED_PLATFORM_WARN_INTERVAL_SECONDS = 300.0
+_MAX_UNSUPPORTED_PLATFORM_WARN_ENTRIES = 512
+_unsupported_platform_warn_state: OrderedDict[str, dict[str, float | int]] = OrderedDict()
+
+
+def _warn_unsupported_platform_throttled(platform_name: object, *, now: float | None = None) -> None:
+    key = str(platform_name or "<empty>")
+    current = time.monotonic() if now is None else now
+    state = _unsupported_platform_warn_state.get(key)
+    if state is None:
+        logger.warning(
+            "[CompanionV2] 跳过事件：平台 %s 不在支持名单（后续同类跳过将限频提示）",
+            key,
+        )
+        _unsupported_platform_warn_state[key] = {"emitted_at": current, "suppressed": 0}
+        _unsupported_platform_warn_state.move_to_end(key)
+        while len(_unsupported_platform_warn_state) > _MAX_UNSUPPORTED_PLATFORM_WARN_ENTRIES:
+            _unsupported_platform_warn_state.popitem(last=False)
+        return
+    _unsupported_platform_warn_state.move_to_end(key)
+    state["suppressed"] = int(state["suppressed"]) + 1
+    if current - float(state["emitted_at"]) < _UNSUPPORTED_PLATFORM_WARN_INTERVAL_SECONDS:
+        return
+    logger.warning(
+        "[CompanionV2] 跳过事件：平台 %s 不在支持名单（过去 %ds 内已累计跳过 %d 次）",
+        key,
+        int(_UNSUPPORTED_PLATFORM_WARN_INTERVAL_SECONDS),
+        int(state["suppressed"]),
+    )
+    state["emitted_at"] = current
+    state["suppressed"] = 0
 
 
 async def managed_native_origins(controller: Any) -> set[str]:
@@ -640,15 +673,15 @@ class SessionTopology:
         if route is None:
             return
         platform_id, kind, peer = route
-        platform = controller.context.get_platform_inst(platform_id)
         message, session, meta = event.message_obj, event.session, event.platform_meta
-        login = event_account_id(event)
+        if not supported_platform_name(meta.name):
+            _warn_unsupported_platform_throttled(meta.name)
+            return
+        platform = controller.context.get_platform_inst(platform_id)
         if platform is None:
             logger.debug("[CompanionV2] 跳过事件：找不到平台实例 %s", platform_id)
             return
-        if not supported_platform_name(meta.name):
-            logger.debug("[CompanionV2] 跳过事件：平台 %s 不在支持名单", meta.name)
-            return
+        login = event_account_id(event)
         if not platform_client_matches(platform, event_native_client(platform, event)):
             logger.debug(
                 "[CompanionV2] 跳过事件：事件携带的 bot(%s) 不是平台当前的 client",

@@ -111,11 +111,13 @@ def group_event_route(event):
     if (getattr(message.type, "value", None) != "GroupMessage"
             or getattr(session.message_type, "value", None) != "GroupMessage"):
         raise TaskError("host_scene_unsupported", "group capture requires a native group event")
-    if meta.name in {"telegram", "discord", "webchat"} or not supported_platform_name(meta.name):
+    raw_meta_name = getattr(meta, "name", None)
+    meta_name = str(raw_meta_name or "").strip().casefold()
+    if meta_name in {"telegram", "discord", "webchat"} or not supported_platform_name(raw_meta_name):
         raise TaskError("host_route_mismatch", "the native group platform is unsupported")
     sender, login, group = event_peer_id(event), event_account_id(event), event_group_id(event)
     event_id = native_id(message.message_id)
-    if meta.name == "aiocqhttp":
+    if meta_name == "aiocqhttp":
         raw = getattr(message, "raw_message", None)
         if (not isinstance(raw, Mapping) or raw.get("post_type") != "message" or raw.get("message_type") != "group"
                 or raw.get("anonymous") is not None or raw.get("sub_type") == "anonymous"
@@ -125,7 +127,7 @@ def group_event_route(event):
                 or sender == login):
             raise TaskError("host_group_identity_mismatch", "group sender and route must match the original OneBot message")
         valid_sessions = (group, sender + "_" + group)
-    elif meta.name == "wechat_native":
+    elif meta_name == "wechat_native":
         valid_sessions = (event_session_id(event),)
     else:
         # QQ Official group openids are not OneBot envelopes.  AstrBot's
@@ -134,10 +136,10 @@ def group_event_route(event):
         valid_sessions = (group,)
     if (session.platform_id != meta.id or session.platform_name != meta.id
             or session.session_id not in valid_sessions
-            or message.session_id != (session.session_id if meta.name == "wechat_native" else group)
+            or message.session_id != (session.session_id if meta_name == "wechat_native" else group)
             or event.unified_msg_origin != f"{meta.id}:GroupMessage:{session.session_id}"):
         raise TaskError("host_route_mismatch", "group fields do not identify one native conversation")
-    return GroupEventRoute(meta.id, login, sender, group, session.session_id, event_id, meta.name)
+    return GroupEventRoute(meta.id, login, sender, group, session.session_id, event_id, meta_name)
 
 
 class NativeGroupBridge(NativePrivateBridge):

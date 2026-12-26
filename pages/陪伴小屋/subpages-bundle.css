@@ -22965,6 +22965,15 @@ body.reduce-motion .native-secret-eye { transition: none !important; }
 .setup-command code { color: var(--ink); font-size:var(--fs-body); overflow-wrap: anywhere; }
 .setup-notice, .setup-inline-error, .setup-recorded, .setup-test-receipt { padding:var(--sp-2) var(--sp-3); border-left: 3px solid var(--accent); background: var(--surface-muted); color: var(--ink) !important; font-size:var(--fs-body) !important; line-height: 1.55 !important; overflow-wrap: anywhere; }
 .setup-inline-error { border-left-color: var(--danger); }
+.setup-diagnostic-box { display: grid; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--line)); border-left: 3px solid var(--danger); border-radius: var(--r-sm); background: color-mix(in srgb, var(--danger) 6%, var(--surface-muted)); }
+.setup-diagnostic-copy { display: grid; gap: var(--sp-1); min-width: 0; }
+.setup-diagnostic-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.setup-diagnostic-head strong { color: var(--ink); font-size: var(--fs-body); font-weight: 650; }
+.setup-diagnostic-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--sp-2); border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius: var(--r-pill); background: var(--surface); color: var(--ink); font-size: var(--fs-micro); font-weight: 600; }
+.setup-diagnostic-copy p { margin: 0; color: var(--ink); font-size: var(--fs-body); line-height: 1.6; }
+.setup-diagnostic-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.setup-diagnostic-actions .button { min-height: 44px; transition: background var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1), border-color var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1), transform var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1); }
+@media (max-width: 560px) { .setup-diagnostic-actions .button { flex: 1 1 auto; } }
 .setup-recorded { border-left-color: var(--green, var(--t-ok-ink)); }
 .setup-test-receipt { width: fit-content; max-width: 100%; font-variant-numeric: tabular-nums; }
 .setup-connection-state { border-left-color: var(--green, var(--t-ok-ink)); }

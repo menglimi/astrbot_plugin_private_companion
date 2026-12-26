@@ -638,11 +638,174 @@ window.CompanionSetup = (() => {
     return `<p class="setup-notice" role="status">${escape(notice)}</p>`;
   }
 
+  const HOST_FAILURE_DIAGNOSTICS = {
+    staging_profile_conflict: {
+      badge: "绑定待核对",
+      text: "固定运行档的绑定条件发生变化，请检查 Bot 账号、私聊对象和人格。模型参数变化不会阻止连接。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_binding_changed: {
+      badge: "窗口待核对",
+      text: "Bot 账号、私聊对象或人格绑定发生变化，请重新核对当前窗口。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_platform_changed: {
+      badge: "平台映射不一致",
+      text: "绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致，请前往「账号与会话」核对平台绑定后重试。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_platform_unavailable: {
+      badge: "平台未上线",
+      text: "当前绑定的消息平台实例尚未启动或已在 AstrBot 中移除，请确认平台已启用并在线后再刷新。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_account_offline: {
+      badge: "账号未在线",
+      text: "当前 Bot 账号尚未在线连接 AstrBot，请先确认对应消息平台适配器在线后再重新读取。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_account_unavailable: {
+      badge: "账号未就绪",
+      text: "未检测到可用的 Bot 账号连接，请先在 AstrBot 中确认该消息平台已登录并在线。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_account_changed: {
+      badge: "账号身份变化",
+      text: "绑定的 Bot 账号身份发生变化，请前往「账号与会话」重新核对平台与 Bot 账号。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_account_identity_unavailable: {
+      badge: "身份待就绪",
+      text: "当前消息平台尚未返回可核验的 Bot 账号身份，请确认适配器已完全就绪或重载后再试。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_context_unavailable: {
+      badge: "私聊未就绪",
+      text: "尚未解析到角色私聊会话上下文：请确认 Bot 在线，用已绑定的管理员账号给它发一条普通私聊消息，再点「重新读取」。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_native_session_unavailable: {
+      badge: "会话待建立",
+      text: "该平台尚未记录到管理员私聊会话，请先用已绑定账号发一条私聊消息后再点「重新读取」。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_persona_window_unbound: {
+      badge: "人格未映射",
+      text: "该私聊窗口当前使用的人格尚未映射到陪伴角色，请前往「账号与会话」补齐角色映射。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_persona_unmapped: {
+      badge: "人格未绑定",
+      text: "当前 Bot 还没有可用的人格映射，请先在「账号与会话」把角色人格绑定到当前 Bot。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_provider_unavailable: {
+      badge: "模型未加载",
+      text: "当前选中的文本模型 Provider 不可用或未加载，请在「插件模型」中改选已加载的模型。",
+      jump: {action: "open-models-page", label: "前往模型与连接"},
+    },
+    model_provider_unavailable: {
+      badge: "模型未就绪",
+      text: "当前选中的后台任务模型不可用，请在下方改选已加载的文本模型或前往「模型与连接」核对。",
+      jump: {action: "open-models-page", label: "前往模型与连接"},
+    },
+    platform_unsupported: {
+      badge: "平台未支持",
+      text: "当前消息平台适配器的平台名格式未受支持，请核对 AstrBot 平台配置或改用标准私聊适配器 / 内置 WebChat。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    staging_platform_unsupported: {
+      badge: "平台未支持",
+      text: "当前选中的消息平台适配器未受支持，请核对 AstrBot 平台配置或改用标准私聊适配器 / 内置 WebChat。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+  };
+
+  const SANITIZED_KNOWN_PLATFORMS = new Set([
+    "qq", "default", "aiocqhttp", "onebot", "qq_official", "qq_official_webhook",
+    "lark", "telegram", "douyin", "discord", "slack", "kook", "dingtalk", "line",
+    "satori", "mattermost", "misskey", "webchat", "wecom", "wecom_ai_bot",
+    "weixin_oc", "weixin_official_account", "wechat_native", "webridge",
+    "weixin_personal_bshd",
+  ]);
+
+  const UNSUPPORTED_PLATFORM_PLACEHOLDER = /^(?:unknown|none|null|undefined|invalid|unsupported|n\/a)$/i;
+
+  function sanitizedPlatformType(binding) {
+    const rawName = String(binding?.platform_name || "").trim();
+    if (rawName && !UNSUPPORTED_PLATFORM_PLACEHOLDER.test(rawName)) {
+      const label = product()?.platformLabel?.({platform_name: rawName});
+      if (label && label !== "当前平台") return label;
+      return rawName;
+    }
+    const rawId = String(binding?.platform_id || "").trim();
+    const lowerId = rawId.toLowerCase();
+    if (!lowerId) return "未识别";
+    if (lowerId.startsWith("webridge")) return "微信 (webridge)";
+    if (lowerId.startsWith("wechat_native")) return "微信（原生）";
+    if (lowerId.startsWith("weixin_oc")) return "微信开放平台";
+    if (SANITIZED_KNOWN_PLATFORMS.has(lowerId)) {
+      return product()?.platformLabel?.({platform_name: lowerId}) || lowerId;
+    }
+    return "自定义适配器";
+  }
+
+  function safeHumanDiagnosticReason(reason) {
+    if (typeof reason !== "string") return "";
+    const text = reason.trim();
+    if (!text) return "";
+    if (/internal|installation[-_ ]?id|staging[-_ ]?role|dashboard:|traceback|exception|error_type/i.test(text)) {
+      return "";
+    }
+    return /[\u4e00-\u9fa5]/.test(text) ? text : "";
+  }
+
+  function sanitizedDiagnosticSummary() {
+    const failure = state?.host?.last_failure || {};
+    const binding = state?.binding || {};
+    const checks = Array.isArray(setupHealth?.checks)
+      ? setupHealth.checks.map(item => `${item.id}:${item.status}`).join(", ")
+      : "未体检";
+    const lines = [
+      "【陪伴首次连接脱敏排障摘要】",
+      `当前步骤：${currentStep()}`,
+      `已确认绑定：${state?.binding_confirmed ? "是" : "否"}（待确认：${binding.pending ? "是" : "否"}）`,
+      `平台类型：${sanitizedPlatformType(binding)}`,
+      `已初始化：${state?.prepared ? "是" : "否"} · 就绪：${state?.ready ? "是" : "否"}`,
+      `最近失败码：${failure.code || "无"}`,
+      `体检状态：${checks}`,
+    ];
+    return lines.join("\n");
+  }
+
   function connectionDiagnostic() {
     const failure = state?.host?.last_failure;
-    const message = {staging_profile_conflict: "固定运行档的绑定条件发生变化，请检查 Bot 账号、私聊对象和人格。模型参数变化不会阻止连接。",
-      host_binding_changed: "Bot 账号、私聊对象或人格绑定发生变化，请重新核对当前窗口。"}[failure?.code];
-    return message ? `<p class="setup-inline-error" role="alert">${escape(message)}</p>` : "";
+    const code = typeof failure?.code === "string" ? failure.code.trim() : "";
+    const safeReason = safeHumanDiagnosticReason(failure?.reason);
+    if (!code && !safeReason) return "";
+    const known = HOST_FAILURE_DIAGNOSTICS[code];
+    const message = known?.text
+      || safeReason
+      || (code ? product()?.errorLabel?.(code) : "")
+      || "当前连接尚未就绪，请先核对消息平台在线状态与绑定窗口后重试。";
+    const badge = known?.badge || "连接待检查";
+    const jumpMarkup = known?.jump
+      ? `<button type="button" class="button small" data-setup-action="${escape(known.jump.action)}" ${busy ? "disabled" : ""}>${escape(known.jump.label)}</button>`
+      : "";
+    return `<div class="setup-inline-error setup-diagnostic-box" role="alert" data-setup-diagnostic-code="${escape(code || "unknown")}">
+      <div class="setup-diagnostic-copy">
+        <div class="setup-diagnostic-head">
+          <strong>连接诊断</strong>
+          <span class="setup-diagnostic-badge">${escape(badge)}</span>
+        </div>
+        <p>${escape(message)}</p>
+      </div>
+      <div class="setup-diagnostic-actions">
+        ${button("refresh", "重新读取")}
+        ${jumpMarkup}
+        <button type="button" class="button small" data-setup-action="copy-diagnostic-summary" ${busy ? "disabled" : ""}>复制排障摘要</button>
+      </div>
+    </div>`;
   }
 
   function button(action, label, {primary = false, disabled = false} = {}) {
@@ -1707,6 +1870,21 @@ window.CompanionSetup = (() => {
     render();
   }
 
+  async function copyDiagnosticSummary() {
+    const summary = sanitizedDiagnosticSummary();
+    let copied = false;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(summary);
+        copied = true;
+      }
+    } catch (_) {}
+    notice = copied
+      ? "已复制脱敏排障摘要（不含聊天正文、账号 ID 或密钥），可直接用于排障反馈。"
+      : "浏览器限制了自动写入剪贴板，请直接截图当前诊断提示。";
+    render();
+  }
+
   async function jumpToStep(stepId) {
     if (!ORDER.includes(stepId) || !canJumpToStep(stepId)) return;
     activeStep = stepId;
@@ -1845,6 +2023,7 @@ window.CompanionSetup = (() => {
     notice = "";
     render();
     try {
+      let initDeferred = false;
       if (action === "confirm-binding") {
         const result = await api("POST", "/binding/confirm", {});
         await refreshDirectoryQuietly();
@@ -1909,11 +2088,11 @@ window.CompanionSetup = (() => {
         if (step === "model" && action === "complete-step" && isModelDirty()) {
           const saved = await saveSelectedModel({silentNotice: true});
           if (saved?.init_deferred) {
+            initDeferred = true;
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
-            return;
           }
         }
-        if (action === "complete-step" && STEP_EDITORS[step]) {
+        if (!initDeferred && action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
           for (const instance of stepEditor.state.instances) {
             if (instance.dirty() || instance.state.pending) {
@@ -1924,22 +2103,26 @@ window.CompanionSetup = (() => {
             }
           }
         }
-        const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
-        if (completed?.init_deferred) {
-          notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
-          return;
-        }
-        setupHealth = null;
-        if (wizardReopened) {
-          const nextIdx = stepIndex(step) + 1;
-          if (nextIdx < ORDER.length) activeStep = ORDER[nextIdx];
-        } else {
-          activeStep = "";
+        if (!initDeferred) {
+          const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
+          if (completed?.init_deferred) {
+            initDeferred = true;
+            notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
+          } else {
+            setupHealth = null;
+            if (wizardReopened) {
+              const nextIdx = stepIndex(step) + 1;
+              if (nextIdx < ORDER.length) activeStep = ORDER[nextIdx];
+            } else {
+              activeStep = "";
+            }
+          }
         }
       } else if (action === "finish-setup") {
         const result = await api("POST", "/finish", {start_host: true});
         if (result?.health && Array.isArray(result.health.checks)) setupHealth = result.health;
         if (result?.init_deferred) {
+          initDeferred = true;
           notice = `核心配置已保存。${result.init_reason || "Bot 上线后，请重试启动。"}`;
         } else {
           wizardReopened = false;
@@ -1995,8 +2178,10 @@ window.CompanionSetup = (() => {
         fallbackModelTouched = false;
         visionModelDraft = "";
         visionModelTouched = false;
-        if (result.ready && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        if (result.ready && !initDeferred && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        const preservedDeferredNotice = initDeferred ? notice : "";
         await loadStepData(result);
+        if (preservedDeferredNotice) notice = preservedDeferredNotice;
         render();
         if (result?.proactive_test?.state === "started") void watchProactive();
       }
@@ -2089,6 +2274,18 @@ window.CompanionSetup = (() => {
     if (action === "retry-step-editor") { mountStepEditor(currentStep()); return; }
     if (action === "open-proactive-diagnostic") {
       window.navigate?.("manage", "maintenance", "diagnostics");
+      return;
+    }
+    if (action === "open-host-page") {
+      window.navigate?.("manage", "host");
+      return;
+    }
+    if (action === "open-models-page") {
+      window.navigate?.("manage", "models");
+      return;
+    }
+    if (action === "copy-diagnostic-summary") {
+      void copyDiagnosticSummary();
       return;
     }
     if (action === "retry-model-routes") { void retryQuickModels(); return; }
