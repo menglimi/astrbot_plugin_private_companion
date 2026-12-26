@@ -25,7 +25,9 @@ from astrbot.api.web import request
 from companion_v2.content.catalogue import content_database, read_works
 from companion_v2.content.models import ContentError
 from companion_v2.conversation.content.access import ContentAccess
-from companion_v2.conversation.content.cover_assets import ContentCoverService, is_safe_asset_id
+from companion_v2.conversation.content.cover_assets import (
+    COVER_JSON_MAX_EDGE, MAX_COVER_BYTES, ContentCoverService, fit_cover_bytes, is_safe_asset_id,
+)
 from companion_v2.conversation.content.library import catalogue, manuscript
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
@@ -36,10 +38,7 @@ from .brand_icon_api import detect_image_magic
 from .management_identity import current_request_username, dashboard_operator, require_management_operator
 
 PREFIX = "/astrbot_plugin_private_companion/works"
-MAX_COVER_BYTES = 16 * 1024 * 1024
 MAX_COVER_JSON_BYTES = 4 * 1024 * 1024
-COVER_JSON_MAX_EDGE = 1280
-COVER_JSON_QUALITY = 86
 COVER_THUMBNAIL_MAX_EDGE = (280, 380)
 COVER_THUMBNAIL_QUALITY = 78
 COVER_THUMBNAIL_INLINE_THRESHOLD = 32 * 1024
@@ -338,43 +337,9 @@ def _cache_put_cover_thumbnail(cache_key: tuple[str, int, int], value: tuple[str
 
 def _encode_cover_json_payload(raw: bytes, mime_type: str, width: int, height: int) -> tuple[str, str, int, int, int]:
     """Encode a cover for the JSON iframe bridge, downscaling oversized images off-loop."""
-    payload_bytes = raw
-    out_mime = mime_type
-    out_width = width
-    out_height = height
-    if len(payload_bytes) > MAX_COVER_JSON_BYTES:
-        encoded = None
-        try:
-            from PIL import Image, ImageOps
-
-            with Image.open(BytesIO(raw)) as opened:
-                image = ImageOps.exif_transpose(opened)
-                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-                image.thumbnail((COVER_JSON_MAX_EDGE, COVER_JSON_MAX_EDGE), resample)
-                resized_w, resized_h = image.size
-                for fmt, target_mime in (("WEBP", "image/webp"), ("JPEG", "image/jpeg")):
-                    out = BytesIO()
-                    try:
-                        if fmt == "JPEG" and image.mode in ("RGBA", "LA", "PA", "P"):
-                            bg = Image.new("RGB", image.size, (255, 255, 255))
-                            rgba = image.convert("RGBA")
-                            bg.paste(rgba, mask=rgba.split()[-1])
-                            bg.save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
-                        elif fmt == "JPEG":
-                            image.convert("RGB").save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
-                        else:
-                            image.save(out, format=fmt, quality=COVER_JSON_QUALITY, method=4)
-                    except Exception:  # noqa: BLE001 - fall back to JPEG when WebP codec is absent
-                        continue
-                    candidate = out.getvalue()
-                    if candidate and len(candidate) <= MAX_COVER_JSON_BYTES:
-                        encoded = (candidate, target_mime, resized_w, resized_h)
-                        break
-        except Exception:  # noqa: BLE001 - handled below with controlled rejection
-            encoded = None
-        if encoded is None:
-            raise TaskError("work_cover_too_large", "the cover image exceeds the JSON bridge size limit")
-        payload_bytes, out_mime, out_width, out_height = encoded
+    payload_bytes, out_mime, out_width, out_height = fit_cover_bytes(
+        raw, mime_type, width, height, max_bytes=MAX_COVER_JSON_BYTES,
+    )
     data_url = f"data:{out_mime};base64,{base64.b64encode(payload_bytes).decode('ascii')}"
     return data_url, out_mime, out_width, out_height, len(payload_bytes)
 
