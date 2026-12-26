@@ -1,9 +1,20 @@
 """Translate unsupported root combinations without changing tool validation."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def is_anthropic_provider(provider):
+    """Prefer explicit transport types over names of wrappers or models."""
+    config = getattr(provider, "provider_config", None)
+    kind = str(config.get("type") or "").casefold() if isinstance(config, Mapping) else ""
+    if kind.startswith(("openai", "googlegenai")):
+        return False
+    protocol = f"{kind} {type(provider).__module__}.{type(provider).__name__}".casefold()
+    return "anthropic" in protocol or "claude" in protocol
 
 
 def anthropic_parameters(parameters, *, index, name, action=None):

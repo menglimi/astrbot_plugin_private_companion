@@ -2454,13 +2454,10 @@ def _project_anthropic_tools(payload, provider):
     tools = getattr(tool_set, "tools", None)
     if not isinstance(tools, (list, tuple)) or not tools:
         return payload
-    config = getattr(provider, "provider_config", None)
-    kind = str(config.get("type") or "").casefold() if isinstance(config, Mapping) else ""
-    protocol = kind or f"{type(provider).__module__}.{type(provider).__name__}".casefold()
-    if "anthropic" not in protocol and "claude" not in protocol:
-        return payload
+    from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
 
-    from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters
+    if not is_anthropic_provider(provider):
+        return payload
 
     projected = None
     for index, tool in enumerate(tools):

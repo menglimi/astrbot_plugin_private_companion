@@ -14,6 +14,7 @@ import re
 from types import SimpleNamespace
 from uuid import uuid4
 
+from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
 from companion_v2.decision.client import coerce_positive_timeout
 from companion_v2.execution.models import TaskError, digest, encode
 from companion_v2.model_gateway.cache_diagnostics import signature_for_payload
@@ -133,46 +134,32 @@ def _gemini_content(content):
 
 
 def _anthropic_tools(wire):
-    from .anthropic_compat import anthropic_parameters
-
-    tools = deepcopy(wire.tools)
-    for index, tool in enumerate(tools):
-        tool["parameters"] = anthropic_parameters(
-            tool["parameters"], index=index, name=tool["name"], action=wire.aliases.get(tool["name"]))
-    return tools
+    return tuple({**tool, "parameters": anthropic_parameters(
+        tool["parameters"], index=index, name=tool["name"], action=wire.aliases.get(tool["name"]))}
+        for index, tool in enumerate(wire.tools))
 
 
-async def _anthropic_payload(native, messages, model, max_tokens):
-    # Older AstrBot versions keep only the last system message. Present a
-    # single prompt to both versions without changing the gateway transcript.
+async def _anthropic_payload(native, messages, model, max_tokens, *, replay_origin=False):
     contexts = deepcopy(messages)
-    parts = [m['content'] for m in contexts if m['role'] == 'system' and m.get('content')]
-    contexts = [m for m in contexts if m['role'] != 'system']
-    if all(isinstance(part, str) for part in parts):
-        system = "\n\n".join(parts)
-    else:
-        system = []
-        for part in parts:
-            if isinstance(part, str):
-                system.append({"type": "text", "text": part})
-            elif isinstance(part, list):
-                system.extend(part)
-            else:
-                raise ValueError("unsupported Anthropic system content")
+    # build_wire supplies one text system prompt. Only legacy multi-prompt
+    # inputs need folding before older hosts discard all but the last one.
+    prompts = [m["content"] for m in contexts if m["role"] == "system"]
     prepare = getattr(native, "_prepare_payload", None)
     if callable(prepare):
-        if system:
-            contexts.insert(0, {"role": "system", "content": system})
-        kwargs = {}
-        if "replay_origin" in signature(prepare).parameters:
-            kwargs["replay_origin"] = native.get_replay_origin(model=model)
+        if len(prompts) > 1:
+            contexts = [m for m in contexts if m["role"] != "system"]
+            contexts.insert(0, {"role": "system", "content": "\n\n".join(prompts)})
+        kwargs = {"replay_origin": native.get_replay_origin(model=model)} if replay_origin else {}
         result = prepare(contexts, **kwargs)
         system, contexts = await result if isawaitable(result) else result
-    elif any(m['role'] not in ('user', 'assistant') or m.get('tool_calls')
-             or not isinstance(m.get('content'), str) for m in contexts):
-        raise ValueError("Anthropic rich messages require native conversion")
-    if any(m['role'] == 'system' for m in contexts):
-        raise ValueError("Anthropic conversion left system in messages")
+        if any(m["role"] == "system" for m in contexts):
+            raise ValueError("Anthropic conversion left system in messages")
+    else:
+        system = "\n\n".join(prompts)
+        contexts = [m for m in contexts if m["role"] != "system"]
+        if any(m["role"] not in ("user", "assistant") or m.get("tool_calls")
+               or not isinstance(m.get("content"), str) for m in contexts):
+            raise ValueError("Anthropic rich messages require native conversion")
     payload = {"model": model, "messages": contexts, "max_tokens": max_tokens}
     if system:
         payload["system"] = [{"type": "text", "text": system}] if isinstance(system, str) else system
@@ -601,7 +588,10 @@ class AstrBotTextProvider:
                      else "gemini" if native_kind.startswith("googlegenai") else "native")
         protocol = " ".join((native_kind, type(self.native).__module__,
                              type(self.native).__name__)).casefold()
-        self.is_anthropic = "anthropic" in protocol or "claude" in protocol
+        self.is_anthropic = is_anthropic_provider(self.native)
+        prepare = getattr(self.native, "_prepare_payload", None)
+        self._anthropic_replay_origin = (self.kind == "native" and self.is_anthropic
+                                         and callable(prepare) and "replay_origin" in signature(prepare).parameters)
         # Anthropic's messages.create has no response_format keyword: sending it
         # raises TypeError before the request is even made.  Other native
         # protocols are equally free to reject the OpenAI-only field, so only
@@ -1504,7 +1494,8 @@ class AstrBotTextProvider:
                 # 输出上限使用 Gemini 认得的 max_tokens。
                 if anthropic_native:
                     payload = await _anthropic_payload(
-                        native, wire.messages, target_model, effective_output_tokens)
+                        native, wire.messages, target_model, effective_output_tokens,
+                        replay_origin=self._anthropic_replay_origin)
                 else:
                     payload = {"model": target_model,
                                "messages": deepcopy(_gemini_messages(wire.messages)),

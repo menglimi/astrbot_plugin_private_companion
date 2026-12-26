@@ -30,6 +30,19 @@ class Native(StubAnthropicProvider):
         yield
 
 
+class ProtocolTests(unittest.TestCase):
+    def test_explicit_transport_precedes_wrapper_name(self):
+        from companion_v2.adapters.astrbot.anthropic_compat import is_anthropic_provider
+
+        class ClaudeWrapper:
+            provider_config = {"type": "openai_chat_completion"}
+
+        provider = ClaudeWrapper()
+        self.assertFalse(is_anthropic_provider(provider))
+        provider.provider_config = {"type": "custom_gateway"}
+        self.assertTrue(is_anthropic_provider(provider))
+
+
 class BackgroundTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_and_stream_fallback(self):
         for streaming in (False, True):
