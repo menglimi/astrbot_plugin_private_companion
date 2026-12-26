@@ -1045,7 +1045,11 @@ class MultiHostPublisherTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
         generated_img = picture("blue")
 
-        async def _fake_generate_role_image(run, prompt, identity, *, invocation_id, call_id, on_dispatch=None):
+        captured_subject_modes = []
+
+        async def _fake_generate_role_image(run, prompt, identity, *, invocation_id, call_id,
+                                            on_dispatch=None, subject_mode=None):
+            captured_subject_modes.append(subject_mode)
             run.begin_effect()
             return NS(
                 state="succeeded", effect="committed", operation_id="life-img-op-1",
@@ -1080,6 +1084,7 @@ class MultiHostPublisherTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("傍晚河边散步", prompt)
         self.assertNotIn("私密用户医院复查", prompt)
         fake_port.generate_role_image.assert_awaited_once()
+        self.assertEqual(captured_subject_modes, ["scene_only"])
         self.assertEqual([req.description for req in transport.sent],
                          ["image.upload", "post.publish", "feed.list"])
         self.assertEqual(app.messages.image_quota._used(context, "proactive", at), 1)

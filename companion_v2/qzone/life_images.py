@@ -236,6 +236,7 @@ class QzoneLifeImageGenerator:
             identity,
             invocation_id=spec.request_ref,
             call_id=CALL_ID,
+            subject_mode="character" if include_character else "scene_only",
         )
         if result.state != "succeeded" or not result.images:
             if result.effect == "not_committed" and result.receipt_ref:

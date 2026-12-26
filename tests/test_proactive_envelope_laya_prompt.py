@@ -179,7 +179,12 @@ class ProactiveImageAuthoringTests(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
         runtime = SimpleNamespace(data_root=".")
         app = SimpleNamespace(
-            references=SimpleNamespace(base_identity_asset_id=lambda *_a: "ref-identity-01"),
+            reference_settings=SimpleNamespace(read=lambda *_a: {"enabled": True}),
+            references=SimpleNamespace(
+                list_assets=lambda _ctx, role=None: (SimpleNamespace(asset_id="ref-identity-01"),),
+                owner=lambda _ctx: "owner-1",
+                assets=SimpleNamespace(usage_of=lambda _owner, _aid: {"base_identity": True}),
+            ),
             messages=SimpleNamespace(role_profile_context=None),
             state_maintenance=None,
         )
