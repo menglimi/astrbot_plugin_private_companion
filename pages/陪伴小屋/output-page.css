@@ -795,7 +795,7 @@
 .output-works-chip-group.is-genres{flex-wrap:nowrap;overflow-x:auto;max-width:100%;scrollbar-width:none;padding-bottom:2px}
 .output-works-chip-group.is-genres::-webkit-scrollbar{display:none}
 .output-works-chip{display:inline-flex;align-items:center;gap:var(--sp-1);min-height:28px;padding:0 var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:500;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
-.output-works-chip b{font-family:var(--numeric-font);font-weight:600;font-variant-numeric:tabular-nums;opacity:.75}
+.output-works-chip b{font-family:var(--numeric-font);font-weight:600;font-variant-numeric:tabular-nums;opacity:1}
 .output-works-chip:hover:not(.is-active){border-color:var(--t-line-firm);color:var(--t-accent-ink)}
 .output-works-chip.is-active{border-color:color-mix(in srgb,var(--t-accent) 40%,var(--t-line));background:var(--t-accent-quiet);color:var(--t-accent-ink);font-weight:600}
 .output-works-chip.is-active b{opacity:1}
@@ -854,7 +854,7 @@
 .output-work-bookplate[data-tone="linen"]{background:linear-gradient(155deg,var(--t-surface-soft),var(--t-surface-sunken));color:var(--t-text-soft)}
 .output-work-bookplate-glyph{font-family:"Noto Serif SC","Songti SC","STSong",Georgia,serif;font-size:var(--fs-head);font-weight:600;line-height:1.1;letter-spacing:0}
 .output-work-bookplate-rule{width:18px;height:1px;background:color-mix(in srgb,currentColor 34%,transparent)}
-.output-work-bookplate-seal{font-size:var(--fs-micro);font-weight:600;line-height:1.1;letter-spacing:.04em;opacity:.82;white-space:nowrap}
+.output-work-bookplate-seal{font-size:var(--fs-micro);font-weight:600;line-height:1.1;letter-spacing:.04em;opacity:1;white-space:nowrap}
 .output-work-list button:hover .output-work-bookplate{border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line));transform:translateY(-1px)}
 .output-works-more{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:var(--sp-2);padding-top:var(--sp-2);color:var(--t-text-faint);font-size:var(--fs-micro)}
 .output-works-more.is-autoloader{display:block;padding-top:var(--sp-1)}

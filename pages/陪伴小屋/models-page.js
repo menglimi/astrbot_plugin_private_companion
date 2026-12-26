@@ -4932,7 +4932,7 @@ window.CompanionModelsPage = (() => {
         }).join("")}</ol>`
       : `<p class="model-voice-fb-empty">${esc(emptyText)}</p>`;
     const addOptions = [
-      `<option value="">${atLimit ? "已达 5 个上限" : "+ 从已加载语音服务添加…"}</option>`,
+      `<option value="">${atLimit ? "已达 5 个上限" : "+ 添加已加载语音服务…"}</option>`,
       ...providers.map(p => {
         const added = list.includes(p.id);
         const label = [p.id, p.model, p.voice].filter(Boolean).join(" · ");
@@ -5068,8 +5068,8 @@ window.CompanionModelsPage = (() => {
     };
 
     const blankLangOptionText = defaultBind
-      ? `跟随通用 TTS（当前生效：${defaultLabel}）`
-      : "跟随 AstrBot 当前会话的语音服务";
+      ? `跟随通用 TTS（${defaultBind}）`
+      : "跟随 AstrBot 会话默认";
     const test = v.lastTest;
     const channels = v.data.channels || [];
     const channelOverrideCount = channels.reduce((sum, ch) =>
@@ -5077,8 +5077,8 @@ window.CompanionModelsPage = (() => {
     const voiceChannelOptions = (item, selected) => {
       const baseEff = voiceEffectiveForLang(v, item.k);
       const followLabel = baseEff.primary
-        ? `跟随${item.n}（当前：${voiceProviderDisplay(providers, baseEff.primary)}）`
-        : `跟随${item.n}（AstrBot 会话）`;
+        ? `跟随${item.n}（${baseEff.primary}）`
+        : `跟随${item.n}（会话默认）`;
       return [
         `<option value="">${esc(followLabel)}</option>`,
         ...providers.map(p => `<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
@@ -6337,7 +6337,7 @@ window.CompanionModelsPage = (() => {
       ["remote", "远程 HTTP 服务"],
       ["jev", "OpenAI 兼容网关"],
       ["workers_ai", "Cloudflare Workers AI"],
-      ["gemini_decision", "Google Gemini Decision (gemini-decision-1)"],
+      ["gemini_decision", "Gemini Decision (Google)"],
     ];
     const astrbotProviderOptions = layaAstrbotProviderOptions(l, selectedAstrbotId);
     const astrbotField = mode === "astrbot"
@@ -6378,11 +6378,11 @@ window.CompanionModelsPage = (() => {
         ? '<span class="model-tag a">半开恢复探测中</span>'
         : `<span class="model-tag g">正常闭合${breakerFails > 0 ? ` · 已记录 ${breakerFails} 次失败` : ""}</span>`;
     const fallbackModeOptions = [
-      ["", "未启用备用通道（故障时回退本地规则）"],
-      ...(astrbotSupported ? [["astrbot", "备用 AstrBot 判断提供商"]] : []),
-      ["remote", "备用远程 HTTP（SystemOne）"],
+      ["", "未启用备用（回退本地规则）"],
+      ...(astrbotSupported ? [["astrbot", "备用 AstrBot 提供商"]] : []),
+      ["remote", "备用远程 SystemOne"],
       ["jev", "备用 OpenAI 兼容网关"],
-      ["gemini_decision", "备用 Google Gemini Decision"],
+      ["gemini_decision", "备用 Gemini Decision"],
     ];
     const fallbackConnFields = layaFallbackConnFieldsMarkup(l);
     const modelField = mode === "astrbot"
@@ -7559,7 +7559,11 @@ window.CompanionModelsPage = (() => {
       ["pol", "替换策略", "pol", "管理关键词换模、高价时段替代与拒答兜底"],
     ];
     return `<div class="model-subtabs" role="tablist" aria-label="功能模型视图">${tabs.map(([id, label, ic, desc]) => `<button type="button" role="tab" data-model-sub="${id}" aria-selected="${s.sub === id}" class="${s.sub === id ? "on" : ""}"><span class="model-subtab-icon">${icon(ICONS[ic])}</span><span class="model-subtab-copy"><b>${label}</b><small>${desc}</small></span></button>`).join("")}</div>`; }
-  function kpi(n, label, tone = "") { return `<div class="model-kpi ${tone}"><b>${n}</b><span>${esc(label)}</span></div>`; }
+  function kpi(n, label, tone = "") {
+    const plain = String(n ?? "").replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    const titleAttr = plain.length > 4 ? ` title="${esc(plain)}"` : "";
+    return `<div class="model-kpi ${tone}"><b${titleAttr}>${n}</b><span>${esc(label)}</span></div>`;
+  }
   function fnKpis(s) { const tasks = snapshot(s); const total = tasks.length; const providers = s.status?.providers.length || 0;
     const withFb = tasks.filter(fallbackFor).length; const own = tasks.filter(t => taskFields(t).some(nm => ownsField(t, nm))).length;
     return kpi(total, "需要模型的功能") + kpi(providers, "可用模型") + kpi(withFb, "已设回退", "g")
@@ -8267,9 +8271,8 @@ window.CompanionModelsPage = (() => {
         <div class="model-seg model-policy-modes" role="group" aria-label="替换策略">${modes.map(([id, label]) =>
           `<button type="button" data-model-pm="${id}" aria-pressed="${s.pm === id}" class="${s.pm === id ? "on" : ""}">${label}</button>`).join("")}</div>
         <label class="model-policy-task"><span>任务</span><select data-model-pol-task aria-label="当前编辑任务" ${s.loading || s.busy ? "disabled" : ""}>${policyTaskOptions(s, task)}</select></label>
-        <span class="model-grow"></span><span class="model-policy-scope-label">作用范围</span>
-        <div class="model-seg model-policy-scope" role="group" aria-label="替换策略作用范围">${scopes.map(([id, label]) =>
-          `<button type="button" data-model-scope="${id}" aria-pressed="${scope === id}" class="${scope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div>
+        <div class="model-policy-scope-group"><span class="model-policy-scope-label">作用范围</span><div class="model-seg model-policy-scope" role="group" aria-label="替换策略作用范围">${scopes.map(([id, label]) =>
+          `<button type="button" data-model-scope="${id}" aria-pressed="${scope === id}" class="${scope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div></div>
         ${task ? `<div class="model-pol-actions"><button type="button" class="button primary" data-policy-save="${esc(task.kind)}" ${s.busy || s.loading || s.denied || draft.stale || !dirty(task, draft) ? "disabled" : ""}>保存</button>
           <button type="button" class="button" data-policy-discard="${esc(task.kind)}" ${s.busy || s.loading || draft.pending ? "disabled" : ""}>放弃草稿</button></div>` : ""}
       </div>

@@ -460,7 +460,7 @@ test("SSOT voice fallback picker in models/voice browser E2E (desktop 1440x900 +
     assert.equal(geomCheck.fbRow, 8);
     assert.equal(geomCheck.fbOp, 6);
     assert.equal(geomCheck.fbRank, 4);
-    assert.equal(geomCheck.vtab, 12);
+    assert.equal(geomCheck.vtab, 8);
     assert.equal(geomCheck.pillTag, 6);
     assert.equal(geomCheck.chainBar, 8);
     assert.equal(geomCheck.chainNode, 6);

@@ -113,7 +113,7 @@
 }
 .host-options-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(180px, 280px);
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 320px);
   align-items: center;
   gap: var(--sp-4);
   min-width: 0;
@@ -160,7 +160,7 @@
 .host-options-percent input { min-height: 36px; padding: 0 var(--sp-2); }
 .host-options-number { width: 100%; max-width: 180px; min-height: 36px; padding: 0 var(--sp-2); }
 .host-options-text { width: 100%; max-width: 280px; min-height: 36px; padding: 0 var(--sp-2); }
-.host-options-select { width: 100%; max-width: 240px; min-height: 36px; padding: 0 var(--sp-2); cursor: pointer; }
+.host-options-select { width: 100%; max-width: 320px; min-height: 36px; padding: 0 var(--sp-2); cursor: pointer; }
 .host-options-inherit {
   display: inline-flex;
   align-items: center;
@@ -286,6 +286,9 @@
   margin-top: var(--sp-4);
 }
 .host-options-panel [hidden] { display: none !important; }
+@media (max-width: 760px) {
+  .host-options-select { max-width: none; width: 100%; min-height: 44px; }
+}
 @media (max-width: 680px) {
   .host-options-metrics-grid,
   .host-options-metrics-grid.is-two-col { grid-template-columns: minmax(0, 1fr); }
@@ -304,6 +307,7 @@
 }
 @container host-options (max-width: 560px) {
   .host-options-scope-badge { white-space: normal; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+  .host-options-select { max-width: none; width: 100%; min-height: 44px; }
   .host-options-metrics-grid,
   .host-options-metrics-grid.is-two-col { grid-template-columns: minmax(0, 1fr); }
   .host-options-row,

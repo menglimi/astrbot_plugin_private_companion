@@ -447,7 +447,7 @@ test("Scheme A SSOT + Dual-Scope + Auto-Follow + 3/3 Pinned Sync + Cross-Page St
 
     // 4. Verify truthful blank-language copy AND "测试合成" stays ENABLED on blank/inheriting language!
     const blankOptText = await frame.locator('[data-voice-provider] option[value=""]').textContent();
-    assert.match(blankOptText, /跟随通用 TTS（当前生效：CosyVoice_New/);
+    assert.match(blankOptText, /跟随通用 TTS（CosyVoice_New）/);
     assert.doesNotMatch(blankOptText, /跟随 AstrBot/);
     const testBtn = frame.locator("[data-ve-test]");
     assert.equal(await testBtn.isDisabled(), false, "test synthesis must stay enabled when language inherits default TTS");

@@ -2274,8 +2274,8 @@ test('private_debounce splits text and pure-image controls with progressive depe
 
   /* Choices, bounds, and role-shared layers match backend contract. */
   assert.deepEqual(plain(instance.state.container.fields.private_debounce_image_mode.choices), {
-    timed: '限时等待（超时后送入对话）',
-    infinite: '无限图片防抖（等补文字或凑满 8 张）',
+    timed: '限时等待（超时送入）',
+    infinite: '无限防抖（等补文字/满8张）',
   });
   for (const name of [
     'private_debounce_text_enabled', 'private_debounce_image_enabled',
