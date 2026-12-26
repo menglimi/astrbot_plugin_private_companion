@@ -261,11 +261,16 @@ class VoiceSemanticCoverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken, ["晚安，早点睡吧。"])
         self.assertEqual([type(part) for part in result.chain], [Record])
 
-        # User requested text-only: must NOT fall back to voice.
+        # User requested text-only (authoritative TurnIntentBundle): must NOT fall back to voice.
+        from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
+
         spoken = []
         event2 = FakeEvent()
-        prepared2 = {"context": object(), "event_id": "fb-2", "event_ref": "fb-2",
-                     "voice_reply_policy": policy, "native_input": NS(text="这次只发文字，不要语音")}
+        prepared2 = {
+            "context": object(), "event_id": "fb-2", "event_ref": "fb-2",
+            "voice_reply_policy": policy, "native_input": NS(text="这次只发文字，不要语音"),
+            "laya_turn_bundle": parse_turn_intent_bundle({"media_request": "text_only"}),
+        }
         prepare_core_reply_event(event2, prepared2, authorize=_allow)
         result2 = await prepare_core_reply_voice_message(
             event2, prepared2, MessageChain(chain=[Plain("好的，只发文字。")]),
@@ -295,7 +300,11 @@ class VoiceSemanticCoverageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(policy.uses_model_tags)
         response = LLMResponse(role="assistant", completion_text="这是一段普通回复。")
-        self.assertTrue(_should_repair({"prepared": {"voice_reply_policy": policy}}, response))
+        # Ambient partial turn with 0 authored tags does not force repair; explicit request still repairs.
+        self.assertFalse(_should_repair({"prepared": {"voice_reply_policy": policy}}, response))
+        self.assertTrue(
+            _should_repair({"prepared": {"voice_reply_policy": policy, "voice_explicit_request": True}}, response)
+        )
 
         provider = NS(
             provider_config={"type": "fishaudio_tts_api", "model": "drama-3"},

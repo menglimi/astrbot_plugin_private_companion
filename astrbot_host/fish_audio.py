@@ -7,6 +7,7 @@ import re
 from companion_v2.conversation.asmr_adapters import classify_fish_model_family
 from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
 from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+from companion_v2.sources.privacy import redact_secret_text
 from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
 
 from .breeze_audio import breeze_direction, is_breeze
@@ -229,18 +230,116 @@ def s3_pro_model(provider):
     return model if model in _S3_PRO_MODELS else ""
 
 
-class FishAudioHTTPError(RuntimeError):
-    """Non-200 or non-audio HTTP response from Fish Audio streaming TTS."""
+_MAX_ERROR_BODY_BYTES = 512
+_AUTH_ERROR_FIELD_RE = re.compile(r"\b(?:authorization|x-api-key|api[_-]?key|access[_-]?token)\b", re.IGNORECASE)
 
-    def __init__(self, status_code: int, message: str = ""):
+
+def _sanitize_error_body_snippet(raw: bytes | str, *, max_bytes: int = _MAX_ERROR_BODY_BYTES) -> str:
+    """Decode and secret-redact an upstream TTS error body bounded to ``<= max_bytes`` bytes."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw)[:max_bytes]
+        text = raw_bytes.decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        text = raw.encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="replace")
+    else:
+        return ""
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return ""
+    redacted = redact_secret_text(
+        _AUTH_ERROR_FIELD_RE.sub("authorization", collapsed),
+        placeholder="<REDACTED>",
+        redact_urls=True,
+    ).replace("[URL]", "<REDACTED_URL>")
+    encoded = redacted.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        redacted = encoded[: max(0, max_bytes - 3)].decode("utf-8", errors="ignore").rstrip() + "..."
+    return redacted
+
+
+async def _read_redacted_error_snippet(
+    response,
+    *,
+    max_bytes: int = _MAX_ERROR_BODY_BYTES,
+    read_timeout: float = 2.0,
+) -> str:
+    """Read at most ``max_bytes`` bytes from a non-200 or non-audio response and redact secrets."""
+    if response is None:
+        return ""
+    try:
+        aiter_bytes = getattr(response, "aiter_bytes", None)
+        if callable(aiter_bytes):
+            buf = bytearray()
+            aiter = aiter_bytes().__aiter__()
+            while len(buf) < max_bytes:
+                try:
+                    chunk = await asyncio.wait_for(aiter.__anext__(), timeout=read_timeout)
+                except StopAsyncIteration:
+                    break
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                buf.extend(chunk[: max_bytes - len(buf)])
+            return _sanitize_error_body_snippet(bytes(buf), max_bytes=max_bytes)
+        aread = getattr(response, "aread", None)
+        if callable(aread):
+            raw = await asyncio.wait_for(aread(), timeout=read_timeout)
+            return _sanitize_error_body_snippet(raw, max_bytes=max_bytes)
+        for attr in ("content", "text"):
+            val = getattr(response, attr, None)
+            if isinstance(val, (bytes, bytearray, str)) and val:
+                return _sanitize_error_body_snippet(val, max_bytes=max_bytes)
+    except Exception:
+        return ""
+    return ""
+
+
+class FishAudioHTTPError(RuntimeError):
+    """Non-200 HTTP response from Fish Audio streaming TTS."""
+
+    def __init__(self, status_code: int, message: str = "", *, body_snippet: str = ""):
         self.status_code = int(status_code)
-        super().__init__(message or f"Fish Audio HTTP {self.status_code}, audio unavailable")
+        self.body_snippet = str(body_snippet or "").strip()
+        if not message:
+            base = f"Fish Audio HTTP {self.status_code}, audio unavailable"
+            message = f"{base}: {self.body_snippet}" if self.body_snippet else base
+        super().__init__(message)
 
 
 class S3ProHTTPError(RuntimeError):
-    def __init__(self, status_code):
-        self.status_code = status_code
-        super().__init__(f"Fish Audio S3 Pro HTTP {status_code}")
+    """Non-200 HTTP response from Fish Audio S3 Pro TTS."""
+
+    def __init__(self, status_code: int, message: str = "", *, body_snippet: str = ""):
+        self.status_code = int(status_code)
+        self.body_snippet = str(body_snippet or "").strip()
+        if not message:
+            base = f"Fish Audio S3 Pro HTTP {self.status_code}"
+            message = f"{base}: {self.body_snippet}" if self.body_snippet else base
+        super().__init__(message)
+
+
+class TTSUnexpectedContentError(RuntimeError):
+    """HTTP 200 (or success) TTS response carrying non-audio content (e.g. relay JSON error)."""
+
+    def __init__(
+        self,
+        status_code: int = 200,
+        content_type: str = "",
+        *,
+        body_snippet: str = "",
+        message: str = "",
+    ):
+        self.status_code = int(status_code)
+        self.content_type = str(content_type or "").strip()
+        self.body_snippet = str(body_snippet or "").strip()
+        if not message:
+            base = (
+                f"TTS HTTP {self.status_code} unexpected content-type "
+                f"{self.content_type or 'unknown'}"
+            )
+            message = f"{base}: {self.body_snippet}" if self.body_snippet else base
+        super().__init__(message)
 
 
 _S3_PRO_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
@@ -387,9 +486,13 @@ async def synthesize_s3_pro(
             try:
                 async with client.stream("POST", "/tts", headers=headers, content=body) as response:
                     status = response.status_code
+                    content_type = str(response.headers.get("content-type", "") or "").lower()
                     if status == 200:
-                        if not response.headers.get("content-type", "").lower().startswith("audio/"):
-                            raise ValueError("Fish Audio S3 Pro returned an unexpected content type")
+                        if not content_type.startswith("audio/"):
+                            snippet = await _read_redacted_error_snippet(response)
+                            raise TTSUnexpectedContentError(
+                                status, content_type, body_snippet=snippet
+                            )
                         audio = bytearray()
                         async for chunk in iter_bytes_with_idle_timeout(
                             response, read_idle_timeout=read_idle_timeout
@@ -399,7 +502,8 @@ async def synthesize_s3_pro(
                                 break
                         return bytes(audio)
                     if status not in _S3_PRO_RETRYABLE_STATUSES or retry_delay is None:
-                        raise S3ProHTTPError(status)
+                        snippet = await _read_redacted_error_snippet(response)
+                        raise S3ProHTTPError(status, body_snippet=snippet)
             except retryable_errors:
                 if retry_delay is None:
                     raise
@@ -454,7 +558,10 @@ async def synthesize_fishaudio_stream(
                 if len(audio) > max_bytes:
                     break
             return bytes(audio)
-        raise FishAudioHTTPError(status)
+        snippet = await _read_redacted_error_snippet(response)
+        if status == 200:
+            raise TTSUnexpectedContentError(status, content_type, body_snippet=snippet)
+        raise FishAudioHTTPError(status, body_snippet=snippet)
 
 
 def supports_singsing(provider):
