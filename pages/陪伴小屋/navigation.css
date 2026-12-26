@@ -20,6 +20,7 @@
 /* 「全部功能」浮层。颜色一律走 --t-* 令牌：它现在是每次都能随手打开的
    主入口，写死的浅色值在夜间/胡桃木主题下会亮成一块白板。 */
 .navigation-dialog{position:fixed;inset:auto 12px calc(var(--sp-4) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));z-index:var(--z-drawer, 40);width:min(460px,calc(100% - 24px));max-height:min(74vh,690px);max-height:min(74dvh,690px);margin:0 auto;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift);overflow:auto}
+@media(min-width:761px){.navigation-dialog{inset:0;margin:auto}}
 .navigation-dialog::backdrop{background:var(--scrim)}
 .navigation-dialog-head{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;padding:var(--sp-3) var(--sp-4);background:var(--t-veil);border-bottom:1px solid var(--t-line)}
 .navigation-dialog-head :is(h1,h2){font-size:var(--fs-head);line-height:1.4;font-weight:600}
@@ -30,6 +31,7 @@
 .navigation-group .navigation-link{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-width:0;min-height:42px;padding:var(--sp-2) var(--sp-2);margin:0;text-align:left;color:var(--t-text);border-radius:var(--r-xs);font-size:var(--fs-body)}
 @media(max-width:420px){.navigation-group{grid-template-columns:minmax(0,1fr)}}
 .navigation-link svg{width:17px;height:17px;flex:none}
+.navigation-link .shell-cep-badge{flex:none;margin-left:auto;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-xs);border:1px solid color-mix(in srgb,var(--t-warn) 36%,var(--t-line));background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);font-weight:650;line-height:1}
 .navigation-link.active{background:var(--t-accent-quiet);color:var(--t-accent-ink);font-weight:600}
 .navigation-link:hover{background:var(--t-surface-soft)}
 .rail-link:focus-visible,.mobile-nav-link:focus-visible,.navigation-link:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
@@ -39,4 +41,8 @@
    于是 651–760 区间两套手机布局都不生效：外壳已经按窄屏排，
    左栏却还是 220px 的竖栏。真正的手机导航是 shell.js 的 #shellNav，
    这里的 .mobile-nav / #mainNav 在 DOM 里从来不存在，已删除。 */
+@media(max-width:760px),(pointer:coarse){
+  .navigation-dialog-head .icon-button{width:44px;height:44px;min-width:44px;min-height:44px}
+  .navigation-group .navigation-link{min-height:44px}
+}
 @media(min-width:1740px){.shell{margin-left:auto}}

@@ -460,10 +460,13 @@
     gap: calc(var(--sp-1) * .5);
     padding: var(--sp-1) calc(var(--sp-1) * 1.75);
   }
+  .shell-nav-link:has(.shell-cep-badge) {
+    min-width: 56px;
+  }
   .shell-nav-link .shell-cep-badge {
     position: absolute;
-    top: 4px;
-    right: 6px;
+    top: 2px;
+    right: 2px;
     margin-left: 0;
     min-width: 15px;
     height: 15px;
@@ -547,18 +550,25 @@
     inset: -4px 0;
   }
   .stage-topbar > .stage-role {
-    min-height: 40px;
-    height: 40px;
+    min-height: 44px;
     display: inline-flex;
     align-items: center;
-    padding: var(--sp-1) var(--sp-2);
+    padding: 0 var(--sp-2);
   }
-  #shellPanel .button.small { min-height: 44px; }
+  .stage-topbar .stage-role-picker {
+    min-height: 44px;
+    align-self: stretch;
+  }
+  #shellPanel .button,
+  #shellPanel .button.small,
+  .shell-panel-head .reply-diagnostics-link,
+  .shell-panel-head .shell-panel-secondary-action { min-height: 44px; }
   .search-scope button { min-height: 44px; }
   .rail-brand,
   .rail-foot .shell-nav-link,
   .stage-overlay-button,
   .stage-furniture-strip button,
+  #shellPanel .button,
   #shellPanel .button.small { touch-action: manipulation; }
 }
 @media (max-width: 420px) {
@@ -1195,6 +1205,8 @@ body.room-editing-exit .shell-side { pointer-events: none; }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) {
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas: "body";
+  background-image: none;
+  background-color: var(--t-canvas);
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) > .rail,
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .stage-region,
@@ -1210,16 +1222,17 @@ body.room-editing-exit .shell-side { pointer-events: none; }
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .shell-panel {
   min-width: 0;
+  min-height: 100dvh;
   overflow: visible;
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: var(--t-canvas);
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .shell-panel-body { padding: 0; }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) #self-panel-questionnaire .product-workspace {
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: var(--t-canvas);
 }
 
 /* 缩略卡片的角色名始终可见；空白区域保留返回小屋和拖动行为。
@@ -1301,8 +1314,16 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within 
   padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
   scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
 }
+#homeShell[data-away="true"] .shell-panel-body :where(input, textarea, select, button, .product-workspace) {
+  scroll-margin-bottom: calc(max(var(--shell-pip-avoid-h, 104px), var(--shell-pip-h, 104px)) + var(--sp-6));
+}
 #homeShell[data-away="true"] #shellPanel {
   scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
+}
+#homeShell[data-away="true"][data-pip-collapsed="true"] .shell-view,
+#homeShell[data-away="true"][data-pip-collapsed="true"] .shell-panel-body {
+  padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 0px) + var(--shell-pad));
+  scroll-padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 0px) + var(--shell-pad));
 }
 @media (min-width: 761px) {
   #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])):not(:has(.stage-region[data-role-card-collapsed="true"], .stage-region[data-role-card-docked="true"])) .shell-view,

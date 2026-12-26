@@ -207,6 +207,10 @@
   pointer-events:none;
 }
 /* 隐藏期间停用高斯模糊合成层，避免浏览器每帧回读 60fps WebGL 画布。 */
+body.is-entrance:not(.entrance-reveal) #toast{
+  opacity:0;
+  pointer-events:none;
+}
 .is-entrance:not(.entrance-reveal) .rail,
 .is-entrance:not(.entrance-reveal) .stage-region .stage-role,
 .is-entrance:not(.entrance-reveal) .stage-region .stage-overlay-button,

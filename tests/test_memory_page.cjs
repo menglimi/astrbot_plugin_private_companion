@@ -923,3 +923,92 @@ test('queue() 超时进入 uncertain 及同批次登记成功时，局部刷新�
   assert.equal(h.page.state.data.pending?.uncertain, false);
   assert.match(slots['#memory-recovery-slot'].innerHTML, /查看上次提交/, '登记成功后 #memory-recovery-slot 必须同步切换为「查看上次提交」');
 });
+
+test('abandoned 终态不计入待处理数，/overview 失败时待处理与全部批次标签不失真', async () => {
+  const h = harness();
+  await boot(h, []);
+  const area = {disabled: false, id: 'memory-area-reflections', dataset: {}};
+  area.closest = () => area;
+  h.element.__inside.add(area);
+  h.element.dispatch('click', {target: area});
+  await h.settle();
+
+  // 1) by_state 仅有 complete/empty/abandoned 时，待处理计数必须为 0（不误报 2）
+  h.reply(h.requests.filter(r => r.route === 'memory/reflections').at(-1), {items: [], next_cursor: null});
+  h.reply(h.requests.filter(r => r.route === 'memory/overview').at(-1), {
+    local: {reflections: {total: 12, by_state: {complete: 8, empty: 2, abandoned: 2}}},
+    linkage: {state: 'not_owner'},
+  });
+  await h.settle();
+  assert.equal(h.page.state.data.pendingCount, 0, 'abandoned 终态不得计入待处理批次');
+  assert.match(h.element.innerHTML, /data-reflection-view="pending"[^>]*>待处理 <b>0<\/b>/);
+  assert.match(h.element.innerHTML, /data-reflection-view="history"[^>]*>全部批次 <b>12<\/b>/);
+
+  // 2) 当 /overview 请求失败但待处理列表返回 3 批时，待处理标签应保留 3，全部批次显示 —
+  const historyBtn = {disabled: false, id: '', dataset: {reflectionView: 'history'}};
+  historyBtn.closest = () => historyBtn;
+  h.element.__inside.add(historyBtn);
+  h.element.dispatch('click', {target: historyBtn});
+  await h.settle();
+  h.reply(h.requests.filter(r => r.route === 'memory/reflections').at(-1), {items: [{batch_id: 'done-1', state: 'complete', receipts: {}}], next_cursor: null});
+  h.reply(h.requests.filter(r => r.route === 'memory/overview').at(-1), {local: {reflections: {total: 12, by_state: {complete: 8, empty: 2, abandoned: 2}}}, linkage: {state: 'not_owner'}});
+  await h.settle();
+
+  const pendingBtn = {disabled: false, id: '', dataset: {reflectionView: 'pending'}};
+  pendingBtn.closest = () => pendingBtn;
+  h.element.__inside.add(pendingBtn);
+  h.element.dispatch('click', {target: pendingBtn});
+  await h.settle();
+  const pendingItems = [1, 2, 3].map(n => ({batch_id: 'p-' + n, state: 'failed', state_label: '整理失败', summary: '失败 ' + n, receipts: {}, remaining_sources: 2}));
+  h.reply(h.requests.filter(r => r.route === 'memory/reflections').at(-1), {items: pendingItems, next_cursor: null});
+  h.requests.filter(r => r.route === 'memory/overview').at(-1).reject(new Error('overview_unavailable'));
+  await h.settle();
+  assert.equal(h.page.state.data.pendingCount, 3);
+  assert.match(h.element.innerHTML, /data-reflection-view="pending"[^>]*>待处理 <b>3<\/b>/, 'overview 失败时待处理标签应复用真实 pendingCount');
+  assert.match(h.element.innerHTML, /data-reflection-view="history"[^>]*>全部批次 <b>—<\/b>/, 'overview 失败时全部批次应显示 — 而非 0');
+});
+
+test('移动端 <=880px 进入整理与修复及切换全部批次时不自动撑开全屏详情覆层', async () => {
+  const h = harness();
+  h.window.matchMedia = query => ({matches: String(query).includes('880px')});
+  await boot(h, []);
+  const area = {disabled: false, id: 'memory-area-reflections', dataset: {}};
+  area.closest = () => area;
+  h.element.__inside.add(area);
+  h.element.dispatch('click', {target: area});
+  await h.settle();
+
+  const b1 = {batch_id: 'm-1', state: 'failed', state_label: '整理失败', summary: '移动端批次一', receipts: {}, remaining_sources: 5};
+  h.reply(h.requests.filter(r => r.route === 'memory/reflections').at(-1), {items: [b1], next_cursor: null});
+  h.reply(h.requests.filter(r => r.route === 'memory/overview').at(-1), {local: {reflections: {total: 1, by_state: {failed: 1}}}, linkage: {state: 'not_owner'}});
+  await h.settle();
+
+  assert.equal(h.page.state.data.detailId, null, '窄屏首次进入整理与修复不应自动选中首个批次劫持全屏');
+  assert.equal(h.page.state.data.detail, null);
+  assert.doesNotMatch(h.element.innerHTML, /class="mem-detail is-open"/);
+
+  // 切换到全部批次时同样不得自动弹出全屏覆层
+  const historyBtn = {disabled: false, id: '', dataset: {reflectionView: 'history'}};
+  historyBtn.closest = () => historyBtn;
+  h.element.__inside.add(historyBtn);
+  h.element.dispatch('click', {target: historyBtn});
+  await h.settle();
+  h.reply(h.requests.filter(r => r.route === 'memory/reflections').at(-1), {items: [{batch_id: 'h-1', state: 'complete', state_label: '已完成', summary: '历史一', receipts: {}}], next_cursor: null});
+  h.reply(h.requests.filter(r => r.route === 'memory/overview').at(-1), {local: {reflections: {total: 12, by_state: {complete: 12}}}, linkage: {state: 'not_owner'}});
+  await h.settle();
+  assert.equal(h.page.state.data.detailId, null, '窄屏切换到全部批次也不得自动弹出全屏详情');
+  assert.doesNotMatch(h.element.innerHTML, /class="mem-detail is-open"/);
+
+  // 仅在用户显式点击某个批次后才打开详情抽屉
+  const batchBtn = {disabled: false, id: '', dataset: {batchIndex: '0'}};
+  batchBtn.closest = () => batchBtn;
+  h.element.__inside.add(batchBtn);
+  h.element.dispatch('click', {target: batchBtn});
+  await h.settle();
+  const detailReq = h.requests.filter(r => r.route === 'memory/reflections' && r.values?.batch_id === 'h-1').at(-1);
+  assert.ok(detailReq);
+  h.reply(detailReq, {batch_id: 'h-1', state: 'complete', state_label: '已完成', summary: '历史一', receipts: {}});
+  await h.settle();
+  assert.equal(h.page.state.data.detailId, 'h-1');
+  assert.match(h.element.innerHTML, /class="mem-detail is-open"/);
+});

@@ -556,6 +556,25 @@ window.CompanionRoleCard = (() => {
       }));
       select.value = currentKey();
       select.disabled = choices.length < 2;
+      if (typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+        window.CompanionEntityPicker.enhanceSelect(select, {
+          title: "切换小屋角色",
+          subtitle: "角色设置与资料将跟随所选角色",
+          block: true,
+          compact: true,
+          icon: "house",
+          triggerAttr: "data-role-card-choice-trigger",
+          searchPlaceholder: "搜索账号或角色名称…",
+          parseOption(opt, base) {
+            const parts = base.title.split(" · ");
+            return {
+              title: parts.length > 1 ? parts.slice(1).join(" · ") : base.title,
+              subtitle: parts.length > 1 ? parts[0] : "",
+              icon: "house",
+            };
+          },
+        });
+      }
       status.textContent = product.browserPreferencesNotice()
         || (choices.length ? "角色设置与资料跟随这里的选择。" : "尚无可选角色。");
       if (isAway() && (shouldDefaultMobileCollapse() || shouldCollapseDesktop())) setCollapsed(true);
@@ -598,7 +617,8 @@ window.CompanionRoleCard = (() => {
       menu.hidden = false;
       toggle.setAttribute("aria-expanded", "true");
       placeMenu();
-      select.focus({preventScroll: true});
+      const pickerTrigger = menu.querySelector("[data-role-card-choice-trigger]");
+      (pickerTrigger || select).focus({preventScroll: true});
     });
     select.addEventListener("change", async () => {
       const key = select.value;

@@ -536,7 +536,7 @@
 
 .cep-cap-field-switch {
   display: flex;
-  align-items: center;
+  align-items: start;
   justify-content: space-between;
   gap: var(--sp-3);
   width: 100%;
@@ -551,6 +551,10 @@
   text-align: start;
   cursor: pointer;
   scroll-margin-block: 6rem;
+}
+
+.cep-cap-field-switch > .cep-cap-switch-track {
+  margin-top: 2px;
 }
 
 .cep-cap-field-switch.is-changed {
@@ -1187,6 +1191,21 @@
 
   .cep-cap-strip-actions > * {
     flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .cep-cap-service-toggle,
+  .cep-cap-config-link,
+  .cep-cap-jump-btn,
+  .cep-cap-action-btn,
+  .cep-cap-form-btn,
+  .cep-cap-input,
+  .cep-cap-select,
+  .cep-cap-card .cep-cap-field .cep-cap-input-wrap input.cep-cap-input,
+  .cep-cap-card .cep-cap-field .cep-cap-input-wrap select.cep-cap-select,
+  .cep-cap-field .ep-trigger {
+    min-height: 44px;
   }
 }
 

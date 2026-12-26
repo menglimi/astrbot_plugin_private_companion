@@ -156,38 +156,35 @@ body.reduce-motion {
 }
 
 /* 通用模态弹窗（含确认框、导航弹层、角色档案整理/迁入/导入、状态设置、作品阅读、联系测试等）：
-   统一采用柔和上浮缩放进场 + 平滑退场，不干扰右侧滑出抽屉与独立搜索弹窗。 */
-dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog) {
+   统一采用柔和上浮缩放进场 + 平滑退场，用 :where() 零优先级包裹并排除右侧抽屉、
+   独立搜索弹窗与主题化实体选择器（.ep-dialog），避免覆写移动端 Bottom Sheet 滑入动效。 */
+:where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog)) {
   opacity: 0;
   transform: translate3d(0, 10px, 0) scale(.975);
   transition: opacity var(--motion-dur-exit) var(--motion-ease-in),
     transform var(--motion-dur-exit) var(--motion-ease-in),
     display var(--motion-dur-exit) allow-discrete,
     overlay var(--motion-dur-exit) allow-discrete;
-  transition-duration: var(--motion-dur-exit) !important;
 }
-dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open] {
+:where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog))[open] {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
   transition: opacity var(--motion-dur-enter) var(--motion-ease-out),
     transform var(--motion-dur-enter) var(--motion-ease-out),
     display var(--motion-dur-enter) allow-discrete,
     overlay var(--motion-dur-enter) allow-discrete;
-  transition-duration: var(--motion-dur-enter) !important;
 }
-dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)::backdrop {
+:where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog))::backdrop {
   opacity: 0;
   transition: opacity var(--motion-dur-exit) var(--motion-ease-in),
     display var(--motion-dur-exit) allow-discrete,
     overlay var(--motion-dur-exit) allow-discrete;
-  transition-duration: var(--motion-dur-exit) !important;
 }
-dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open]::backdrop {
+:where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog))[open]::backdrop {
   opacity: 1;
   transition: opacity var(--motion-dur-enter) var(--motion-ease-out),
     display var(--motion-dur-enter) allow-discrete,
     overlay var(--motion-dur-enter) allow-discrete;
-  transition-duration: var(--motion-dur-enter) !important;
 }
 
 /* #searchDialog 开合动画由 styles.css 的 @keyframes search-dialog-in/out 独立驱动，避免与 allow-discrete 双引擎竞争。 */
@@ -214,11 +211,11 @@ dialog:not([open])::backdrop { pointer-events: none; }
   transition: opacity 220ms ease-out, display 260ms allow-discrete, overlay 260ms allow-discrete;
 }
 @starting-style {
-  dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open] {
+  :where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog))[open] {
     opacity: 0;
     transform: translate3d(0, 10px, 0) scale(.975);
   }
-  dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog)[open]::backdrop { opacity: 0; }
+  :where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog))[open]::backdrop { opacity: 0; }
   :is(#detailDialog, .detail-dialog)[open] { opacity: 0; transform: translate3d(100%, 0, 0); }
   :is(#detailDialog, .detail-dialog)[open]::backdrop { opacity: 0; }
 }
@@ -390,7 +387,7 @@ body.reduce-motion .is-search-target {
 :root[data-motion="low"] #homeShell :is(.shell-nav-link, .stage-overlay-button, .stage-furniture-strip button):is(:hover, :active),
 :root[data-motion="low"] #homeShell .shell-nav-link:hover svg,
 :root[data-motion="low"] :is(#detailDialog, .detail-dialog, #searchDialog, #navigationDialog),
-:root[data-motion="low"] dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog),
+:root[data-motion="low"] :where(dialog:not(#detailDialog):not(.detail-dialog):not(#searchDialog):not(.ep-dialog)),
 :root[data-motion="low"] :is(.reply-preview-modal-card, .output-album-lightbox-card, .wb-context-tip) { transform: none; }
 :root[data-motion="low"] #toast { transform: translate(-50%, 0); }
 :root[data-motion="off"] :is(#homeShell, #detailDialog, .detail-dialog, #searchDialog, #navigationDialog) *,

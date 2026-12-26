@@ -132,7 +132,7 @@ test("窗口切换、按项检索、键盘操作、撤销与过期保存", {skip
   const chooser = page.locator(".cep-plugin select");
   assert.deepEqual(await page.evaluate(()=>window.readRoute),["integration/permissions",
     {bot_id:"bot",target_id:"target-a",role_id:"self"}]);
-  assert.equal(await chooser.inputValue(), "");
+  assert.equal(await chooser.inputValue(), "astrbot_plugin_map_companion");
   await chooser.selectOption("astrbot_plugin_map_companion");
   for (const row of fields) {
     const node = page.locator(row.location.selector);
@@ -288,4 +288,53 @@ test("单扩展自动选中、三组中文卡片、弱化英文键、一键勾�
     await page.setViewportSize({width, height: 820});
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+});
+
+test("空扩展（extensions: []）与未选窗口时不渲染 15 个灰掉的开关墙，仅保留空态与能力服务联动", {skip:!chromium}, async t => {
+  const browser = await chromium.launch({
+    headless:true, executablePath:process.env.PLAYWRIGHT_EXECUTABLE_PATH || undefined,
+    args:["--disable-background-networking", "--disable-component-update", "--disable-sync",
+          "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-gpu"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844}, reducedMotion:"reduce"});
+  page.setDefaultTimeout(5000);
+  await page.route("**/*", route => route.abort());
+  await page.setContent('<!doctype html><html data-theme-ready data-room-ready><body>' +
+    '<main class="action-page"><div id="cepAuthorizationWorkspace"></div></main></body></html>');
+  for (const file of ["home-bundle.css","subpages-bundle.css","cep-authorization.css"]) await page.addStyleTag({path:join(source, file)});
+  await page.addScriptTag({content:script});
+
+  await page.evaluate(async () => {
+    const module = window.CompanionCepAuthorization;
+    window.target = {bot_id: "bot", target_id: "zero-win", role_id: "kazusa"};
+    await module.mount(document.querySelector("#cepAuthorizationWorkspace"), {
+      getTarget: () => window.target,
+      api: async () => ({
+        context_key: "zero-win",
+        pending_count: 0,
+        extensions: [],
+        services: [{service_type: "web_fetch", provider_id: "wf", provider_title: "网页正文抓取", enabled: true}],
+      }),
+    });
+  });
+
+  const state = await page.evaluate(() => {
+    const grantsBody = document.querySelector(".cep-grants-body");
+    const recommend = document.querySelector('[data-cep-action="recommend"]');
+    const empty = document.querySelector(".cep-picker-empty");
+    const services = document.querySelector(".cep-services-section");
+    return {
+      grantsHidden: Boolean(grantsBody?.hidden),
+      grantsHeight: grantsBody ? Math.round(grantsBody.getBoundingClientRect().height) : -1,
+      recommendHidden: Boolean(recommend?.hidden),
+      emptyVisible: Boolean(empty && empty.getBoundingClientRect().height > 0),
+      servicesVisible: Boolean(services && !services.hidden && services.getBoundingClientRect().height > 0),
+    };
+  });
+  assert.equal(state.grantsHidden, true, "空扩展时必须隐藏 .cep-grants-body，消除 15 项灰开关墙");
+  assert.equal(state.grantsHeight, 0, "隐藏后的 .cep-grants-body 高度必须为 0");
+  assert.equal(state.recommendHidden, true, "空扩展时应隐藏「勾选推荐同频」按钮");
+  assert.equal(state.emptyVisible, true, "空扩展提示卡必须可见");
+  assert.equal(state.servicesVisible, true, "能力服务联动区块必须保持可见");
 });

@@ -1715,6 +1715,22 @@ window.CompanionProduct = (() => {
   function executorLabel(plan) {
     return plan.executor_is_current ? "当前私聊窗口" : "同一角色的其他私聊窗口";
   }
+  function hydrateLucide(root = document) {
+    if (!root || typeof window === "undefined" || typeof window.lucide?.createIcons !== "function") return;
+    const pending = root.querySelectorAll?.("i[data-lucide], span[data-lucide]");
+    if (pending && !pending.length) return;
+    try {
+      const hasRendered = Boolean(root.querySelectorAll?.("svg[data-lucide]")?.length);
+      if (hasRendered && pending?.length) {
+        window.lucide.createIcons({
+          root: { querySelectorAll: sel => (sel === "[data-lucide]" ? pending : []) },
+          attrs: { "aria-hidden": "true" },
+        });
+      } else {
+        window.lucide.createIcons({ root, attrs: { "aria-hidden": "true" } });
+      }
+    } catch (_) {}
+  }
   function renderScope(fallbackRole = "陪伴") {
     notifyScope();
     const root = document.getElementById("stageRole"); if(!root) return;
@@ -1722,9 +1738,28 @@ window.CompanionProduct = (() => {
     const currentLabel = role() ? roleLabel() : fallbackRole;
     if (catalog && role() && choices.length > 1) {
       root.innerHTML = `<label class="stage-role-picker"><span class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></span><i class="stage-role-caret" data-lucide="chevron-down" aria-hidden="true"></i><select id="product-role" aria-label="切换人格或角色" ${loading?"disabled":""}>${choices.map(item=>`<option value="${e(roleChoiceKey(item))}" ${item.role.role_id===selected.role_id&&item.target.bot_id===selected.bot_id?"selected":""}>${e(roleLabel(item.role)+" · "+accountLabel(item.target))}</option>`).join("")}</select></label>`;
+      const roleSelect = root.querySelector("#product-role");
+      if (roleSelect && typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+        window.CompanionEntityPicker.enhanceSelect(roleSelect, {
+          mode: "label-wrapper",
+          title: "切换小屋角色",
+          subtitle: "选择要在陪伴小屋中查看和配置的角色",
+          searchPlaceholder: "搜索角色或账号名称…",
+          parseOption(opt, base) {
+            const parts = base.title.split(" · ");
+            return {
+              title: parts[0] || base.title,
+              subtitle: parts.length > 1 ? parts.slice(1).join(" · ") : "",
+              icon: "house",
+            };
+          },
+        });
+      }
+      hydrateLucide(root);
       return;
     }
     root.innerHTML = `<h2 class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></h2>`;
+    hydrateLucide(root);
   }
   const empty = text => `<div class="product-empty">${e(text)}</div>`;
   function unavailable(name) {return loading?"正在读取…":failures[name] || (!catalog?notice:!role()?.[name+"_api"]?"当前角色尚未提供这个工作区":"尚无记录");}

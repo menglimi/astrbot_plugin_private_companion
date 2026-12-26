@@ -32,6 +32,9 @@
 .confirmation-dialog[data-intent="danger"] #confirmationAccept { color: var(--t-text-invert); background: var(--t-risk); border-color: var(--t-risk); }
 .confirmation-dialog[data-intent="danger"] #confirmationAccept:hover { filter: brightness(.94); }
 .confirmation-dialog[data-has-save="true"] #confirmationAccept { color: var(--t-risk-ink); background: transparent; border-color: var(--t-line-firm); }
+@media (max-width: 760px), (pointer: coarse) {
+  .confirmation-actions .button { min-height: 44px; }
+}
 @media (max-width: 560px) {
   .confirmation-dialog { width: calc(100vw - 24px); }
   .confirmation-copy { gap: var(--sp-3); padding: var(--sp-5); }

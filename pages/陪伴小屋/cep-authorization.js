@@ -9,6 +9,11 @@
     'room_state.sync',
   ]);
 
+  const INLINE_CARDS_MAX = 4;
+
+  const PUZZLE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0Z"/></svg>';
+  const CHEVRON_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>';
+
   const groups = [
     {
       id: 'basic',
@@ -63,6 +68,7 @@
     'audio.transcribe': '音频转写',
   });
   let active = null;
+  let activeController = null;
 
   function displayExtensionName(entry) {
     if (entry && typeof entry === 'object') {
@@ -71,6 +77,51 @@
       return String(entry.extension_id || '');
     }
     return String(entry || '');
+  }
+
+  function isEntryNeedsReview(entry) {
+    if (!entry || !entry.connected) return false;
+    if (typeof entry.needs_review === 'boolean') return entry.needs_review;
+    const requested = Array.isArray(entry.requested) ? entry.requested : [];
+    const granted = Array.isArray(entry.granted) ? entry.granted : [];
+    if (!requested.length && !granted.length) return false;
+    return !granted.length;
+  }
+
+  function extensionSubtitle(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const desc = typeof entry.description === 'string' ? entry.description.trim() : '';
+    if (desc) return desc;
+    const requested = Array.isArray(entry.requested) ? entry.requested : [];
+    const granted = Array.isArray(entry.granted) ? entry.granted : [];
+    if (!entry.connected) return '扩展当前已断开，可取消已有授权';
+    if (isEntryNeedsReview(entry)) {
+      return requested.length ? '申请了 ' + requested.length + ' 项私聊能力，待你确认' : '待你确认私聊联动授权';
+    }
+    if (granted.length) {
+      const total = Math.max(requested.length, granted.length);
+      return '已授权 ' + granted.length + ' / ' + total + ' 项共享能力';
+    }
+    return requested.length ? '可按需开启 ' + requested.length + ' 项共享能力' : '当前未开启私聊共享';
+  }
+
+  function extensionStatusMeta(entry) {
+    if (!entry || typeof entry !== 'object') {
+      return {text: '未选择', tone: 'neutral', dot: false};
+    }
+    const requested = Array.isArray(entry.requested) ? entry.requested : [];
+    const granted = Array.isArray(entry.granted) ? entry.granted : [];
+    if (isEntryNeedsReview(entry)) {
+      return {text: '待确认', tone: 'warn', dot: true};
+    }
+    if (!entry.connected) {
+      return {text: '已断开', tone: 'muted', dot: false};
+    }
+    if (granted.length > 0) {
+      const total = Math.max(requested.length, granted.length);
+      return {text: '已授权 ' + granted.length + '/' + total, tone: 'ok', dot: true};
+    }
+    return {text: '未开启', tone: 'neutral', dot: false};
   }
 
   function serviceTypeLabel(serviceType) {
@@ -120,10 +171,7 @@
   function summarizePermissions(data) {
     const extensions = Array.isArray(data?.extensions) ? data.extensions : [];
     const connected = extensions.filter(row => row?.connected);
-    const pendingExtensions = connected.filter(row => {
-      if (typeof row.needs_review === 'boolean') return row.needs_review;
-      return !(Array.isArray(row.granted) && row.granted.length);
-    });
+    const pendingExtensions = connected.filter(row => isEntryNeedsReview(row));
     const pendingCount = typeof data?.pending_count === 'number'
       ? Math.max(0, data.pending_count)
       : pendingExtensions.length;
@@ -138,6 +186,7 @@
       pendingCount,
       needsAttention,
       pendingExtensionIds: pendingExtensions.map(row => row.extension_id),
+      pendingExtensionNames: pendingExtensions.map(row => displayExtensionName(row)),
       label: needsAttention ? (pendingCount === 1 ? '1 个扩展待确认' : pendingCount + ' 个扩展待确认') : '',
     };
   }
@@ -185,9 +234,22 @@
     }
   }
 
+  function prefersReducedMotion() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return true;
+    const motion = document.documentElement?.dataset?.motion;
+    if (motion === 'low' || motion === 'off') return true;
+    if (document.body?.classList?.contains('reduce-motion')) return true;
+    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  }
+
   function unmount() {
     active?.abort();
     active = null;
+    activeController = null;
+  }
+
+  function focusPending() {
+    return activeController?.focusPending?.() || false;
   }
 
   function mount(root, {api, getTarget}) {
@@ -201,6 +263,7 @@
     let snapshot = null;
     let blocked = false;
     let operation = 0;
+    let pulseTimer = 0;
     const current = () => !lifetime.signal.aborted && JSON.stringify(selection(getTarget)) === scope;
     const on = (node, event, handler) => node.addEventListener(event, handler, {signal: lifetime.signal});
     const make = (parent, tag, cls, text) => {
@@ -217,8 +280,14 @@
     const total = make(header, 'span', 'cep-summary');
     make(root, 'p', 'cep-intro', '每个私聊窗口独立授权，绝不跨人或向群聊共享。取消授权会立刻阻止后续访问，已保存的历史内容会保留。');
     const toolbar = make(root, 'div', 'cep-toolbar');
-    const label = make(toolbar, 'label', 'cep-plugin', '选择扩展');
-    const chooser = make(label, 'select');
+    const pickerWrap = make(toolbar, 'div', 'cep-picker-wrap');
+    const label = make(pickerWrap, 'label', 'cep-plugin');
+    make(label, 'span', 'cep-plugin-label', '选择扩展');
+    const chooser = make(label, 'select', 'cep-native-select');
+    chooser.setAttribute('aria-label', '选择扩展');
+    chooser.setAttribute('tabindex', '-1');
+    chooser.setAttribute('aria-hidden', 'true');
+    const pickerSurface = make(pickerWrap, 'div', 'cep-picker-surface');
     const button = (parent, text, cls = '') => {
       const btn = make(parent, 'button', 'button small' + (cls ? ' ' + cls : ''), text);
       btn.type = 'button';
@@ -233,8 +302,10 @@
     status.id = 'cepPermissionStatus';
     const controls = new Map();
     const groupMeta = new Map();
+    const grantsBody = make(root, 'div', 'cep-grants-body');
+    grantsBody.hidden = true;
     for (const group of groups) {
-      const section = make(root, 'section', 'cep-section cep-section--' + group.id);
+      const section = make(grantsBody, 'section', 'cep-section cep-section--' + group.id);
       section.dataset.cepGroup = group.id;
       const sectionHead = make(section, 'div', 'cep-section-head');
       const titleWrap = make(sectionHead, 'div', 'cep-section-title');
@@ -271,7 +342,7 @@
         });
       }
     }
-    const footer = make(root, 'div', 'cep-footer');
+    const footer = make(grantsBody, 'div', 'cep-footer');
     const changes = make(footer, 'span');
     const revoke = button(footer, '全部取消');
     const reset = button(footer, '还原选择');
@@ -297,6 +368,167 @@
     servicesStatus.setAttribute('aria-live', 'polite');
     servicesStatus.hidden = true;
     const servicesRows = make(servicesSection, 'div', 'cep-services-list');
+
+    function selectExtension(extensionId) {
+      if (!current() || chooser.disabled) return;
+      if (chooser.value === extensionId) return;
+      chooser.value = extensionId;
+      chooser.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+
+    function openExtensionSheet(triggerEl) {
+      const extensions = Array.isArray(snapshot?.extensions) ? snapshot.extensions : [];
+      if (!extensions.length || chooser.disabled) return false;
+      const picker = window.CompanionEntityPicker;
+      if (!picker || typeof picker.open !== 'function') return false;
+      const pendingCount = extensions.filter(row => isEntryNeedsReview(row)).length;
+      const items = extensions.map(entry => {
+        const badge = extensionStatusMeta(entry);
+        return {
+          value: entry.extension_id,
+          title: displayExtensionName(entry),
+          subtitle: extensionSubtitle(entry),
+          icon: 'puzzle',
+          tone: badge.tone,
+          badge,
+          searchText: [displayExtensionName(entry), entry.description || '', entry.extension_id].join(' '),
+        };
+      });
+      return picker.open({
+        title: '选择外部扩展',
+        subtitle: '共 ' + extensions.length + ' 个扩展' + (pendingCount ? ' · ' + pendingCount + ' 个待确认' : ''),
+        items,
+        value: chooser.value,
+        searchable: true,
+        searchPlaceholder: '搜索扩展名称或说明…',
+        trigger: triggerEl || null,
+        onSelect(value) {
+          selectExtension(value);
+        },
+      });
+    }
+
+    function makeStatusBadge(meta) {
+      const pill = document.createElement('span');
+      pill.className = 'cep-ext-pill cep-ext-pill--' + meta.tone;
+      if (meta.dot) {
+        const dot = document.createElement('span');
+        dot.className = 'cep-ext-pill-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        pill.append(dot);
+      }
+      const txt = document.createElement('span');
+      txt.textContent = meta.text;
+      pill.append(txt);
+      return pill;
+    }
+
+    function renderPickerSurface() {
+      const hadFocus = typeof document !== 'undefined' && pickerSurface.contains(document.activeElement);
+      pickerSurface.replaceChildren();
+      const extensions = Array.isArray(snapshot?.extensions) ? snapshot.extensions : [];
+      const disabled = pending || blocked || !extensions.length;
+
+      if (!extensions.length) {
+        const empty = make(pickerSurface, 'div', 'cep-picker-empty',
+          !target ? '请先在顶部选择具体的私聊窗口'
+            : pending ? '正在读取可用扩展…'
+              : '当前尚无支持私聊授权的扩展');
+        empty.dataset.cepPickerMode = 'empty';
+        return;
+      }
+
+      if (extensions.length <= INLINE_CARDS_MAX) {
+        const grid = make(pickerSurface, 'div', 'cep-ext-cards');
+        grid.setAttribute('role', 'radiogroup');
+        grid.setAttribute('aria-label', '选择外部扩展');
+        grid.dataset.cepPickerMode = 'cards';
+        grid.dataset.count = String(extensions.length);
+
+        extensions.forEach((entry, idx) => {
+          const isSelected = entry.extension_id === chooser.value;
+          const statusMeta = extensionStatusMeta(entry);
+          const needsReview = isEntryNeedsReview(entry);
+          const card = make(grid, 'button', 'cep-ext-card');
+          card.type = 'button';
+          card.setAttribute('role', 'radio');
+          card.setAttribute('aria-checked', String(isSelected));
+          card.tabIndex = isSelected || (!chooser.value && idx === 0) ? 0 : -1;
+          card.disabled = disabled;
+          card.dataset.cepExtCard = entry.extension_id;
+          card.dataset.needsReview = String(needsReview);
+          if (!entry.connected) card.dataset.disconnected = 'true';
+
+          const iconWrap = make(card, 'span', 'cep-ext-icon');
+          iconWrap.setAttribute('aria-hidden', 'true');
+          iconWrap.innerHTML = PUZZLE_ICON;
+
+          const body = make(card, 'span', 'cep-ext-body');
+          const top = make(body, 'span', 'cep-ext-top');
+          const nameEl = make(top, 'strong', 'cep-ext-name', displayExtensionName(entry));
+          nameEl.title = displayExtensionName(entry);
+          top.append(makeStatusBadge(statusMeta));
+          const descText = extensionSubtitle(entry);
+          const descEl = make(body, 'span', 'cep-ext-desc', descText);
+          descEl.title = descText;
+
+          on(card, 'click', () => selectExtension(entry.extension_id));
+          on(card, 'keydown', event => {
+            if (disabled) return;
+            if (event.key === 'ArrowRight' || event.key === 'ArrowDown' || event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+              event.preventDefault();
+              const delta = (event.key === 'ArrowRight' || event.key === 'ArrowDown') ? 1 : -1;
+              const nextIdx = (idx + delta + extensions.length) % extensions.length;
+              const nextEntry = extensions[nextIdx];
+              selectExtension(nextEntry.extension_id);
+              const nextBtn = pickerSurface.querySelector('[data-cep-ext-card="' + (globalThis.CSS?.escape?.(nextEntry.extension_id) || nextEntry.extension_id) + '"]');
+              nextBtn?.focus?.({preventScroll: true});
+            }
+          });
+        });
+        if (hadFocus) {
+          pickerSurface.querySelector('[aria-checked="true"]')?.focus?.({preventScroll: true});
+        }
+        return;
+      }
+
+      // > 4 extensions: trigger button showing current selected extension card + count, opening Bottom Sheet / Modal
+      const currentEntry = extensions.find(row => row.extension_id === chooser.value) || extensions[0];
+      const statusMeta = extensionStatusMeta(currentEntry);
+      const pendingCount = extensions.filter(row => isEntryNeedsReview(row)).length;
+      const trigger = make(pickerSurface, 'button', 'cep-ext-trigger');
+      trigger.type = 'button';
+      trigger.disabled = disabled;
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.dataset.cepPickerMode = 'sheet';
+      trigger.dataset.cepExtTrigger = '';
+      if (isEntryNeedsReview(currentEntry)) trigger.dataset.needsReview = 'true';
+
+      const iconWrap = make(trigger, 'span', 'cep-ext-icon');
+      iconWrap.setAttribute('aria-hidden', 'true');
+      iconWrap.innerHTML = PUZZLE_ICON;
+
+      const body = make(trigger, 'span', 'cep-ext-body');
+      const top = make(body, 'span', 'cep-ext-top');
+      make(top, 'strong', 'cep-ext-name', displayExtensionName(currentEntry));
+      top.append(makeStatusBadge(statusMeta));
+      const descText = extensionSubtitle(currentEntry);
+      const descEl = make(body, 'span', 'cep-ext-desc', descText);
+      descEl.title = descText;
+
+      const metaRight = make(trigger, 'span', 'cep-ext-trigger-right');
+      make(metaRight, 'span', 'cep-ext-count',
+        pendingCount ? (pendingCount + ' 待确认 / 共 ' + extensions.length) : ('共 ' + extensions.length + ' 个'));
+      const caret = make(metaRight, 'span', 'cep-ext-caret');
+      caret.setAttribute('aria-hidden', 'true');
+      caret.innerHTML = CHEVRON_ICON;
+
+      on(trigger, 'click', () => {
+        openExtensionSheet(trigger);
+      });
+      if (hadFocus) trigger.focus?.({preventScroll: true});
+    }
 
     function renderServices() {
       if (lifetime.signal.aborted) return;
@@ -376,6 +608,15 @@
       }
     }
 
+    function pickDefaultExtensionId(extensions, preferred) {
+      if (preferred && extensions.some(row => row.extension_id === preferred)) return preferred;
+      const firstPending = extensions.find(row => isEntryNeedsReview(row));
+      if (firstPending) return firstPending.extension_id;
+      const firstConnected = extensions.find(row => row.connected);
+      if (firstConnected) return firstConnected.extension_id;
+      return extensions[0]?.extension_id || '';
+    }
+
     function install(data, selected, written) {
       if (!data?.context_key || !Array.isArray(data.extensions)) throw new Error('permissions unavailable');
       const previous = snapshot;
@@ -384,20 +625,14 @@
       chooser.add(new Option(data.extensions.length ? '请选择扩展' : '尚无可用扩展', ''));
       for (const entry of data.extensions) {
         const name = displayExtensionName(entry);
-        chooser.add(new Option(name + (entry.connected ? '' : '（已断开）'), entry.extension_id));
+        const suffix = isEntryNeedsReview(entry) ? '（待确认）' : (!entry.connected ? '（已断开）' : '');
+        chooser.add(new Option(name + suffix, entry.extension_id));
         const saved = previous?.extensions.find(row => row.extension_id === entry.extension_id);
         if (!written || selected === entry.extension_id || saved?.edit_token !== entry.edit_token) {
           local.set(entry.extension_id, new Set(entry.granted));
         }
       }
-      if (selected && data.extensions.some(row => row.extension_id === selected)) {
-        chooser.value = selected;
-      } else if (data.extensions.length === 1) {
-        chooser.value = data.extensions[0].extension_id;
-      } else {
-        const connected = data.extensions.filter(row => row.connected);
-        if (connected.length === 1) chooser.value = connected[0].extension_id;
-      }
+      chooser.value = pickDefaultExtensionId(data.extensions, selected);
       if (Array.isArray(data.services)) {
         servicesList = normalizeServicesList(data.services);
         renderServices();
@@ -417,12 +652,17 @@
       const missingRecommended = recommended.filter(key => !draft.has(key));
       chooser.disabled = pending || blocked || !snapshot?.extensions.length;
       reload.disabled = pending || !target;
+      const hasEntry = Boolean(entry && snapshot?.extensions?.length);
+      grantsBody.hidden = !entry;
+      recommend.hidden = !hasEntry;
       recommend.disabled = unavailable || !entry?.connected || !missingRecommended.length;
-      const needsReview = Boolean(entry?.connected && !granted.size && entry?.needs_review !== false);
+      const needsReview = Boolean(entry && isEntryNeedsReview(entry));
       save.textContent = needsReview && !draft.size ? '暂不授权' : '保存授权';
       save.disabled = unavailable || (!needsReview && !dirty.length) || [...draft].some(key => !requested.has(key));
       reset.disabled = unavailable || !dirty.length;
       revoke.disabled = unavailable || !draft.size;
+
+      renderPickerSurface();
 
       total.classList.toggle('is-warn', needsReview);
       total.textContent = !entry ? '当前私聊窗口'
@@ -498,6 +738,29 @@
       }
     }
 
+    function triggerFocusPending() {
+      if (!current()) return false;
+      const extensions = Array.isArray(snapshot?.extensions) ? snapshot.extensions : [];
+      const firstPending = extensions.find(row => isEntryNeedsReview(row)) || extensions.find(row => row.connected);
+      if (firstPending && chooser.value !== firstPending.extension_id) {
+        chooser.value = firstPending.extension_id;
+        render();
+      }
+      root.scrollIntoView?.({behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start'});
+      clearTimeout(pulseTimer);
+      root.classList.remove('is-cep-focus-pulse');
+      void root.offsetWidth;
+      root.classList.add('is-cep-focus-pulse');
+      pulseTimer = window.setTimeout(() => {
+        if (!lifetime.signal.aborted) root.classList.remove('is-cep-focus-pulse');
+      }, 1700);
+      const focusTarget = pickerSurface.querySelector('[aria-checked="true"], [data-cep-ext-trigger]');
+      focusTarget?.focus?.({preventScroll: true});
+      return true;
+    }
+
+    activeController = {focusPending: triggerFocusPending};
+
     on(chooser, 'change', () => render());
     on(reload, 'click', () => sync());
     on(recommend, 'click', () => {
@@ -530,10 +793,16 @@
     });
     on(window, 'companion:scope-changed', () => {
       if (!current()) {
+        clearTimeout(pulseTimer);
         lifetime.abort();
+        if (active === lifetime) {
+          active = null;
+          activeController = null;
+        }
         root.replaceChildren();
       }
     });
+    lifetime.signal.addEventListener('abort', () => clearTimeout(pulseTimer), {once: true});
     render();
     renderServices();
     if (target) return sync();
@@ -546,6 +815,7 @@
     DEFAULT_RECOMMENDED_CAPABILITIES,
     summarizePermissions,
     readPendingBadge,
+    focusPending,
   });
   window.CompanionSearchRegistry?.register?.('module.cepAuthorization', searchEntries);
 })();
