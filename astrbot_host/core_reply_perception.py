@@ -586,6 +586,41 @@ _V2_GROUP_SECTION_NAMES = frozenset({
 })
 
 
+_VALID_CROSS_WINDOW_COVERAGES = frozenset({"none", "signal_only", "snippet_no_reply", "full_turns"})
+
+
+def _cross_window_coverage(prepared, injected_sections) -> str:
+    """Resolve PC V2 cross-window coverage level for cross-plugin short-term dedup.
+
+    Values:
+    - ``"none"``: no cross-window context injected
+    - ``"signal_only"``: presence/transition booleans, timestamps, or summary stub only
+    - ``"snippet_no_reply"``: compact 96-char awareness snippets (never full transcript)
+    - ``"full_turns"``: multi-turn private dialogue excerpt (group transparent mode)
+    """
+    if isinstance(prepared, Mapping):
+        explicit = prepared.get("cross_window_coverage")
+        if isinstance(explicit, str) and explicit in _VALID_CROSS_WINDOW_COVERAGES:
+            return explicit
+        raw_sections = set(prepared.get("context_sections") or ())
+        channel = str(prepared.get("channel") or "").strip().lower()
+    else:
+        raw_sections = set()
+        channel = ""
+    if "private_group_context" in raw_sections:
+        blocks = prepared.get("prompt_context_blocks") if isinstance(prepared, Mapping) else ()
+        for block in blocks or ():
+            if isinstance(block, Mapping) and block.get("section") == "private_group_context":
+                text = str(block.get("text") or "")
+                if "角色与当前发言者近期有私聊互动。" in text and "用户：" not in text and "角色：" not in text:
+                    return "signal_only"
+                return "full_turns"
+        return "signal_only"
+    if "cross_window" in injected_sections or "cross_window" in raw_sections:
+        return "signal_only" if channel == "group" else "snippet_no_reply"
+    return "none"
+
+
 def _injected_v2_sections(prepared, details) -> frozenset[str]:
     """Compute canonical PC V2 injected section markers for cross-plugin dedup."""
     raw_sections = set(prepared.get("context_sections") or ()) if isinstance(prepared, Mapping) else set()
@@ -3615,8 +3650,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             details["environment"] = perception
 
     injected_sections = _injected_v2_sections(prepared, details)
+    cross_window_coverage = _cross_window_coverage(prepared, injected_sections)
     try:
         request._companion_v2_injected_sections = injected_sections
+        request._companion_v2_cross_window_coverage = cross_window_coverage
     except Exception:
         pass
     from astrbot.core.agent.message import TextPart

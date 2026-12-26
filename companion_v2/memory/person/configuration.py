@@ -8,53 +8,59 @@ from companion_v2.foundation.refs import ScopeKind, SubjectKind
 
 GROUP = "person"
 LEARNING_GROUP = "person.learning"
+LAYERS = (ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP, ConfigLayer.WINDOW)
+WINDOW_PRIVATE_GROUP_CONTEXT_FIELDS = frozenset((
+    "person.private_group_context_mode",
+    "person.private_group_context_minutes",
+    "person.private_group_context_chars",
+))
 
 
 def configuration_fields():
     return (
         FieldDefinition("person.acquaintance_enabled", GROUP, "person", ValueKind.BOOLEAN, True,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP),
+                        layers=LAYERS,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.acquaintance_card_chars", GROUP, "person", ValueKind.INTEGER, 1024,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=256, maximum=4096,
+                        layers=LAYERS, minimum=256, maximum=4096,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_awareness_enabled", GROUP, "person", ValueKind.BOOLEAN, True,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), apply_mode=ApplyMode.IMMEDIATE, core_only=True),
+                        layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_cross_group_enabled", GROUP, "person", ValueKind.BOOLEAN, True,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), apply_mode=ApplyMode.IMMEDIATE, core_only=True),
+                        layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_continuity_enabled", GROUP, "person", ValueKind.BOOLEAN, True,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), apply_mode=ApplyMode.IMMEDIATE, core_only=True),
+                        layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_continuity_minutes", GROUP, "person", ValueKind.INTEGER, 30,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=5, maximum=180,
+                        layers=LAYERS, minimum=5, maximum=180,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_private_group_hours", GROUP, "person", ValueKind.INTEGER, 12,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=1, maximum=48,
+                        layers=LAYERS, minimum=1, maximum=48,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_max_items", GROUP, "person", ValueKind.INTEGER, 4,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=1, maximum=8,
+                        layers=LAYERS, minimum=1, maximum=8,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_attention_minutes", GROUP, "person", ValueKind.INTEGER, 30,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=0, maximum=120,
+                        layers=LAYERS, minimum=0, maximum=120,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_attention_wait_seconds", GROUP, "person", ValueKind.INTEGER, 3,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=0, maximum=10,
+                        layers=LAYERS, minimum=0, maximum=10,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_group_identity_enabled", GROUP, "person", ValueKind.BOOLEAN, True,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), apply_mode=ApplyMode.IMMEDIATE, core_only=True),
+                        layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_peer_minutes", GROUP, "person", ValueKind.INTEGER, 5,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=1, maximum=60,
+                        layers=LAYERS, minimum=1, maximum=60,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.cross_window_peer_reply_minutes", GROUP, "person", ValueKind.INTEGER, 60,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=1, maximum=720,
+                        layers=LAYERS, minimum=1, maximum=720,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.private_group_context_mode", GROUP, "person", ValueKind.TEXT, "base",
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), maximum_chars=24,
+                        layers=LAYERS, maximum_chars=24,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.private_group_context_minutes", GROUP, "person", ValueKind.INTEGER, 120,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=5, maximum=1440,
+                        layers=LAYERS, minimum=5, maximum=1440,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
         FieldDefinition("person.private_group_context_chars", GROUP, "person", ValueKind.INTEGER, 600,
-                        layers=(ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP), minimum=100, maximum=2000,
+                        layers=LAYERS, minimum=100, maximum=2000,
                         apply_mode=ApplyMode.IMMEDIATE, core_only=True),
     )
 
@@ -117,6 +123,21 @@ class AcquaintanceSettings:
             learning = self.owner.read(target_for(context), self.learning_definitions)
             settings = {key: item.value for key, item in snapshot.fields.items()}
             settings.update({key: item.value for key, item in learning.fields.items()})
+            if context.scope.kind is ScopeKind.GROUP:
+                window_defs = tuple(
+                    item for item in self.definitions if item.field_id in WINDOW_PRIVATE_GROUP_CONTEXT_FIELDS
+                )
+                if window_defs:
+                    window_target = ConfigTarget(
+                        context.scope.installation_id,
+                        ConfigLayer.WINDOW,
+                        context.role_binding.role,
+                        context.scope,
+                    )
+                    window_snap = self.owner.read(window_target, window_defs)
+                    for field_id, effective in window_snap.fields.items():
+                        if effective.explicit:
+                            settings[field_id] = effective.value
             if context.scope.kind is ScopeKind.PRIVATE and context.audience.recipients == (context.actor.subject,):
                 legacy = legacy_window_snapshot(self.configuration.runtime, context)
                 mapping = {

@@ -124,12 +124,36 @@ def _prepare_push_fields(
 
     scope_account_id = _clean_bot_id(getattr(scope_obj, "account_id", None))
     scope_bot_id = _clean_bot_id(getattr(scope_obj, "bot_id", None))
+    resolved_runtime_self_id = _clean_bot_id(resolved.get("runtime_self_id"))
+    meta_runtime_self_id = _clean_bot_id(metadata.get("runtime_self_id"))
     resolved_owner_bot_id = _clean_bot_id(resolved.get("owner_bot_id"))
     resolved_bot_id = _clean_bot_id(resolved.get("bot_id"))
     meta_owner_bot_id = _clean_bot_id(metadata.get("owner_bot_id"))
     meta_bot_id = _clean_bot_id(metadata.get("bot_id"))
+    v2_derived_bot_id = (
+        _clean_bot_id(metadata.get("v2_derived_bot_id"))
+        or _clean_bot_id(resolved.get("v2_derived_bot_id"))
+        or scope_bot_id
+        or resolved_bot_id
+    )
 
-    owner_bot_id = meta_owner_bot_id or scope_account_id or resolved_owner_bot_id or scope_bot_id or resolved_bot_id
+    # Prefer real runtime_self_id (e.g. Telegram bot username from event.get_self_id())
+    # over scope.account_id (which equals platform_id on non-OneBot adapters).
+    explicit_meta_owner = (
+        meta_owner_bot_id
+        if meta_owner_bot_id and meta_owner_bot_id.casefold() != platform_norm
+        else ""
+    )
+    owner_bot_id = (
+        meta_runtime_self_id
+        or explicit_meta_owner
+        or resolved_runtime_self_id
+        or resolved_owner_bot_id
+        or meta_owner_bot_id
+        or scope_account_id
+        or scope_bot_id
+        or resolved_bot_id
+    )
     bot_id = meta_bot_id or scope_bot_id or resolved_bot_id
     role_id = (
         sanitize_memory_push_id(metadata.get("role_id"), limit=120)
@@ -146,6 +170,8 @@ def _prepare_push_fields(
         metadata["owner_bot_id"] = owner_bot_id
     if bot_id:
         metadata["bot_id"] = bot_id
+    if v2_derived_bot_id:
+        metadata["v2_derived_bot_id"] = v2_derived_bot_id
     if role_id:
         metadata["role_id"] = role_id
     if persona_id:
@@ -222,11 +248,9 @@ def _prepare_push_fields(
         if canonical and not session_id:
             session_id = canonical
         memory_type = str(metadata.get("memory_type") or "shared_experience").strip() or "shared_experience"
-        raw_bot_id = bot_id
-        if raw_bot_id and raw_bot_id.casefold() != platform_norm:
-            subject_bot_id = raw_bot_id
-        else:
-            subject_bot_id = owner_bot_id or "self"
+        subject_bot_id = owner_bot_id or (
+            bot_id if bot_id and bot_id.casefold() != platform_norm else ""
+        ) or "self"
         if not owner_bot_id and subject_bot_id != "self":
             metadata["owner_bot_id"] = subject_bot_id
         user_id = (

@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import re
 
 from companion_v2.adapters.astrbot.application import AstrBotCompanionHost
 from companion_v2.adapters.astrbot.memory_owner import memory_owner_provider
@@ -163,11 +164,56 @@ async def _verify_current_binding(bridge, scope, binding):
         raise TaskError("role_binding_changed", "the native role context was replaced")
 
 
+_RUNTIME_SELF_ID_METADATA_PREFIX = "host.runtime_self_id.v1:"
+_RUNTIME_SELF_ID_PLACEHOLDERS = frozenset({
+    "", "self", "unknown", "unknown_selfid", "bot", "bot_self", "none", "null",
+    "qq_official", "astrbot", "n/a",
+})
+_V2_DERIVED_BOT_HASH_RE = re.compile(r"^bot-[0-9a-f]{32}$", re.IGNORECASE)
+
+
+def _clean_runtime_self_id(value) -> str:
+    """Return a clean host adapter self_id (e.g. Telegram bot username), or '' for sentinels."""
+    if type(value) is bool or value is None:
+        return ""
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return ""
+    if not text or len(text) > 120 or any(ord(ch) < 32 for ch in text):
+        return ""
+    if text.casefold() in _RUNTIME_SELF_ID_PLACEHOLDERS:
+        return ""
+    if _V2_DERIVED_BOT_HASH_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _event_runtime_self_id(event) -> str:
+    getter = getattr(event, "get_self_id", None)
+    if callable(getter):
+        try:
+            cleaned = _clean_runtime_self_id(getter())
+            if cleaned:
+                return cleaned
+        except Exception:
+            pass
+    message = getattr(event, "message_obj", None)
+    return _clean_runtime_self_id(getattr(message, "self_id", None))
+
+
+def _runtime_self_id_storage_key(platform_id: str, account_id: str) -> str:
+    return _RUNTIME_SELF_ID_METADATA_PREFIX + digest([str(platform_id), str(account_id)])
+
+
 class MultiPrivateBridge(NativePrivateBridge):
     def __init__(self, *args, settings, authority, group_quote_loader=None, group_forward_loader=None,
                  group_component_reader=None, **kwargs):
         self.settings, self.authority = settings, authority
         self.targets = {target.route_key: target for target in settings.targets}
+        self._runtime_self_ids: dict[tuple[str, str], str] = {}
         super().__init__(*args, **kwargs)
         group_options = {**kwargs, "connection_manager": self.connections, "quote_loader": group_quote_loader, "component_reader": group_component_reader,
                          "reply_type": kwargs.get("reply_type") if group_quote_loader is not None else None,
@@ -175,6 +221,88 @@ class MultiPrivateBridge(NativePrivateBridge):
                          "forward_type": kwargs.get("forward_type") if group_forward_loader is not None else None}
         self.groups = MultiGroupBridge(*args, group_targets=settings.group_targets, authority=authority,
                                        settings=settings, **group_options)
+
+    def remember_runtime_self_id(self, event, *, platform_id: str = "", account_id: str = "") -> str:
+        """Capture and persist the real adapter ``event.get_self_id()`` for external memory pushes."""
+        self_id = _event_runtime_self_id(event)
+        if not self_id:
+            return ""
+        try:
+            pid = str(platform_id or getattr(getattr(event, "platform_meta", None), "id", "") or "").strip()
+            aid = str(account_id or event_account_id(event) or "").strip()
+        except Exception:
+            pid = str(platform_id or "").strip()
+            aid = str(account_id or "").strip()
+        if not pid or not aid:
+            return ""
+        cache_key = (pid, aid)
+        previous = self._runtime_self_ids.get(cache_key)
+        self._runtime_self_ids[cache_key] = self_id
+        if previous != self_id:
+            authority = getattr(self, "authority", None)
+            writer = getattr(authority, "write", None)
+            if callable(writer):
+                try:
+                    writer(_runtime_self_id_storage_key(pid, aid), self_id)
+                except Exception:
+                    pass
+        return self_id
+
+    def runtime_self_id(self, platform_id: str, account_id: str) -> str:
+        """Look up the real adapter self_id from memory, persisted metadata, or live platform."""
+        pid = str(platform_id or "").strip()
+        aid = str(account_id or "").strip()
+        if not pid or not aid:
+            return ""
+        cache_key = (pid, aid)
+        cached = self._runtime_self_ids.get(cache_key)
+        if cached:
+            return cached
+        authority = getattr(self, "authority", None)
+        reader = getattr(authority, "read", None)
+        if callable(reader):
+            try:
+                stored = _clean_runtime_self_id(reader(_runtime_self_id_storage_key(pid, aid)))
+                if stored:
+                    self._runtime_self_ids[cache_key] = stored
+                    return stored
+            except Exception:
+                pass
+        ctx = getattr(self, "context", None)
+        getter = getattr(ctx, "get_platform_inst", None)
+        if callable(getter):
+            try:
+                platform = getter(pid)
+                if platform is not None:
+                    meta = platform.meta()
+                    meta_name = str(getattr(meta, "name", "") or "").casefold()
+                    probed = ""
+                    if meta_name == "telegram":
+                        client = getattr(platform, "client", None)
+                        if client is None and callable(getattr(platform, "get_client", None)):
+                            client = platform.get_client()
+                        probed = _clean_runtime_self_id(
+                            getattr(client, "username", None)
+                            or getattr(getattr(client, "bot", None), "username", None)
+                            or getattr(getattr(getattr(platform, "application", None), "bot", None), "username", None)
+                        )
+                    elif meta_name == "discord":
+                        client = getattr(platform, "client", None)
+                        probed = _clean_runtime_self_id(getattr(getattr(client, "user", None), "id", None))
+                    if probed:
+                        self._runtime_self_ids[cache_key] = probed
+                        return probed
+            except Exception:
+                pass
+        return ""
+
+    def remember_private_session(self, event):
+        session_id = super().remember_private_session(event)
+        try:
+            self.remember_runtime_self_id(event)
+        except Exception:
+            pass
+        return session_id
 
     def sync_settings(self, settings):
         """Replace this bridge's routing snapshot with the confirmed mapping.
@@ -321,6 +449,10 @@ class MultiPrivateBridge(NativePrivateBridge):
 
     async def capture(self, event):
         if getattr(getattr(event.message_obj, "type", None), "value", None) == "GroupMessage":
+            try:
+                self.remember_runtime_self_id(event)
+            except Exception:
+                pass
             return await self.groups.capture(event, allow_text_fallback=True)
         message, session, meta = event.message_obj, event.session, event.platform_meta
         if (not isinstance(event, self.event_type)
@@ -345,6 +477,10 @@ class MultiPrivateBridge(NativePrivateBridge):
                     or not native_client_connected(platform, login)):
                 raise TaskError("host_client_mismatch", "private event did not originate from its registered Bot account")
             self.authority.ensure_actor(target)
+            try:
+                self.remember_runtime_self_id(event, platform_id=meta.id, account_id=login)
+            except Exception:
+                pass
         except (ValueError, AttributeError, TypeError):
             return await super().capture(event)
         source_lease = self.connections.acquire(account)
@@ -1225,8 +1361,32 @@ class MultiHostSession:
         scope = getattr(context, "scope", None)
         role = getattr(getattr(context, "role_binding", None), "role", None)
         role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        platform_id = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
         bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
         account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
+        runtime_self_id = ""
+        lookup = getattr(getattr(self, "bridge", None), "runtime_self_id", None)
+        if callable(lookup) and platform_id and account_id:
+            try:
+                runtime_self_id = sanitize_memory_push_id(lookup(platform_id, account_id), limit=120)
+            except Exception:
+                runtime_self_id = ""
+        if not runtime_self_id and platform_id and account_id and getattr(self, "runtime", None) is not None:
+            try:
+                row = self.runtime.read_one(
+                    "SELECT value FROM runtime_metadata WHERE key = ?",
+                    (_runtime_self_id_storage_key(platform_id, account_id),),
+                )
+                if row is not None:
+                    raw_val = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+                    if isinstance(raw_val, str):
+                        try:
+                            raw_val = json.loads(raw_val)
+                        except ValueError:
+                            pass
+                    runtime_self_id = _clean_runtime_self_id(raw_val)
+            except Exception:
+                runtime_self_id = ""
         persona_id = ""
         for projection in tuple(getattr(self.bridge, "personas", {}).values()):
             proj_role = getattr(getattr(projection, "role", None), "subject_id", "")
@@ -1250,10 +1410,14 @@ class MultiHostSession:
         )
         user_name = resolve_push_user_name(self.runtime, context, at=self.now())
         info = {}
-        if account_id or bot_id:
-            info["owner_bot_id"] = account_id or bot_id
+        effective_owner = runtime_self_id or account_id or bot_id
+        if effective_owner:
+            info["owner_bot_id"] = effective_owner
+        if runtime_self_id:
+            info["runtime_self_id"] = runtime_self_id
         if bot_id:
             info["bot_id"] = bot_id
+            info["v2_derived_bot_id"] = bot_id
         if role_id:
             info["role_id"] = role_id
         if persona_id:
@@ -2160,6 +2324,12 @@ class MultiHostSession:
                 if isinstance(target, GroupTarget)
                 else self.bridge.capture_core_reply(event)
             ))
+            try:
+                remember_self = getattr(self.bridge, "remember_runtime_self_id", None)
+                if callable(remember_self):
+                    remember_self(event, platform_id=target.platform_id, account_id=target.account_id)
+            except Exception:
+                pass
             captured = await self._materialize_core_conversation(event, target, captured)
             self.bridge.connections.assert_current(connection_lease)
             self._require_core_reply_target(target, captured)
@@ -2987,6 +3157,7 @@ class MultiHostSession:
                         daily_pin_date = getattr(prompt, "daily_pin_date", "")
                         stable_prompt_instruction = getattr(prompt, "stable_instruction", "")
                         context_sections = prompt.sections
+                        cross_window_coverage = getattr(prompt, "cross_window_coverage", "none")
                         expression_signal_ids = getattr(prompt, "expression_signal_ids", ())
                         context_materials = getattr(prompt, "materials", ())
                         perception_options = getattr(prompt, "perception_options", None)
@@ -3188,6 +3359,7 @@ class MultiHostSession:
                     "event_id": captured.event_id,
                     "text": captured.text,
                     "context_sections": context_sections,
+                    "cross_window_coverage": cross_window_coverage,
                     "perception_options": perception_options,
                     "perception_context": perception_context,
                     "perception_instructions": perception_instructions,

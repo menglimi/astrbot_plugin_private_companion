@@ -39,8 +39,14 @@ recent_window_transition 表示当前发言者近期在你看得到的另一个�
 
 
 def _valid_recent(item) -> bool:
-    return (type(item) is dict and set(item) == {"at", "group_id", "topic", "peers"}
-            and type(item["at"]) is str and 1 <= len(item["at"]) <= MAX_CHARS
+    if type(item) is not dict:
+        return False
+    keys = set(item)
+    if keys not in ({"at", "group_id", "topic", "peers"}, {"at", "group_id", "topic", "peers", "reply"}):
+        return False
+    if "reply" in item and (type(item["reply"]) is not str or not 1 <= len(item["reply"]) <= MAX_TOPIC_CHARS):
+        return False
+    return (type(item["at"]) is str and 1 <= len(item["at"]) <= MAX_CHARS
             and type(item["group_id"]) is str and len(item["group_id"]) <= 256
             and type(item["topic"]) is str and 1 <= len(item["topic"]) <= MAX_TOPIC_CHARS
             and type(item["peers"]) is int and 0 <= item["peers"] <= 64
@@ -126,7 +132,8 @@ def _apply_budget(payload, *, max_items, max_chars):
     if payload is None or type(payload) is not dict:
         return None
     trimmed = {
-        key: list(value) if isinstance(value, list) else value
+        key: ([dict(entry) if isinstance(entry, dict) else entry for entry in value]
+              if isinstance(value, list) else value)
         for key, value in payload.items()
     }
     for list_key in ("recent_group_activity", "cross_group_activity"):
