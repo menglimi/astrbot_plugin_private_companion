@@ -204,6 +204,10 @@ class WebChatHelperAndContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             event_session(spoofed_owner)
 
+        mismatched_window = FakeWebChatEvent(cid=CID_1, session_id=SESSION_2)
+        with self.assertRaises(ValueError):
+            event_session(mismatched_window)
+
         bad_umo = FakeWebChatEvent(umo=f"webchat:FriendMessage:{USER}")
         with self.assertRaises(ValueError):
             event_session(bad_umo)

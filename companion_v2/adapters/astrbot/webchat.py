@@ -61,8 +61,12 @@ def event_session(event: object) -> str:
     platform_id = route_id(getattr(meta, "id", None))
     sender_id = route_id(getattr(getattr(message, "sender", None), "user_id", None))
     session_id = getattr(session, "session_id", None)
+    raw = getattr(message, "raw_message", None)
     if (
-        getattr(message, "group_id", None)
+        not isinstance(raw, tuple) or len(raw) < 3
+        or raw[0] != sender_id or not _valid_cid(raw[1])
+        or session_id != f"webchat!{sender_id}!{raw[1]}"
+        or getattr(message, "group_id", None)
         or sender_id == platform_id
         or getattr(getattr(message, "type", None), "value", None) != "FriendMessage"
         or getattr(getattr(session, "message_type", None), "value", None) != "FriendMessage"
@@ -70,7 +74,6 @@ def event_session(event: object) -> str:
         or getattr(session, "platform_name", None) != platform_id
         or getattr(message, "session_id", None) != session_id
         or getattr(event, "unified_msg_origin", None) != f"{platform_id}:FriendMessage:{session_id}"
-        or not is_webchat_session_for(session_id, sender_id)
     ):
         raise ValueError("WebChat event does not identify its original private session")
     return session_id
