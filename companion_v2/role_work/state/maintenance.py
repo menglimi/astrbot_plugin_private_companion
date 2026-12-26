@@ -1254,11 +1254,11 @@ class StateMaintenance:
             sources.append(event.source)
         return tuple(materials), tuple(sources)
 
-    def _intervention_dialogue(self, context, at):
-        """Read the same validated user/assistant window used by intervention classification."""
+    def _intervention_dialogue(self, context, at, *, validate_at=None):
+        """Freeze the dialogue window at capture while rechecking current access."""
         from companion_v2.conversation.native_history import dialogue
 
-        return dialogue(self.app.messages, context, at,
+        return dialogue(self.app.messages, context, validate_at or at,
                         start=stamp(at - INTERVENTION_DIALOGUE_WINDOW), end=stamp(at),
                         limit=16, max_chars=8000)
 
@@ -2327,7 +2327,7 @@ class StateMaintenance:
                 if maintenance_context.fingerprint(current_dialogue) != maintenance_context.fingerprint(job["recent_dialogue"]):
                     raise TaskError("state_inputs_changed", "the maintenance dialogue changed")
             if job.get("intervention"):
-                dialogue = self._intervention_dialogue(spec.context, at)
+                dialogue = self._intervention_dialogue(spec.context, job["at"], validate_at=at)
                 fingerprint = digest([
                     (item["observation_id"], item["content_hash"], item["speaker"])
                     for item in dialogue
