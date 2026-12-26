@@ -14,7 +14,8 @@ from companion_v2.role_work.models import RoleSleepReceipt
 from companion_v2.role_work.state.ownership import role_owner
 from companion_v2.storage.read_cache import cached_read
 
-from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profile,
+from .physiology import (MANUAL_MAJOR_MIN_SLEPT_MINUTES, SLEEP_DEBT_HORIZON_DAYS,
+                         actual_sleep_seconds, oversleep_extension, sleep_profile,
                          sleep_quality_range)
 from .timezone_policy import sleep_receipt_plausible_for_wake
 
@@ -106,8 +107,22 @@ class RoleBodyClock:
     def pending_sleep(self, context):
         return self._records(context, states=(State.ACTIVE, State.PAUSED), kind="sleep")
 
-    def episodes(self, context):
-        return tuple(reversed(self._records(context, kind="sleep")))
+    def episodes(self, context, *, now=None, horizon_days=None):
+        records = tuple(reversed(self._records(context, kind="sleep")))
+        if horizon_days is None:
+            return records
+        anchor = now or self.tasks.now()
+        cutoff = anchor - timedelta(days=max(1, int(horizon_days)))
+        recent = tuple(
+            item for item in records
+            if item.state in (State.ACTIVE, State.PAUSED)
+            or item.updated_at >= cutoff
+            or item.started_at >= cutoff
+        )
+        if recent:
+            return recent
+        non_cancelled = tuple(item for item in records if item.state is not State.CANCELLED)
+        return (non_cancelled[-1],) if non_cancelled else ()
 
     def scheduled_sleep(self, context, request_id):
         for item in self._records(context, kind="sleep", request_id=request_id, limit=8):
@@ -119,23 +134,25 @@ class RoleBodyClock:
         """Return True when tonight's scheduled sleep has already been fulfilled.
 
         Matches either the canonical ``daily-sleep-{schedule_day}`` receipt or a
-        non-cancelled night sleep (``kind == 'night'``, or ``kind == 'manual'``
-        with ``target_minutes > 60`` matching ``physiology.sleep_profile``)
-        started within the night-sleep coverage window (aligned with
-        ``sleep_due_grace_minutes`` when ``sleep_minutes`` is supplied). Short
-        naps (``kind == 'nap'`` or manual sleeps ``<= 60`` minutes) never
-        suppress night sleep.
+        non-cancelled major sleep (``kind == 'night'``, or ``kind == 'manual'``
+        whose target meets the major-sleep threshold of ``>= 4h`` / half of
+        configured ``sleep_minutes``) started within the night-sleep coverage
+        window (aligned with ``sleep_due_grace_minutes`` when ``sleep_minutes``
+        is supplied). Short naps and evening manual catch-up sleeps never
+        suppress tonight's automatic night sleep.
         """
         if self.scheduled_sleep(context, request_id) is not None:
             return True
         start_floor = due_at - timedelta(hours=4)
         if sleep_minutes is None:
             ceiling_minutes = max(0, int(window_minutes))
+            min_manual_cover = MANUAL_MAJOR_MIN_SLEPT_MINUTES
         else:
             from .scheduling import sleep_due_grace_minutes
             ceiling_minutes = sleep_due_grace_minutes(
                 window_minutes=window_minutes, sleep_minutes=sleep_minutes
             )
+            min_manual_cover = min(MANUAL_MAJOR_MIN_SLEPT_MINUTES, max(61, int(sleep_minutes) // 2))
         end_ceiling = due_at + timedelta(minutes=ceiling_minutes)
         for item in self._records(context, kind="sleep", limit=32):
             if item.state is State.CANCELLED:
@@ -147,7 +164,7 @@ class RoleBodyClock:
                 if receipt
                 else max(1, round((item.work.due_at - item.started_at).total_seconds() / 60))
             )
-            if kind == "nap" or (kind == "manual" and target_minutes <= 60):
+            if kind == "nap" or (kind == "manual" and target_minutes < min_manual_cover):
                 continue
             if start_floor <= item.started_at <= end_ceiling:
                 return True
@@ -465,12 +482,16 @@ class RoleBodyClock:
     def profile(self, context, *, now=None, sleep_enabled=None):
         now = now or self.tasks.now()
         enabled = self._sleep_enabled(context) if sleep_enabled is None else bool(sleep_enabled)
-        return sleep_profile(self.episodes(context), workload_score=self.workload(context, now=now),
-                             now=now, sleep_enabled=enabled)
+        return sleep_profile(
+            self.episodes(context, now=now, horizon_days=SLEEP_DEBT_HORIZON_DAYS),
+            workload_score=self.workload(context, now=now),
+            now=now,
+            sleep_enabled=enabled,
+        )
 
     def latest(self, context):
         records = tuple(item for item in self._records(context, kind="sleep")
-                        if not _is_tz_reconciled(item))
+                        if item.state is not State.CANCELLED)
         if not records:
             return None
         active = next((item for item in records if item.state is State.ACTIVE), None)
@@ -500,7 +521,7 @@ class RoleBodyClock:
             activity = self.latest(context)
             if activity is None:
                 return None
-            episodes = self.episodes(context)
+            episodes = self.episodes(context, now=now, horizon_days=SLEEP_DEBT_HORIZON_DAYS)
         receipt = activity.sleep
         actual = actual_sleep_seconds(activity, now)
         settings_doc = None if historical else self.sleep_settings(context)
@@ -539,6 +560,8 @@ class RoleBodyClock:
 
     def interrupt(self, context, activity_id, *, observed_at, grace_minutes):
         """Record one real wake-up; repeated messages while awake do not add interruptions."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
         owner = role_owner(context)
         try:
             activity = self.life.activity(activity_id, owner=owner)

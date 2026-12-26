@@ -23,7 +23,7 @@ _NAP_NEAR_WAKE_FINISH_SECONDS = 10 * 60
 _DEFAULT_WAKE_GRACE_MINUTES = 30
 _NOMINAL_WAKE_CUTOFF_GRACE_SECONDS = 30 * 60
 _SUSTAINED_WAKE_MIN_INTERRUPTIONS = 2
-_SUSTAINED_WAKE_MIN_SLEPT_RATIO = 0.55
+_SUSTAINED_WAKE_MIN_SLEPT_RATIO = 0.75
 _SUSTAINED_WAKE_MIN_WALL_ELAPSED_RATIO = 0.70
 _NOMINAL_WAKE_CUTOFF_MIN_SLEPT_RATIO = 0.50
 _NAP_NOMINAL_END_MIN_SLEPT_RATIO = 0.25
@@ -240,6 +240,10 @@ def coordinate_active_reply_wakeup(
         "wake_refresh_scheduled": False,
     }
     if runtime_or_app is None or context is None:
+        return noop
+    # Group-chat replies and repeats share the role but must never interrupt,
+    # pause, or early-complete a private night sleep.
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
         return noop
 
     coordinator = None
@@ -631,8 +635,9 @@ class RoleLifeCoordinator:
                 if next_at else None,
             "rhythm": rhythm, "sleep_state": active_sleep["state"] if active_sleep else None,
             "active_wake_at": (active_sleep["planned_wake_at"] if active_sleep and active_sleep["state"] == "sleeping"
-                                else active_sleep["wake_until"] if active_sleep and active_sleep["state"] == "interrupted"
-                                else None)}
+                                else None),
+            "pause_wake_until": (active_sleep["wake_until"] if active_sleep and active_sleep["state"] == "interrupted"
+                                 else None)}
 
     @staticmethod
     def _window_descriptor(routine):

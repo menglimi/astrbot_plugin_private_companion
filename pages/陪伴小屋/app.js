@@ -1810,10 +1810,14 @@ function furniturePanelStatus(id,entry){
   if(id==='desk'||id==='bed'){
     const life=data.life;
     if(life&&typeof life==='object'){
-      const sleeping=id==='bed'&&(Boolean(life.sleep_schedule?.active_wake_at)
-        ||data.state?.body_sleep?.state==='sleeping'
+      const sleepState=life.sleep_schedule?.sleep_state||data.state?.body_sleep?.state||'';
+      const sleeping=id==='bed'&&(sleepState==='sleeping'
+        ||(sleepState!=='interrupted'&&Boolean(life.sleep_schedule?.active_wake_at))
         ||(Array.isArray(life.activities)&&life.activities.some(item=>item.kind==='sleep'&&item.state==='active')));
       if(sleeping)return ['睡眠中','lavender'];
+      const interrupted=id==='bed'&&(sleepState==='interrupted'
+        ||(Array.isArray(life.activities)&&life.activities.some(item=>item.kind==='sleep'&&item.state==='paused')));
+      if(interrupted)return ['睡眠中断','amber'];
       const host=life.host_state;
       if(host==='stopped'||host==='new')return ['未启动','gray'];
       if(host==='draining')return ['正在停止','amber'];
@@ -3695,7 +3699,7 @@ function observationContent(){
     const energy=values.energy;
     const rows=[['心情',values.mood],['身体',values.health],['睡眠',values.sleep],['饥饿',values.hunger],['忙碌程度',values.busy]]
       .filter(([,value])=>value!=null&&value!=='');
-    const meter=Number.isFinite(Number(energy))
+    const meter=typeof energy==='number'&&Number.isFinite(energy)
       ? `<div class="home-energy"><span>心理能量</span><strong>${escapeHTML(String(energy))} <small>/ 100</small></strong><meter min="0" max="100" value="${escapeHTML(String(energy))}" aria-label="心理能量 ${escapeHTML(String(energy))} / 100"></meter></div>`
       : '';
     const facts=rows.length

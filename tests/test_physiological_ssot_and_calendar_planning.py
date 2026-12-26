@@ -164,7 +164,9 @@ class PhysiologicalSSOTTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         sched_row = self.runtime.read_one("SELECT next_at FROM role_state_schedules LIMIT 1", ())
         self.assertLessEqual(sched_row["next_at"], stamp(mid_night))
 
-        # 3. Near-morning wake (within 60m of planned_wake_at) from a GROUP context -> COMPLETED!
+        # 3. Near-morning wake (within 60m of planned_wake_at):
+        #    GROUP context must NOT interrupt or early-complete private night sleep;
+        #    PRIVATE context completes it cleanly -> COMPLETED!
         routine.wake(sleep_act.activity_id, expected_revision=reloaded.revision, operation_id="close-1")
         self.clock.advance(timedelta(hours=16))
         sleep2 = routine.start_sleep("ssot-night-2", 480, sleep_kind="night")
@@ -191,7 +193,13 @@ class PhysiologicalSSOTTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             AudienceRef(group_scope, (context.actor.subject,)),
         )
         cep_events.clear()
-        res = app.life_runtime.notify_active_reply_wakeup(group_ctx, near_wake, reason="group_reply")
+        group_res = app.life_runtime.notify_active_reply_wakeup(group_ctx, near_wake, reason="group_reply")
+        self.assertFalse(group_res["transitioned"])
+        self.assertEqual(group_res["action"], "noop")
+        self.assertIs(app.role_life.activity(sleep2.activity_id, owner=routine.owner).state, State.ACTIVE)
+        self.assertEqual(cep_events, [])
+
+        res = app.life_runtime.notify_active_reply_wakeup(context, near_wake, reason="private_reply")
         self.assertTrue(res["transitioned"])
         self.assertEqual(res["state"], "awake")
         self.assertEqual(res["action"], "sleep.wake")
