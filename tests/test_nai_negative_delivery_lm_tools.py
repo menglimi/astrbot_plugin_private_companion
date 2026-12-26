@@ -397,7 +397,9 @@ class LivingMemoryAndLeanToolsTests(unittest.TestCase):
             "web_search_deepseek",
             "deepseek_fetch_web_page",
             "web_fetch",
-            "bsk_search",
+            "bsk_session",
+            "bsk_page",
+            "bsk_inspect",
         ]
         pruned = [
             "bash",

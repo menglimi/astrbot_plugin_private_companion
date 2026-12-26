@@ -360,8 +360,9 @@ WEB_READONLY_EXACT: frozenset[str] = frozenset({
     "companion_v2_web_read",
     "tavily_search",
     "tavily_extract",
-    "bsk_search",
-    "bsk_fetch",
+    "bsk_session",
+    "bsk_page",
+    "bsk_inspect",
 })
 
 MEMORY_READONLY_EXACT: frozenset[str] = frozenset({
@@ -588,7 +589,15 @@ def classify_readonly_tool(
             "astr_kb_stats",
         )):
             return True, "kb", "allowlisted_kb_prefix"
-        if tok.startswith(("web_search_", "web_fetch_", "tavily_search", "tavily_extract", "bsk_search", "bsk_fetch")):
+        if tok.startswith((
+            "web_search_",
+            "web_fetch_",
+            "tavily_search",
+            "tavily_extract",
+            "bsk_session",
+            "bsk_page",
+            "bsk_inspect",
+        )):
             return True, "web", "allowlisted_web_prefix"
         if tok.startswith(("memory_companion_recall", "memory_companion_search", "memory_companion_query")):
             return True, "memory", "allowlisted_memory_prefix"

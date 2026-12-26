@@ -592,6 +592,24 @@ class CoreReplyObservations:
                         notify_wakeup(context, now=at)
                     except Exception as error:
                         logger.debug("[CompanionV2] 回复活跃唤醒生理状态通知跳过 error_type=%s", type(error).__name__)
+            if state == "send_returned" and isinstance(text, str) and text.strip():
+                try:
+                    from companion_v2.role_work.state.continuity import record_self_utterance
+
+                    scope_kind = (
+                        context.scope.kind.value
+                        if getattr(getattr(context, "scope", None), "kind", None) is not None
+                        else None
+                    )
+                    record_self_utterance(
+                        self.session.runtime,
+                        context,
+                        text,
+                        at=at,
+                        scope_kind=scope_kind,
+                    )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 核心回复自述连续性记录跳过 error_type=%s", type(error).__name__)
             if should_apply_lease:
                 try:
                     from companion_v2.role_work.state.continuity import apply_life_lease, normalize_life_lease

@@ -7,7 +7,7 @@ import re
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import TaskError, digest, stamp
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as State
 from companion_v2.role_work.models import RoleSleepReceipt
@@ -15,8 +15,8 @@ from companion_v2.role_work.state.ownership import role_owner
 from companion_v2.storage.read_cache import cached_read
 
 from .physiology import (MANUAL_MAJOR_MIN_SLEPT_MINUTES, SLEEP_DEBT_HORIZON_DAYS,
-                         actual_sleep_seconds, oversleep_extension, sleep_profile,
-                         sleep_quality_range)
+                         actual_sleep_seconds, is_nap_activity, oversleep_extension,
+                         sleep_profile, sleep_quality_range)
 from .timezone_policy import sleep_receipt_plausible_for_wake
 
 TZ_RECONCILED_CHECKPOINT_PREFIX = "时区或作息策略"
@@ -38,6 +38,7 @@ _WORKLOAD_TABLES = frozenset({
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 MAX_RESUME_EXTENSION_MINUTES = 45
+MAX_ACTIVE_CHAT_PAUSE_MINUTES = 180
 CALENDAR_WORKLOAD_PER_MINUTE = 0.06
 CALENDAR_WORKLOAD_MAX = 24.0
 GROUP_WORKLOAD_PER_TURN = 0.35
@@ -540,6 +541,11 @@ class RoleBodyClock:
             if isinstance(settings_doc, dict) else ""
         ) or "Asia/Shanghai"
         profile = sleep_profile(episodes, workload_score=self.workload(context, now=now), now=now, sleep_enabled=enabled)
+        if activity.state is State.PAUSED and is_nap_activity(activity):
+            profile = {
+                **profile,
+                "awake_minutes": max(0, round((now - activity.updated_at).total_seconds() / 60)),
+            }
         return {"basis": "execution_receipt", "state": "sleeping" if activity.state is State.ACTIVE else
             "interrupted" if activity.state is State.PAUSED else
             "awake" if activity.state is State.COMPLETED else "interrupted",
@@ -586,6 +592,66 @@ class RoleBodyClock:
         return self.life.transition_activity(activity_id, owner=owner, expected_revision=activity.revision,
             state=State.PAUSED, operation_id="sleep-interrupt-" + digest([activity_id, activity.revision]),
             observed_at=at, checkpoint="用户消息打断睡眠；进入清醒宽限后再评估是否续睡", sleep=updated)
+
+    def extend_pause_if_active_chat(
+        self,
+        context,
+        now,
+        grace_minutes,
+        *,
+        max_total_pause_minutes: int = MAX_ACTIVE_CHAT_PAUSE_MINUTES,
+    ):
+        """Slide ``wake_until`` forward during active chat while preserving pause start & safety cap."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        at = normalize_utc(now, field="sleep pause extend time")
+        effective_grace = max(1, int(grace_minutes))
+        max_pause = max(effective_grace, int(max_total_pause_minutes))
+        owner = role_owner(context)
+        with self.runtime.transaction():
+            paused = [
+                item
+                for item in self.pending_sleep(context)
+                if item.state is State.PAUSED
+                and item.work is not None
+                and item.work.kind == "sleep"
+                and item.scope.kind is ScopeKind.PRIVATE
+            ]
+            if not paused:
+                return None
+            activity = paused[0]
+            if at < activity.updated_at:
+                return None
+            receipt = activity.sleep or self._legacy_receipt(activity)
+            pause_started_at = activity.updated_at
+            wake_cap = activity.started_at + timedelta(
+                minutes=receipt.target_minutes + MAX_RESUME_EXTENSION_MINUTES
+            )
+            safety_cap = min(pause_started_at + timedelta(minutes=max_pause), wake_cap)
+            desired_wake_until = at + timedelta(minutes=effective_grace)
+            existing_wake_until = receipt.wake_until
+            if existing_wake_until is not None:
+                bounded_cap = max(existing_wake_until, safety_cap)
+                candidate = max(existing_wake_until, min(desired_wake_until, bounded_cap))
+                if candidate <= existing_wake_until:
+                    return None
+            else:
+                candidate = min(desired_wake_until, safety_cap)
+                if candidate <= at:
+                    return None
+            updated = replace(receipt, wake_until=candidate)
+            # Keep observed_at anchored at activity.updated_at (the real pause instant) so
+            # awake_minutes continues counting total awake chat duration instead of resetting to 0.
+            return self.life.transition_activity(
+                activity.activity_id,
+                owner=owner,
+                expected_revision=activity.revision,
+                state=State.PAUSED,
+                operation_id="sleep-extend-pause-" + digest([activity.activity_id, activity.revision, stamp(candidate)]),
+                observed_at=activity.updated_at,
+                checkpoint="持续对话中，顺延清醒宽限时间",
+                sleep=updated,
+            )
 
     def _legacy_receipt(self, activity):
         target = max(1, min(1440, round((activity.work.due_at - activity.started_at).total_seconds() / 60)))

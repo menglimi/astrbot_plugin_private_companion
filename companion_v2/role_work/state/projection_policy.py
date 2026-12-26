@@ -59,10 +59,12 @@ _FOREGROUND_ACTIVE_SLEEP_KEYS = frozenset({
     "planned_wake_at",
     "slept_minutes",
     "minutes_until_wake",
+    "awake_minutes",
     "early_interruptions",
     "sleep_progress_note",
     "pre_bedtime_state_stale",
 })
+_FOREGROUND_SLEEPING_ONLY_KEYS = _FOREGROUND_ACTIVE_SLEEP_KEYS - frozenset({"awake_minutes"})
 
 
 def slim_foreground_simulation(simulation: Mapping[str, Any]) -> dict[str, Any]:
@@ -115,9 +117,14 @@ def slim_foreground_simulation(simulation: Mapping[str, Any]) -> dict[str, Any]:
                 slim_sleep["ended_at"] = raw_sleep["ended_at"]
             out["sleep_execution"] = slim_sleep or {"state": "awake"}
         elif sleep_state in ("sleeping", "interrupted"):
+            allowed_keys = (
+                _FOREGROUND_ACTIVE_SLEEP_KEYS
+                if sleep_state == "interrupted"
+                else _FOREGROUND_SLEEPING_ONLY_KEYS
+            )
             slim_sleep = {
                 k: v for k, v in raw_sleep.items()
-                if k in _FOREGROUND_ACTIVE_SLEEP_KEYS and v is not None
+                if k in allowed_keys and v is not None
             }
             out["sleep_execution"] = slim_sleep or {"state": sleep_state}
 
@@ -290,9 +297,14 @@ class EmbodiedProseStateProjectionPolicy:
             exec_state = sleep_exec.get("state")
             if isinstance(exec_state, str) and exec_state in _SLEEP_EXECUTION_STATES:
                 if exec_state in ("sleeping", "interrupted"):
+                    allowed_keys = (
+                        _FOREGROUND_ACTIVE_SLEEP_KEYS
+                        if exec_state == "interrupted"
+                        else _FOREGROUND_SLEEPING_ONLY_KEYS
+                    )
                     slim_sleep = {
                         k: v for k, v in sleep_exec.items()
-                        if k in _FOREGROUND_ACTIVE_SLEEP_KEYS and v is not None
+                        if k in allowed_keys and v is not None
                     }
                     projected["sleep_execution"] = slim_sleep or {"state": exec_state}
                 else:

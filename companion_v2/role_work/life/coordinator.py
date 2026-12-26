@@ -289,9 +289,20 @@ def coordinate_active_reply_wakeup(
         )
 
     active_sleeps = body_clock.active(context, "sleep")
-    if not active_sleeps:
-        return noop
-    activity = active_sleeps[0]
+    is_paused_sleep = False
+    if active_sleeps:
+        activity = active_sleeps[0]
+    else:
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return noop
+        paused_sleeps = tuple(
+            item for item in body_clock.pending_sleep(context)
+            if item.state is State.PAUSED
+        )
+        if not paused_sleeps:
+            return noop
+        activity = paused_sleeps[0]
+        is_paused_sleep = True
 
     should_finish = _should_finish_sleep_on_wakeup(activity, utc_now, explicit_awake=explicit_awake)
     if should_finish:
@@ -341,6 +352,41 @@ def coordinate_active_reply_wakeup(
                     )
                 except Exception:
                     pass
+    elif is_paused_sleep:
+        effective_grace = grace_minutes
+        if effective_grace is None:
+            from . import rest_gate
+
+            try:
+                effective_grace = rest_gate.read_settings(runtime, context).rest_reply_awake_grace_minutes
+            except Exception:
+                effective_grace = _DEFAULT_WAKE_GRACE_MINUTES
+        changed = body_clock.extend_pause_if_active_chat(
+            context,
+            utc_now,
+            max(1, int(effective_grace or _DEFAULT_WAKE_GRACE_MINUTES)),
+        )
+        if changed is None:
+            return noop
+        notify = getattr(app, "notify", None) if app is not None else None
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
+        return {
+            "transitioned": True,
+            "state": "interrupted",
+            "action": "sleep.pause_extended",
+            "activity_id": changed.activity_id,
+            "revision": changed.revision,
+            "wake_until": (
+                stamp(changed.sleep.wake_until)
+                if getattr(changed, "sleep", None) is not None and changed.sleep.wake_until is not None
+                else None
+            ),
+            "wake_refresh_scheduled": False,
+        }
     else:
         effective_grace = grace_minutes
         if effective_grace is None:
