@@ -2448,6 +2448,34 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
+def _project_anthropic_tools(payload, provider):
+    """Only change the current Core attempt, never the registered tools or fallback request."""
+    tool_set = payload.get("func_tool") if isinstance(payload, Mapping) else None
+    tools = getattr(tool_set, "tools", None)
+    if not isinstance(tools, (list, tuple)) or not tools:
+        return payload
+    from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
+
+    if not is_anthropic_provider(provider):
+        return payload
+
+    projected = None
+    for index, tool in enumerate(tools):
+        original = getattr(tool, "parameters", None)
+        parameters = anthropic_parameters(original, index=index, name=getattr(tool, "name", None))
+        if parameters is original:
+            continue
+        if projected is None:
+            projected = list(tools)
+        projected[index] = shallow_copy(tool)
+        projected[index].parameters = parameters
+    if projected is None:
+        return payload
+    outbound = shallow_copy(tool_set)
+    outbound.tools = projected
+    return {**payload, "func_tool": outbound}
+
+
 def _projection_provider(runner, provider):
     """Use the provider for this attempt, including native fallbacks."""
     if provider is not None:
@@ -2665,6 +2693,7 @@ def install_core_reply_wire_projection(
                         payload = {**payload, "system_prompt": stripped_sys, "func_tool": None}
             except Exception:
                 pass
+            payload = _project_anthropic_tools(payload, provider)
             _record_projection_stats(event, stats)
             from .core_reply_thinking_recovery import recover_thinking_only_responses
             stream_text_chunks: list[str] = []
