@@ -7,6 +7,7 @@ from datetime import timedelta
 import hashlib
 import logging
 
+from companion_v2.conversation.content.cover_assets import MAX_COVER_BYTES, fit_cover_bytes
 from companion_v2.execution.models import (
     Lane,
     ProviderBinding,
@@ -234,29 +235,18 @@ class WorkCoverGenerator:
             call_id=CALL_ID,
             subject_mode="scene_only",
         )
-        if result.state != "succeeded" or not result.images:
+        asset = None
+        if result.state == "succeeded" and result.effect == "committed":
+            run.validate()
+            asset = await asyncio.to_thread(self._store_cover, spec, result)
+        if asset is None:
+            logger.warning(
+                "[CompanionV2] 作品封面未入库 task=%s state=%s code=%s",
+                spec.task_id, result.state, result.error_code or "work_cover_missing_image",
+            )
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
-        captured = result.images[0]
-        raw_bytes = captured.content
-        content_hash = captured.descriptor.content_hash or hashlib.sha256(raw_bytes).hexdigest()
-        marker = await asyncio.to_thread(
-            store_image,
-            self.runtime.data_root,
-            raw_bytes,
-            mime_type=captured.descriptor.mime_type,
-        )
-        asset = {
-            "asset_id": "work-cover-" + content_hash[:24],
-            "owner": "image.native",
-            "content_hash": content_hash,
-            "marker": marker.decode("ascii"),
-            "mime_type": captured.descriptor.mime_type,
-            "width": captured.descriptor.width,
-            "height": captured.descriptor.height,
-            "size_bytes": captured.descriptor.byte_count,
-        }
         with self.runtime.transaction():
             run.validate()
             run.record_operation(result.operation_id)
@@ -268,6 +258,40 @@ class WorkCoverGenerator:
             operation_id=result.operation_id,
             receipt_ref=result.receipt_ref,
         )
+
+    def _store_cover(self, spec, result):
+        if result.images:
+            captured = result.images[0]
+            descriptor = captured.descriptor
+            raw, mime = captured.content, descriptor.mime_type
+            width, height = descriptor.width, descriptor.height
+        elif result.error_code == "host_image_limit" and result.operation_id and result.receipt_ref:
+            # Chat intake is limited to 5 MiB. Only the native owner may recover the
+            # original, bound to this exact cover task, operation and receipt.
+            original = self.port.read_work_cover_image(spec, result.operation_id, result.receipt_ref)
+            if original is None:
+                return None
+            metadata, raw = original
+            if (metadata["operation_id"] != result.operation_id or metadata["frame_count"] != 1
+                    or metadata["sha256"] != hashlib.sha256(raw).hexdigest()):
+                raise TaskError("work_cover_invalid", "cover does not match its static image receipt")
+            raw, mime, width, height = fit_cover_bytes(
+                raw, metadata["media_type"], metadata["width"], metadata["height"], max_bytes=MAX_COVER_BYTES,
+            )
+        else:
+            return None
+        content_hash = hashlib.sha256(raw).hexdigest()
+        marker = store_image(self.runtime.data_root, raw, mime_type=mime)
+        return {
+            "asset_id": "work-cover-" + content_hash[:24],
+            "owner": "image.native",
+            "content_hash": content_hash,
+            "marker": marker.decode("ascii"),
+            "mime_type": mime,
+            "width": width,
+            "height": height,
+            "size_bytes": len(raw),
+        }
 
     @property
     def active_handles(self):

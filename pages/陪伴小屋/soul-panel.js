@@ -946,7 +946,7 @@ window.CompanionSoulPage = (() => {
             <strong>启用灵魂画像行为联动（默认关闭）</strong>
             <small>${d.profile_enabled
               ? "已显式开启：当前私聊角色将按下方参数温和调节未回追问间隔、发前轻戳与投递层自动语音比例。"
-              : "当前关闭（role.soul.profile_enabled = false）：可自由查看、识别与微调画像草稿，但绝不自动改动主动语音、拍一拍或联系节奏。"}</small>
+              : "当前关闭（尚未启用自动画像驱动）：可自由查看、识别与微调画像草稿，但绝不自动改动主动语音、拍一拍或联系节奏。"}</small>
           </span>
         </label>
 

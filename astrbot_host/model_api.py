@@ -42,6 +42,7 @@ from .breeze_provider import (
     breeze_field_keys,
     breeze_fields_for_config,
     breeze_label_for_config,
+    clear_local_probe_cache,
     ensure_breeze_provider,
     merge_breeze_template,
 )
@@ -80,6 +81,25 @@ from .voice import _read_audio
 from .fish_audio import MODEL_OPTIONS as FISH_AUDIO_MODEL_OPTIONS
 
 logger = logging.getLogger(__name__)
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+
+
+def _normalize_bearer_secret(value):
+    cleaned = str(value).lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _redact_tts_config_secrets(text, config=None, placeholder="[REDACTED]"):
+    if isinstance(config, dict):
+        secrets = [
+            str(val) for key, val in config.items()
+            if _tts_secret_field(key) and isinstance(val, str) and val
+        ]
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            text = text.replace(secret, placeholder)
+    return text
 
 
 def _probe_error_summary(error):
@@ -89,6 +109,7 @@ def _probe_error_summary(error):
     text = re.sub(r"(?i)\b(?:api[_-]?key|token|secret|password|authorization)\b\s*[:=]\s*\S+",
                   "[REDACTED]", text)
     text = re.sub(r"\bBearer\s+\S+", "Bearer [REDACTED]", text, flags=re.I)
+    text = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}", "[REDACTED]", text)
     return (type(error).__name__ + ": " + text.replace("\n", " ").replace("\r", " "))[:320]
 
 PREFIX = "/astrbot_plugin_private_companion/model"
@@ -199,6 +220,26 @@ def _tts_secret_field(key):
     )) or lowered in {"key", "token", "secret"}
 
 
+def _tts_bearer_secret_field(key):
+    lowered = str(key or "").strip().lower()
+    if "proxy" in lowered or "password" in lowered:
+        return False
+    return _tts_secret_field(lowered)
+
+
+def _tts_strip_field(key):
+    lowered = str(key or "").strip().lower()
+    if _tts_secret_field(lowered):
+        return True
+    return (
+        lowered in {"api_base", "base_url", "url", "endpoint", "proxy", "model"}
+        or any(marker in lowered for marker in (
+            "api_base", "api-base", "base_url", "base-url", "endpoint", "proxy", "model",
+        ))
+        or lowered.endswith(("_url", "-url", "_base", "-base"))
+    )
+
+
 def _tts_provider_identifier(provider):
     """Read a live TTS provider id without relying on the generic LLM lookup."""
     try:
@@ -234,8 +275,10 @@ def _voice_error_text(error, provider=None, limit=2000):
                 secrets.append(str(value))
     for secret in sorted(set(secrets), key=len, reverse=True):
         text = text.replace(secret, "<redacted>")
+    text = re.sub(r"(https?://)[^/\s@]+:[^/\s@]+@", r"\1<redacted>@", text, flags=re.I)
     text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1<redacted>", text)
-    text = re.sub(r"(?i)((?:api[_-]?key|token|secret|password)=)[^&\s]+", r"\1<redacted>", text)
+    text = re.sub(r"(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^&\s,;]+", r"\1<redacted>", text)
+    text = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}", "<redacted>", text)
     return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:limit]
 
 
@@ -2355,15 +2398,29 @@ class ModelWebAPI:
     def _laya_client_failure(error, service=None):
         """Build an ok-enveloped failure payload so the host bridge keeps safe reasons."""
         api_key = ""
+        fallback_api_key = ""
         if service is not None:
             try:
-                api_key = str(service.store.raw().get("api_key") or "")
+                raw = service.store.raw()
+                api_key = str(raw.get("api_key") or "")
+                fallback_api_key = str(raw.get("fallback_api_key") or "")
             except Exception:
                 api_key = ""
+                fallback_api_key = ""
+        code = getattr(error, "code", "laya_unavailable")
+        reason = safe_laya_client_error_reason(error, api_key=api_key)
+        if fallback_api_key and fallback_api_key in reason:
+            reason = reason.replace(fallback_api_key, "<hidden>")
+        logger.warning(
+            "[CompanionV2] Laya 请求失败 code=%s status=%s error=%s",
+            code,
+            getattr(error, "http_status", None),
+            reason,
+        )
         return {
             "status": "failed",
-            "code": getattr(error, "code", "laya_unavailable"),
-            "reason": safe_laya_client_error_reason(error, api_key=api_key),
+            "code": code,
+            "reason": reason,
         }
 
     async def laya_status(self):
@@ -2919,11 +2976,21 @@ class ModelWebAPI:
             try:
                 audio_path, audio, read_error = await asyncio.wait_for(synthesize(), timeout=timeout)
                 if read_error is not None:
+                    error_text = _voice_error_text(read_error, provider)
+                    logger.warning(
+                        "[CompanionV2] 语音合成测试读取音频失败 provider=%s code=model_voice_audio_read_failed error=%s",
+                        cand_id,
+                        error_text[:320],
+                    )
                     response = {"status": "unknown", "code": "model_voice_audio_read_failed",
                                 "stage": "audio_read", "exception_type": type(read_error).__name__,
-                                "error": _voice_error_text(read_error, provider),
+                                "error": error_text,
                                 "suggestion": _voice_suggestion("model_voice_audio_read_failed", "audio_read")}
                 elif audio is None:
+                    logger.warning(
+                        "[CompanionV2] 语音合成测试未返回有效音频 provider=%s code=model_voice_audio_invalid",
+                        cand_id,
+                    )
                     response = {"status": "unavailable", "code": "model_voice_audio_invalid",
                                 "stage": "audio_read", "exception_type": "AudioValidationError",
                                 "error": "The TTS provider returned no readable audio bytes.",
@@ -2935,14 +3002,25 @@ class ModelWebAPI:
                                 "audio_mime_type": VOICE_AUDIO_MIME_TYPES.get(
                                     Path(audio_path).suffix.lower(), "application/octet-stream")}
             except asyncio.TimeoutError:
+                logger.warning(
+                    "[CompanionV2] 语音合成测试超时 provider=%s code=model_voice_probe_timeout timeout=%ss",
+                    cand_id,
+                    timeout,
+                )
                 response = {"status": "unknown", "code": "model_voice_probe_timeout",
                             "stage": "synthesis", "exception_type": "TimeoutError",
                             "error": f"TTS synthesis exceeded the configured timeout of {timeout} seconds.",
                             "suggestion": _voice_suggestion("model_voice_probe_timeout", "synthesis")}
             except Exception as error:
+                error_text = _voice_error_text(error, provider)
+                logger.warning(
+                    "[CompanionV2] 语音合成测试失败 provider=%s code=model_voice_probe_failed error=%s",
+                    cand_id,
+                    error_text[:320],
+                )
                 response = {"status": "unknown", "code": "model_voice_probe_failed",
                             "stage": "synthesis", "exception_type": type(error).__name__,
-                            "error": _voice_error_text(error, provider),
+                            "error": error_text,
                             "suggestion": _voice_suggestion("model_voice_probe_failed", "synthesis")}
 
             if not use_session_obj:
@@ -3165,6 +3243,25 @@ class ModelWebAPI:
             return self._response(Outcome.failed(
                 "model_storage_unavailable", "model storage is temporarily unavailable"))
 
+    def _invalidate_image_runtime_caches(self):
+        """Clear in-memory image config, chat-image readiness, and tool manifest caches."""
+        try:
+            from .core_reply_tools import clear_core_reply_tool_caches
+            clear_core_reply_tool_caches()
+            return
+        except Exception:
+            pass
+        try:
+            from .model_route_material import clear_image_configuration_cache
+            clear_image_configuration_cache()
+        except Exception:
+            pass
+        try:
+            from .image_access import clear_image_access_cache
+            clear_image_access_cache()
+        except Exception:
+            pass
+
     async def image_save(self):
         try:
             data = _document(await request.body(), {"enabled"}, limit=1024)
@@ -3172,13 +3269,30 @@ class ModelWebAPI:
             if type(enabled) is not dict or set(enabled) != IMAGE_ACTIONS or any(
                     type(value) is not bool for value in enabled.values()):
                 raise ValueError("invalid native image switches")
+            should_auto_reconnect = False
             async with self.controller._control_lock:
                 self._authorized()
                 registry = self.controller.native_extensions
                 write_image_settings(Path(self.controller.data_root) / IMAGE_SETTINGS, enabled)
                 if registry is not None:
                     registry.set_image_enabled(enabled)
-                invalidate_perception_cache(self.controller, "model")
+                should_auto_reconnect = (
+                    any(enabled.values())
+                    and not self._image_host_registered()
+                    and callable(getattr(self.controller, "reconnect_native", None))
+                )
+            if should_auto_reconnect:
+                try:
+                    await self.controller.reconnect_native()
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 保存生图开关后自动重连执行器失败 error_type=%s",
+                        type(exc).__name__,
+                    )
+            self._invalidate_image_runtime_caches()
+            invalidate_perception_cache(self.controller, "model")
+            async with self.controller._control_lock:
+                self._authorized()
                 return self._response(Outcome.success(self._image_projection()))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3431,10 +3545,30 @@ class ModelWebAPI:
             normalized["enable"] = self._coerce_tts_value(field_map["enable"], incoming.get("enable"))
         values = incoming.get("values") if isinstance(incoming, dict) and isinstance(incoming.get("values"), dict) else {}
         for key, value in values.items():
-            field = field_map.get(str(key))
-            if field is None or (field.get("secret") and value in (None, "")):
+            field_key = str(key)
+            field = field_map.get(field_key)
+            if field is None:
                 continue
-            normalized[str(key)] = self._coerce_tts_value(field, value)
+            if field.get("secret"):
+                if value is None:
+                    continue
+                coerced = self._coerce_tts_value(field, value)
+                if isinstance(coerced, str):
+                    coerced = (
+                        _normalize_bearer_secret(coerced)
+                        if _tts_bearer_secret_field(field_key)
+                        else coerced.strip()
+                    )
+                    if not coerced:
+                        continue
+                elif coerced == "":
+                    continue
+                normalized[field_key] = coerced
+                continue
+            coerced = self._coerce_tts_value(field, value)
+            if isinstance(coerced, str) and _tts_strip_field(field_key):
+                coerced = coerced.strip()
+            normalized[field_key] = coerced
         if provider_type == "fishaudio_tts_api" and "model" in values:
             model = str(normalized.get("model") or "").strip().lower()
             old_model = str(current.get("model") or "").strip().lower()
@@ -3510,6 +3644,15 @@ class ModelWebAPI:
                     if not callable(updater):
                         raise TaskError("tts_provider_unsupported", "dynamic provider updates are unavailable")
                     await updater(provider_id, normalized)
+                if current.get("type") == BREEZE_PROVIDER_TYPE:
+                    old_base = str(current.get("api_base") or "").strip()
+                    new_base = str(normalized.get("api_base") or "").strip()
+                    if new_base:
+                        clear_local_probe_cache(new_base)
+                    if old_base and old_base != new_base:
+                        clear_local_probe_cache(old_base)
+                    if not old_base and not new_base:
+                        clear_local_probe_cache(None)
                 payload = self._tts_provider_payload()
             invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
@@ -3550,6 +3693,8 @@ class ModelWebAPI:
                 if not callable(creator):
                     raise TaskError("tts_provider_unsupported", "dynamic provider creation is unavailable")
                 await creator(config)
+                if source.get("type") == BREEZE_PROVIDER_TYPE and str(config.get("api_base") or "").strip():
+                    clear_local_probe_cache(str(config.get("api_base") or "").strip())
                 payload = {**self._tts_provider_payload(), "created_id": candidate,
                            "provider_id": candidate, "source_provider_id": provider_id, "language": language}
             invalidate_perception_cache(self.controller, "model")
@@ -3596,14 +3741,23 @@ class ModelWebAPI:
             try:
                 await asyncio.wait_for(tester(), timeout=90.0)
             except asyncio.TimeoutError:
+                logger.warning(
+                    "[CompanionV2] TTS Provider 连接自检超时 provider=%s timeout=90s",
+                    provider_id,
+                )
                 status, code, error, suggestion = "unknown", "tts_provider_test_timeout", "Provider 自检超过 90 秒仍未完成。", "检查网络、代理和上游服务状态后重试。"
             except Exception as exc:
                 # Provider exceptions can contain request URLs or credentials;
                 # keep the response actionable without echoing raw secrets.
-                detail = str(exc)[:360]
-                for key, value in current.items():
-                    if _tts_secret_field(key) and isinstance(value, str) and value:
-                        detail = detail.replace(value, "<已隐藏>")
+                detail = _redact_tts_config_secrets(str(exc)[:360], current, placeholder="<已隐藏>")
+                detail = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1<已隐藏>", detail)
+                detail = re.sub(r"(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^&\s,;]+", r"\1<已隐藏>", detail)
+                detail = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}", "<已隐藏>", detail)
+                logger.warning(
+                    "[CompanionV2] TTS Provider 连接自检失败 provider=%s error=%s",
+                    provider_id,
+                    _redact_tts_config_secrets(_probe_error_summary(exc), current),
+                )
                 status, code, error, suggestion = "unknown", "tts_provider_test_failed", f"{exc.__class__.__name__}: {detail}", "核对 API 地址、密钥、代理和模型参数，再查看 AstrBot 后端日志。"
             else:
                 status, code, error, suggestion = "ok", "", "", ""
@@ -3632,8 +3786,9 @@ class ModelWebAPI:
         return api
 
     def _image_host_registered(self):
-        registry = self.controller.native_extensions
-        session = self.controller.session or self.controller.last_session
+        registry = getattr(self.controller, "native_extensions", None)
+        base = getattr(self.controller, "controller", self.controller)
+        session = getattr(base, "session", None) or getattr(base, "last_session", None)
         if registry is None or session is None:
             return False
         declarations = [item for item in registry.declarations()
@@ -3987,6 +4142,7 @@ class ModelWebAPI:
                 )
                 data["status"] = status
                 data["message"] = message
+            self._invalidate_image_runtime_caches()
             invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(data))
         except TaskError as error:
@@ -4100,6 +4256,7 @@ class ModelWebAPI:
                 async with self.controller._control_lock:
                     result["host_registered"] = bool(self._image_host_registered())
                     result["auto_reconnected"] = reconnected
+            self._invalidate_image_runtime_caches()
             invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:

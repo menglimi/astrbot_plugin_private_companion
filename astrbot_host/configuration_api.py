@@ -176,8 +176,22 @@ class ConfigurationWebAPI:
             routes.append((PREFIX + "/live-injection/assembly-inspect", self.assembly_inspect, ["GET"],
                            "Dry-run read-only end-to-end prompt assembly breakdown across 5 scenarios"))
         if "group_participation" in self.sections:
-            routes.extend([(PREFIX + "/behavior", self.behavior_status, ["GET"], "Read role-owned group habits"),
-                           (PREFIX + "/behavior/command", self.behavior_command, ["POST"], "Review one learned group habit")])
+            routes.extend([
+                (PREFIX + "/behavior", self.behavior_status, ["GET"], "Read role-owned group habits"),
+                (PREFIX + "/behavior/command", self.behavior_command, ["POST"], "Review one learned group habit"),
+                (PREFIX + "/group-repeat/interrupt-images/upload", self.upload_group_repeat_interrupt_image, ["POST"],
+                 "Upload one role-scoped group repeat interrupt image"),
+                (PREFIX + "/group-repeat/interrupt-images/file", self.get_group_repeat_interrupt_image_file, ["GET"],
+                 "Read one role-scoped group repeat interrupt image preview"),
+                (PREFIX + "/group-repeat/interrupt-images/file/<filename>", self.get_group_repeat_interrupt_image_file, ["GET"],
+                 "Read one role-scoped group repeat interrupt image file"),
+                (PREFIX + "/group-repeat/sticker-candidates", self.list_group_repeat_sticker_candidates, ["GET"],
+                 "List role sticker library thumbnails for group repeat interruption"),
+                (PREFIX + "/group-repeat/interrupt-images/delete", self.delete_group_repeat_interrupt_image, ["POST"],
+                 "Delete uploaded group repeat interrupt image or unlink sticker reference"),
+                (PREFIX + "/group-repeat/interrupt-images/<image_id>", self.delete_group_repeat_interrupt_image, ["DELETE"],
+                 "Delete uploaded group repeat interrupt image or unlink sticker reference"),
+            ])
         if "device.phone" in self.sections:
             routes.append((PREFIX + "/phone-connection", self.phone_connection, ["POST"], "Set up an Android phone for this role"))
             routes.append((PREFIX + "/phone-task", self.phone_task, ["POST"], "Start or inspect a private phone task"))
@@ -722,6 +736,8 @@ class ConfigurationWebAPI:
                     if flight[1] <= 0 and self._status_inflight.get(flight_key) is flight:
                         self._status_inflight.pop(flight_key, None)
                 await self._enrich_knowledge_section(sections, host_context=controller.context)
+                self._enrich_group_participation_section(sections, host_context=controller.context)
+                await self._enrich_group_participation_previews(sections, app=application, context=context)
                 result = Outcome.success({"sections": sections, "section_errors": section_errors})
             else:
                 started = time.perf_counter()
@@ -987,6 +1003,226 @@ class ConfigurationWebAPI:
         section["knowledge_sources"] = sources
         section["knowledge_sources_available"] = sources_available
 
+    @staticmethod
+    def _enrich_group_participation_section(sections, *, host_context=None):
+        section = sections.get("group_participation")
+        if section is None:
+            return
+        providers = []
+        if host_context is not None:
+            try:
+                from .live_provider_catalog import list_live_text_providers, provider_id_of, _provider_model_name
+
+                seen: set[str] = set()
+                for prov in list_live_text_providers(host_context):
+                    pid = provider_id_of(prov)
+                    if not pid or pid in seen:
+                        continue
+                    seen.add(pid)
+                    model_name = _provider_model_name(prov)
+                    label = f"{pid}（{model_name}）" if model_name and model_name != pid else pid
+                    providers.append({"id": pid, "label": label, "model": model_name})
+            except Exception:
+                providers = []
+        section["chat_providers"] = providers
+
+    @staticmethod
+    async def _enrich_group_participation_previews(sections, *, app=None, context=None):
+        section = sections.get("group_participation")
+        if section is None:
+            return
+        settings_map = section.get("settings") if isinstance(section.get("settings"), dict) else {}
+        raw_gallery = settings_map.get("group_repeat_interrupt_images")
+        if raw_gallery and raw_gallery != "[]" and app is not None:
+            try:
+                from .group_repeat_gallery import build_preview_map
+
+                role_ref = getattr(getattr(context, "role_binding", None), "role", None)
+                role_id = str(getattr(role_ref, "subject_id", "") or "")
+                previews = await asyncio.to_thread(
+                    build_preview_map,
+                    raw_gallery,
+                    runtime=getattr(app, "runtime", None),
+                    role_id=role_id,
+                    application=app,
+                    context=context,
+                )
+                section["repeat_interrupt_previews"] = previews
+            except Exception:
+                section["repeat_interrupt_previews"] = {}
+        else:
+            section["repeat_interrupt_previews"] = {}
+
+    async def _resolve_group_repeat_gallery_scope(self, *, requested_role_id: str = "", target_id: str = ""):
+        from .management_identity import authorize_dashboard_request
+
+        controller = self.controller
+        await authorize_dashboard_request(
+            controller,
+            require_runtime=True,
+            runtime_missing_code="staging_not_initialized",
+            runtime_missing_reason="load the V2 profile first",
+        )
+        session = controller.session or controller.last_session
+        runtime = controller.runtime
+        if session is None or runtime is None:
+            raise TaskError("staging_not_initialized", "load the V2 profile first")
+        clean_role = str(requested_role_id or "").strip()
+        if clean_role and (len(clean_role) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_role)):
+            raise TaskError("group_repeat_role_invalid", "invalid role identifier")
+        context = None
+        if getattr(session, "profile", None) is not None:
+            context = await self._management_context(controller, session, str(target_id or ""), clean_role)
+        elif target_id and hasattr(controller, "authority"):
+            context = await asyncio.to_thread(controller.authority.context, str(target_id), clean_role)
+        bound_role = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "")
+        if not bound_role:
+            bound_role = str(getattr(controller, "role_id", "") or "")
+        if clean_role and bound_role and clean_role != bound_role:
+            # Verify requested role_id belongs to the same bound role (prevent cross-role access).
+            canonical_fn = getattr(getattr(controller, "settings", None), "canonical_role_id", None)
+            canon_req = str(canonical_fn(clean_role) or clean_role) if callable(canonical_fn) else clean_role
+            canon_bound = str(canonical_fn(bound_role) or bound_role) if callable(canonical_fn) else bound_role
+            if canon_req != canon_bound:
+                raise TaskError("group_repeat_role_mismatch", "requested role does not match selected scope")
+        effective_role_id = bound_role or clean_role or "default"
+        return session, runtime, context, effective_role_id
+
+    async def upload_group_repeat_interrupt_image(self):
+        from .group_repeat_gallery import MAX_UPLOAD_BODY, upload_interrupt_image
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise TaskError("group_repeat_image_invalid", "unexpected query parameters")
+            raw = await request.body()
+            if len(raw) > MAX_UPLOAD_BODY:
+                raise TaskError("group_repeat_image_too_large", "打断图单张不能超过 12 MiB。")
+            data = _document(raw, expected={"data_url"}, optional=("role_id", "target_id", "label"))
+            _session, runtime, _context, role_id = await self._resolve_group_repeat_gallery_scope(
+                requested_role_id=data.get("role_id", "") if isinstance(data.get("role_id"), str) else "",
+                target_id=data.get("target_id", "") if isinstance(data.get("target_id"), str) else "",
+            )
+            uploaded = await asyncio.to_thread(
+                upload_interrupt_image,
+                runtime,
+                role_id,
+                data_url=data["data_url"],
+                label=data.get("label", ""),
+            )
+            return outcome_response(Outcome.success(uploaded))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("group_repeat_image_invalid", "invalid interrupt image upload request"))
+
+    async def get_group_repeat_interrupt_image_file(self, filename: str = ""):
+        from astrbot.api.web import file_response
+        from .group_repeat_gallery import read_interrupt_image_file
+        from .web_api import outcome_response
+
+        try:
+            query = request.query
+            if (set(query.keys()) - {"filename", "role_id", "target_id", "raw"}
+                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+                raise TaskError("group_repeat_image_path_invalid", "unexpected query fields")
+            target_filename = str(filename or query.get("filename") or "").strip()
+            _session, runtime, _context, role_id = await self._resolve_group_repeat_gallery_scope(
+                requested_role_id=query.get("role_id", ""),
+                target_id=query.get("target_id", ""),
+            )
+            record = await asyncio.to_thread(read_interrupt_image_file, runtime, role_id, target_filename)
+            if query.get("raw") in ("1", "true"):
+                return file_response(record["path"], media_type=record["mime_type"])
+            return outcome_response(Outcome.success({
+                "filename": record["filename"],
+                "mime_type": record["mime_type"],
+                "preview_url": record["preview_url"],
+                "data_url": record["data_url"],
+            }))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+
+    async def list_group_repeat_sticker_candidates(self):
+        from .group_repeat_gallery import MAX_STICKER_CANDIDATES, list_sticker_candidates
+        from .web_api import outcome_response
+
+        try:
+            query = request.query
+            if (set(query.keys()) - {"role_id", "target_id", "limit"}
+                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+                raise TaskError("group_repeat_image_invalid", "unexpected query fields")
+            raw_limit = query.get("limit")
+            limit = MAX_STICKER_CANDIDATES
+            if raw_limit is not None:
+                if not (isinstance(raw_limit, str) and raw_limit.isascii() and raw_limit.isdigit()):
+                    raise TaskError("group_repeat_image_invalid", "invalid sticker candidate limit")
+                limit = max(1, min(MAX_STICKER_CANDIDATES, int(raw_limit)))
+            session, _runtime, context, role_id = await self._resolve_group_repeat_gallery_scope(
+                requested_role_id=query.get("role_id", ""),
+                target_id=query.get("target_id", ""),
+            )
+            bot_id = str(getattr(getattr(context, "scope", None), "bot_id", "") or "")
+            items = await asyncio.to_thread(
+                list_sticker_candidates,
+                session.application,
+                context,
+                role_id=role_id,
+                bot_id=bot_id,
+                limit=limit,
+            )
+            return outcome_response(Outcome.success({"items": items, "role_id": role_id}))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+
+    async def delete_group_repeat_interrupt_image(self, image_id: str = ""):
+        from .group_repeat_gallery import delete_interrupt_image
+        from .web_api import outcome_response
+
+        try:
+            query = request.query
+            if (set(query.keys()) - {"role_id", "target_id", "source"}
+                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+                raise TaskError("group_repeat_image_path_invalid", "unexpected query fields")
+            raw = await request.body()
+            data = {}
+            if raw:
+                if len(raw) > 8192:
+                    raise ValueError("delete request is too large")
+                data = _document(
+                    raw,
+                    expected=set(),
+                    optional=("id", "image_id", "source", "path", "role_id", "target_id"),
+                )
+            resolved_id = str(image_id or data.get("id") or data.get("image_id") or "").strip()
+            source = str(data.get("source") or query.get("source") or "").strip()
+            path = str(data.get("path") or "").strip()
+            _session, runtime, _context, role_id = await self._resolve_group_repeat_gallery_scope(
+                requested_role_id=str(data.get("role_id") or query.get("role_id") or ""),
+                target_id=str(data.get("target_id") or query.get("target_id") or ""),
+            )
+            deleted = await asyncio.to_thread(
+                delete_interrupt_image,
+                runtime,
+                role_id,
+                resolved_id,
+                source=source,
+                path=path,
+            )
+            return outcome_response(Outcome.success(deleted))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            return outcome_response(Outcome.failed("group_repeat_image_path_invalid", "invalid interrupt image delete request"))
+
     async def _status(self, app, context, operator, query, *, host_context=None, section_names=None):
         requested = tuple(section_names) if section_names is not None else self._requested(query)
         # 多分区读取放进同一工作线程与同一 MVCC 读快照，并结合写入令牌做轻量读缓存；
@@ -995,6 +1231,8 @@ class ConfigurationWebAPI:
             self._read_sections_sync, app, context, operator, requested
         )
         await self._enrich_knowledge_section(sections, host_context=host_context)
+        self._enrich_group_participation_section(sections, host_context=host_context)
+        await self._enrich_group_participation_previews(sections, app=app, context=context)
         return {"sections": sections, "section_errors": section_errors}
 
     async def status(self):

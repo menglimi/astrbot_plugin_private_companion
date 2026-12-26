@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from io import BytesIO
 import json
 import re
 from typing import Mapping
@@ -42,10 +43,47 @@ OWNER = "configuration"
 VERSION = 1
 PREFIX = "content.work.cover"
 PURPOSES = ("cover", "illustration")
+MAX_COVER_BYTES = 16 * 1024 * 1024
+COVER_JSON_MAX_EDGE = 1280
+COVER_JSON_QUALITY = 86
 
 # A cover association carries its own revision, exactly like the design's record table.
 STATES = ("active", "historical", "unavailable")
 _SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int):
+    """Keep originals that fit the destination, otherwise make a bounded static cover."""
+    if len(raw) <= max_bytes:
+        return raw, mime_type, width, height
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(BytesIO(raw)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            image.thumbnail((COVER_JSON_MAX_EDGE, COVER_JSON_MAX_EDGE), resample)
+            resized_w, resized_h = image.size
+            for fmt, target_mime in (("WEBP", "image/webp"), ("JPEG", "image/jpeg")):
+                out = BytesIO()
+                try:
+                    if fmt == "JPEG" and image.mode in ("RGBA", "LA", "PA", "P"):
+                        bg = Image.new("RGB", image.size, (255, 255, 255))
+                        rgba = image.convert("RGBA")
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        bg.save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
+                    elif fmt == "JPEG":
+                        image.convert("RGB").save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
+                    else:
+                        image.save(out, format=fmt, quality=COVER_JSON_QUALITY, method=4)
+                except Exception:  # noqa: BLE001 - fall back to JPEG when WebP codec is absent
+                    continue
+                candidate = out.getvalue()
+                if candidate and len(candidate) <= max_bytes:
+                    return candidate, target_mime, resized_w, resized_h
+    except (ImportError, OSError, ValueError) as error:
+        raise TaskError("work_cover_too_large", "the cover image could not be resized") from error
+    raise TaskError("work_cover_too_large", "the cover image exceeds the size limit")
 
 
 def is_safe_asset_id(value: object) -> bool:

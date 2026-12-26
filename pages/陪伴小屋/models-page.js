@@ -62,6 +62,7 @@ window.CompanionModelsPage = (() => {
     model_image_output_unconfigured: "还没有可用的生图模型：先添加并启用一个在线模型，或配置 ComfyUI / SD WebUI，再打开总开关。",
     model_image_output_store_failed: "配置已读取，但写不回插件数据目录。请检查目录权限或被其它程序占用后重试。",
     model_image_output_failed: "生图模型配置读取或保存失败。",
+    model_image_local_probe_failed: "本地生图后端探测未完成，请检查服务状态与网络连接。",
     staging_session_still_stopping: "V2 当前会话仍在停止，请稍等片刻后再重连。",
     staging_native_reconnect_failed: "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     model_request_invalid: "请求未通过校验，请刷新后重试。",
@@ -72,6 +73,7 @@ window.CompanionModelsPage = (() => {
     tts_provider_test_failed: "连接测试未通过，请核对地址、密钥、代理和模型参数。",
     tts_provider_test_unsupported: "该语音服务不支持连接自检，可继续使用测试合成验证。",
     tts_provider_unloaded: "语音服务尚未加载，请先启用并刷新宿主状态。",
+    tts_provider_changed: "语音服务在测试期间已变化，请刷新后重试。",
     laya_config_conflict: "Laya 配置已变化，请刷新后再保存。", laya_config_invalid: "Laya 配置未通过校验，请核对接入方式。",
     laya_config_unreadable: "Laya 配置无法读取，请检查插件数据目录。", laya_endpoint_missing: "远程或 OpenAI 兼容网关模式需要填写服务地址。",
     laya_endpoint_invalid: "Laya 服务地址必须是 HTTP(S) 地址。", laya_model_invalid: "Laya 检查点选择无效。",
@@ -84,6 +86,13 @@ window.CompanionModelsPage = (() => {
     laya_auth_failed: "判断服务鉴权失败，请核对 API Key 与服务端访问权限。",
     laya_response_invalid: "Laya 返回缺少官方 SystemOne 所需分类。", laya_contract_invalid: "Laya 分类超出插件决策合同，已拒绝采用。",
     laya_rule_skip: "这类事件由程序规则处理，不调用 Laya。", laya_no_decision_fields: "没有启用任何 Laya 决策分类。",
+    laya_disabled: "Laya 当前未启用。",
+    laya_circuit_open: "Laya 端点熔断冷却中，本轮快速放行。",
+    laya_gpu_unavailable: "当前 AstrBot Python 的 PyTorch 未启用 CUDA，本地 Laya 已跳过。",
+    laya_astrbot_provider_unavailable: "未检测到可用的 AstrBot 判断提供商，请先在 AstrBot 中新增并启用。",
+    laya_astrbot_provider_error: "AstrBot 判断提供商调用失败，请检查模型提供商配置与日志。",
+    laya_response_too_large: "Laya 响应体积超过上限，已拒绝解析。",
+    laya_multimodal_unsupported: "当前判断后端不支持原生图片输入，已降级为纯文本。",
     search_config_conflict: "搜索配置已变化，请刷新后再保存。", search_config_invalid: "搜索配置无效，请刷新并重新选择 Provider。",
     search_config_unreadable: "搜索配置文件无法读取。", search_config_unavailable: "无法读取搜索服务配置。",
   };
@@ -113,7 +122,7 @@ window.CompanionModelsPage = (() => {
     try { const scopeKey = state.__scopeKey; if (!scopeKey) return;
       localStorage.setItem(expandStorageKey(scopeKey), JSON.stringify(state.expOpen || {})); } catch { }
   }
-  let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, onTabChange = null;
+  let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, explicitEndpointMode = false, onTabChange = null;
   let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null, pointerGuardTimer = null, renderSeq = 0;
   const POINTER_GUARD_MS = 1200;
   const handledInsideClicks = new WeakSet();
@@ -650,6 +659,260 @@ window.CompanionModelsPage = (() => {
     return STREAMING_POLICY_SET.has(raw) ? raw : "inherit";
   };
   const streamingPolicyOption = value => STREAMING_POLICY_OPTIONS.find(o => o.value === normalizeStreamingPolicy(value)) || STREAMING_POLICY_OPTIONS[0];
+  const GROUP_REPEAT_CONFIG_GROUP = "group_participation";
+  const GROUP_REPEAT_THINKING_OPTIONS = [
+    { value: "follow", label: "跟随模型默认" },
+    { value: "off", label: "关闭" },
+    { value: "minimal", label: "极低" },
+    { value: "low", label: "低" },
+    { value: "medium", label: "中" },
+    { value: "high", label: "高" },
+  ];
+  const GROUP_REPEAT_THINKING_SET = new Set(GROUP_REPEAT_THINKING_OPTIONS.map(o => o.value));
+  const GROUP_REPEAT_MODE_LABELS = {
+    pool: "多句轮换",
+    llm: "人设即兴",
+    hybrid: "混合模式",
+  };
+  const normalizeGroupRepeatThinking = value => {
+    const raw = String(value ?? "").trim().toLowerCase();
+    return GROUP_REPEAT_THINKING_SET.has(raw) ? raw : "follow";
+  };
+  function createGroupRepeatState() {
+    return {
+      data: null,
+      draft: null,
+      loaded: false,
+      loading: false,
+      busy: false,
+      bad: false,
+      notice: "",
+      _epoch: undefined,
+    };
+  }
+  function repeatConfigPath() {
+    if (explicitEndpointMode) return "";
+    const role = window.CompanionProduct?.role?.();
+    if (!role || typeof role !== "object") return "";
+    const replyDerived = typeof role.reply_api === "string" && role.reply_api.startsWith(PREFIX) && role.reply_api.endsWith("/reply")
+      ? role.reply_api.slice(0, -"/reply".length) + "/config"
+      : "";
+    for (const raw of [role.config_api, role.role_config_api, replyDerived]) {
+      if (typeof raw === "string" && raw.startsWith(PREFIX) && !/[?#%\\:]/.test(raw)
+          && !raw.split("/").slice(1).some(part => !part || part === "." || part === "..")) {
+        return raw.slice(PREFIX.length);
+      }
+    }
+    return "";
+  }
+  function groupRepeatDraftFrom(settings) {
+    return {
+      group_repeat_interrupt_provider_id: String(settings?.group_repeat_interrupt_provider_id ?? "").trim(),
+      group_repeat_interrupt_thinking_effort: normalizeGroupRepeatThinking(settings?.group_repeat_interrupt_thinking_effort),
+    };
+  }
+  function groupRepeatDirty(gr) {
+    if (!gr?.data?.settings || !gr?.draft) return false;
+    const base = groupRepeatDraftFrom(gr.data.settings);
+    return gr.draft.group_repeat_interrupt_provider_id !== base.group_repeat_interrupt_provider_id
+      || gr.draft.group_repeat_interrupt_thinking_effort !== base.group_repeat_interrupt_thinking_effort;
+  }
+  function groupRepeatChanges(gr) {
+    const changes = {};
+    if (!gr?.data?.settings || !gr?.draft) return changes;
+    const base = groupRepeatDraftFrom(gr.data.settings);
+    if (gr.draft.group_repeat_interrupt_provider_id !== base.group_repeat_interrupt_provider_id) {
+      changes.group_repeat_interrupt_provider_id = gr.draft.group_repeat_interrupt_provider_id;
+    }
+    if (gr.draft.group_repeat_interrupt_thinking_effort !== base.group_repeat_interrupt_thinking_effort) {
+      changes.group_repeat_interrupt_thinking_effort = gr.draft.group_repeat_interrupt_thinking_effort;
+    }
+    return changes;
+  }
+  function applyGroupRepeatSection(s, sec, ep, { force = false } = {}) {
+    if (!s || !sec || typeof sec !== "object" || !sec.settings) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const keepDraft = !force && groupRepeatDirty(gr);
+    gr.data = {
+      settings: { ...sec.settings },
+      edit_token: typeof sec.edit_token === "string" ? sec.edit_token : (gr.data?.edit_token || ""),
+      chat_providers: Array.isArray(sec.chat_providers) ? sec.chat_providers : (gr.data?.chat_providers || []),
+      endpoint: ep || gr.data?.endpoint || "",
+    };
+    if (!keepDraft) gr.draft = groupRepeatDraftFrom(gr.data.settings);
+    gr.loaded = true;
+    gr._epoch = productMutationEpoch();
+    gr.bad = false;
+  }
+  async function groupRepeatRefresh(s, { silent = false, force = false } = {}) {
+    if (!s) return;
+    const ep = repeatConfigPath();
+    if (!ep) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    if (gr.loading || gr.busy) return;
+    const ticket = version;
+    gr.loading = true;
+    if (!silent) { gr.bad = false; gr.notice = ""; render(); }
+    try {
+      const res = await api("GET", ep, { sections: GROUP_REPEAT_CONFIG_GROUP }, TASK_CONFIG_TIMEOUT_MS);
+      if (!current(ticket, s)) return;
+      const sec = res?.sections?.[GROUP_REPEAT_CONFIG_GROUP] || (res?.settings ? res : null);
+      if (!sec?.settings) throw failure("invalid_response");
+      applyGroupRepeatSection(s, sec, ep, { force });
+      if (!silent) gr.notice = "";
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      gr.loaded = true;
+      gr._epoch = productMutationEpoch();
+      if (!silent) {
+        gr.bad = true;
+        gr.notice = fail(err, "无法读取群复读打断模型设置，请稍后重试。");
+      }
+    } finally {
+      gr.loading = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  async function saveGroupRepeat(s) {
+    if (!s) return;
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const ep = gr.data?.endpoint || repeatConfigPath();
+    if (!ep || gr.busy || gr.loading || !gr.data?.settings || !gr.draft) return;
+    const changes = groupRepeatChanges(gr);
+    if (!Object.keys(changes).length) return;
+    if (!gr.data.edit_token) {
+      gr.bad = true;
+      gr.notice = "当前缺少配置令牌，请重新读取后再保存。";
+      render();
+      return;
+    }
+    const ticket = version;
+    gr.busy = true;
+    gr.bad = false;
+    gr.notice = "正在保存群复读打断模型设置…";
+    render();
+    try {
+      const payload = {
+        section: GROUP_REPEAT_CONFIG_GROUP,
+        operation_key: crypto.randomUUID(),
+        edit_token: gr.data.edit_token,
+        changes,
+      };
+      const res = await api("POST", ep + "/configure", payload, TASK_CONFIG_TIMEOUT_MS);
+      if (!current(ticket, s)) return;
+      const freshSec = res?.status?.sections?.[GROUP_REPEAT_CONFIG_GROUP]
+        || (res?.status?.settings ? res.status : null);
+      const nextToken = res?.result?.edit_token || res?.edit_token || freshSec?.edit_token || gr.data.edit_token;
+      const mergedSettings = freshSec?.settings
+        ? { ...freshSec.settings }
+        : { ...gr.data.settings, ...changes };
+      gr.data = {
+        ...gr.data,
+        settings: mergedSettings,
+        edit_token: nextToken,
+        chat_providers: Array.isArray(freshSec?.chat_providers) ? freshSec.chat_providers : gr.data.chat_providers,
+      };
+      gr.draft = groupRepeatDraftFrom(mergedSettings);
+      gr.loaded = true;
+      gr._epoch = productMutationEpoch();
+      gr.bad = false;
+      gr.notice = "群复读打断模型已保存，下次触发立即生效（已与「群聊参与 → 复读」同步）。";
+      modelsEmitConfigChanged({
+        domain: "fn",
+        group: GROUP_REPEAT_CONFIG_GROUP,
+        changedFields: Object.keys(changes),
+        settings: { ...mergedSettings },
+        editToken: nextToken || "",
+      });
+      if (!freshSec?.settings) {
+        void groupRepeatRefresh(s, { silent: true, force: true });
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      gr.bad = true;
+      gr.notice = fail(err, "群复读打断模型保存失败，请核对后重试。");
+    } finally {
+      gr.busy = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  function groupRepeatModelCard(s) {
+    if (!s.status || !repeatConfigPath()) return "";
+    s.groupRepeat ||= createGroupRepeatState();
+    const gr = s.groupRepeat;
+    const locked = gr.busy || gr.loading || s.loading || s.denied;
+    const dirty = groupRepeatDirty(gr);
+    const settings = gr.data?.settings || null;
+    const draft = gr.draft || groupRepeatDraftFrom(settings);
+    const followEnabled = settings ? settings.enable_group_repeat_follow !== false : true;
+    const mode = String(settings?.group_repeat_interrupt_mode || "pool");
+    const modeLabel = GROUP_REPEAT_MODE_LABELS[mode] || mode;
+    const statusBadge = dirty
+      ? '<span class="model-tag a">有未保存改动</span>'
+      : !settings
+        ? (gr.loading ? '<span class="model-tag n">正在读取…</span>' : '<span class="model-tag n">暂未读取</span>')
+        : !followEnabled
+          ? '<span class="model-tag n">复读参与未开启</span>'
+          : (mode === "hybrid" || mode === "llm")
+            ? `<span class="model-tag g">${esc(modeLabel)} · 已启用</span>`
+            : `<span class="model-tag n">${esc(modeLabel)}（未调用模型）</span>`;
+    const rawCatalog = Array.isArray(gr.data?.chat_providers) && gr.data.chat_providers.length
+      ? gr.data.chat_providers
+      : (s.status?.providers || [])
+          .filter(p => (p.capabilities || []).includes("text"))
+          .map(p => ({ id: p.id, label: providerLabel(p) }));
+    const seen = new Set();
+    const catalog = [];
+    for (const item of rawCatalog) {
+      if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      catalog.push({ id: item.id, label: item.label || item.id });
+    }
+    const selProvider = draft.group_repeat_interrupt_provider_id;
+    const providerOpts = [
+      `<option value="" ${!selProvider ? "selected" : ""}>跟随默认（快聊/主聊）</option>`,
+      ...catalog.map(p => `<option value="${esc(p.id)}" ${selProvider === p.id ? "selected" : ""}>${esc(p.label)}</option>`),
+      ...(selProvider && !seen.has(selProvider)
+        ? [`<option value="${esc(selProvider)}" selected>${esc(selProvider)} · 当前未加载</option>`] : []),
+    ].join("");
+    const selThinking = normalizeGroupRepeatThinking(draft.group_repeat_interrupt_thinking_effort);
+    const thinkingOpts = GROUP_REPEAT_THINKING_OPTIONS.map(opt =>
+      `<option value="${esc(opt.value)}" ${selThinking === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
+    ).join("");
+    const modeHint = !settings
+      ? ""
+      : !followEnabled
+        ? '<div class="model-alert" role="note">当前「开启复读参与」处于关闭状态；此处保存的模型与思考强度会预先保留，前往「群聊参与 → 复读」开启复读并切换为「人设即兴」或「混合模式」后生效。</div>'
+        : mode === "pool"
+          ? '<div class="model-alert" role="note">当前打断方式为「多句轮换」（零模型消耗）；此处保存的模型与思考强度会预先保留，在「群聊参与 → 复读」或「✨ 灵动升级」切为「人设即兴」或「混合模式」后立即生效。</div>'
+          : "";
+    return `<section class="model-global-card model-repeat-card" data-repeat-model-card aria-label="群复读打断模型设置">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">群聊互动 · 复读打断专用模型<span class="st">${statusBadge}</span></div>
+          <h3>群复读打断模型</h3>
+          <p class="model-global-desc">自由指定群聊复读「人设即兴 / 混合模式」打断时使用的聊天模型与思考强度；与「群聊参与 → 复读」共用同一份配置并双向实时同步。</p>
+        </div>
+        <div class="model-global-actions">
+          <button type="button" class="button small" data-repeat-jump-group data-go="manage" data-manage="decision" data-decision-view="group" data-page-anchor="groupParticipationConfigWorkspace">群聊参与 → 复读 ↗</button>
+          ${settings ? `<button type="button" class="button small" data-repeat-model-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-repeat-model-save ${locked || !dirty ? "disabled" : ""}>${gr.busy ? "保存中…" : "保存打断模型"}</button>`
+          : `<button type="button" class="button small" data-repeat-model-retry ${locked ? "disabled" : ""}>${gr.loading ? "读取中…" : "重新读取"}</button>`}
+        </div>
+      </div>
+      ${settings ? `<div class="model-global-grid">
+        <label class="model-fd"><span class="model-cap">打断专用模型 <em>留空默认依次跟随：群聊快聊模型 → 戳一戳模型 → 主对话模型</em></span>
+          <span class="model-msel"><i style="background:${pillColor(selProvider)}"></i><select data-repeat-model-field="group_repeat_interrupt_provider_id" data-search-key="models.group_repeat_interrupt_provider_id" aria-label="群复读打断专用模型" ${locked ? "disabled" : ""}>${providerOpts}</select></span></label>
+        <label class="model-fd"><span class="model-cap">打断思考强度 <em>「跟随模型默认」不改写模型原有思考设置；其余档位按需显式指定</em></span>
+          <select data-repeat-model-field="group_repeat_interrupt_thinking_effort" data-search-key="models.group_repeat_interrupt_thinking_effort" aria-label="群复读打断思考强度" ${locked ? "disabled" : ""}>${thinkingOpts}</select></label>
+      </div>` : `<div class="model-note">${gr.loading ? "正在读取群聊参与复读配置…" : "尚未读取到群聊参与复读配置，可点击右上角「重新读取」或前往「群聊参与 → 复读」查看。"}</div>`}
+      ${modeHint}
+      ${gr.notice ? `<div class="model-notice ${gr.bad ? "error" : ""}" role="status">${esc(gr.notice)}</div>` : ""}
+    </section>`;
+  }
   /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
      否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
   const temperatureDraft = value => {
@@ -3706,6 +3969,25 @@ window.CompanionModelsPage = (() => {
       if (event.type === "change") render();
       return;
     }
+    if (target.matches("[data-repeat-model-field]")) {
+      if (event.type !== "change") return;
+      s.groupRepeat ||= createGroupRepeatState();
+      const gr = s.groupRepeat;
+      if (gr.busy || gr.loading || !gr.data?.settings) return;
+      gr.draft ||= groupRepeatDraftFrom(gr.data.settings);
+      const field = target.dataset.repeatModelField;
+      if (field === "group_repeat_interrupt_provider_id") {
+        gr.draft.group_repeat_interrupt_provider_id = String(target.value ?? "").trim();
+      } else if (field === "group_repeat_interrupt_thinking_effort") {
+        gr.draft.group_repeat_interrupt_thinking_effort = normalizeGroupRepeatThinking(target.value);
+      } else {
+        return;
+      }
+      gr.notice = "";
+      gr.bad = false;
+      render();
+      return;
+    }
     if (target.matches("[data-global-default-field]")) {
       if (event.type !== "change" || s.globalBusy) return;
       const g = globalDefaultsInfo(s);
@@ -3889,7 +4171,11 @@ window.CompanionModelsPage = (() => {
       return;
     }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
-    if (topAction === "refresh") { refresh(); return; }
+    if (topAction === "refresh") {
+      refresh();
+      if (repeatConfigPath() && !groupRepeatDirty(s.groupRepeat)) void groupRepeatRefresh(s, { silent: true });
+      return;
+    }
     const openOverviewPol = event.target.closest("[data-model-open-pol]");
     if (openOverviewPol) {
       clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
@@ -3902,6 +4188,24 @@ window.CompanionModelsPage = (() => {
     if (event.target.closest("[data-model-rules-pause-all]")) { void toggleAllReplacementRules(s, true); return; }
     if (event.target.closest("[data-model-rules-resume-all]")) { void toggleAllReplacementRules(s, false); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
+    if (event.target.closest("[data-repeat-jump-group]")) {
+      if (typeof window.CompanionSettings?.openPath === "function") {
+        event.stopPropagation?.();
+        void window.CompanionSettings.openPath(["conversation", GROUP_REPEAT_CONFIG_GROUP, "group_repeat_interrupt_mode"].join("."));
+      }
+      return;
+    }
+    if (event.target.closest("[data-repeat-model-save]")) { void saveGroupRepeat(s); return; }
+    if (event.target.closest("[data-repeat-model-retry]")) { void groupRepeatRefresh(s, { force: true }); return; }
+    if (event.target.closest("[data-repeat-model-reset]")) {
+      if (s.groupRepeat?.data?.settings) {
+        s.groupRepeat.draft = groupRepeatDraftFrom(s.groupRepeat.data.settings);
+        s.groupRepeat.notice = "";
+        s.groupRepeat.bad = false;
+        render();
+      }
+      return;
+    }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) {
       const g = globalDefaultsInfo(s);
@@ -4163,8 +4467,9 @@ window.CompanionModelsPage = (() => {
     const target = typeof prod?.target === "function" ? prod.target() : null;
     if (!target) return "当前选中窗口";
     const kind = target.scope_kind === "group" ? "群聊" : "私聊";
-    const label = typeof prod?.targetLabel === "function" ? prod.targetLabel(target) : "";
-    return label ? `${kind} · ${label}` : `当前${kind}窗口`;
+    const label = typeof prod?.targetLabel === "function" ? String(prod.targetLabel(target) || "").trim() : "";
+    if (!label) return `当前${kind}窗口`;
+    return label.startsWith(kind) ? label : `${kind} · ${label}`;
   };
   const voiceEndpointPath = s => {
     const layer = s?.voice?.layer || "role";
@@ -4384,9 +4689,12 @@ window.CompanionModelsPage = (() => {
       v.lastTest = {...safeResult, status,
         code: result.code || (status === "unavailable" ? "model_voice_audio_invalid" : ""), audioUrl}; }
     catch (err) { if (!current(ticket, s)) return;
-      v.lastTest = {status: "unknown", code: err.code || err.message || "model_voice_probe_failed",
-        stage: "request", exception_type: err.name || "Error", error: err.error || err.reason || err.message || "",
-        suggestion: "刷新语音配置并确认 Provider 状态后重试。", request_id: err.request_id || ""}; }
+      const rawError = [err?.error, err?.reason, err?.message]
+        .map(item => String(item || "").trim())
+        .find(item => item && !CODE.test(item)) || "";
+      v.lastTest = {status: "unknown", code: err?.code || (CODE.test(err?.message || "") ? err.message : "") || "model_voice_probe_failed",
+        stage: "request", exception_type: err?.name || "Error", error: rawError || fail(err, ""),
+        suggestion: "刷新语音配置并确认 Provider 状态后重试。", request_id: err?.request_id || ""}; }
     finally { v.testing = false; if (current(ticket, s)) render(); } }
   /* V1-parity diagnostics: the outcome names the failure stage instead of a bare error. */
   const VOICE_SAMPLES = {"zh": "你好。", "ja": "こんにちは。", "en": "Hello."};
@@ -4503,7 +4811,7 @@ window.CompanionModelsPage = (() => {
            <button type="button" class="button primary" data-tts-save ${v.ttsBusy ? "disabled" : ""}>保存语音服务配置</button>
            <button type="button" class="button" data-tts-clone ${v.ttsBusy ? "disabled" : ""}>克隆为${esc(voiceCurrent(v).n)}专用</button>
            <button type="button" class="button" data-tts-test ${v.ttsBusy || !item.loaded ? "disabled" : ""}>${v.ttsBusy && v.ttsTesting ? "测试中…" : "测试连接"}</button></div>
-         ${testResult ? `<div class="model-tts-test-result ${testResult.status === "ok" ? "ok" : "error"}"><b>${testResult.status === "ok" ? "连接测试通过" : "连接测试未通过"}</b><span>${esc(testResult.error || testResult.detail || "Provider 自检完成")}</span>${testResult.suggestion ? `<small>${esc(testResult.suggestion)}</small>` : ""}</div>` : ""}
+         ${testResult ? `<div class="model-tts-test-result ${testResult.status === "ok" ? "ok" : "error"}"><b>${testResult.status === "ok" ? "连接测试通过" : "连接测试未通过"}</b><span>${esc(testResult.error || testResult.detail || (testResult.code && errors[testResult.code]) || (testResult.status === "ok" ? "Provider 自检完成" : "连接测试未完成，请核对配置后重试。"))}</span>${testResult.suggestion ? `<small>${esc(testResult.suggestion)}</small>` : ""}</div>` : ""}
          <p class="model-note">新建或克隆后需启用。保存对所有会话生效。</p>` : ""}
     </div>`; }
 
@@ -4576,10 +4884,11 @@ window.CompanionModelsPage = (() => {
       if (!current(ticket, s)) return;
       v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: result};
       v.bad = result.status !== "ok";
-      v.notice = result.status === "ok" ? "语音服务连接测试通过。" : (result.error || "语音服务连接测试未通过。");
+      v.notice = result.status === "ok" ? "语音服务连接测试通过。" : (result.error || (result.code && errors[result.code]) || "语音服务连接测试未通过。");
     } catch (err) { if (!current(ticket, s)) return;
-      v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: {status: "unknown", code: err.code || err.message || ""}};
-      v.bad = true; v.notice = fail(err, "语音服务连接测试未完成。");
+      const errText = fail(err, "语音服务连接测试未完成。");
+      v.ttsTestResults = {...(v.ttsTestResults || {}), [item.id]: {status: "unknown", code: err.code || err.message || "", error: errText}};
+      v.bad = true; v.notice = errText;
     } finally { v.ttsBusy = false; v.ttsTesting = false; if (current(ticket, s)) render(); } }
 
   const VOICE_FB_ICONS = {
@@ -4637,7 +4946,7 @@ window.CompanionModelsPage = (() => {
         }).join("")}</ol>`
       : `<p class="model-voice-fb-empty">${esc(emptyText)}</p>`;
     const addOptions = [
-      `<option value="">${atLimit ? "已达 5 个上限" : "+ 从已加载语音服务添加…"}</option>`,
+      `<option value="">${atLimit ? "已达 5 个上限" : "+ 添加已加载语音服务…"}</option>`,
       ...providers.map(p => {
         const added = list.includes(p.id);
         const label = [p.id, p.model, p.voice].filter(Boolean).join(" · ");
@@ -4773,8 +5082,8 @@ window.CompanionModelsPage = (() => {
     };
 
     const blankLangOptionText = defaultBind
-      ? `跟随通用 TTS（当前生效：${defaultLabel}）`
-      : "跟随 AstrBot 当前会话的语音服务";
+      ? `跟随通用 TTS（${defaultBind}）`
+      : "跟随 AstrBot 会话默认";
     const test = v.lastTest;
     const channels = v.data.channels || [];
     const channelOverrideCount = channels.reduce((sum, ch) =>
@@ -4782,8 +5091,8 @@ window.CompanionModelsPage = (() => {
     const voiceChannelOptions = (item, selected) => {
       const baseEff = voiceEffectiveForLang(v, item.k);
       const followLabel = baseEff.primary
-        ? `跟随${item.n}（当前：${voiceProviderDisplay(providers, baseEff.primary)}）`
-        : `跟随${item.n}（AstrBot 会话）`;
+        ? `跟随${item.n}（${baseEff.primary}）`
+        : `跟随${item.n}（会话默认）`;
       return [
         `<option value="">${esc(followLabel)}</option>`,
         ...providers.map(p => `<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
@@ -4905,7 +5214,7 @@ window.CompanionModelsPage = (() => {
           ${kpi(defaultBind ? (defaultLabel.split(" · ")[0] || defaultBind) : "跟随会话", "通用默认 TTS")}
           ${kpi(`${bound}/${totalLangs}`, bound === 0 ? "专用语种覆盖 · 全跟随通用" : "专用语种覆盖")}
           ${kpi(providers.length, "已加载语音服务")}
-          ${kpi(v.data.timeout_seconds + "s", "当前合成超时")}
+          ${kpi(v.data?.timeout_seconds != null && v.data.timeout_seconds !== "" && Number.isFinite(Number(v.data.timeout_seconds)) ? `${v.data.timeout_seconds}s` : "—", "当前合成超时")}
         </div>
       </div>
       <div class="model-card model-voice-default-card" data-voice-default-card>
@@ -5314,6 +5623,80 @@ window.CompanionModelsPage = (() => {
       return { ok: false, error: "自定义请求头 JSON 格式无效，请检查引号与逗号。" };
     }
   };
+  const LAYA_CONTEXT_KNOB_LIMITS = {
+    decision_private_context_messages: [4, 40],
+    decision_group_context_messages: [8, 60],
+    decision_debounce_context_messages: [2, 12],
+    decision_proactive_context_messages: [4, 24],
+    decision_background_context_messages: [6, 40],
+  };
+  const LAYA_TIER_PROFILES = {
+    gemini_decision: {
+      tier: "gemini_decision", label: "Gemini Decision 2", shortLabel: "Gemini Decision",
+      maxQuestions: 128, maxBatchTokens: 64000,
+      privateMsgs: 16, groupMsgs: 28, debounceMsgs: 4, proactiveMsgs: 12, backgroundMsgs: 20,
+    },
+    official_jev: {
+      tier: "official_jev", label: "官方原研 Jev", shortLabel: "官方原研 Jev",
+      maxQuestions: 64, maxBatchTokens: 32000,
+      privateMsgs: 12, groupMsgs: 24, debounceMsgs: 4, proactiveMsgs: 10, backgroundMsgs: 16,
+    },
+    compact_4b: {
+      tier: "compact_4b", label: "紧凑 4B / 本地", shortLabel: "本地 4B",
+      maxQuestions: 16, maxBatchTokens: 24000,
+      privateMsgs: 6, groupMsgs: 18, debounceMsgs: 2, proactiveMsgs: 6, backgroundMsgs: 12,
+    },
+  };
+  const layaNormalizeContextKnob = (key, raw, { snapMin = true } = {}) => {
+    const [low, high] = LAYA_CONTEXT_KNOB_LIMITS[key] || [0, 60];
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const rounded = Math.round(num);
+    if (rounded > high) return high;
+    if (snapMin && rounded < low) return low;
+    return rounded;
+  };
+  const layaResolveTierProfile = (draft, data) => {
+    const mode = String(draft?.mode || data?.mode || "local").trim().toLowerCase();
+    const fmt = String(draft?.request_format || data?.request_format || "native").trim().toLowerCase();
+    const endpoint = String(draft?.endpoint || data?.endpoint || "").trim().toLowerCase();
+    const pid = String(draft?.astrbot_provider_id || data?.astrbot_provider_id || "").trim();
+    let model = String(draft?.remote_model || "").trim();
+    let prov = null;
+    if (mode === "astrbot") {
+      const providers = Array.isArray(data?.astrbot_decision?.providers) ? data.astrbot_decision.providers : [];
+      const targetId = pid || String(data?.astrbot_decision?.default_provider_id || "").trim();
+      prov = providers.find(p => String(p?.id || "") === targetId) || providers.find(p => p?.is_default) || providers[0] || null;
+      if (prov) model = String(prov.model || prov.model_name || model || "").trim();
+    }
+    const modelLower = model.toLowerCase();
+    const tail = modelLower.split("/").pop() || "";
+    const pType = String(prov?.type || prov?.provider_type || "").toLowerCase();
+    const origin = `${endpoint} ${String(prov?.api_base || prov?.endpoint || "").toLowerCase()} ${pid.toLowerCase()} ${String(prov?.id || "").toLowerCase()}`;
+    if (mode === "local" || mode === "workers_ai" || fmt === "cloudflare") return LAYA_TIER_PROFILES.compact_4b;
+    if (origin.includes("tokenrhythm") || modelLower.includes("tokenrhythm")) return LAYA_TIER_PROFILES.compact_4b;
+    if (modelLower.includes("neohorse") || modelLower.includes("4b")) return LAYA_TIER_PROFILES.compact_4b;
+    if (mode === "gemini_decision" || modelLower.includes("gemini-decision") || modelLower.includes("gemini_decision") || pType.includes("gemini_decision")) {
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    const isOfficialJev = Boolean(tail) && !modelLower.includes("local") && !modelLower.includes("onnx") && tail !== "multilingual"
+      && (tail === "jev" || tail.startsWith("jev-") || tail === "decider" || tail.startsWith("decider-"));
+    if (prov?.supports_multimodal === true || prov?.supports_image_decisions === true) {
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    const provMaxQ = Number(prov?.max_questions || 0);
+    if (Number.isFinite(provMaxQ) && provMaxQ >= 64) {
+      if (isOfficialJev && pType.includes("system_one") && provMaxQ <= 64) return LAYA_TIER_PROFILES.official_jev;
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    if ((mode === "remote" || mode === "jev" || mode === "astrbot") && isOfficialJev) {
+      return LAYA_TIER_PROFILES.official_jev;
+    }
+    if (mode === String(data?.mode || "").toLowerCase() && !draft?.remote_model && data?.capability_tier && LAYA_TIER_PROFILES[data.capability_tier]) {
+      return LAYA_TIER_PROFILES[data.capability_tier];
+    }
+    return LAYA_TIER_PROFILES.compact_4b;
+  };
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
     astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
     request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
@@ -5327,6 +5710,11 @@ window.CompanionModelsPage = (() => {
     background_max_concurrency: Math.max(1, Math.min(8, Number.isFinite(Number(data.background_max_concurrency)) ? Math.round(Number(data.background_max_concurrency)) : 2)),
     max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
     max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
+    decision_private_context_messages: layaNormalizeContextKnob("decision_private_context_messages", data.decision_private_context_messages),
+    decision_group_context_messages: layaNormalizeContextKnob("decision_group_context_messages", data.decision_group_context_messages),
+    decision_debounce_context_messages: layaNormalizeContextKnob("decision_debounce_context_messages", data.decision_debounce_context_messages),
+    decision_proactive_context_messages: layaNormalizeContextKnob("decision_proactive_context_messages", data.decision_proactive_context_messages),
+    decision_background_context_messages: layaNormalizeContextKnob("decision_background_context_messages", data.decision_background_context_messages),
     multimodal_image_enabled: data.multimodal_image_enabled !== false,
     breaker_failure_threshold: Math.max(2, Math.min(10, Number.isFinite(Number(data.breaker_failure_threshold)) ? Math.round(Number(data.breaker_failure_threshold)) : 3)),
     breaker_cooldown_seconds: Math.max(5, Math.min(120, Number.isFinite(Number(data.breaker_cooldown_seconds)) ? Math.round(Number(data.breaker_cooldown_seconds)) : 15)),
@@ -5347,11 +5735,17 @@ window.CompanionModelsPage = (() => {
       "timeout_seconds", "local_model_path", "followup_confidence_threshold",
       "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency",
       "background_max_concurrency", "max_questions_per_request", "max_batch_tokens",
+      "decision_private_context_messages", "decision_group_context_messages",
+      "decision_debounce_context_messages", "decision_proactive_context_messages",
+      "decision_background_context_messages",
       "multimodal_image_enabled", "breaker_failure_threshold", "breaker_cooldown_seconds",
       "max_retries", "fallback_mode", "fallback_astrbot_provider_id",
       "fallback_endpoint", "fallback_remote_model",
     ].forEach(key => {
-      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key];
+      const nextVal = Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
+        ? layaNormalizeContextKnob(key, l.draft[key], { snapMin: true })
+        : l.draft[key];
+      if (nextVal !== saved[key]) changes[key] = nextVal;
     });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
@@ -5765,7 +6159,7 @@ window.CompanionModelsPage = (() => {
     }
     if (copied) { s.laya.notice = field === "torch_install_command" ? "已复制 CUDA 版 PyTorch 安装命令；请按驱动确认 cu128 是否兼容，安装后重启 AstrBot。" : field === "remote_start_command" ? "已复制 Laya 服务启动命令。" : field === "remote_install_command" ? "已复制远程 Laya 服务依赖安装命令。" : "已复制当前 AstrBot Python 环境的安装命令。安装后重启 AstrBot，再刷新状态。"; s.laya.bad = false; }
     else { s.laya.notice = "无法访问剪贴板，请选中并复制下方命令。"; s.laya.bad = false; } render(); }
-  function layaResult(result) { if (!result) return ""; if (result.status === "testing") return '<div class="model-notice">正在等待 Laya…</div>'; if (result.status === "skipped") return `<div class="model-notice">本次未调用 Laya：${esc(result.reason || "程序规则已处理")}</div>`;
+  function layaResult(result) { if (!result) return ""; if (result.status === "testing") return '<div class="model-notice">正在等待 Laya…</div>'; if (result.status === "skipped") return `<div class="model-notice">本次未调用 Laya：${esc(layaErrorText({code: result.reason, reason: result.reason}, "程序规则已处理"))}</div>`;
     if (result.status !== "ok") return `<div class="model-notice error">${esc(layaErrorText(result, "Laya 结果未知。"))}</div>`;
     const decision = result.decision; if (!decision) return "";
     const meta = [];
@@ -5832,7 +6226,12 @@ window.CompanionModelsPage = (() => {
       };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map((event, idx) => {
-      const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
+      const reasonLabel = event.reason_code ? (errors[event.reason_code] || event.reason_code) : "分类结果";
+      const detail = event.decision
+        ? JSON.stringify(event.decision, null, 2)
+        : (event.reason && !CODE.test(event.reason)
+            ? event.reason
+            : layaErrorText({code: event.reason_code || event.reason, reason: event.reason || event.reason_code}, event.reason || event.reason_code || "无附加信息"));
       const enabled = event.enabled_fields && typeof event.enabled_fields === "object"
         ? LAYA_DECISION_FIELDS.filter(([key]) => event.enabled_fields[key] === true).map(([, label]) => label) : null;
       const time = event.observed_at ? new Date(event.observed_at).toLocaleString() : "时间未知";
@@ -5854,7 +6253,7 @@ window.CompanionModelsPage = (() => {
           ? ` <span class="model-tag ${turnState === "unfinished" ? "a" : turnState === "complete" ? "g" : "n"}">turn_state=${esc(turnState)}</span>`
           : "";
       const logDetailId = `models.laya-log:${event.id || event.event_id || event.observed_at || idx}`;
-      return `<li data-state="${esc(event.status)}"><details data-collapsible-id="${esc(logDetailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(logDetailId, false) : ""}><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(event.reason_code || "分类结果")}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
+      return `<li data-state="${esc(event.status)}"><details data-collapsible-id="${esc(logDetailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(logDetailId, false) : ""}><summary><span><strong>${esc(labels[event.status] || event.status)}${actionTag}</strong><small>${esc(time)} · ${esc(metaParts.join(" · "))}</small></span><b>${event.elapsed_ms == null ? "—" : esc(event.elapsed_ms) + " ms"}</b></summary><div><small>${esc(reasonLabel)}</small>${enabledMarkup}<code>${esc(detail)}</code>${diagnostics}</div></details></li>`;
     }).join("")}</ol>`; }
   function layaContextMarkup() { const product = window.CompanionProduct, currentTarget = product?.target?.();
     if (!currentTarget) return "";
@@ -5957,7 +6356,7 @@ window.CompanionModelsPage = (() => {
       ["remote", "远程 HTTP 服务"],
       ["jev", "OpenAI 兼容网关"],
       ["workers_ai", "Cloudflare Workers AI"],
-      ["gemini_decision", "Google Gemini Decision (gemini-decision-1)"],
+      ["gemini_decision", "Gemini Decision (Google)"],
     ];
     const astrbotProviderOptions = layaAstrbotProviderOptions(l, selectedAstrbotId);
     const astrbotField = mode === "astrbot"
@@ -5998,11 +6397,11 @@ window.CompanionModelsPage = (() => {
         ? '<span class="model-tag a">半开恢复探测中</span>'
         : `<span class="model-tag g">正常闭合${breakerFails > 0 ? ` · 已记录 ${breakerFails} 次失败` : ""}</span>`;
     const fallbackModeOptions = [
-      ["", "未启用备用通道（故障时回退本地规则）"],
-      ...(astrbotSupported ? [["astrbot", "备用 AstrBot 判断提供商"]] : []),
-      ["remote", "备用远程 HTTP（SystemOne）"],
+      ["", "未启用备用（回退本地规则）"],
+      ...(astrbotSupported ? [["astrbot", "备用 AstrBot 提供商"]] : []),
+      ["remote", "备用远程 SystemOne"],
       ["jev", "备用 OpenAI 兼容网关"],
-      ["gemini_decision", "备用 Google Gemini Decision"],
+      ["gemini_decision", "备用 Gemini Decision"],
     ];
     const fallbackConnFields = layaFallbackConnFieldsMarkup(l);
     const modelField = mode === "astrbot"
@@ -6071,10 +6470,29 @@ window.CompanionModelsPage = (() => {
           </div>
         </section>
         <section class="model-laya-section" aria-label="运行与阈值调优">
-          <header class="model-laya-section-head">
-            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离与连续接话门槛（零输出 Token 分类批处理，不涉及生成温度）</span></div>
+          ${(() => {
+            const tierProfile = layaResolveTierProfile(l.draft, l.data);
+            const tierTone = tierProfile.tier === "gemini_decision" ? "g" : tierProfile.tier === "official_jev" ? "a" : "n";
+            const tierSummary = `${tierProfile.label} · 自动 ${tierProfile.maxQuestions} 题 / ${Math.round(tierProfile.maxBatchTokens / 1000)}K`;
+            const privAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：私聊 ${tierProfile.privateMsgs} 条 / 群聊 ${tierProfile.groupMsgs} 条；Gemini Decision：16 / 28；官方原研 Jev：12 / 24；本地 4B：6 / 18；手动范围 4–40 条）`;
+            const grpAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：群聊 ${tierProfile.groupMsgs} 条 / 私聊 ${tierProfile.privateMsgs} 条；Gemini Decision：28；官方原研 Jev：24；本地 4B：18；手动范围 8–60 条）`;
+            const debHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.debounceMsgs} 条；GD2 4 条 / 官方原研 Jev 4 条 / 本地 4B 2 条；手动范围 2–12 条，独立覆盖不随私聊主旋钮联动）`;
+            const proHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.proactiveMsgs} 条；GD2 12 条 / 官方原研 Jev 10 条 / 本地 4B 6 条；手动范围 4–24 条，独立覆盖不随私聊主旋钮联动）`;
+            const bgHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.backgroundMsgs} 条；GD2 20 条 / 官方原研 Jev 16 条 / 本地 4B 12 条；手动范围 6–40 条，独立覆盖角色干预与后台状态预筛）`;
+            return `<header class="model-laya-section-head">
+            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离、批处理容量与决策上下文条数（零输出 Token 分类批处理，不涉及生成温度）</span></div>
+            <span class="model-tag ${tierTone}" data-laya-tier-badge="${esc(tierProfile.tier)}">${esc(tierSummary)}</span>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 按三档模型自动适配（Gemini Decision 128 题 / 官方原研 Jev 64 题 / 本地与 4B 16 题）；超限时自动并行拆批不丢问题，可手动自定义 0–256", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 按三档模型自动适配（Gemini Decision 64K / 官方原研 Jev 32K 共享前缀 / 本地与 4B 24K 防 422）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}${layaField(l, "decision_private_context_messages", "私聊决策历史条数上限", privAutoHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}${layaField(l, "decision_group_context_messages", "群聊决策历史条数上限", grpAutoHelp, "number", "", "", {min: 0, max: 60, step: 1, inputmode: "numeric"})}</div>
+          <details class="model-laya-advanced-fold" data-collapsible-id="laya-subscene-context"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-subscene-context", false) : ""}>
+            <summary class="model-laya-advanced-summary"><span>细分场景上下文覆盖（默认按模型自动）</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
+            <div class="model-laya-fields model-laya-advanced-grid">
+              ${layaField(l, "decision_debounce_context_messages", "私聊防抖补话上下文条数", debHelp, "number", "", "", {min: 0, max: 12, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "decision_proactive_context_messages", "主动消息预筛上下文条数", proHelp, "number", "", "", {min: 0, max: 24, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "decision_background_context_messages", "后台状态与干预上下文条数", bgHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}
+            </div>
+          </details>`;
+          })()}
           <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-advanced-resilience", false) : ""}>
             <summary class="model-laya-advanced-summary"><span>进阶传输、熔断阈值、并发与备用 Laya 容错通道</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
             <div class="model-laya-fields model-laya-advanced-grid">
@@ -6168,7 +6586,13 @@ window.CompanionModelsPage = (() => {
         ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "max_batch_tokens"
         ? Math.max(0, Math.min(1000000, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
+      : Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
+        ? layaNormalizeContextKnob(key, value, { snapMin: event.type === "change" })
         : value;
+    if (Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key) && event.type === "change") {
+      const snapped = l.draft[key];
+      if (String(t.value) !== String(snapped)) t.value = String(snapped);
+    }
     if (key === "followup_confidence_threshold") {
       const clamped = l.draft[key];
       const rangeEl = root?.querySelector?.(`[data-laya-range="${key}"]`);
@@ -6206,9 +6630,26 @@ window.CompanionModelsPage = (() => {
       const alertSlot = root?.querySelector?.("[data-laya-protocol-alert-slot]");
       if (alertSlot) {
         alertSlot.innerHTML = layaProtocolAlert(l, l.draft.mode || l.data?.mode || "local");
-        return;
       }
+      const tierBadge = root?.querySelector?.("[data-laya-tier-badge]");
+      if (tierBadge) {
+        const tp = layaResolveTierProfile(l.draft, l.data);
+        tierBadge.dataset.layaTierBadge = tp.tier;
+        tierBadge.className = `model-tag ${tp.tier === "gemini_decision" ? "g" : tp.tier === "official_jev" ? "a" : "n"}`;
+        tierBadge.textContent = `${tp.label} · 自动 ${tp.maxQuestions} 题 / ${Math.round(tp.maxBatchTokens / 1000)}K`;
+      }
+      if (alertSlot) return;
       renderAfterChange();
+      return;
+    }
+    if (key === "remote_model" || key === "astrbot_provider_id") {
+      const tierBadge = root?.querySelector?.("[data-laya-tier-badge]");
+      if (tierBadge) {
+        const tp = layaResolveTierProfile(l.draft, l.data);
+        tierBadge.dataset.layaTierBadge = tp.tier;
+        tierBadge.className = `model-tag ${tp.tier === "gemini_decision" ? "g" : tp.tier === "official_jev" ? "a" : "n"}`;
+        tierBadge.textContent = `${tp.label} · 自动 ${tp.maxQuestions} 题 / ${Math.round(tp.maxBatchTokens / 1000)}K`;
+      }
       return;
     }
     if (key === "enabled" || key === "mode" || key === "request_format") {
@@ -6291,7 +6732,7 @@ window.CompanionModelsPage = (() => {
       return "OpenAI 官方 GPT Image 始终采用服务端默认格式。保存时会清除已选的 b64_json。";
     }
     return imageModelFamily(item.model) === "gpt-image"
-      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片。"
+      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片（若中转站严格按 OpenAI 新版协议返回 400/422，请保持留空）。"
       : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
   }
   const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
@@ -6444,6 +6885,155 @@ window.CompanionModelsPage = (() => {
   const IMAGE_TEST_PENDING = new Set(["pending", "prepared", "dispatching"]);
   const IMAGE_TEST_TERMINAL = new Set(["succeeded", "failed", "stopped"]);
   const IMAGE_TEST_STORAGE = "companion-model-image-tests.v1";
+  const IMAGE_TEST_DIAG_MAX = 4;
+  const IMAGE_TEST_DIAG_DETAIL_MAX = 200;
+  const IMAGE_TEST_ERRORS = {
+    native_endpoint_rejected: "端点拒绝了生图请求",
+    native_endpoints_rejected: "已配置的生图端点均拒绝了请求",
+    backend_rate_limited: "触发服务商限流，请稍后再试",
+    backend_request_invalid: "请求参数或参考图配置不被该服务商接受",
+    backend_result_unconfirmed: "服务商未返回可确认结果，请核对原测试",
+    backend_result_failed: "上游异步生图任务执行失败",
+    backend_result_invalid: "服务商返回内容格式异常",
+    backend_response_too_large: "服务商返回图片体积超过安全上限",
+    backend_rejected: "生图后端拒绝了本次请求",
+    backend_image_url_invalid: "服务商返回的图片下载地址无效或被安全策略拦截",
+    native_endpoint_unconfigured: "该模型未启用或缺少接口地址与模型 ID",
+    native_backend_unconfigured: "尚未配置可用的生图后端",
+    native_endpoint_invalid: "生图端点配置无效",
+    unsupported_image_operation: "当前模型协议不支持该生图操作",
+    unsupported_image_platform: "暂不支持当前所选的生图协议",
+    unsupported_image_parameter: "当前模型不支持所填生图参数",
+    unsupported_image_characters: "当前后端不支持多角色定位参数",
+    comfyui_rejected: "ComfyUI 拒绝了工作流请求",
+    sd_webui_rejected: "SD WebUI 拒绝了生图请求",
+    comfyui_oom: "本地 ComfyUI 显存不足（CUDA OOM）",
+    comfyui_execution_failed: "本地 ComfyUI 工作流执行失败",
+    comfyui_execution_interrupted: "本地 ComfyUI 任务已被中断",
+    nai_plugin_unavailable: "NAI 生图插件当前不可用",
+    nai_generation_failed: "NAI 生图调用失败",
+    nai_generation_timed_out: "等待 NAI 生图结果超时",
+    nai_output_unavailable: "无法读取 NAI 生成的图片文件",
+    local_artifact_persist_failed: "图片已返回但写入本地目录失败",
+    image_authority_revoked: "生图测试授权已失效，请刷新页面后重试",
+    image_provider_stopped: "生图服务已停止，请重新连接后再试",
+    runtime_restarted: "服务重启导致测试中断，请核对原测试",
+    execution_interrupted: "生图测试被中断，结果待确认",
+    provider_generation_changed: "生图配置实例已更新，请核对或重试",
+    backend_missing_dispatch_fence: "生图调度状态异常，结果待确认",
+  };
+  const IMAGE_TEST_DIAG_REASONS = {
+    transport_error: "上游网络连接异常或请求超时",
+    upload_transport_error: "参考图上传阶段网络异常",
+    download_transport_error: "下载返回图片时网络异常",
+    download_http_error: "下载返回图片时服务端返回异常状态",
+    download_redirect_failed: "图片下载重定向次数过多或地址无效",
+    poll_transport_error: "轮询异步生图任务时网络中断",
+    task_failed: "上游异步生图任务执行失败",
+    task_status_unknown: "上游异步任务返回了无法识别的状态",
+    task_timeout: "等待上游异步生图任务超时",
+    reference_limit: "参考图数量超出当前模型上限",
+    endpoint_unavailable: "生图端点暂不可用",
+    unparsable_body: "服务商返回了非 JSON 响应内容（请核对接口路径与协议）",
+    image_entries_missing: "服务商返回 200 但未包含图片数据",
+    image_entry_invalid: "服务商返回的图片字段结构无法解析",
+    invalid_base64: "服务商返回的 Base64 图片数据无法解码",
+    image_entry_missing_data: "服务商返回项缺少图片地址或 Base64 内容",
+    image_failed: "服务商返回单图生成失败",
+  };
+  const IMAGE_TEST_DIAG_STAGES = { execute: "执行生图请求", persist: "保存本地结果" };
+  const redactImageDiagText = (value, maxChars = IMAGE_TEST_DIAG_DETAIL_MAX) => {
+    let text = String(value ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    text = text
+      .replace(/\bBearer\s+[^\s,;'"&]+/gi, "Bearer ***")
+      .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]+@/gi, "$1***@")
+      .replace(/\b(?:sk|pk|rk|key|token)[_-][A-Za-z0-9._-]{8,}\b/gi, "***")
+      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, "***")
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "***")
+      .replace(/\b(api[_-]?key|access[_-]?token|authorization|auth[_-]?token|secret|password|cookie)\s*([=:])\s*[^\s,;'"&]+/gi, "$1$2***");
+    if (text.length > maxChars) return text.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…";
+    return text;
+  };
+  function sanitizeImageDiagnostics(raw) {
+    if (!Array.isArray(raw) || !raw.length) return [];
+    const list = [];
+    for (const item of raw) {
+      if (list.length >= IMAGE_TEST_DIAG_MAX) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const statusNum = Number(item.status);
+      const status = Number.isInteger(statusNum) && statusNum >= 0 && statusNum <= 599 ? statusNum : 0;
+      const reason = typeof item.reason === "string" ? item.reason.trim().slice(0, 64) : "";
+      const scope = typeof item.scope === "string" ? item.scope.trim().slice(0, 32) : "";
+      const retryRaw = typeof item.retry_after === "string" || typeof item.retry_after === "number"
+        ? String(item.retry_after).trim() : "";
+      const retry_after = /^\d{1,6}$/.test(retryRaw) ? retryRaw : "";
+      const detail = redactImageDiagText(item.detail, IMAGE_TEST_DIAG_DETAIL_MAX);
+      const stage = typeof item.stage === "string" ? item.stage.trim().slice(0, 32) : "";
+      const error_type = typeof item.error_type === "string" ? redactImageDiagText(item.error_type, 64) : "";
+      if (!status && !reason && !detail && !error_type) continue;
+      const entry = {status, reason, detail, scope, retry_after};
+      if (stage) entry.stage = stage;
+      if (error_type) entry.error_type = error_type;
+      list.push(entry);
+    }
+    return list;
+  }
+  function imageTestErrorText(code, fallback) {
+    const raw = String(code ?? "").trim();
+    if (!raw) return fallback;
+    if (IMAGE_TEST_ERRORS[raw]) return IMAGE_TEST_ERRORS[raw];
+    if (errors[raw]) return errors[raw];
+    if (CODE.test(raw)) return fallback;
+    return redactImageDiagText(raw, 160) || fallback;
+  }
+  function imageTestHttpCategory(diag) {
+    const status = Number(diag?.status) || 0;
+    if (status === 401) return "401 鉴权失败（请检查 API Key）";
+    if (status === 402) return "402 余额不足";
+    if (status === 403) return "403 无权访问该模型或分组";
+    if (status === 400 || status === 422) return `${status} 请求参数被拒（可检查返回格式/尺寸/协议）`;
+    if (status === 404) return "404 接口路径不存在";
+    if (status === 405) return "405 请求方法不被支持（请核对接口路径与协议）";
+    if (status === 408) return "408 上游请求超时";
+    if (status === 409) return "409 请求冲突，结果待确认";
+    if (status === 413) return "413 请求体过大（请检查提示词或图片体积）";
+    if (status === 429) return diag.retry_after ? `429 触发限流（建议 ${diag.retry_after} 秒后重试）` : "429 触发限流";
+    if (status >= 500 && status < 600) return `${status} 服务商临时异常`;
+    if (status > 0) return `HTTP ${status} 上游返回异常状态`;
+    if (diag?.reason && IMAGE_TEST_DIAG_REASONS[diag.reason]) return IMAGE_TEST_DIAG_REASONS[diag.reason];
+    if (diag?.stage === "persist") return "图片已返回但写入本地目录失败";
+    return "上游连接或响应异常";
+  }
+  function imageEndpointDiagMarkup(endpointId, test) {
+    if (!test || !["failed", "unknown"].includes(test.status)) return "";
+    const diagnostics = sanitizeImageDiagnostics(test.diagnostics);
+    if (!diagnostics.length) return "";
+    const toneClass = test.status === "failed" ? "is-err" : "is-warn";
+    const items = diagnostics.map(diag => {
+      const category = imageTestHttpCategory(diag);
+      const tags = [];
+      if (diag.scope === "content") tags.push("内容审核拦截");
+      else if (diag.scope === "account" && ![401, 402].includes(diag.status)) tags.push("账号或密钥受限");
+      else if (diag.scope === "rate" && diag.status !== 429) tags.push("触发限流");
+      if (diag.status === 0 && diag.reason && IMAGE_TEST_DIAG_REASONS[diag.reason] && diag.detail) {
+        tags.push("已脱敏详情");
+      }
+      const tagsMarkup = tags.length
+        ? `<span class="model-img-diag-tags">${tags.map(tag => `<span class="model-img-diag-tag">${esc(tag)}</span>`).join("")}</span>`
+        : "";
+      const fallbackMeta = !diag.detail && (diag.stage || diag.error_type)
+        ? [diag.stage ? `阶段：${IMAGE_TEST_DIAG_STAGES[diag.stage] || diag.stage}` : "",
+            diag.error_type ? `异常：${diag.error_type}` : ""].filter(Boolean).join(" · ")
+        : "";
+      const detailText = diag.detail || fallbackMeta;
+      const detailMarkup = detailText
+        ? `<div class="model-img-diag-detail"><span>${diag.detail ? "上游说明（已脱敏）：" : "异常详情："}</span><code>${esc(detailText)}</code></div>`
+        : "";
+      return `<div class="model-img-diag-item"><div class="model-img-diag-head"><strong>${esc(category)}</strong>${tagsMarkup}</div>${detailMarkup}</div>`;
+    }).join("");
+    return `<div class="model-img-diag-card ${toneClass}" data-img-endpoint-diag="${esc(endpointId)}" role="note" aria-label="生图测试诊断详情">${items}</div>`;
+  }
   const imageTestUnsettled = status => status === "unknown" || IMAGE_TEST_PENDING.has(status);
   const imageTestStorage = () => key ? `${IMAGE_TEST_STORAGE}:${key}` : "";
   const imageTestElapsed = test => test?.recheck && Number(test.elapsed_ms) < 50
@@ -6472,8 +7062,10 @@ window.CompanionModelsPage = (() => {
       const slot = i.endpointTestKeys?.[id];
       if (!slot || typeof slot.key !== "string" || !slot.key || slot.revision !== revision
           || !imageTestUnsettled(test?.status)) continue;
+      const diagnostics = sanitizeImageDiagnostics(test.diagnostics);
       records[id] = {revision: slot.revision, key: slot.key, status: test.status,
-        error: test.error || "", elapsed_ms: test.elapsed_ms};
+        error: test.error || "", elapsed_ms: test.elapsed_ms,
+        ...(diagnostics.length ? {diagnostics} : {})};
     }
     try {
       if (Object.keys(records).length) sessionStorage.setItem(storage, JSON.stringify(records));
@@ -6493,7 +7085,7 @@ window.CompanionModelsPage = (() => {
           || !record.key || !imageTestUnsettled(record.status) || i.endpointTests?.[id]) continue;
       (i.endpointTestKeys ||= {})[id] = {revision, key: record.key};
       (i.endpointTests ||= {})[id] = {status: record.status, error: record.error || "",
-        elapsed_ms: record.elapsed_ms, recheck: true};
+        elapsed_ms: record.elapsed_ms, diagnostics: sanitizeImageDiagnostics(record.diagnostics), recheck: true};
     }
     /* Drop entries that no longer match this revision or endpoint set. */
     imageTestPersist(i, storage);
@@ -6511,18 +7103,19 @@ window.CompanionModelsPage = (() => {
       const result = await api("POST", path + "/image/output/test",
         {endpoint_id: endpointId, operation_key: operationKey}, timeout);
       const status = imageEndpointTestStatus(result?.status);
+      const diagnostics = sanitizeImageDiagnostics(result?.diagnostics);
       /* prepared/dispatching are the same unsettled operation as pending;
          stopped means it never left the queue.  Anything unrecognised stays
          unknown: the request may already have reached the provider, and a
          fresh key would submit (and bill) a second generation. */
       i.endpointTests[endpointId] = status
-        ? {status, elapsed_ms: result.elapsed_ms, error: result.error || "", recheck}
-        : {status: "unknown", error: "返回状态无法识别，请核对原测试", recheck};
+        ? {status, elapsed_ms: result.elapsed_ms, error: result.error || "", diagnostics, recheck}
+        : {status: "unknown", error: "返回状态无法识别，请核对原测试", diagnostics, recheck};
     } catch (err) {
       /* A bridge timeout/transport failure is not an error state: the service
          may have accepted the request.  Keeping the same key makes the next
          click a read-only recheck instead of a second paid generation. */
-      i.endpointTests[endpointId] = {status: "unknown", recheck,
+      i.endpointTests[endpointId] = {status: "unknown", recheck, diagnostics: [],
         error: `${err?.code === "bridge_timeout" ? "请求可能已被受理" : "测试结果未确认"}，请核对原测试`};
     } finally {
       i.endpointTesting = null; imageTestPersist(i, storage);
@@ -6720,10 +7313,11 @@ window.CompanionModelsPage = (() => {
       const recheckable = !!test && imageTestUnsettled(test.status);
       const recheckMode = recheckable || (testing && !!test?.recheck);
       const testLabel = test?.status === "succeeded" ? `测试成功 · ${imageTestElapsed(test)}`
-        : test?.status === "failed" ? `生成失败 · ${test.error || "服务商拒绝请求"}`
-        : test?.status === "unknown" ? `结果未知 · ${test.error || "请核对原测试"}`
+        : test?.status === "failed" ? `生成失败 · ${imageTestErrorText(test.error, "服务商拒绝请求")}`
+        : test?.status === "unknown" ? `结果未知 · ${imageTestErrorText(test.error, "请核对原测试")}`
         : test?.status === "pending" ? "请求已提交，结果待确认 · 请核对原测试"
         : test?.status === "stopped" ? "测试已中断 · 未发出生成请求，可重新测试" : "";
+      const testDiagMarkup = imageEndpointDiagMarkup(item.id, test);
       const testDisabled = disabled || imageConfigDirty(i) || !config.enabled || !item.enabled ||
         ["bailian", "modelscope", "gemini"].includes(imageEffectivePlatform(item));
       const connectionFields = imageEndpointConnectionFields(i, item, base, disabled);
@@ -6734,6 +7328,10 @@ window.CompanionModelsPage = (() => {
         : [["", "服务端默认（不发送）"], ["auto", "自动"], ["low", "低"], ["medium", "中"], ["high", "高"], ["standard", "标准（dall-e 专用）"], ["hd", "高清（dall-e 专用）"]];
       const sizeLabelHelp = xaiProtocol
         ? "xAI 可填 1k、1.5k、2k 控制分辨率；宽高用于换算 aspect_ratio，画布不能整除时不发送尺寸参数。"
+        : imageModelFamily(item.model) === "gpt-image" && ["openai", "openrouter"].includes(effectivePlatform)
+        ? (imageOfficialGptEndpoint(item)
+          ? "GPT Image 支持填 auto 由服务端自适应尺寸；未指定比例时优先发送 auto，其余按下方宽高发送。"
+          : "兼容中转支持填 auto 或 1k/2k/4k 等尺寸标签；未指定比例时优先保留标签，其余按下方宽高发送。")
         : "服务商接受标签时保留原值；宽高用于通用协议";
       const referenceHelp = xaiProtocol
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
@@ -6745,7 +7343,7 @@ window.CompanionModelsPage = (() => {
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));
       return `<article class="model-img-route" data-img-route-card="${esc(ref)}" style="--route-tone:${tone}"><header><span class="model-img-priority">${index + 1}</span><div class="model-img-route-title"><span class="model-img-route-name-wrap" title="点击修改模型显示名称；留空时显示模型 ID"><input type="text" class="model-img-route-name" data-img-config-field="${base}.name" value="${esc(item.name || "")}" maxlength="240" placeholder="${esc(imageEndpointLabel(item, "自定义名称"))}" aria-label="自定义模型名称"${disabled ? " disabled" : ""}><i data-lucide="pencil" aria-hidden="true"></i></span><div class="model-img-route-meta"><span class="model-img-route-id" title="${esc(item.model || "")}">${esc(item.model || "未设置模型 ID")}</span><span class="model-img-route-kind">${esc(IMAGE_PLATFORMS[item.platform] || "自动识别")}</span><span class="model-img-route-host" title="${esc(item.base_url || "")}">${esc(imageRouteHost(item.base_url))}</span></div></div><span class="model-img-route-support ${imageRouteSupportTone(support)}">${esc(support)}</span>${controls}</header>
         <details class="model-img-route-details"${expanded ? " open" : ""}>${imageRouteToggle(ref, expanded, "连接、测试与生图参数")}
-        <div class="model-img-endpoint-test"><button type="button" class="button small" data-img-endpoint-test="${esc(item.id)}" title="${recheckMode ? "核对同一次测试，不会再次提交生成请求" : "真实生成一张图片，可能产生费用"}"${testDisabled ? " disabled" : ""}>${testing ? (test?.recheck ? "核对中…" : "生成中…") : recheckable ? "核对原测试" : "生成测试图"}</button><span role="status" data-state="${esc(test?.status || "")}">${esc(testLabel)}</span></div>
+        <div class="model-img-endpoint-test"><button type="button" class="button small" data-img-endpoint-test="${esc(item.id)}" title="${recheckMode ? "核对同一次测试，不会再次提交生成请求" : "真实生成一张图片，可能产生费用"}"${testDisabled ? " disabled" : ""}>${testing ? (test?.recheck ? "核对中…" : "生成中…") : recheckable ? "核对原测试" : "生成测试图"}</button><span role="status" data-state="${esc(test?.status || "")}">${esc(testLabel)}</span></div>${testDiagMarkup}
         <fieldset class="model-schema-group"><legend>连接</legend><div class="model-img-route-grid">${connectionFields}</div></fieldset>
         <fieldset class="model-schema-group"><legend>生图参数</legend><div class="model-img-route-grid">${modelFields}</div></fieldset><div class="model-img-route-delete"><button type="button" class="button small danger" data-img-endpoint-remove="${esc(item.id)}"${disabled ? " disabled" : ""}>删除此模型</button></div></details></article>`;
     }
@@ -6952,8 +7550,19 @@ window.CompanionModelsPage = (() => {
       const ref = expand.dataset.imgRouteExpand;
       const index = i.configDraft?.operation_routes?.[imageCurrentOperation(i)]?.indexOf(ref) ?? -1;
       i.expandedImageRoutes ||= {};
-      i.expandedImageRoutes[ref] = !(i.expandedImageRoutes[ref] ?? (index === 0));
-      render(); return;
+      const nextOpen = !(i.expandedImageRoutes[ref] ?? (index === 0));
+      i.expandedImageRoutes[ref] = nextOpen;
+      if (nextOpen) i.justOpenedRoute = ref;
+      render();
+      if (nextOpen) {
+        const det = root?.querySelector?.(`[data-img-route-card="${cssEscape(ref)}"] .model-img-route-details`);
+        if (det && det.open) {
+          det.classList?.add?.("is-just-opened");
+          setTimeout(() => det.classList?.remove?.("is-just-opened"), 260);
+        }
+        i.justOpenedRoute = "";
+      }
+      return;
     }
     if (t.closest("[data-img-refresh]")) { imageRefresh(s); return; }
     if (t.closest("[data-img-reconnect]")) { void imageReconnect(s); return; }
@@ -7137,7 +7746,11 @@ window.CompanionModelsPage = (() => {
       ["pol", "替换策略", "pol", "管理关键词换模、高价时段替代与拒答兜底"],
     ];
     return `<div class="model-subtabs" role="tablist" aria-label="功能模型视图">${tabs.map(([id, label, ic, desc]) => `<button type="button" role="tab" data-model-sub="${id}" aria-selected="${s.sub === id}" class="${s.sub === id ? "on" : ""}"><span class="model-subtab-icon">${icon(ICONS[ic])}</span><span class="model-subtab-copy"><b>${label}</b><small>${desc}</small></span></button>`).join("")}</div>`; }
-  function kpi(n, label, tone = "") { return `<div class="model-kpi ${tone}"><b>${n}</b><span>${esc(label)}</span></div>`; }
+  function kpi(n, label, tone = "") {
+    const plain = String(n ?? "").replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    const titleAttr = plain.length > 4 ? ` title="${esc(plain)}"` : "";
+    return `<div class="model-kpi ${tone}"><b${titleAttr}>${n}</b><span>${esc(label)}</span></div>`;
+  }
   function fnKpis(s) { const tasks = snapshot(s); const total = tasks.length; const providers = s.status?.providers.length || 0;
     const withFb = tasks.filter(fallbackFor).length; const own = tasks.filter(t => taskFields(t).some(nm => ownsField(t, nm))).length;
     return kpi(total, "需要模型的功能") + kpi(providers, "可用模型") + kpi(withFb, "已设回退", "g")
@@ -7845,9 +8458,8 @@ window.CompanionModelsPage = (() => {
         <div class="model-seg model-policy-modes" role="group" aria-label="替换策略">${modes.map(([id, label]) =>
           `<button type="button" data-model-pm="${id}" aria-pressed="${s.pm === id}" class="${s.pm === id ? "on" : ""}">${label}</button>`).join("")}</div>
         <label class="model-policy-task"><span>任务</span><select data-model-pol-task aria-label="当前编辑任务" ${s.loading || s.busy ? "disabled" : ""}>${policyTaskOptions(s, task)}</select></label>
-        <span class="model-grow"></span><span class="model-policy-scope-label">作用范围</span>
-        <div class="model-seg model-policy-scope" role="group" aria-label="替换策略作用范围">${scopes.map(([id, label]) =>
-          `<button type="button" data-model-scope="${id}" aria-pressed="${scope === id}" class="${scope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div>
+        <div class="model-policy-scope-group"><span class="model-policy-scope-label">作用范围</span><div class="model-seg model-policy-scope" role="group" aria-label="替换策略作用范围">${scopes.map(([id, label]) =>
+          `<button type="button" data-model-scope="${id}" aria-pressed="${scope === id}" class="${scope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div></div>
         ${task ? `<div class="model-pol-actions"><button type="button" class="button primary" data-policy-save="${esc(task.kind)}" ${s.busy || s.loading || s.denied || draft.stale || !dirty(task, draft) ? "disabled" : ""}>保存</button>
           <button type="button" class="button" data-policy-discard="${esc(task.kind)}" ${s.busy || s.loading || draft.pending ? "disabled" : ""}>放弃草稿</button></div>` : ""}
       </div>
@@ -7862,7 +8474,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}<section id="modelRuntimeHostWorkspace" class="models-host-runtime-workspace" aria-label="推理回复容错设置"></section>${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${streamingPolicyCard(s)}${temperatureCard(s)}${groupRepeatModelCard(s)}<section id="modelRuntimeHostWorkspace" class="models-host-runtime-workspace" aria-label="推理回复容错设置"></section>${staleHealthBanner(s)}${effectiveRoutingOverview(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -8298,7 +8910,7 @@ window.CompanionModelsPage = (() => {
       inner.inert = false;
       void box.offsetHeight;
       box.classList.add("is-open");
-      window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+      hydrateModelIcons(box);
       if (flashGroup) setTimeout(() => flashQuickCard(flashGroup), isReducedMotion() ? 0 : 120);
     } else {
       box.classList.remove("is-open");
@@ -8552,7 +9164,7 @@ window.CompanionModelsPage = (() => {
       const runtimeHost = root.querySelector?.("#modelRuntimeHostWorkspace");
       if (runtimeHost) window.CompanionHostOptionsPage?.attachExtraRoot?.(runtimeHost);
     }
-    window.lucide?.createIcons?.({root, attrs: {"aria-hidden": "true"}});
+    hydrateModelIcons(root);
     if (s.tab === "search" || s.tab === "voice") {
       window.CompanionCepCapabilitySlots?.hydrate?.(root);
     }
@@ -8566,6 +9178,33 @@ window.CompanionModelsPage = (() => {
     '[role="dialog"][aria-modal="true"]',
   ];
   const EXTERNAL_MODAL_QUERY = EXTERNAL_MODAL_SELECTORS.join(", ");
+  const hydrateModelIcons = scope => {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const host = scope && typeof scope.querySelectorAll === "function"
+      ? scope
+      : (typeof document !== "undefined" ? document : null);
+    const nodes = host?.querySelectorAll ? [...host.querySelectorAll("[data-lucide]:not(svg)")] : [];
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  };
+  const DETAILS_REVEAL_SELECTOR = ".model-imgr-ext, .model-img-route-details, .model-img-workflow, .model-img-advanced, .model-task-policies, .model-img-subpanel, .model-laya-advanced-fold";
+  function handleDetailsToggle(event) {
+    const el = event?.target;
+    if (!el || String(el.tagName || "").toUpperCase() !== "DETAILS") return;
+    if (!el.matches?.(DETAILS_REVEAL_SELECTOR)) return;
+    if (el.open) {
+      el.classList?.add?.("is-just-opened");
+    } else {
+      el.classList?.remove?.("is-just-opened");
+    }
+  }
+  function handleDetailsAnimationEnd(event) {
+    const det = event?.target?.closest?.("details.is-just-opened");
+    if (det) det.classList?.remove?.("is-just-opened");
+  }
   function isVisibleOverlayElement(el) {
     if (!el) return false;
     if (el.hidden === true || el.inert === true) return false;
@@ -8759,6 +9398,14 @@ window.CompanionModelsPage = (() => {
         const hasDirtyTasks = snapshot(s).some(t => { const d = s.drafts.get(t.kind); return d && (d.pending || dirty(t, d)); });
         if (!hasDirtyTasks && !globalDefaultsDirty(s)) refresh().catch(() => {});
       }
+      if (repeatConfigPath()) {
+        s.groupRepeat ||= createGroupRepeatState();
+        const gr = s.groupRepeat;
+        const staleRepeat = !gr.loaded || (gr._epoch !== undefined && gr._epoch !== epoch);
+        if (staleRepeat && !gr.loading && !gr.busy && !groupRepeatDirty(gr)) {
+          void groupRepeatRefresh(s, { silent: Boolean(gr.data) });
+        }
+      }
       return;
     }
     if (id === "voice") {
@@ -8797,6 +9444,8 @@ window.CompanionModelsPage = (() => {
     const touchesImage = domain === "image" || group === "image" || (!domain && !group);
     const touchesSearch = domain === "search" || (!domain && !group);
     const touchesFn = domain === "fn" || group === "model" || (!domain && !group);
+    const touchesRepeat = domain === "fn" || group === GROUP_REPEAT_CONFIG_GROUP || (!domain && !group);
+    let instantRepeatSync = false;
     for (const st of states.values()) {
       if (touchesVoice && st.voice) {
         st.voice.loaded = false;
@@ -8806,8 +9455,24 @@ window.CompanionModelsPage = (() => {
       if (touchesImage && st.image) st.image.loaded = false;
       if (touchesSearch && st.search) st.search.loaded = false;
       if (touchesFn) st._fnStale = true;
+      if (touchesRepeat && st.groupRepeat) {
+        if (detail.settings && typeof detail.settings === "object" && st.groupRepeat.data && !groupRepeatDirty(st.groupRepeat)) {
+          const merged = { ...st.groupRepeat.data.settings, ...detail.settings };
+          st.groupRepeat.data = {
+            ...st.groupRepeat.data,
+            settings: merged,
+            ...(typeof detail.editToken === "string" && detail.editToken ? { edit_token: detail.editToken } : {}),
+          };
+          st.groupRepeat.draft = groupRepeatDraftFrom(merged);
+          st.groupRepeat.notice = "";
+          st.groupRepeat.bad = false;
+          if (st === state) instantRepeatSync = true;
+        }
+        st.groupRepeat.loaded = false;
+      }
     }
     if (root?.isConnected && state) {
+      if (instantRepeatSync && state.tab === "fn") render();
       loadTabData(state, state.tab);
     }
   }
@@ -9094,19 +9759,21 @@ window.CompanionModelsPage = (() => {
     destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
-    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
+    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("toggle", handleDetailsToggle, true); root.removeEventListener("animationend", handleDetailsAnimationEnd, true); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
-    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
+    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; if (state.groupRepeat) { state.groupRepeat.loading = false; state.groupRepeat.busy = false; } }
     window.CompanionHostOptionsPage?.detachExtraRoot?.();
     pendingTaskFocus = null;
+    explicitEndpointMode = false;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
     /* 这里原先先判断 hosted()，桥还没注入时直接写「从 AstrBot 管理界面打开陪伴小屋后…」。
        桥的注入晚于脚本执行是正常时序，所以那句话在正经的拓展页里也出现过。
        现在改成读不到就说读不到，并给一个重新读取的入口——刷新之后桥通常就在了。 */
     const identity = product.identity();
-    const endpoint = Object.hasOwn(options, "endpoint") ? options.endpoint : product.role()?.model_api;
+    explicitEndpointMode = Object.hasOwn(options, "endpoint");
+    const endpoint = explicitEndpointMode ? options.endpoint : product.role()?.model_api;
     if (!product.hosted() || typeof endpoint !== "string" || !endpoint.startsWith(PREFIX) || /[?#%\\:]/.test(endpoint) || endpoint.split("/").slice(1).some(p => !p || p === "." || p === "..") || !identity.operator_id) {
       const hint = product.workspaceHint?.() || "";
       const message = product.hosted() ? (hint || "当前对象没有模型配置工作区。请选择已关联角色的私聊窗口。")
@@ -9143,6 +9810,7 @@ window.CompanionModelsPage = (() => {
       search: { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" },
       pricing: pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null },
       quota: quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null },
+      groupRepeat: createGroupRepeatState(),
       loading: false, busy: false, bad: false, denied: false, notice: "" };
     state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
     state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.staleReceipt ??= null; state.staleReceiptOpen = state.staleReceiptOpen !== false; if (state.staleBannerPref === undefined) state.staleBannerPref = readStaleBannerPref(); state.staleBannerManual = Boolean(state.staleBannerManual); state.clearStaleFallback ??= true;
@@ -9157,7 +9825,7 @@ window.CompanionModelsPage = (() => {
     state.voice.ui.fbManualOpen ||= makeVoiceFallbackUiMap(false);
     state.voice.ui.fbManualText ||= makeVoiceFallbackUiMap("");
     state.voice.ui.fbFeedback ||= makeVoiceFallbackUiMap("");
-    state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.groupRepeat ||= createGroupRepeatState(); state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
     state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
@@ -9176,7 +9844,7 @@ window.CompanionModelsPage = (() => {
     }
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
-    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("compositionend", input); root.addEventListener("click", click); root.addEventListener("dragstart", voiceDragHandler); root.addEventListener("dragend", voiceDragHandler); root.addEventListener("dragover", voiceDragHandler); root.addEventListener("dragleave", voiceDragHandler); root.addEventListener("drop", voiceDragHandler); root.addEventListener("keydown", voiceManualKeydown); root.addEventListener("paste", voiceManualPaste); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("compositionend", input); root.addEventListener("click", click); root.addEventListener("toggle", handleDetailsToggle, true); root.addEventListener("animationend", handleDetailsAnimationEnd, true); root.addEventListener("dragstart", voiceDragHandler); root.addEventListener("dragend", voiceDragHandler); root.addEventListener("dragover", voiceDragHandler); root.addEventListener("dragleave", voiceDragHandler); root.addEventListener("drop", voiceDragHandler); root.addEventListener("keydown", voiceManualKeydown); root.addEventListener("paste", voiceManualPaste); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
     if (!externalConfigListenerBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
       externalConfigListenerBound = true;
       window.addEventListener("companion:config-changed", handleExternalConfigChanged);
@@ -9258,6 +9926,11 @@ window.CompanionModelsPage = (() => {
         changed.push('陪伴通用模型 · 后台任务温度锁 0');
       }
     }
+    if (s.groupRepeat && groupRepeatDirty(s.groupRepeat)) {
+      const repChanges = groupRepeatChanges(s.groupRepeat);
+      if (Object.hasOwn(repChanges, 'group_repeat_interrupt_provider_id')) changed.push('群复读打断模型 · 打断专用模型');
+      if (Object.hasOwn(repChanges, 'group_repeat_interrupt_thinking_effort')) changed.push('群复读打断模型 · 打断思考强度');
+    }
     for (const task of snapshot(s)) {
       const draft = s.drafts.get(task.kind);
       if (!draft) continue;
@@ -9278,7 +9951,10 @@ window.CompanionModelsPage = (() => {
         remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
         followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
         lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限',
-        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算'};
+        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算',
+        decision_private_context_messages:'私聊决策历史条数上限', decision_group_context_messages:'群聊决策历史条数上限',
+        decision_debounce_context_messages:'私聊防抖补话上下文条数', decision_proactive_context_messages:'主动消息预筛上下文条数',
+        decision_background_context_messages:'后台状态与干预上下文条数'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));
@@ -9296,7 +9972,7 @@ window.CompanionModelsPage = (() => {
   async function saveBeforeLeave() {
     const s = state;
     if (!s || !root) return true;
-    if (s.busy || s.globalBusy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
+    if (s.busy || s.globalBusy || s.groupRepeat?.busy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
@@ -9310,6 +9986,10 @@ window.CompanionModelsPage = (() => {
     if (kinds.length) {
       await saveTasks(s, kinds);
       if (kinds.some(kind => dirty(taskOf(s, kind), s.drafts.get(kind)))) return {error:s.notice || '任务路由尚未保存。'};
+    }
+    if (s.groupRepeat && groupRepeatDirty(s.groupRepeat)) {
+      await saveGroupRepeat(s);
+      if (groupRepeatDirty(s.groupRepeat)) return {error:s.groupRepeat.notice || '群复读打断模型尚未保存。'};
     }
     for (const [needed, action, remaining, message] of [
       [s.voice && voiceDirty(s.voice), voiceSave, () => voiceDirty(s.voice) || s.voice.pending, () => s.voice.notice],
@@ -9328,13 +10008,18 @@ window.CompanionModelsPage = (() => {
     return !isDirty() ? true : {error:'还有配置未保存，改动仍保留。'};
   }
   function discardChanges() {
-    if (state?.busy || state?.globalBusy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
+    if (state?.busy || state?.globalBusy || state?.groupRepeat?.busy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
       return {error:'正在保存，请等待结果后再切换。'};
     const s = state;
     if (s) {
       if (s.status) syncGlobalDraft(s, true);
       else s.globalDraft = null;
       s.taskPolicyEdits = {};
+      if (s.groupRepeat) {
+        s.groupRepeat.draft = s.groupRepeat.data?.settings ? groupRepeatDraftFrom(s.groupRepeat.data.settings) : null;
+        s.groupRepeat.notice = "";
+        s.groupRepeat.bad = false;
+      }
       s.drafts = new Map();
       for (const task of snapshot(s)) s.drafts.set(task.kind, newDraft(task));
       if (s.voice) {
@@ -9374,7 +10059,7 @@ window.CompanionModelsPage = (() => {
     if (root && s) render();
     return true;
   }
-  const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
+  const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.groupRepeat?.busy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
   window.CompanionSearchRegistry?.register?.("module.models", () => [
     {
@@ -9482,6 +10167,24 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
         root: "#modelWorkspace",
         selector: '[data-global-default-field="background_temperature_locked"], .model-temp-card',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "group_repeat",
+      sectionTitle: "群复读打断模型",
+      field: "group_repeat_interrupt_model",
+      label: "群复读打断模型（打断专用模型 / 思考强度）",
+      help: "为群聊复读的「人设即兴 / 混合模式」单独指定打断模型提供方与思考强度，与「群聊参与 → 复读」共用配置实时同步。",
+      aliases: [
+        "群复读打断模型", "复读打断专用模型", "打断专用模型", "复读模型",
+        "打断思考强度", "群复读思考强度", "group_repeat_interrupt_provider_id", "group_repeat_interrupt_thinking_effort",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-repeat-model-card], [data-repeat-model-field="group_repeat_interrupt_provider_id"]',
       },
     },
     {

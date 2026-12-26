@@ -1522,7 +1522,7 @@
 .ct-material-expand{display:inline-flex;align-items:center;gap:var(--sp-1);min-height:28px;padding:0 var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
 .ct-material-expand:hover,.ct-material-expand[aria-expanded="true"]{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
 .ct-material-expand:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
-.external-url-dialog{max-width:min(480px,calc(100vw - var(--sp-6)));width:100%;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-md);background:var(--t-surface);color:var(--t-text);box-shadow:var(--t-shadow-lift,var(--t-shadow))}
+.external-url-dialog{max-width:min(480px,calc(100vw - var(--sp-6)));width:100%;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift,var(--t-shadow))}
 .external-url-dialog::backdrop{background:var(--scrim)}
 .external-url-dialog-card{display:grid;gap:var(--sp-3);padding:var(--sp-4)}
 .external-url-dialog-card header{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2)}
@@ -1821,13 +1821,13 @@
 @media(max-width:640px){
   .perception-board-bar{gap:var(--sp-2);margin:0 0 var(--sp-3);padding:var(--sp-3)}
   .perception-telemetry-top{gap:var(--sp-2)}
-  .perception-board-summary-pills{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:var(--sp-1);max-width:100%}
+  .perception-board-summary-pills{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:var(--sp-1);max-width:100%;padding-right:var(--sp-5);scroll-padding-inline:var(--sp-3);-webkit-mask-image:linear-gradient(to right,black 0%,black calc(100% - var(--sp-5)),transparent 100%);mask-image:linear-gradient(to right,black 0%,black calc(100% - var(--sp-5)),transparent 100%)}
   .perception-board-summary-pills::-webkit-scrollbar{display:none}
-  .perception-summary-pill{flex:none;min-height:28px;padding:var(--sp-1) var(--sp-2)}
+  .perception-summary-pill{flex:none;min-height:40px;padding:var(--sp-1) var(--sp-2)}
   .perception-overview-workspace>.memory-notice{margin:0 0 var(--sp-3)}
   .perception-settings-group>.perception-settings-heading{flex-wrap:nowrap;align-items:center;gap:var(--sp-2);margin:0 0 var(--sp-2);padding:0 0 var(--sp-2)}
   .perception-heading-title{flex:1 1 auto;gap:var(--sp-1) var(--sp-2)}
-  .perception-settings-group>.perception-settings-heading .perception-board-open{min-height:30px;padding-inline:var(--sp-2);white-space:nowrap}
+  .perception-settings-group>.perception-settings-heading .perception-board-open{min-height:40px;padding-inline:var(--sp-2);white-space:nowrap}
   #homeShell[data-away="true"] .perception-overview-workspace{padding-right:var(--sp-1);padding-bottom:max(calc(var(--sp-8) + var(--sp-6) + env(safe-area-inset-bottom,0px)),calc(var(--shell-pip-avoid-h,var(--shell-pip-h,calc(var(--sp-8) * 2))) + var(--sp-6)));scroll-padding-bottom:max(calc(var(--sp-8) + var(--sp-6) + env(safe-area-inset-bottom,0px)),calc(var(--shell-pip-avoid-h,var(--shell-pip-h,calc(var(--sp-8) * 2))) + var(--sp-6)))}
   #homeShell[data-away="true"][data-pip-collapsed="true"]:not(:has(.stage-region[data-role-card-docked="true"])) .perception-overview-workspace,
   #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .perception-overview-workspace{padding-bottom:max(calc(var(--sp-8) + var(--sp-6) + env(safe-area-inset-bottom,0px)),calc(var(--shell-pip-avoid-h,calc(var(--sp-8) + var(--sp-1))) + var(--sp-6)));scroll-padding-bottom:max(calc(var(--sp-8) + var(--sp-6) + env(safe-area-inset-bottom,0px)),calc(var(--shell-pip-avoid-h,calc(var(--sp-8) + var(--sp-1))) + var(--sp-6)))}
@@ -1842,6 +1842,10 @@
   .perception-setting-row{min-height:76px;padding:var(--sp-3)}
   .perception-setting-row[data-env-card="clock"]{min-height:112px;padding:var(--sp-3)}
   .perception-single-actions{margin-left:auto}
+}
+@media(pointer:coarse){
+  .perception-summary-pill,
+  .perception-settings-group>.perception-settings-heading .perception-board-open{min-height:40px}
 }
 @media(prefers-reduced-motion:reduce){.semantic-catalog-stat.is-interactive,.semantic-awaiting-badge,.semantic-filter-tab,.semantic-dedup-group,.perception-preview-expand,.perception-preview-material-list li,.perception-single-back,.perception-single-jump,.perception-setting,.perception-setting-toggle,.perception-item-toggle,.perception-item-action,.perception-inline-toggle,.perception-inline-jump,.native-news-feed-toggle,.native-news-feed-ext,.ct-material-expand,.perception-setting-row,.perception-setting-row:hover,.perception-setting-chevron,.perception-setting-row:hover .perception-setting-chevron,.perception-summary-close,.perception-health-seg,.perception-day-fill{transition:none;animation:none;transform:none}}
 :root[data-motion="off"] .semantic-catalog-stat.is-interactive,:root[data-motion="off"] .semantic-awaiting-badge,:root[data-motion="off"] .semantic-filter-tab,:root[data-motion="off"] .semantic-dedup-group,:root[data-motion="off"] .perception-preview-expand,:root[data-motion="off"] .perception-preview-material-list li,:root[data-motion="off"] .perception-single-back,:root[data-motion="off"] .perception-single-jump,:root[data-motion="off"] .perception-setting,:root[data-motion="off"] .perception-setting-toggle,:root[data-motion="off"] .perception-item-toggle,:root[data-motion="off"] .perception-item-action,:root[data-motion="off"] .perception-inline-toggle,:root[data-motion="off"] .perception-inline-jump,:root[data-motion="off"] .native-news-feed-toggle,:root[data-motion="off"] .native-news-feed-ext,:root[data-motion="off"] .ct-material-expand,:root[data-motion="off"] .perception-setting-row,:root[data-motion="off"] .perception-setting-row:hover,:root[data-motion="off"] .perception-setting-chevron,:root[data-motion="off"] .perception-setting-row:hover .perception-setting-chevron,:root[data-motion="off"] .perception-summary-close,:root[data-motion="off"] .perception-health-seg,:root[data-motion="off"] .perception-day-fill,:root[data-motion="low"] .perception-single-jump,:root[data-motion="low"] .perception-summary-close,:root[data-motion="low"] .perception-health-seg,:root[data-motion="low"] .perception-day-fill,:root[data-motion="low"] .perception-setting-row,:root[data-motion="low"] .perception-setting-row:hover,:root[data-motion="low"] .perception-setting-chevron,:root[data-motion="low"] .perception-setting-row:hover .perception-setting-chevron{transition:none;animation:none;transform:none}

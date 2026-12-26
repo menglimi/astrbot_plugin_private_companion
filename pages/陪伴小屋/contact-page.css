@@ -1707,9 +1707,17 @@
 }
 
 @media (pointer:coarse),(max-width:760px){
-  .ct-weight-track{--ct-thumb:18px;height:36px}
-  .ct-weight input[type="range"]{height:36px}
-  .ct-quota input[type="range"]{--ct-thumb:18px;height:36px}
+  .ct-weight-track{--ct-thumb:18px;height:44px}
+  .ct-weight input[type="range"]{height:44px}
+  .ct-quota input[type="range"]{--ct-thumb:18px;height:44px}
+  .ct-purpose-guidance-summary,
+  .ct-purpose-guidance-control select,
+  .ct-purpose-filter select,
+  .ct-purpose-search input,
+  .ct-src-row select,
+  .ct-field select,
+  .ct-test-tools select,
+  .ct-test-recipient select{min-height:44px}
 }
 @media (max-width:640px){
   .ct-tiers{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}

@@ -15,6 +15,7 @@ window.CompanionLayersPage = (() => {
     orphaned: { label: "已解绑孤儿", tone: "warn" },
     empty_ghost: { label: "空壳", tone: "muted" },
     legacy_duplicate: { label: "重复旧层", tone: "warn" },
+    ignored_legacy: { label: "已失效旧覆盖", tone: "warn" },
   });
   const FALLBACK_SOURCE_LABEL = Object.freeze({
     installation: "全局默认",
@@ -103,7 +104,7 @@ window.CompanionLayersPage = (() => {
     const q = state.query.trim().toLowerCase();
     return state.layers.filter(item => {
       if (state.filter === "active" && item.status !== "active") return false;
-      if (state.filter === "issues" && !["orphaned", "legacy_duplicate"].includes(item.status)) return false;
+      if (state.filter === "issues" && !["orphaned", "legacy_duplicate", "ignored_legacy"].includes(item.status)) return false;
       if (state.filter === "ghosts" && item.status !== "empty_ghost") return false;
       if (!q) return true;
       const hay = [
@@ -163,9 +164,9 @@ window.CompanionLayersPage = (() => {
         <table class="layers-diff-table">
           <thead><tr><th>配置分组与字段</th><th>本层覆盖值</th><th>删除后恢复为</th></tr></thead>
           <tbody>${fields.map(f => `<tr>
-            <td><code>${esc(f.field_id)}</code>${f.registered ? "" : ' <span class="layers-pill is-muted">历史字段</span>'}</td>
-            <td><span class="layers-val is-current">${esc(formatVal(f.value))}</span></td>
-            <td><span class="layers-val is-fallback">${esc(formatVal(f.fallback_value))}</span><small>${esc(FALLBACK_SOURCE_LABEL[f.fallback_source] || f.fallback_source)}</small></td>
+            <td data-label="配置分组与字段"><code>${esc(f.field_id)}</code>${f.registered ? "" : ' <span class="layers-pill is-muted">历史字段</span>'}${f.status === "ignored_legacy" ? ` <span class="layers-pill is-warn" title="${esc(f.status_reason || "该旧配置已被上级覆盖")}">已被上级覆盖</span>` : ""}</td>
+            <td data-label="本层覆盖值"><span class="layers-val is-current">${esc(formatVal(f.value))}</span></td>
+            <td data-label="删除后恢复为"><span class="layers-val is-fallback">${esc(formatVal(f.fallback_value))}</span><small>${esc(FALLBACK_SOURCE_LABEL[f.fallback_source] || f.fallback_source)}</small></td>
           </tr>`).join("")}</tbody>
         </table>
       </div>
@@ -235,15 +236,15 @@ window.CompanionLayersPage = (() => {
 
   function render() {
     if (!root || !root.isConnected) return;
-    const sum = state.summary || { total: 0, active: 0, orphaned: 0, empty_ghost: 0, legacy_duplicate: 0 };
-    const issueCount = (sum.orphaned || 0) + (sum.legacy_duplicate || 0);
+    const sum = state.summary || { total: 0, active: 0, orphaned: 0, empty_ghost: 0, legacy_duplicate: 0, ignored_legacy: 0 };
+    const issueCount = (sum.orphaned || 0) + (sum.legacy_duplicate || 0) + (sum.ignored_legacy || 0);
     const ghostCount = sum.empty_ghost || 0;
     const items = filteredLayers();
     const groups = groupLayers(items);
     const filters = [
       ["all", `全部 (${sum.total || 0})`],
       ["active", `生效中 (${sum.active || 0})`],
-      ["issues", `孤儿与重复 (${issueCount})`],
+      ["issues", `异常与旧层 (${issueCount})`],
       ["ghosts", `空壳层 (${ghostCount})`],
     ];
     root.innerHTML = `<div class="layers-page">
@@ -261,7 +262,7 @@ window.CompanionLayersPage = (() => {
       <div class="layers-kpis">
         <div class="layers-kpi"><b>${sum.total || 0}</b><span>全部设置层</span></div>
         <div class="layers-kpi is-ok"><b>${sum.active || 0}</b><span>生效中</span></div>
-        <div class="layers-kpi${issueCount ? " is-warn" : ""}"><b>${issueCount}</b><span>孤儿 / 重复层</span></div>
+        <div class="layers-kpi${issueCount ? " is-warn" : ""}"><b>${issueCount}</b><span>异常 / 旧层</span></div>
         <div class="layers-kpi"><b>${ghostCount}</b><span>空壳层（0 项）</span></div>
       </div>
 

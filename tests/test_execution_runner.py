@@ -88,6 +88,24 @@ class ExecutionRunnerTests(ExecutionFixture, unittest.IsolatedAsyncioTestCase):
         result = (await asyncio.wait_for(running, 1)).unwrap().task
         self.assertEqual((result.state, runner.active_handles), ("cancelled", ()))
 
+    async def test_changed_planning_input_is_distinct_from_permission_revocation(self):
+        from companion_v2.foundation.outcome import Outcome
+
+        def validate(spec, now):
+            if self.inputs_current:
+                return Outcome.success(True)
+            return Outcome.failed("planning_inputs_changed", "new conversation input")
+
+        async def handler(run):
+            self.inputs_current = False
+            await asyncio.Event().wait()
+
+        self.registrations = tuple(TaskRegistration(r.definition, validate) for r in self.registrations)
+        runner = self.runner(handler)
+        self.submit()
+        done = (await runner.run_once(Lane.FOREGROUND)).unwrap().task
+        self.assertEqual((done.state, done.reason), ("failed", "planning_inputs_changed"))
+
     async def test_revocation_during_io_disposes_draft_and_stops_worker(self):
         entered = asyncio.Event()
         exited = asyncio.Event()

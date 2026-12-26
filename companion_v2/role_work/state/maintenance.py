@@ -66,7 +66,7 @@ from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
-from .continuity import infer_mid_chat_routine_lease, read_active_life_lease
+from .continuity import infer_mid_chat_routine_lease, read_active_life_lease, read_recent_self_utterances
 from .routine_settlement import (
     RECENTLY_ENDED_LOOKBACK,
     SETTLED_ROUTINE_LOOKBACK,
@@ -250,6 +250,65 @@ def _build_recent_turn_clock(dialogue_items, *, at: datetime, timezone_name: str
         clock.append(entry)
         prev_moment = moment
     return clock
+
+
+def _build_active_chat_window(
+    dialogue_items,
+    *,
+    at: datetime,
+    timezone_name: str,
+    max_lookback_minutes: int = 90,
+):
+    """Summarize the recent active conversation span without dumping full transcripts."""
+    if not dialogue_items:
+        return None
+    try:
+        zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        zone = at.tzinfo
+    max_age_seconds = max(60.0, float(max_lookback_minutes) * 60.0)
+    moments = []
+    seen = set()
+    for item in dialogue_items:
+        if not isinstance(item, Mapping):
+            continue
+        raw_at = item.get("at")
+        if not isinstance(raw_at, str) or not raw_at.strip():
+            continue
+        try:
+            moment = _parse_iso_moment(raw_at)
+        except ValueError:
+            continue
+        if moment.tzinfo is None and at.tzinfo is not None:
+            moment = moment.replace(tzinfo=at.tzinfo)
+        age_seconds = (at - moment).total_seconds()
+        if age_seconds < -5.0 or age_seconds > max_age_seconds:
+            continue
+        speaker = str(item.get("speaker") or "assistant").strip() or "assistant"
+        obs_id = str(item.get("observation_id") or "")
+        dedup_key = (obs_id or stamp(moment), speaker)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        moments.append(moment)
+    if not moments:
+        return None
+    moments.sort()
+    first_at = moments[0]
+    last_at = moments[-1]
+    return {
+        "first_turn_at": (
+            first_at.astimezone(zone).isoformat(timespec="minutes")
+            if zone is not None else first_at.isoformat(timespec="minutes")
+        ),
+        "last_turn_at": (
+            last_at.astimezone(zone).isoformat(timespec="minutes")
+            if zone is not None else last_at.isoformat(timespec="minutes")
+        ),
+        "span_minutes": max(0, int((last_at - first_at).total_seconds() // 60)),
+        "turn_count": len(moments),
+        "minutes_since_last_turn": max(0, int((at - last_at).total_seconds() // 60)),
+    }
 
 
 def _schedule_at(calendar, at, timezone_name):
@@ -554,13 +613,25 @@ def _cycle_round_context(timeline, *, enabled, default_guidance):
     return hint if default_guidance else None, hint is None
 
 
-def _round_user_instruction(job, mood_round, *, post_wake_effect=None, tz_policy=None):
+def _round_user_instruction(
+    job,
+    mood_round,
+    *,
+    post_wake_effect=None,
+    tz_policy=None,
+    mid_chat_routine_lease=None,
+):
     """Per-round dynamic notes placed in the user message so the system prefix stays KV-cacheable."""
     parts = []
     if tz_policy is not None and getattr(tz_policy, "effective_mode", None) == "follow_user":
         parts.append(
             '同频陪伴模式（timezone_mode="follow_user"）：角色当前钟点、昼夜与作息严格以 now_schedule.now_local'
             f"（{tz_policy.effective_role_timezone}）为准，绝不按角色设定城市的异地太阳钟点描写白天、午后日光或阳光。"
+        )
+    if isinstance(mid_chat_routine_lease, Mapping) and mid_chat_routine_lease:
+        parts.append(
+            "当前处于活跃对话窗口内（存在 mid_chat_routine_lease，最近 15 分钟内刚有回复）："
+            "若对话中没有明确的晚安、告别或去睡收尾信号，不要将 busy 或 presence 改写成已放下手机、闭眼继续睡或已入睡的状态。"
         )
     if job["settings"]["mood_enabled"]:
         if not mood_round["axes"]:
@@ -1183,11 +1254,11 @@ class StateMaintenance:
             sources.append(event.source)
         return tuple(materials), tuple(sources)
 
-    def _intervention_dialogue(self, context, at):
-        """Read the same validated user/assistant window used by intervention classification."""
+    def _intervention_dialogue(self, context, at, *, validate_at=None):
+        """Freeze the dialogue window at capture while rechecking current access."""
         from companion_v2.conversation.native_history import dialogue
 
-        return dialogue(self.app.messages, context, at,
+        return dialogue(self.app.messages, context, validate_at or at,
                         start=stamp(at - INTERVENTION_DIALOGUE_WINDOW), end=stamp(at),
                         limit=16, max_chars=8000)
 
@@ -2120,13 +2191,23 @@ class StateMaintenance:
             limit=dialogue_limit, max_chars=dialogue_chars,
         ))
         # Keep a small amount of recent role dialogue across maintenance rounds in
-        # this same window. The native history reader reapplies access and reset checks.
-        recent_assistant_replies = (() if intervention else maintenance_context.recent_dialogue(
-            self, context, now, start=stamp(now - timedelta(hours=2)), end=min(dialogue_start, stamp(now)),
-            limit=max(0, min(6, dialogue_limit - len(recent_dialogue))),
-            max_chars=max(0, min(1080, dialogue_chars - sum(len(item["text"]) for item in recent_dialogue))),
-            kind="assistant",
-        ))
+        # this same window, including post-turn intervention runs so active-chat
+        # routine leases stay live instead of starving on intervention=True.
+        recent_assistant_replies = (
+            maintenance_context.recent_dialogue(
+                self, context, now, start=stamp(now - timedelta(hours=2)), end=stamp(now),
+                limit=max(0, min(6, dialogue_limit)),
+                max_chars=max(0, min(1080, dialogue_chars)),
+                kind="assistant",
+            )
+            if intervention
+            else maintenance_context.recent_dialogue(
+                self, context, now, start=stamp(now - timedelta(hours=2)), end=min(dialogue_start, stamp(now)),
+                limit=max(0, min(6, dialogue_limit - len(recent_dialogue))),
+                max_chars=max(0, min(1080, dialogue_chars - sum(len(item["text"]) for item in recent_dialogue))),
+                kind="assistant",
+            )
+        )
         dialogue_source_refs = maintenance_context.dialogue_sources(
             self, (*recent_dialogue, *recent_assistant_replies),
         )
@@ -2246,7 +2327,7 @@ class StateMaintenance:
                 if maintenance_context.fingerprint(current_dialogue) != maintenance_context.fingerprint(job["recent_dialogue"]):
                     raise TaskError("state_inputs_changed", "the maintenance dialogue changed")
             if job.get("intervention"):
-                dialogue = self._intervention_dialogue(spec.context, at)
+                dialogue = self._intervention_dialogue(spec.context, job["at"], validate_at=at)
                 fingerprint = digest([
                     (item["observation_id"], item["content_hash"], item["speaker"])
                     for item in dialogue
@@ -2869,8 +2950,24 @@ class StateMaintenance:
             default_guidance="state_cycle" not in overrides,
         )
         schedule_source = job.get("recent_calendar") or job["calendar"]
+        lease_reply_candidates = list(job.get("recent_assistant_replies") or ())
+        turn_source = (
+            job.get("intervention_dialogue")
+            if job.get("intervention")
+            else job.get("recent_dialogue")
+        ) or ()
+        for item in turn_source:
+            if isinstance(item, Mapping) and item.get("speaker") == "assistant":
+                lease_reply_candidates.append(item)
+        if not lease_reply_candidates:
+            try:
+                lease_reply_candidates.extend(
+                    read_recent_self_utterances(self.runtime, context, now=job["at"], limit=6)
+                )
+            except Exception:
+                pass
         mid_chat_routine_lease = infer_mid_chat_routine_lease(
-            job.get("recent_assistant_replies"),
+            lease_reply_candidates,
             now=job["at"],
             existing_lease=job.get("active_life_lease"),
         )
@@ -2905,7 +3002,7 @@ class StateMaintenance:
         }
         state_age_minutes = _compute_state_age_minutes(job["previous"], at=job["at"])
         clock_source_turns = (
-            job["intervention_dialogue"]
+            (*job["recent_assistant_replies"], *job["intervention_dialogue"])
             if job.get("intervention")
             else (*job["recent_dialogue"], *job["recent_assistant_replies"])
         )
@@ -2914,6 +3011,11 @@ class StateMaintenance:
             at=job["at"],
             timezone_name=tz_policy.effective_role_timezone,
             limit=4,
+        )
+        active_chat_window = _build_active_chat_window(
+            clock_source_turns,
+            at=job["at"],
+            timezone_name=tz_policy.effective_role_timezone,
         )
         # Order top-level keys from static/daily-stable prefix to volatile
         # per-round tail so consecutive rounds share a byte-identical KV prefix.
@@ -2958,6 +3060,7 @@ class StateMaintenance:
             },
             **({"state_age_minutes": state_age_minutes} if state_age_minutes is not None else {}),
             **({"recent_turn_clock": recent_turn_clock} if recent_turn_clock else {}),
+            **({"active_chat_window": active_chat_window} if active_chat_window else {}),
             **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
             **({"mid_chat_routine_lease": mid_chat_routine_lease} if mid_chat_routine_lease else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
@@ -2994,7 +3097,11 @@ class StateMaintenance:
         )
         pending_post_wake = self._pending_post_wake_effect(context, job["at"])
         round_guidance = _round_user_instruction(
-            job, mood_round, post_wake_effect=pending_post_wake, tz_policy=tz_policy,
+            job,
+            mood_round,
+            post_wake_effect=pending_post_wake,
+            tz_policy=tz_policy,
+            mid_chat_routine_lease=mid_chat_routine_lease,
         )
         stable_role_instruction, role_expression_suffix = split_background_role_instruction(job["instruction"])
         full_user_instruction = "\n".join(filter(None, (

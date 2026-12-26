@@ -1139,12 +1139,33 @@ test('image page separates generation and editing model queues and saves paramet
 
   node.click('[data-img-endpoint-test]', {imgEndpointTest: 'primary'});
   const uncertainTest = requests.filter(r => r.method === 'POST' && r.route.endsWith('/image/output/test')).at(-1);
-  uncertainTest.resolve({status: 'unknown', elapsed_ms: 8400, error: 'backend_result_unconfirmed'});
+  uncertainTest.resolve({
+    status: 'unknown', elapsed_ms: 8400, error: 'backend_result_unconfirmed',
+    diagnostics: [{endpoint_id: 'primary', status: 502, reason: 'server_error', scope: 'unconfirmed', detail: 'bad gateway'}],
+  });
   await flush();
-  assert.match(node.innerHTML, /结果未知 · backend_result_unconfirmed/,
-    'an uncertain provider result is surfaced without an automatic retry');
+  assert.match(node.innerHTML, /结果未知 · 服务商未返回可确认结果，请核对原测试/,
+    'an uncertain provider result is surfaced in Chinese without leaking raw codes');
+  assert.doesNotMatch(node.innerHTML, /结果未知 · backend_result_unconfirmed/);
+  assert.match(node.innerHTML, /502 服务商临时异常/);
+  assert.match(node.innerHTML, /bad gateway/);
 
   node.click('[data-img-view]', {imgView: 'edit'});
+  // Failed online test renders Chinese error + HTTP status + redacted detail card.
+  node.click('[data-img-endpoint-test]', {imgEndpointTest: 'secondary'});
+  const failTest = requests.filter(r => r.method === 'POST' && r.route.endsWith('/image/output/test')).at(-1);
+  failTest.resolve({
+    status: 'failed', elapsed_ms: 210, error: 'native_endpoint_rejected',
+    diagnostics: [{
+      endpoint_id: 'secondary', status: 401, reason: 'unauthorized', scope: 'account',
+      detail: 'code=invalid_api_key Bearer sk-leakedsecret123456',
+    }],
+  });
+  await flush();
+  assert.match(node.innerHTML, /生成失败 · 端点拒绝了生图请求/);
+  assert.doesNotMatch(node.innerHTML, /生成失败 · native_endpoint_rejected/);
+  assert.match(node.innerHTML, /401 鉴权失败（请检查 API Key）/);
+  assert.doesNotMatch(node.innerHTML, /sk-leakedsecret123456/);
   node.click('[data-img-test]', {imgTest: 'image.mask_edit'});
   const maskCheck = requests.find(r => r.route === 'model/image/test');
   assert.equal(maskCheck.values.action, 'image.mask_edit');

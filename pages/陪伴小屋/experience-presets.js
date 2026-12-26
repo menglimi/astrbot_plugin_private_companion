@@ -71,6 +71,29 @@ window.CompanionExperiencePresets = (() => {
     { value: 45, label: "45 分钟（推荐）" },
     { value: 20, label: "20 分钟（活跃群）" },
   ]);
+  const REPEAT_INTERRUPT_MODE_OPTIONS = Object.freeze([
+    { value: "hybrid", label: "混合模式（推荐 · 人设即兴 + 预热池零延迟兜底）" },
+    { value: "llm", label: "人设即兴（纯按当前刷屏语境现场发挥）" },
+    { value: "pool", label: "多句轮换（零消耗 · 自定义台词去重轮播）" },
+  ]);
+  const REPEAT_DECISION_ENGINE_OPTIONS = Object.freeze([
+    { value: "auto_jev", label: "自动优先 Laya（推荐 · 离线平滑回退概率）" },
+    { value: "laya_only", label: "仅 Laya 语义（纯语义克制触发）" },
+    { value: "probability", label: "固定概率（经典旧默认）" },
+  ]);
+  const REPEAT_LAYA_CONFIDENCE_OPTIONS = Object.freeze([
+    { value: 0.50, label: "0.50（偏活跃）" },
+    { value: 0.60, label: "0.60（推荐均衡）" },
+    { value: 0.70, label: "0.70（偏克制）" },
+    { value: 0.80, label: "0.80（高度克制）" },
+  ]);
+  const REPEAT_COOLDOWN_OPTIONS = Object.freeze([
+    { value: 0, label: "0 分钟（不限冷却）" },
+    { value: 3, label: "3 分钟（活跃群）" },
+    { value: 5, label: "5 分钟（推荐）" },
+    { value: 10, label: "10 分钟（温和）" },
+    { value: 15, label: "15 分钟（克制）" },
+  ]);
   const STICKER_PLACEMENT_OPTIONS = Object.freeze([
     { value: "natural_mixed", label: "自然混排（推荐）" },
     { value: "after_text", label: "文字后补发" },
@@ -332,6 +355,26 @@ window.CompanionExperiencePresets = (() => {
         requires: ["enable_group_interjection"],
         aliases: ["插话冷却", "插话最短间隔", "插话间隔", "group_interject_min_interval_minutes"],
         note: "默认保守 180 分钟；勾选后可按群活跃度调至 60 / 45 / 20 分钟。" }),
+    extra(GROUP_PART, "group_repeat_interrupt_mode", "群复读打断方式（混合人设即兴）", "hybrid",
+      { tier: "advanced", groupOnly: true, choices: REPEAT_INTERRUPT_MODE_OPTIONS,
+        requires: ["enable_group_repeat_follow"],
+        aliases: ["智能打断复读", "打断复读方式", "多句轮换", "人设即兴打断", "混合模式打断", "group_repeat_interrupt_mode"],
+        note: "默认保持「多句轮换」零额外消耗；勾选后开启「混合模式」（N-1 提前抢跑 + 切话题动态取消 + 闲时预热人设打断池，模型/思考强度/超时全由你自由设定）。" }),
+    extra(GROUP_PART, "group_repeat_decision_engine", "群复读触发决策方式（自动优先 Laya）", "auto_jev",
+      { tier: "advanced", groupOnly: true, choices: REPEAT_DECISION_ENGINE_OPTIONS,
+        requires: ["enable_group_repeat_follow"],
+        aliases: ["复读触发决策方式", "复读 Laya 决策", "固定概率", "自动优先 Laya", "仅 Laya 语义", "group_repeat_decision_engine"],
+        note: "默认保持「固定概率」兼容旧配置；勾选后切到「自动优先 Laya」，单次推理同步识别祝福/严肃队形并精选打断语或打断图，离线自动回退概率抽签。" }),
+    extra(GROUP_PART, "group_repeat_laya_confidence_threshold", "群复读 Laya 触发置信门槛", 0.60,
+      { tier: "expert", groupOnly: true, choices: REPEAT_LAYA_CONFIDENCE_OPTIONS,
+        requires: ["enable_group_repeat_follow"],
+        aliases: ["Laya 触发置信门槛", "复读置信门槛", "复读 Laya 阈值", "group_repeat_laya_confidence_threshold"],
+        note: "控制 Laya 判断把握达到多少才出手跟读或打断，默认 0.60 保持自然克制。" }),
+    extra(GROUP_PART, "group_repeat_interrupt_cooldown_minutes", "群复读打断冷却间隔（分钟）", 5,
+      { tier: "expert", groupOnly: true, choices: REPEAT_COOLDOWN_OPTIONS,
+        requires: ["enable_group_repeat_follow"],
+        aliases: ["打断冷却间隔", "复读打断冷却", "防连刷冷却", "group_repeat_interrupt_cooldown_minutes"],
+        note: "同一群聊两次打断复读之间至少间隔的分钟数（默认 5 分钟，0 表示不限冷却）。" }),
     extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
       { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
         aliases: ["连续接话阈值", "续接阈值"],
@@ -924,6 +967,21 @@ window.CompanionExperiencePresets = (() => {
       minimal: "极简思考（更快）",
       off: "关闭思考（纯直出）",
     }),
+    group_repeat_interrupt_mode: Object.freeze({
+      pool: "多句轮换（零消耗）",
+      llm: "人设即兴",
+      hybrid: "混合模式（推荐）",
+    }),
+    group_repeat_decision_engine: Object.freeze({
+      probability: "固定概率（旧默认）",
+      auto_jev: "自动优先 Laya（推荐）",
+      laya_only: "仅 Laya 语义",
+    }),
+    group_repeat_interrupt_media_strategy: Object.freeze({
+      image_only: "仅发打断图",
+      mixed: "图文随机混发（推荐）",
+      text_then_image: "先字后图连击",
+    }),
     kv_history_compaction_mode: Object.freeze({
       warm_llm: "热缓存陪伴摘要（推荐）",
       extractive: "零成本原文摘录",
@@ -1395,7 +1453,8 @@ window.CompanionExperiencePresets = (() => {
       if (!section?.settings) return unavailable;
       return {
         available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
-        provenance: section.provenance, layer: "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || (routes.isGroup ? "window" : "role"),
       };
     }
     if (group === EXPRESSION && routes.config && !routes.configApiBorrowed && !routes.isGroup) {
@@ -1404,7 +1463,8 @@ window.CompanionExperiencePresets = (() => {
       if (!section?.settings) return unavailable;
       return {
         available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
-        provenance: section.provenance, layer: "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || "role",
       };
     }
     if (group === LAYA_CFG && routes.model) {
@@ -1926,7 +1986,7 @@ window.CompanionExperiencePresets = (() => {
     try {
       const p = product();
       if (typeof p?.emitConfigChanged === "function") {
-        p.emitConfigChanged({ source: "experience-presets", group: "conversation.presentation", voice: true });
+        p.emitConfigChanged({ source: "experience-presets", voice: true });
       } else {
         p?.invalidateGetCache?.();
         window.CompanionWorkbench?.invalidateCache?.();
@@ -2872,10 +2932,49 @@ window.CompanionExperiencePresets = (() => {
         const row = diff.allRows.find(item => matchExperienceRow(item, field));
         if (row) {
           const node = one(`[data-exp-row="${row.itemKey}"]`);
-          if (node?.closest("details")) node.closest("details").open = true;
+          const details = node?.closest?.("details") || null;
+          if (details) details.open = true;
           node?.classList?.add?.("is-search-focus");
-          node?.scrollIntoView({ block: "nearest" });
-          node?.querySelector("input,button")?.focus({ preventScroll: true });
+          const scrollTarget = () => {
+            if (!dialog.open || node?.isConnected === false) return;
+            node?.scrollIntoView?.({ block: "center", behavior: "instant" });
+          };
+          scrollTarget();
+          node?.querySelector?.("input,button")?.focus?.({ preventScroll: true });
+          const raf = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+            ? window.requestAnimationFrame.bind(window)
+            : null;
+          if (raf) {
+            raf(() => {
+              raf(scrollTarget);
+            });
+          }
+          if (details && typeof setTimeout === "function") {
+            let settled = false;
+            const onTransitionEnd = event => {
+              if (settled) return;
+              if (event?.target && event.target !== details) return;
+              if (event?.propertyName && event.propertyName !== "height") return;
+              settled = true;
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+              scrollTarget();
+            };
+            details.addEventListener?.("transitionend", onTransitionEnd);
+            const settleId = setTimeout(() => {
+              copyTimers.delete(settleId);
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+              if (!settled) {
+                settled = true;
+                scrollTarget();
+              }
+            }, 260);
+            settleId?.unref?.();
+            copyTimers.add(settleId);
+            dialog.addEventListener?.("close", () => {
+              settled = true;
+              details.removeEventListener?.("transitionend", onTransitionEnd);
+            }, { once: true });
+          }
         }
       }
     });

@@ -24,7 +24,7 @@ from .qweather_credentials import (MAX_RESPONSE_BYTES, RESPONSE_LANGUAGE,
 from .qweather_location import resolve_qweather_location
 
 
-ENDPOINT = "/v7/weather/now"
+ENDPOINT = "/weather/v1/current"
 
 # The callers bound a whole weather read at 6-7s (companion_v2/agenda/weather_reading.py,
 # weather_tools.py), while a name-only role location costs two requests: the geo lookup
@@ -33,11 +33,11 @@ ENDPOINT = "/v7/weather/now"
 # that both requests share.
 TOTAL_TIMEOUT_SECONDS = 5
 
-# QWeather "now" icon codes -> WMO codes. Grouped by the icon's hundreds digit, which
+# QWeather v1 condition codes -> WMO codes. Grouped by the icon's hundreds digit, which
 # is what QWeather's own icon set is organised by (1xx clear, 3xx rain, 4xx snow...),
 # so a code this table has not seen still lands in the right family instead of failing
 # the whole observation.
-_WMO_BY_QWEATHER_ICON = {
+_WMO_BY_CONDITION = {
     100: 0, 150: 0, 101: 2, 102: 2, 103: 1, 104: 3, 151: 2, 152: 2, 153: 1, 154: 3,
     300: 80, 301: 82, 302: 95, 303: 95, 304: 96, 305: 61, 306: 63, 307: 65,
     308: 65, 309: 51, 310: 65, 311: 65, 312: 65, 313: 66, 314: 61, 315: 63,
@@ -65,7 +65,7 @@ _FAMILY_FALLBACK = {1: 2, 2: 2, 3: 80, 4: 73, 5: 45}
 # Icons whose WMO code cannot name them on its own (haze and dust have no WMO sky
 # code) or which are not sky states at all (temperature extremes, "unknown"). A blank
 # text label there must fail instead of inventing a sky from the mapped code.
-_NO_SKY_LABEL_ICONS = frozenset({502, 503, 504, 507, 508, 900, 901, 999})
+_NO_SKY_LABEL_CODES = frozenset({502, 503, 504, 507, 508, 511, 512, 513, 900, 901, 999})
 
 # Only reached when QWeather sends an observation with no text label, which would
 # otherwise fail the shared parser and discard a reading the icon already describes.
@@ -85,52 +85,50 @@ def _icon_number(icon):
 
 
 def weather_code_for(icon):
-    """Map a QWeather icon code onto the WMO scale, or ``None`` when unusable."""
+    """Map a QWeather condition code onto the WMO scale, or ``None`` when unusable."""
     icon = _icon_number(icon)
     if icon is None or icon < 0:
         return None
-    if icon in _WMO_BY_QWEATHER_ICON:
-        return _WMO_BY_QWEATHER_ICON[icon]
+    if icon in _WMO_BY_CONDITION:
+        return _WMO_BY_CONDITION[icon]
     return _FAMILY_FALLBACK.get(icon // 100)
 
 
-def _number(value):
-    if type(value) in (int, float):
-        return value
-    if type(value) is str:
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+def _measurement(field, unit):
+    if not isinstance(field, dict) or field.get("unit") != unit or type(field.get("value")) not in (int, float):
+        raise ValueError("QWeather measurement is missing or has an unexpected unit")
+    return field["value"]
 
 
 def normalize_qweather_now(payload, location):
-    """Map a QWeather ``/v7/weather/now`` body onto the provider-neutral envelope."""
-    if type(payload) is not dict or payload.get("code") != "200":
+    """Convert a Weather v1 observation to the shared Celsius, percent and km/h units."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("condition"), dict):
         raise ValueError("QWeather current weather is unavailable")
-    now = payload.get("now")
-    if type(now) is not dict:
-        raise ValueError("QWeather current weather is unavailable")
-    temperature = _number(now.get("temp"))
-    if temperature is None:
-        raise ValueError("QWeather temperature is unavailable")
-    icon = _icon_number(now.get("icon"))
+    temperature = _measurement(payload.get("temperature"), "°C")
+    humidity = payload.get("humidity")
+    if humidity is not None and (type(humidity) not in (int, float) or not 0 <= humidity <= 1):
+        raise ValueError("QWeather humidity is invalid")
+    wind = payload.get("wind")
+    if wind is not None and not isinstance(wind, dict):
+        raise ValueError("QWeather wind is invalid")
+    speed = (wind or {}).get("speed")
+    wind_kph = _measurement(speed, "m/s") * 3.6 if speed is not None else None
+    icon = _icon_number(payload["condition"].get("code"))
     code = weather_code_for(icon)
-    condition = now.get("text")
+    condition = payload["condition"].get("text")
     if type(condition) is not str:
         condition = ""
     condition = condition.strip()
     if not condition:
         # The icon already names the sky. Losing a whole observation over a missing
         # label would be the tail wagging the dog. Icons that are not sky states (see
-        # _NO_SKY_LABEL_ICONS) cannot do that, so there a missing label stays a failure.
-        if icon in _NO_SKY_LABEL_ICONS:
+        # _NO_SKY_LABEL_CODES) cannot do that, so there a missing label stays a failure.
+        if icon in _NO_SKY_LABEL_CODES:
             raise ValueError("QWeather condition is unavailable")
         condition = _LABEL_BY_WMO.get(code, "")
     if not condition:
         raise ValueError("QWeather condition is unavailable")
-    observed = now.get("obsTime")
+    observed = payload.get("validTime")
     if type(observed) is not str or not observed.strip():
         raise ValueError("QWeather observation time is unavailable")
     try:
@@ -146,8 +144,8 @@ def normalize_qweather_now(payload, location):
         "current": {
             "temperature_c": temperature,
             "condition": condition,
-            "humidity_pct": _number(now.get("humidity")),
-            "wind_kph": _number(now.get("windSpeed")),
+            "humidity_pct": humidity * 100 if humidity is not None else None,
+            "wind_kph": wind_kph,
         },
     }
     if code is not None:
@@ -177,13 +175,12 @@ class QWeatherWeatherPort:
         timeout = aiohttp.ClientTimeout(total=TOTAL_TIMEOUT_SECONDS)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             location = await resolve_qweather_location(session, location, self._credentials, at)
-            url = f"https://{self._credentials.host}{ENDPOINT}"
-            params = {"location": f"{location.longitude:.2f},{location.latitude:.2f}",
-                      "lang": RESPONSE_LANGUAGE}
+            url = f"https://{self._credentials.host}{ENDPOINT}/{location.latitude:.2f}/{location.longitude:.2f}"
+            params = {"lang": RESPONSE_LANGUAGE}
             async with session.get(url, params=params, headers=self._credentials.headers(at),
                                   allow_redirects=False) as response:
-                if (response.status != 200 or response.content_length is not None
-                        and response.content_length > MAX_RESPONSE_BYTES):
+                if (response.status != 200 or getattr(response, "content_type", "") == "application/problem+json"
+                        or response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES):
                     raise ValueError("QWeather weather response is unavailable")
                 raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:

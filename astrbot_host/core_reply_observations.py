@@ -178,10 +178,14 @@ class CoreReplyObservations:
 
     def _intervention_inputs(self, context, at):
         from companion_v2.conversation.native_history import dialogue
+        from .core_reply_decision import resolve_application_decision_context_limits
 
+        ctx_limits = resolve_application_decision_context_limits(self.session.application, context)
+        bg_limit = max(6, int(ctx_limits.get("background_messages") or 16))
+        bg_max_chars = max(8000, bg_limit * 600)
         messages = dialogue(self.session.application.messages, context, at,
                             start=stamp(at - INTERVENTION_INPUT_WINDOW), end=stamp(at),
-                            limit=16, max_chars=8000)
+                            limit=bg_limit, max_chars=bg_max_chars)
         text = "\n".join(f"{item['speaker']}: {item['text']}" for item in messages)
         return messages, text
 
@@ -561,7 +565,7 @@ class CoreReplyObservations:
                 # derives the summary from the privacy-filtered, delivered source.
                 mood = state_delta.get("mood_shift") if isinstance(state_delta, dict) else None
                 focus_meta = {"active_mood": mood[:24] if isinstance(mood, str) else ""}
-        if state == "send_returned":
+        if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
             should_notify_sleep_wakeup = not prepared.get("_active_reply_wakeup_notified")
             if should_notify_sleep_wakeup:
                 prepared["_active_reply_wakeup_notified"] = True
@@ -581,13 +585,31 @@ class CoreReplyObservations:
                 context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
                 text=text, at=at, state=state, focus_meta=focus_meta,
             )
-            if should_notify_sleep_wakeup:
+            if should_notify_sleep_wakeup and context.scope.kind is ScopeKind.PRIVATE:
                 notify_wakeup = getattr(self.session, "notify_active_reply_wakeup", None)
                 if callable(notify_wakeup):
                     try:
                         notify_wakeup(context, now=at)
                     except Exception as error:
                         logger.debug("[CompanionV2] 回复活跃唤醒生理状态通知跳过 error_type=%s", type(error).__name__)
+            if state == "send_returned" and isinstance(text, str) and text.strip():
+                try:
+                    from companion_v2.role_work.state.continuity import record_self_utterance
+
+                    scope_kind = (
+                        context.scope.kind.value
+                        if getattr(getattr(context, "scope", None), "kind", None) is not None
+                        else None
+                    )
+                    record_self_utterance(
+                        self.session.runtime,
+                        context,
+                        text,
+                        at=at,
+                        scope_kind=scope_kind,
+                    )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 核心回复自述连续性记录跳过 error_type=%s", type(error).__name__)
             if should_apply_lease:
                 try:
                     from companion_v2.role_work.state.continuity import apply_life_lease, normalize_life_lease

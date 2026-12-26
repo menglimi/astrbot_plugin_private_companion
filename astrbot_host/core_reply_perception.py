@@ -1301,6 +1301,8 @@ async def _selected_tts_provider(native_context, event, *, policy, host_enabled,
 
 
 async def _tts_route(native_context, event, prepared):
+    from .voice import _active_tts_provider_cooldown
+
     settings = _tts_config(native_context, event)
     host_enabled = settings.get("enable") if type(settings.get("enable")) is bool else None
     active_policy = prepared.get("voice_reply_policy")
@@ -1308,11 +1310,60 @@ async def _tts_route(native_context, event, prepared):
     configured_policy = prepared.get("configured_voice_reply_policy", active_policy)
     configured_policy = configured_policy if isinstance(configured_policy, VoiceReplyPolicy) else None
     policy = active_policy or configured_policy
-    provider, selected, reason = await _selected_tts_provider(
-        native_context, event, policy=policy, host_enabled=host_enabled,
-        channel=prepared.get("channel", ""))
+    channel = prepared.get("channel", "")
+    chain = _policy_tts_provider_chain(policy, channel)
+    cooled_providers: list[dict] = []
+    cooldown_blocked = False
+    cooldown_remaining = None
+    provider = None
+    selected = ""
+    reason = ""
+    if chain and native_context is not None:
+        loaded_candidates = []
+        for pid in chain:
+            cand, matched = resolve_live_tts_provider(native_context, (pid,))
+            if cand is not None:
+                loaded_candidates.append((matched or pid, cand))
+        if loaded_candidates:
+            for pid, cand in loaded_candidates:
+                cooled = _active_tts_provider_cooldown(pid, cand)
+                if cooled is not None:
+                    rem, entry = cooled
+                    cooled_providers.append({
+                        "provider_id": pid,
+                        "cooldown_remaining_seconds": round(rem, 1),
+                        **({"http_status": entry.http_status} if entry.http_status is not None else {}),
+                    })
+                    continue
+                provider, selected, reason = cand, pid, ""
+                break
+            if provider is None:
+                cooldown_blocked = True
+                cooldown_remaining = cooled_providers[0]["cooldown_remaining_seconds"]
+                selected, provider = loaded_candidates[0]
+                reason = "provider_in_cooldown"
+        else:
+            selected = _single_line(",".join(chain), 128)
+            reason = "provider_not_loaded"
+    else:
+        provider, selected, reason = await _selected_tts_provider(
+            native_context, event, policy=policy, host_enabled=host_enabled,
+            channel=channel)
+        if provider is not None:
+            pid_for_cd = selected or _provider_metadata(provider, None)[0] or "default"
+            cooled = _active_tts_provider_cooldown(pid_for_cd, provider)
+            if cooled is not None:
+                rem, entry = cooled
+                cooldown_blocked = True
+                cooldown_remaining = round(rem, 1)
+                reason = "provider_in_cooldown"
+                cooled_providers.append({
+                    "provider_id": pid_for_cd,
+                    "cooldown_remaining_seconds": cooldown_remaining,
+                    **({"http_status": entry.http_status} if entry.http_status is not None else {}),
+                })
     route = {
-        "status": "available" if provider is not None else "unavailable",
+        "status": "available" if (provider is not None and not cooldown_blocked) else "unavailable",
         "identity": "AstrBot text-to-speech Provider configuration",
         "host_tts_enabled": host_enabled,
         "companion_voice_enabled": bool(policy) if (
@@ -1320,10 +1371,20 @@ async def _tts_route(native_context, event, prepared):
         "companion_voice_active_this_turn": active_policy is not None,
         "verified_server_model": False,
     }
+    if chain:
+        route["provider_chain"] = list(chain)
+    if cooled_providers:
+        route["cooled_providers"] = cooled_providers
+    if cooldown_blocked:
+        route["cooldown_active"] = True
+        route["cooldown_remaining_seconds"] = cooldown_remaining
     if policy is not None:
         route.update(language=policy.language, delivery_mode=policy.delivery_mode,
                      generation_mode=policy.generation_mode, trigger_mode=policy.trigger_mode,
                      segment_mode=policy.segment_mode, foreign_text_mode=policy.foreign_text_mode)
+        window_cd = policy.cooldown(channel) if channel in ("private", "group") else policy.cooldown_seconds
+        if window_cd:
+            route["voice_cooldown_seconds"] = int(window_cd)
     elif type(settings.get("dual_output")) is bool:
         route["delivery_mode"] = "voice_and_text" if settings["dual_output"] else "voice_only"
     configured_id = selected or _single_line(settings.get("provider_id", ""), 128)
@@ -1348,6 +1409,8 @@ async def _tts_route(native_context, event, prepared):
             provider_type == "fishaudio_tts_api" and model.casefold() == "drama-3")
         # Breeze 没有 drama-3 那样的模型前置条件，能否用方向只看 Provider 类型。
         route["breeze_directions"] = is_breeze(provider_type)
+        if cooldown_blocked:
+            route["reason"] = reason
     else:
         route["reason"] = reason
         route["drama_3_directions"] = False

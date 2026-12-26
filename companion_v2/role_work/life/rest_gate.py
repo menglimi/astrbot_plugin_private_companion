@@ -44,7 +44,7 @@ import zoneinfo
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle, has_hard_crisis_signal
 from companion_v2.execution.models import digest, encode, stamp
-from companion_v2.foundation.refs import normalize_utc
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as ActivityState
 from companion_v2.role_work.state.ownership import role_owner
@@ -946,6 +946,9 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
     repeated call for the same inbound returns the original answer instead of
     drawing again (V1's "same batch is judged once").
     """
+    scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+    if scope_kind is not None and scope_kind is not ScopeKind.PRIVATE:
+        return 0.0
     settings = settings or read_settings(runtime, context)
     sleep = sleep_context(runtime, context, now=now, settings=settings)
     if not settings.enable_rest_reply_simulation:

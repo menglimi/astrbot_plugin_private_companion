@@ -125,6 +125,8 @@ class GroupRepeatHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         invalid.write_text("not an image", encoding="utf-8")
         for index, path in enumerate((image, self.root / "缺失.png", invalid)):
             with self.subTest(path=path.name):
+                if index > 0:
+                    self.clock.advance(timedelta(minutes=6))
                 await self.configure(group_repeat_follow_probability=0, group_repeat_interrupt_probability=.8,
                     group_repeat_interrupt_text="请停止复读", group_repeat_interrupt_image_path=str(path))
                 event = await self.warm("原句" + str(index))

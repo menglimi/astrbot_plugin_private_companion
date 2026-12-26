@@ -366,3 +366,23 @@ test("source-checklist 与 identity-checklist 勾选变更后即时同步 .wb-ac
 
   inst.unmount();
 });
+
+test("移动端开关文案不折行、420px 分节导航单列堆叠、触屏关键词触区扩容且恢复继承保持 WCAG AA 满不透明度", () => {
+  const switchState = rule(".wb-switch-state");
+  assert.match(switchState, /white-space:\s*nowrap/, ".wb-switch-state 必须 white-space:nowrap 防止 375px 折成 已开\\n启");
+  assert.match(switchState, /flex:\s*none/, ".wb-switch-state 必须 flex:none 防止在开关行内被挤压");
+
+  const resetBase = rule(".wb-reset");
+  assert.match(resetBase, /opacity:\s*1\b/, ".wb-reset 静息态必须为 opacity:1 以满足 courtyard 亮色 >=4.5:1 WCAG AA");
+
+  assert.match(mediaRule(".wb-section-nav", "max-width:420px"), /grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    "<=420px 应将 .wb-section-nav 堆叠为单列，消除 2 列窄卡折出孤字");
+  assert.match(mediaRule(".expression-page .wb-section-nav", "max-width:420px"), /grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    "<=420px 应同步覆盖 .expression-page .wb-section-nav 为单列");
+
+  const kwBtn760 = mediaRule(".wb-keyword button", "max-width:760px");
+  assert.match(kwBtn760, /min-width:\s*36px/, "移动端关键词删除键应扩至 >=36px 触控区");
+  assert.match(kwBtn760, /min-height:\s*36px/, "移动端关键词删除键应扩至 >=36px 触控区");
+  assert.match(mediaRule(".wb-keyword-add", "max-width:760px"), /min-height:\s*40px/, "移动端 .wb-keyword-add 高度应 >=40px");
+  assert.match(mediaRule(".wb-word-special", "max-width:760px"), /min-height:\s*40px/, "移动端 .wb-word-special 高度应 >=40px");
+});

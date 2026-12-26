@@ -29,9 +29,9 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 本仓库版本 | `7.6.7`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.6.9`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
-| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信） |
+| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信）、`webchat`（AstrBot 内置 ChatUI） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
 | 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Live` 六项能力随包内置，游戏由独立 CEP Provider 提供 |

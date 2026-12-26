@@ -58,8 +58,8 @@ window.CompanionProduct = (() => {
        后者要做的才是去确认已经发出去的那条。少了这一行，新码会落进
        fail() 的兜底「暂不可读取，请刷新核对。」——用户会以为页面读不到数据。 */
     setup_steps_incomplete:"还有引导步骤没有完成，请先完成（或跳过）剩下的步骤，再做这次测试。",
-    staging_delivery_not_enabled:"这个运行实例没有可用的 OneBot 私聊通道。请核对绑定的 Bot 账号、私聊对象和人格。",
-    staging_delivery_window_invalid:"当前 OneBot 投递通道配置无效，请核对账号与目标。",
+    staging_delivery_not_enabled:"这个运行实例没有可用的私聊投递通道。请核对绑定的平台、Bot 账号、私聊对象和人格。",
+    staging_delivery_window_invalid:"当前私聊投递通道配置无效，请核对平台、账号与目标。",
     staging_delivery_profile_required:"这个窗口的角色配置尚未就绪，请重新读取账号与会话。",
     staging_delivery_session_active:"当前运行实例正在接收消息，请先停止再修改目标。",
     staging_delivery_expiry_invalid:"角色配置无效，请重新读取连接状态。",
@@ -85,6 +85,9 @@ window.CompanionProduct = (() => {
     host_not_running:"角色还没开始接收消息，请先点「开始连接」。",
     host_account_offline:"当前绑定的 Bot 账号离线。请在 AstrBot 中检查对应账号的登录和适配器连接，恢复后重试。",
     host_platform_unavailable:"当前绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，并在「账号与会话」核对平台和账号。",
+    host_platform_changed:"绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致。请确认该平台已启用且未改名，并在「账号与会话」核对后重试。",
+    host_account_changed:"当前绑定的 Bot 账号身份发生变化。请回到「账号与会话」核对平台与 Bot 账号后重试。",
+    host_account_identity_unavailable:"暂时无法核验当前 Bot 账号身份。请确认该消息平台适配器已就绪后重新读取。",
     host_context_unavailable:"私聊会话尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发送一条私聊消息后重试。",
     host_poke_settings_invalid:"戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
     staging_preview_disabled:"当前运行实例只保留正式投递确认，没有可查看的草稿。",
@@ -535,10 +538,14 @@ window.CompanionProduct = (() => {
     }
   }
   const appearance = {};
+  let hasLocalThemePreference = false;
   for (const [name, spec] of Object.entries(dimensions)) {
     let value = spec.fallback;
     const saved = readWebStorage("local", spec.key);
-    if (spec.values.includes(saved)) value = saved;
+    if (spec.values.includes(saved)) {
+      value = saved;
+      if (name === "theme") hasLocalThemePreference = true;
+    }
     appearance[name] = value;
   }
   const currentTheme = () => appearance.theme;
@@ -683,7 +690,7 @@ window.CompanionProduct = (() => {
   }
   const THEME_CANVAS_COLORS = {
     dawn: "#f4f1ea",
-    light: "#f4f1ea",
+    light: "#eef3ec",
     courtyard: "#eef3ec",
     dusk: "#faf1e8",
     night: "#15171f",
@@ -821,7 +828,23 @@ window.CompanionProduct = (() => {
     for (const [name, spec] of Object.entries(dimensions)) setAppearance(name, spec.fallback);
     return {...appearance};
   }
-  applyAppearance();
+  const initialRootTheme = typeof document !== "undefined" ? (document.documentElement?.dataset?.theme || "") : "";
+  if (hasLocalThemePreference) {
+    applyAppearance();
+  } else {
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const preserveDark = initialRootTheme === "night" || initialRootTheme === "dark" || initialRootTheme === "walnut"
+      || Boolean(typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+    if (root?.dataset) {
+      for (const [name, spec] of Object.entries(dimensions)) {
+        if (name === "theme" && preserveDark) continue;
+        root.dataset[spec.dataset] = appearance[name];
+      }
+      if (preserveDark && !initialRootTheme) root.dataset.theme = "night";
+      root.dataset.themeReady = "";
+    }
+    syncThemeColorMeta(preserveDark ? (initialRootTheme === "walnut" ? "walnut" : "night") : appearance.theme);
+  }
   function setTheme(theme) { return setAppearance("theme", theme); }
   function sendWorkspace(payload) {
     for (const owner of workspaceFrames.keys()) {
@@ -1369,14 +1392,28 @@ window.CompanionProduct = (() => {
       if (ticket !== generation) return;
       bridgeReady = true;
       // The SDK writes its light/dark alias on every context update. Restore the
-      // cottage's browser preference after that write, including future updates.
+      // cottage's preference after that write, but when localStorage had no saved
+      // theme (sandboxed iframe), wait briefly for display-preferences before
+      // painting the fallback theme so dark users do not see a bright cold-boot flash.
       releaseAppearanceContext?.();
+      let appearanceHydrated = hasLocalThemePreference || preferencesTouched > 0;
       const restoreAppearance = () => {
         applyAppearance();
         sendWorkspace({kind:"appearance",appearance:{...appearance}});
       };
-      releaseAppearanceContext = bridge.onContext?.(restoreAppearance) || null;
-      restoreAppearance();
+      const handleAppearanceContext = ctx => {
+        if (!appearanceHydrated && preferencesTouched === 0) {
+          const root = typeof document !== "undefined" ? document.documentElement : null;
+          const hostDark = ctx?.isDark === true || ctx?.theme === "dark" || root?.dataset?.theme === "dark";
+          if (hostDark && root?.dataset) {
+            root.dataset.theme = "night";
+            syncThemeColorMeta("night");
+          }
+          return;
+        }
+        restoreAppearance();
+      };
+      releaseAppearanceContext = bridge.onContext?.(handleAppearanceContext) || null;
       const settle = promise => promise.then(value => ({status:"fulfilled",value}), reason => ({status:"rejected",reason}));
       const preferencesRevision = preferencesTouched, preferencesChangedBeforeLoad = preferencesRevision > 0;
       const preferencesTask = settle(api("GET","page/display-preferences",undefined,{bypassCache:true}));
@@ -1384,13 +1421,36 @@ window.CompanionProduct = (() => {
       const manifestTask = settle(api("GET","integration/manifest",undefined,{bypassCache:true}));
       const extensionCardsTask = settle(api("GET","page/extension-cards",undefined,{bypassCache:true}));
       const directoryTask = settle(api("GET","page/targets",undefined,{bypassCache:true}));
+      let appearanceFallbackTimer = null;
+      if (appearanceHydrated) {
+        restoreAppearance();
+      } else {
+        appearanceFallbackTimer = setTimeout(() => {
+          appearanceFallbackTimer = null;
+          if (appearanceHydrated || ticket !== generation || preferencesRevision !== preferencesTouched) return;
+          appearanceHydrated = true;
+          restoreAppearance();
+        }, 250);
+      }
       preferencesTask.then(result => {
+        if (appearanceFallbackTimer) {
+          clearTimeout(appearanceFallbackTimer);
+          appearanceFallbackTimer = null;
+        }
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
-        if (result.status !== "fulfilled") return;
+        const wasHydrated = appearanceHydrated;
+        appearanceHydrated = true;
+        if (result.status !== "fulfilled") {
+          if (!wasHydrated) restoreAppearance();
+          return;
+        }
         if (preferencesChangedBeforeLoad) { scheduleDisplayPreferencesSave(); return; }
         const saved = result.value?.preferences;
         if (saved) applyDisplayPreferences(saved);
-        else if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        else {
+          if (!wasHydrated) restoreAppearance();
+          if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        }
       });
       const [directoryResult, browserPreferencesResult] = await Promise.all([directoryTask, browserPreferencesTask]);
       if (ticket !== generation) return;
@@ -1591,6 +1651,17 @@ window.CompanionProduct = (() => {
   function scopeVisible() {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
+  const USER_SUBJECT_PREFIX = /^(?:onebot|qq-official|lark|weixin|wechat-native|telegram|discord|douyin|webchat)-user:/i;
+  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
+  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const readablePeerId = (item, value) => {
+    const numeric = nativeId(value);
+    if (numeric) return numeric;
+    const text = String(value || "").trim();
+    if (!text || USER_SUBJECT_PREFIX.test(text) || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text)
+        || /^[a-f0-9]{24,}$/i.test(text)) return "";
+    return platformLabel(item) === "WebChat" ? text : "";
+  };
   function targetLabel(item) {
     const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
     const rawId = isGroup ? item.group_id : item.participant_id;
@@ -1598,24 +1669,26 @@ window.CompanionProduct = (() => {
       return isGroup ? "全部群聊（通配路由）" : "全部私聊（通配路由）";
     }
     const kind = isGroup ? "群聊" : "私聊";
-    const id = nativeId(rawId);
-    return `${kind} ${item.display_name ? item.display_name + (id ? `（${id}）` : "") : id || "当前对象"}`;
+    const id = readablePeerId(item, rawId);
+    const displayName = String(item.display_name || "").trim();
+    const suffix = id && id !== displayName ? `（${id}）` : "";
+    return `${kind} ${displayName ? displayName + suffix : id || "当前对象"}`;
   }
-  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
-  const subjectLabel = item => item?.display_name || nativeId(item?.group_id || item?.participant_id) || "当前聊天对象";
-  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const subjectLabel = item => item?.display_name || readablePeerId(item, item?.group_id || item?.participant_id) || "当前聊天对象";
   const accountLabel = item => {
     const platform = platformLabel(item);
-    const id = platform === "Telegram" ? String(item.account_id || "") : nativeId(item.account_id);
-    if (item.account_name) return item.account_name + (id ? `（${id}）` : "");
+    const rawId = String(item?.account_id || "").trim();
+    const id = (platform === "Telegram" || platform === "WebChat") ? rawId : nativeId(rawId);
+    if (item?.account_name) return item.account_name + (id && !(platform === "WebChat" && id.toLowerCase() === "webchat") ? `（${id}）` : "");
     if (!id) return "当前账号";
+    if (platform === "WebChat") return id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
     if (platform.startsWith("QQ")) return `QQ ${id}`;
     const prefix = platform === "当前平台" ? "账号" : platform;
     return `${prefix} ${id}`;
   };
   function readableLabel(value, fallback) {
     const text = typeof value === "string" ? value.trim() : "";
-    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:|onebot-user:)/i.test(text)
+    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text) || USER_SUBJECT_PREFIX.test(text)
       || /^[a-f0-9]{24,}$/i.test(text) ? fallback : text;
   }
   function roleLabel(item = role(), index = null) {
@@ -1632,11 +1705,31 @@ window.CompanionProduct = (() => {
     if (id === catalog?.operator_id) return catalog.operator_name || "当前管理员";
     const actorRole = target()?.roles.find(item => item.role_id === id);
     if (actorRole) return roleLabel(actorRole);
-    if (id === "onebot-user:" + target()?.participant_id) return target().display_name || "当前聊天对象";
-    return id.startsWith("dashboard:") ? "其他管理员" : id.startsWith("onebot-user:") ? "授权用户" : "其他操作者";
+    const current = target();
+    const participantId = current?.participant_id;
+    if (participantId && USER_SUBJECT_PREFIX.test(id) && id.slice(id.indexOf(":") + 1) === String(participantId)) {
+      return current.display_name || (platformLabel(current) === "WebChat" ? readablePeerId(current, participantId) : "") || "当前聊天对象";
+    }
+    return id.startsWith("dashboard:") ? "其他管理员" : USER_SUBJECT_PREFIX.test(id) ? "授权用户" : "其他操作者";
   }
   function executorLabel(plan) {
     return plan.executor_is_current ? "当前私聊窗口" : "同一角色的其他私聊窗口";
+  }
+  function hydrateLucide(root = document) {
+    if (!root || typeof window === "undefined" || typeof window.lucide?.createIcons !== "function") return;
+    const pending = root.querySelectorAll?.("i[data-lucide], span[data-lucide]");
+    if (pending && !pending.length) return;
+    try {
+      const hasRendered = Boolean(root.querySelectorAll?.("svg[data-lucide]")?.length);
+      if (hasRendered && pending?.length) {
+        window.lucide.createIcons({
+          root: { querySelectorAll: sel => (sel === "[data-lucide]" ? pending : []) },
+          attrs: { "aria-hidden": "true" },
+        });
+      } else {
+        window.lucide.createIcons({ root, attrs: { "aria-hidden": "true" } });
+      }
+    } catch (_) {}
   }
   function renderScope(fallbackRole = "陪伴") {
     notifyScope();
@@ -1645,9 +1738,28 @@ window.CompanionProduct = (() => {
     const currentLabel = role() ? roleLabel() : fallbackRole;
     if (catalog && role() && choices.length > 1) {
       root.innerHTML = `<label class="stage-role-picker"><span class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></span><i class="stage-role-caret" data-lucide="chevron-down" aria-hidden="true"></i><select id="product-role" aria-label="切换人格或角色" ${loading?"disabled":""}>${choices.map(item=>`<option value="${e(roleChoiceKey(item))}" ${item.role.role_id===selected.role_id&&item.target.bot_id===selected.bot_id?"selected":""}>${e(roleLabel(item.role)+" · "+accountLabel(item.target))}</option>`).join("")}</select></label>`;
+      const roleSelect = root.querySelector("#product-role");
+      if (roleSelect && typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+        window.CompanionEntityPicker.enhanceSelect(roleSelect, {
+          mode: "label-wrapper",
+          title: "切换小屋角色",
+          subtitle: "选择要在陪伴小屋中查看和配置的角色",
+          searchPlaceholder: "搜索角色或账号名称…",
+          parseOption(opt, base) {
+            const parts = base.title.split(" · ");
+            return {
+              title: parts[0] || base.title,
+              subtitle: parts.length > 1 ? parts.slice(1).join(" · ") : "",
+              icon: "house",
+            };
+          },
+        });
+      }
+      hydrateLucide(root);
       return;
     }
     root.innerHTML = `<h2 class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></h2>`;
+    hydrateLucide(root);
   }
   const empty = text => `<div class="product-empty">${e(text)}</div>`;
   function unavailable(name) {return loading?"正在读取…":failures[name] || (!catalog?notice:!role()?.[name+"_api"]?"当前角色尚未提供这个工作区":"尚无记录");}

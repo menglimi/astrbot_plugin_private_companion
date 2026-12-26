@@ -101,7 +101,7 @@
 .self-page .wb-journal .wb-field{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;grid-column:auto;gap:var(--sp-2);
   min-width:0;padding:var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
 .self-page .wb-journal .wb-field-main{grid-template-columns:minmax(0,1fr);align-items:start;justify-items:stretch;gap:var(--sp-2);min-width:0}
-.self-page .wb-journal .wb-field-main>.wb-label{grid-column:1;grid-row:auto;display:inline-flex;align-items:center;justify-content:flex-start;gap:var(--sp-1);min-width:0;text-align:left}
+.self-page .wb-journal .wb-field-main>.wb-label{grid-column:1;grid-row:auto;display:block;min-width:0;text-align:left}
 .self-page .wb-journal .wb-field-main>.wb-control{grid-column:1;grid-row:auto;justify-self:stretch;justify-content:flex-start;width:100%;max-width:none;min-width:0;margin-top:0}
 .self-page .wb-journal .wb-field-main>.wb-control>.wb-number{justify-content:flex-start}
 .self-page .wb-journal .wb-label{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650;line-height:1.45}
@@ -673,6 +673,7 @@ body.reduce-motion :is(.section-chip,.self-relationship-field :is(input,textarea
 
 /* 移动端 44px 触控热区加固（与 PR-1 顶部 sticky 偏移解耦） */
 @media (max-width:760px), (pointer:coarse){
+  .sticker,
   .section-chip,
   .deck-tab,
   .self-role-switch select,
@@ -688,6 +689,8 @@ body.reduce-motion :is(.section-chip,.self-relationship-field :is(input,textarea
   .self-page .wb-journal [data-wb-section-panel="expression_learning"] .wb-segmented-option span{
     min-height:44px;
   }
+  .sticker{padding:var(--sp-2) var(--sp-3)}
+  .section-chips{scroll-padding-inline:16px}
   .self-relationship-refresh,
   .self-page .wb-journal .wb-date-clear{
     width:44px;

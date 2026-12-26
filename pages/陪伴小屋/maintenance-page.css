@@ -569,7 +569,7 @@
 .maint-diagnostic-item:nth-child(2) { animation-delay: 25ms; }
 .maint-diagnostic-item:nth-child(3) { animation-delay: 50ms; }
 .maint-diagnostic-item:nth-child(4) { animation-delay: 75ms; }
-@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-diagnostic-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-soft-limit { width: 100%; }
@@ -1018,9 +1018,12 @@
 .maint-source-tabs button > span { overflow: hidden; color: var(--t-text-strong); font-size:var(--fs-micro); font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .maint-source-tabs button > small { padding:2px var(--sp-1); border-radius:var(--r-2xs); color: var(--t-warn-ink); background: var(--t-warn-quiet); font-size:var(--fs-micro); white-space: nowrap; }
 .maint-source-tabs button > small[data-state="已连接"] { color: var(--t-ok-ink); background: var(--t-ok-quiet); }
-.maint-token-source-note { display: flex; align-items: flex-start; gap:var(--sp-2); padding:var(--sp-2) var(--sp-2); border-left: 2px solid var(--t-ok-ink); color: var(--t-text-soft); background: color-mix(in srgb, var(--t-ok-ink) 7%, var(--t-surface)); font-size:var(--fs-micro); line-height: 1.5; }
+.maint-external-source { display: grid; gap: var(--sp-3); min-width: 0; max-width: 100%; }
+.maint-external-source > * { min-width: 0; max-width: 100%; }
+.maint-token-source-note { display: flex; align-items: flex-start; gap:var(--sp-2); min-width: 0; max-width: 100%; padding:var(--sp-2) var(--sp-2); border-left: 2px solid var(--t-ok-ink); color: var(--t-text-soft); background: color-mix(in srgb, var(--t-ok-ink) 7%, var(--t-surface)); font-size:var(--fs-micro); line-height: 1.5; }
+.maint-token-source-note > span { min-width: 0; overflow-wrap: anywhere; }
 .maint-token-source-note svg { flex: 0 0 auto; width: 13px; height: 13px; margin-top:1px; color: var(--t-ok-ink); }
-.maint-memory-linkage { display:grid; gap:var(--sp-2); padding:var(--sp-3); border:1px solid var(--t-line); border-radius:var(--r-sm); background:var(--t-surface); }
+.maint-memory-linkage { display:grid; gap:var(--sp-2); min-width:0; max-width:100%; box-sizing:border-box; padding:var(--sp-3); border:1px solid var(--t-line); border-radius:var(--r-sm); background:var(--t-surface); }
 .maint-memory-linkage > div { display:grid; gap:2px; }
 .maint-memory-linkage strong { color:var(--t-text-strong); font-size:var(--fs-tiny); }
 .maint-memory-linkage span { color:var(--t-text-faint); font-size:var(--fs-micro); }
@@ -1207,7 +1210,7 @@
 .maint-period-comparison[data-state="up"] > strong { color: var(--t-warn-ink); }
 .maint-period-comparison[data-state="down"] > strong { color: var(--t-ok-ink); }
 .maint-period-comparison > small { color: var(--t-text-faint); font-size:var(--fs-micro); text-align: right; }
-@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes maint-focus-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 740px) {
   .maint-diagnostic-focus { grid-template-columns: minmax(0, 1fr) auto; }
@@ -1907,7 +1910,9 @@
 }
 :root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel,
 :root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-token-trend-panel {
+  --maint-token-series-1: color-mix(in srgb, #7f66c8 68%, var(--t-text-strong));
   --maint-token-series-2: var(--t-ok-ink, #1e7f5a);
+  --maint-token-series-3: var(--t-warn-ink, #b37820);
 }
 .maint-token-redesign {
   --maint-token-series-4:var(--t-warn);
@@ -2397,7 +2402,7 @@
 /* 明细 / 趋势 / 构成 面板切换：内容淡入上浮（复用 maint-focus-enter） */
 .maint-token-detail-panel:not([hidden]),
 .maint-token-trend-panel:not([hidden]),
-.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease both; }
+.maint-token-breakdown-panel:not([hidden]) { animation: maint-focus-enter 220ms ease backwards; }
 
 /* 页签与分段控件：状态切换过渡 */
 .maint-token-detail-tabs button,
@@ -2690,6 +2695,9 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-cache-panel [data-part="write"] { --cache-part:#3EE0D0; }
 .maint-cache-panel [data-part="miss"],.maint-cache-panel [data-part="materials"] { --cache-part:var(--maint-token-series-1); }
 .maint-cache-panel [data-part="output"],.maint-cache-panel [data-part="system"] { --cache-part:#FFC258; }
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="write"] { --cache-part:color-mix(in srgb, #1599a5 58%, var(--t-text-strong)); }
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="output"],
+:root:not([data-theme="night"]):not([data-theme="walnut"]):not([data-theme="dark"]) .maint-cache-panel [data-part="system"] { --cache-part:var(--maint-token-series-3); }
 .maint-cache-panel [data-part="tools"] { --cache-part:var(--t-text-soft); }
 /* 总用量构成复用缓存拉链图，但分段是对话/插件/拓展，不是缓存四段；
    缺这三个映射时 SVG 的 currentColor 会退回黑色。 */

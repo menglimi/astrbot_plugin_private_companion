@@ -92,16 +92,32 @@ async def classify_harassment_boundary(
     laya_service=None,
     llm_fallback=None,
     recent_messages=(),
+    turn_intent_bundle=None,
     timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
 ) -> dict:
     """4-way semantic boundary triage (safe / playful / boundary_push / harassment).
 
-    Prefers Laya / JEV / Gemini Decision (``auto_jev``), silently falling back to
-    an optional routed light LLM, and always failing open on unavailability or error.
+    Consumes a fresh piggybacked ``TurnIntentBundle.harassment_triage`` with 0 extra RTT
+    when available, otherwise prefers Laya / JEV / Gemini Decision (``auto_jev``),
+    silently falling back to an optional routed light LLM, and always failing open.
     """
     cleaned = str(text or "").strip()
     if not cleaned:
         return {"status": "skipped", "reason": "empty_text", "category": None, "confidence": None, "engine": "none"}
+
+    if turn_intent_bundle is not None:
+        from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+        coerced = coerce_turn_intent_bundle(turn_intent_bundle)
+        if coerced is not None and coerced.has_head("harassment_triage") and coerced.harassment_triage in HARASSMENT_TRIAGE_CHOICES:
+            choice = coerced.harassment_triage
+            return {
+                "status": "ok",
+                "category": choice,
+                "confidence": coerced.confidence_for("harassment_triage"),
+                "engine": "laya_bundle",
+                "reason": _CATEGORY_LABELS.get(choice, choice),
+            }
 
     classify_fn = getattr(laya_service, "classify_questions", None)
     if callable(classify_fn):
@@ -426,6 +442,7 @@ class HarassmentGuard:
         laya_service=None,
         llm_fallback=None,
         recent_messages=(),
+        turn_intent_bundle=None,
         timeout_seconds: float = HARASSMENT_JUDGE_TIMEOUT_SECONDS,
         authorization_tier=None,
     ):
@@ -460,6 +477,7 @@ class HarassmentGuard:
             laya_service=laya_service,
             llm_fallback=llm_fallback,
             recent_messages=recent_messages,
+            turn_intent_bundle=turn_intent_bundle,
             timeout_seconds=timeout_seconds,
         )
         if triage.get("status") != "ok":

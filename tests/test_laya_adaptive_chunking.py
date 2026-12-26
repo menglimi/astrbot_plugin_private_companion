@@ -17,6 +17,7 @@ from astrbot_host.laya_client import (
     ADAPTIVE_CAP_TTL_SECONDS,
     AUTO_DEFAULT_MAX_BATCH_TOKENS,
     AUTO_DEFAULT_MAX_QUESTIONS,
+    AUTO_GD2_MAX_BATCH_TOKENS,
     LayaDecisionClient,
     estimate_decision_tokens,
     get_laya_adaptive_cap,
@@ -133,14 +134,14 @@ class LayaChunkingStoreAndLimitsTests(unittest.TestCase):
             resolve_chunking_limits(configured_max_questions=64, configured_max_batch_tokens=400_000),
             (64, 400_000),
         )
-        # Provider advertising > 16 also lifts artificial 24K cap when user left both at 0
+        # Provider advertising >= 64 lifts auto ceiling to 64K GD2 shared-prefix budget
         self.assertEqual(
             resolve_chunking_limits(
                 configured_max_questions=0,
                 configured_max_batch_tokens=0,
                 provider_max_questions=64,
             ),
-            (64, None),
+            (64, AUTO_GD2_MAX_BATCH_TOKENS),
         )
 
         # Learned soft endpoint cap tightens and decays automatically after TTL.

@@ -136,6 +136,12 @@ def event_identity(event: object) -> dict[str, str] | None:
             event_session(event)
         except (AttributeError, TypeError, ValueError):
             return None
+    if platform_name == "webchat":
+        from companion_v2.adapters.astrbot.webchat import event_session
+        try:
+            event_session(event)
+        except (AttributeError, TypeError, ValueError):
+            return None
     account_id = _native_id(getattr(message, "self_id", None))
     # Non-OneBot adapters use the configured platform instance as the stable
     # account key. Some expose a bot open id instead; using it would not match

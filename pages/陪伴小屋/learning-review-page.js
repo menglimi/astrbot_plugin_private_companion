@@ -586,7 +586,7 @@ window.CompanionLearningReviewPage = (() => {
       if (detailNode) detailNode.scrollTop = savedDetailScroll;
     }
     syncAutoLoader();
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
 
   /* 裁决成功后就地把这条从待裁决队列里摘掉：它已经不在 pending 里了。

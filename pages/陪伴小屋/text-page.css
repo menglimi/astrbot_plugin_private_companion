@@ -117,9 +117,9 @@
 }
 
 /* QQ 气泡式分段示意：文段、引用、@、语音、表情包的位置都画出来。 */
-.text-hero-preview.is-chat{padding:var(--sp-2)}
+.text-hero-preview.is-chat{padding:var(--sp-2);border-radius:var(--r-xl)}
 .qq-chat{display:grid;gap:var(--sp-2);min-width:0;padding:var(--sp-2);
-  border-radius:var(--r-sm);background:var(--t-surface-soft)}
+  border-radius:var(--r-lg);background:var(--t-surface-soft)}
 .qq-quote{position:relative;width:88%;margin-left:auto;padding:var(--sp-2) var(--sp-3) var(--sp-2) calc(var(--sp-3) + 6px);
   border:1px solid var(--t-line);border-radius:var(--r-sm);
   background:var(--t-surface);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.55}
@@ -132,7 +132,7 @@
   background:var(--t-accent-quiet);color:var(--t-accent-ink);
   font:650 var(--fs-micro)/1 var(--numeric-font)}
 .qq-bubble{position:relative;max-width:calc(100% - 30px);padding:var(--sp-2) var(--sp-3);
-  border-radius:var(--r-md) var(--r-2xs) var(--r-md) var(--r-md);
+  border-radius:var(--r-sm) var(--r-2xs) var(--r-sm) var(--r-sm);
   background:var(--t-surface);box-shadow:0 2px 8px -6px color-mix(in srgb,var(--t-text-strong) 40%,transparent)}
 .qq-bubble::after{content:"";position:absolute;top:9px;right:-4px;width:8px;height:8px;
   background:var(--t-surface);transform:rotate(45deg);border-radius:0}
@@ -141,7 +141,7 @@
 .qq-at{color:var(--t-accent-ink);font-weight:650;white-space:nowrap}
 .qq-media{display:flex;align-items:center;gap:var(--sp-2);max-width:calc(100% - 30px)}
 .qq-voice{display:inline-flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);
-  border-radius:var(--r-md);background:var(--t-surface);
+  border-radius:var(--r-sm);background:var(--t-surface);
   color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;
   box-shadow:0 2px 8px -6px color-mix(in srgb,var(--t-text-strong) 40%,transparent)}
 .qq-wave{width:26px;height:12px;

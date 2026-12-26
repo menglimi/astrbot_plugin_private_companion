@@ -3063,6 +3063,18 @@ class ProactiveContacts:
                     if not job.administrator_test and self.history is not None:
                         history_limit = int(preferences.values["generation_history_limit"])
                         history_char_cap = int(preferences.values["history_max_chars"])
+                        proactive_laya_resolver = getattr(self, "laya_decision_resolver", None)
+                        if callable(proactive_laya_resolver):
+                            try:
+                                laya_svc = proactive_laya_resolver(job.context)
+                                laya_ctx_fn = getattr(laya_svc, "context_limits", None)
+                                laya_limits = laya_ctx_fn() if callable(laya_ctx_fn) else None
+                                if isinstance(laya_limits, dict):
+                                    proactive_msgs = int(laya_limits.get("proactive_messages") or 0)
+                                    if proactive_msgs > history_limit:
+                                        history_limit = proactive_msgs
+                            except Exception:
+                                pass
                         bg_round_cap = min(PROACTIVE_SELF_HISTORY_CAP, history_limit)
                         dialogue_snapshot = self.history.conversation.capture(job.context, at,
                             limit=history_limit,

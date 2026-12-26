@@ -48,10 +48,13 @@ test("calendar empty state is grouped and only shows first-page navigation after
   const firstPage = editor.markup();
   assert.match(firstPage, /class="state-calendar-empty"/);
   assert.match(firstPage, /创建一项安排，让角色在连续日程中接续它/);
+  assert.match(firstPage, /查看全部日程/);
   assert.doesNotMatch(firstPage, /返回首批/);
   assert.doesNotMatch(firstPage, /state-calendar-pagination/);
-  editor.setStatus({create_token:"create", request_cursor:"cursor-a", calendar:{items:[], next_cursor:"cursor-b"}});
+  editor.setStatus({create_token:"create", request_cursor:"cursor-a", calendar:{include_history:true, items:[], next_cursor:"cursor-b"}});
   const laterPage = editor.markup();
+  assert.match(laterPage, /全部日程（含历史）/);
+  assert.match(laterPage, /返回近期日程/);
   assert.match(laterPage, /返回首批/);
   assert.match(laterPage, /下一批/);
   editor.destroy();

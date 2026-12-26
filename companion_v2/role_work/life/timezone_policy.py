@@ -154,6 +154,8 @@ def resolve_role_timezone_policy(
     raw_mode = mode_field.value if mode_field is not None else None
     if raw_mode is None and isinstance(life_settings, Mapping):
         raw_mode = life_settings.get("timezone_mode")
+        if str(raw_mode or "").strip().lower() in TIMEZONE_MODES:
+            mode_explicit = True
     configured_mode = normalize_timezone_mode(raw_mode)
 
     sleep_tz_explicit = sleep_tz_field is not None and getattr(sleep_tz_field, "source", None) is not None
@@ -296,21 +298,33 @@ def effective_planning_timezone(
 
 
 def effective_sleep_settings(runtime, context, settings, *, life_snapshot=None, user_timezone=None):
-    """Return a copy of ``role.life`` settings with effective sleep timezone applied."""
+    """Return a copy of ``role.life`` settings with effective timezone policy unified."""
+    raw_planning_tz = settings.get("planning_timezone") if isinstance(settings, Mapping) else None
     policy = resolve_role_timezone_policy(
         runtime,
         context,
         user_timezone=user_timezone,
         life_snapshot=life_snapshot,
         life_settings=settings,
+        planning_timezone=raw_planning_tz,
     )
     resolved = dict(settings)
     resolved["timezone_mode"] = policy.effective_mode
     resolved["sleep_timezone"] = policy.effective_role_timezone
     resolved["effective_role_timezone"] = policy.effective_role_timezone
     resolved["user_timezone"] = policy.user_timezone
-    if policy.effective_mode == "follow_user" and policy.mode_explicit:
-        resolved["timezone"] = policy.effective_role_timezone
+    if policy.effective_mode == "follow_user":
+        if (
+            policy.mode_explicit
+            or valid_timezone(resolved.get("timezone")) in (None, policy.user_timezone, DEFAULT_TIMEZONE)
+        ):
+            resolved["timezone"] = policy.effective_role_timezone
+        resolved["planning_timezone"] = effective_planning_timezone(
+            policy, resolved.get("planning_timezone"),
+        )
+        resolved["calendar_timezone"] = effective_conversation_timezone(
+            policy, resolved.get("calendar_timezone"),
+        )
     return resolved, policy
 
 

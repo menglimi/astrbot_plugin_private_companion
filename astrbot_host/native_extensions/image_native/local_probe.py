@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
+import re
 from time import monotonic
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -36,6 +38,8 @@ _PROBE_LIST_LIMIT = 120
 _PROBE_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
 _PROBE_NODE_CONCURRENCY = 6
 _PROBE_NODE_MAX_BYTES = 2 * 1024 * 1024
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+logger = logging.getLogger(__name__)
 
 
 def validate_local_base_url(raw_url: str) -> str:
@@ -115,8 +119,22 @@ def _classify_transport_error(exc: BaseException) -> str:
     return "transport_error"
 
 
+def _normalize_probe_api_key(api_key: str) -> str:
+    cleaned = str(api_key or "").lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _probe_secrets(api_key: str) -> tuple[str, ...]:
+    raw = str(api_key or "").strip()
+    cleaned = _normalize_probe_api_key(api_key)
+    values = [item for item in (raw, cleaned) if item]
+    return tuple(dict.fromkeys(values))
+
+
 def _auth_headers(api_key: str) -> dict[str, str]:
-    key = str(api_key or "").strip()
+    key = _normalize_probe_api_key(api_key)
     if not key:
         return {}
     return {"Authorization": f"Bearer {key}", "X-API-Key": key}
@@ -227,7 +245,7 @@ async def probe_comfyui(
 ) -> dict[str, Any]:
     """Probe a ComfyUI server for version, GPU VRAM, queue, models, samplers, and missing nodes."""
     started = monotonic()
-    secrets = (api_key,) if api_key else ()
+    secrets = _probe_secrets(api_key)
     try:
         normalized_url = validate_local_base_url(base_url)
     except ValueError as exc:
@@ -254,17 +272,29 @@ async def probe_comfyui(
             )
         except Exception as exc:
             kind = _classify_transport_error(exc)
+            error_text = redact_comfy_text(f"连接失败：{type(exc).__name__}: {exc}", secrets, max_chars=240)
+            logger.warning(
+                "[CompanionV2] ComfyUI 本地探测失败 url=%s kind=%s error=%s",
+                redact_comfy_text(normalized_url, secrets, max_chars=160),
+                kind,
+                error_text,
+            )
             return {
                 "ok": False,
                 "backend": "comfyui",
                 "base_url": normalized_url,
                 "elapsed_ms": round((monotonic() - started) * 1000),
                 "status": 0,
-                "error": redact_comfy_text(f"连接失败：{type(exc).__name__}: {exc}", secrets, max_chars=240),
+                "error": error_text,
                 "advice": build_local_troubleshooting_advice("comfyui", error_kind=kind),
             }
 
         if stats_status != 200 or not isinstance(stats_data, Mapping):
+            logger.warning(
+                "[CompanionV2] ComfyUI 本地探测返回异常状态 url=%s status=%s",
+                redact_comfy_text(normalized_url, secrets, max_chars=160),
+                stats_status,
+            )
             return {
                 "ok": False,
                 "backend": "comfyui",
@@ -367,7 +397,7 @@ async def probe_sd_webui(
 ) -> dict[str, Any]:
     """Probe an SD WebUI / Forge server for samplers, schedulers, checkpoints, upscalers, VRAM, and extensions."""
     started = monotonic()
-    secrets = (api_key,) if api_key else ()
+    secrets = _probe_secrets(api_key)
     try:
         normalized_url = validate_local_base_url(base_url)
     except ValueError as exc:
@@ -414,16 +444,28 @@ async def probe_sd_webui(
     s_status, s_data, s_exc = samplers_res
     if s_exc is not None:
         kind = _classify_transport_error(s_exc)
+        error_text = redact_comfy_text(f"连接失败：{type(s_exc).__name__}: {s_exc}", secrets, max_chars=240)
+        logger.warning(
+            "[CompanionV2] SD WebUI 本地探测失败 url=%s kind=%s error=%s",
+            redact_comfy_text(normalized_url, secrets, max_chars=160),
+            kind,
+            error_text,
+        )
         return {
             "ok": False,
             "backend": "sd_webui",
             "base_url": normalized_url,
             "elapsed_ms": round((monotonic() - started) * 1000),
             "status": 0,
-            "error": redact_comfy_text(f"连接失败：{type(s_exc).__name__}: {s_exc}", secrets, max_chars=240),
+            "error": error_text,
             "advice": build_local_troubleshooting_advice("sd_webui", error_kind=kind),
         }
     if s_status != 200 or not isinstance(s_data, list):
+        logger.warning(
+            "[CompanionV2] SD WebUI 本地探测返回异常状态 url=%s status=%s",
+            redact_comfy_text(normalized_url, secrets, max_chars=160),
+            s_status,
+        )
         return {
             "ok": False,
             "backend": "sd_webui",

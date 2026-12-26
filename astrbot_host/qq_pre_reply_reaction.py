@@ -509,14 +509,19 @@ def _extract_turn_intent_bundle(event: Any, *, core_extra_key: str) -> Any | Non
 
 
 def _emoji_from_turn_intent_bundle(bundle: Any) -> tuple[int | None, str]:
-    posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
-    tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
     media = _bundle_field(bundle, "media_request", "none") or "none"
-    group_mood = _bundle_field(bundle, "group_mood", "")
     # Explicit user request to stick a QQ bubble reaction: skip pre-reply so the
     # model's qq_emoji_react tool sticks the exact requested emoji cleanly.
     if media == "qq_bubble_react":
         return None, "bundle:skip_explicit_react"
+    piggybacked = _bundle_field(bundle, "qq_reaction_emoji", "")
+    if piggybacked and piggybacked in MOOD_EMOJI_MAP:
+        if piggybacked == "skip":
+            return None, "bundle:skip"
+        return MOOD_EMOJI_MAP[piggybacked], f"bundle:{piggybacked}"
+    posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
+    tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
+    group_mood = _bundle_field(bundle, "group_mood", "")
     if (
         posture in ("serious", "distressed", "hostile")
         or tone in ("stressed", "upset", "distant")

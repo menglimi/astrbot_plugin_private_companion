@@ -7,15 +7,16 @@ import re
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import TaskError, digest, stamp
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as State
 from companion_v2.role_work.models import RoleSleepReceipt
 from companion_v2.role_work.state.ownership import role_owner
 from companion_v2.storage.read_cache import cached_read
 
-from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profile,
-                         sleep_quality_range)
+from .physiology import (MANUAL_MAJOR_MIN_SLEPT_MINUTES, SLEEP_DEBT_HORIZON_DAYS,
+                         actual_sleep_seconds, is_nap_activity, oversleep_extension,
+                         sleep_profile, sleep_quality_range)
 from .timezone_policy import sleep_receipt_plausible_for_wake
 
 TZ_RECONCILED_CHECKPOINT_PREFIX = "时区或作息策略"
@@ -37,6 +38,7 @@ _WORKLOAD_TABLES = frozenset({
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 MAX_RESUME_EXTENSION_MINUTES = 45
+MAX_ACTIVE_CHAT_PAUSE_MINUTES = 180
 CALENDAR_WORKLOAD_PER_MINUTE = 0.06
 CALENDAR_WORKLOAD_MAX = 24.0
 GROUP_WORKLOAD_PER_TURN = 0.35
@@ -106,8 +108,22 @@ class RoleBodyClock:
     def pending_sleep(self, context):
         return self._records(context, states=(State.ACTIVE, State.PAUSED), kind="sleep")
 
-    def episodes(self, context):
-        return tuple(reversed(self._records(context, kind="sleep")))
+    def episodes(self, context, *, now=None, horizon_days=None):
+        records = tuple(reversed(self._records(context, kind="sleep")))
+        if horizon_days is None:
+            return records
+        anchor = now or self.tasks.now()
+        cutoff = anchor - timedelta(days=max(1, int(horizon_days)))
+        recent = tuple(
+            item for item in records
+            if item.state in (State.ACTIVE, State.PAUSED)
+            or item.updated_at >= cutoff
+            or item.started_at >= cutoff
+        )
+        if recent:
+            return recent
+        non_cancelled = tuple(item for item in records if item.state is not State.CANCELLED)
+        return (non_cancelled[-1],) if non_cancelled else ()
 
     def scheduled_sleep(self, context, request_id):
         for item in self._records(context, kind="sleep", request_id=request_id, limit=8):
@@ -119,23 +135,25 @@ class RoleBodyClock:
         """Return True when tonight's scheduled sleep has already been fulfilled.
 
         Matches either the canonical ``daily-sleep-{schedule_day}`` receipt or a
-        non-cancelled night sleep (``kind == 'night'``, or ``kind == 'manual'``
-        with ``target_minutes > 60`` matching ``physiology.sleep_profile``)
-        started within the night-sleep coverage window (aligned with
-        ``sleep_due_grace_minutes`` when ``sleep_minutes`` is supplied). Short
-        naps (``kind == 'nap'`` or manual sleeps ``<= 60`` minutes) never
-        suppress night sleep.
+        non-cancelled major sleep (``kind == 'night'``, or ``kind == 'manual'``
+        whose target meets the major-sleep threshold of ``>= 4h`` / half of
+        configured ``sleep_minutes``) started within the night-sleep coverage
+        window (aligned with ``sleep_due_grace_minutes`` when ``sleep_minutes``
+        is supplied). Short naps and evening manual catch-up sleeps never
+        suppress tonight's automatic night sleep.
         """
         if self.scheduled_sleep(context, request_id) is not None:
             return True
         start_floor = due_at - timedelta(hours=4)
         if sleep_minutes is None:
             ceiling_minutes = max(0, int(window_minutes))
+            min_manual_cover = MANUAL_MAJOR_MIN_SLEPT_MINUTES
         else:
             from .scheduling import sleep_due_grace_minutes
             ceiling_minutes = sleep_due_grace_minutes(
                 window_minutes=window_minutes, sleep_minutes=sleep_minutes
             )
+            min_manual_cover = min(MANUAL_MAJOR_MIN_SLEPT_MINUTES, max(61, int(sleep_minutes) // 2))
         end_ceiling = due_at + timedelta(minutes=ceiling_minutes)
         for item in self._records(context, kind="sleep", limit=32):
             if item.state is State.CANCELLED:
@@ -147,7 +165,7 @@ class RoleBodyClock:
                 if receipt
                 else max(1, round((item.work.due_at - item.started_at).total_seconds() / 60))
             )
-            if kind == "nap" or (kind == "manual" and target_minutes <= 60):
+            if kind == "nap" or (kind == "manual" and target_minutes < min_manual_cover):
                 continue
             if start_floor <= item.started_at <= end_ceiling:
                 return True
@@ -465,12 +483,16 @@ class RoleBodyClock:
     def profile(self, context, *, now=None, sleep_enabled=None):
         now = now or self.tasks.now()
         enabled = self._sleep_enabled(context) if sleep_enabled is None else bool(sleep_enabled)
-        return sleep_profile(self.episodes(context), workload_score=self.workload(context, now=now),
-                             now=now, sleep_enabled=enabled)
+        return sleep_profile(
+            self.episodes(context, now=now, horizon_days=SLEEP_DEBT_HORIZON_DAYS),
+            workload_score=self.workload(context, now=now),
+            now=now,
+            sleep_enabled=enabled,
+        )
 
     def latest(self, context):
         records = tuple(item for item in self._records(context, kind="sleep")
-                        if not _is_tz_reconciled(item))
+                        if item.state is not State.CANCELLED)
         if not records:
             return None
         active = next((item for item in records if item.state is State.ACTIVE), None)
@@ -500,7 +522,7 @@ class RoleBodyClock:
             activity = self.latest(context)
             if activity is None:
                 return None
-            episodes = self.episodes(context)
+            episodes = self.episodes(context, now=now, horizon_days=SLEEP_DEBT_HORIZON_DAYS)
         receipt = activity.sleep
         actual = actual_sleep_seconds(activity, now)
         settings_doc = None if historical else self.sleep_settings(context)
@@ -519,6 +541,11 @@ class RoleBodyClock:
             if isinstance(settings_doc, dict) else ""
         ) or "Asia/Shanghai"
         profile = sleep_profile(episodes, workload_score=self.workload(context, now=now), now=now, sleep_enabled=enabled)
+        if activity.state is State.PAUSED and is_nap_activity(activity):
+            profile = {
+                **profile,
+                "awake_minutes": max(0, round((now - activity.updated_at).total_seconds() / 60)),
+            }
         return {"basis": "execution_receipt", "state": "sleeping" if activity.state is State.ACTIVE else
             "interrupted" if activity.state is State.PAUSED else
             "awake" if activity.state is State.COMPLETED else "interrupted",
@@ -539,6 +566,8 @@ class RoleBodyClock:
 
     def interrupt(self, context, activity_id, *, observed_at, grace_minutes):
         """Record one real wake-up; repeated messages while awake do not add interruptions."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
         owner = role_owner(context)
         try:
             activity = self.life.activity(activity_id, owner=owner)
@@ -563,6 +592,66 @@ class RoleBodyClock:
         return self.life.transition_activity(activity_id, owner=owner, expected_revision=activity.revision,
             state=State.PAUSED, operation_id="sleep-interrupt-" + digest([activity_id, activity.revision]),
             observed_at=at, checkpoint="用户消息打断睡眠；进入清醒宽限后再评估是否续睡", sleep=updated)
+
+    def extend_pause_if_active_chat(
+        self,
+        context,
+        now,
+        grace_minutes,
+        *,
+        max_total_pause_minutes: int = MAX_ACTIVE_CHAT_PAUSE_MINUTES,
+    ):
+        """Slide ``wake_until`` forward during active chat while preserving pause start & safety cap."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        at = normalize_utc(now, field="sleep pause extend time")
+        effective_grace = max(1, int(grace_minutes))
+        max_pause = max(effective_grace, int(max_total_pause_minutes))
+        owner = role_owner(context)
+        with self.runtime.transaction():
+            paused = [
+                item
+                for item in self.pending_sleep(context)
+                if item.state is State.PAUSED
+                and item.work is not None
+                and item.work.kind == "sleep"
+                and item.scope.kind is ScopeKind.PRIVATE
+            ]
+            if not paused:
+                return None
+            activity = paused[0]
+            if at < activity.updated_at:
+                return None
+            receipt = activity.sleep or self._legacy_receipt(activity)
+            pause_started_at = activity.updated_at
+            wake_cap = activity.started_at + timedelta(
+                minutes=receipt.target_minutes + MAX_RESUME_EXTENSION_MINUTES
+            )
+            safety_cap = min(pause_started_at + timedelta(minutes=max_pause), wake_cap)
+            desired_wake_until = at + timedelta(minutes=effective_grace)
+            existing_wake_until = receipt.wake_until
+            if existing_wake_until is not None:
+                bounded_cap = max(existing_wake_until, safety_cap)
+                candidate = max(existing_wake_until, min(desired_wake_until, bounded_cap))
+                if candidate <= existing_wake_until:
+                    return None
+            else:
+                candidate = min(desired_wake_until, safety_cap)
+                if candidate <= at:
+                    return None
+            updated = replace(receipt, wake_until=candidate)
+            # Keep observed_at anchored at activity.updated_at (the real pause instant) so
+            # awake_minutes continues counting total awake chat duration instead of resetting to 0.
+            return self.life.transition_activity(
+                activity.activity_id,
+                owner=owner,
+                expected_revision=activity.revision,
+                state=State.PAUSED,
+                operation_id="sleep-extend-pause-" + digest([activity.activity_id, activity.revision, stamp(candidate)]),
+                observed_at=activity.updated_at,
+                checkpoint="持续对话中，顺延清醒宽限时间",
+                sleep=updated,
+            )
 
     def _legacy_receipt(self, activity):
         target = max(1, min(1440, round((activity.work.due_at - activity.started_at).total_seconds() / 60)))

@@ -61,9 +61,9 @@ class QWeatherLocationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_weather_resolves_name_with_qweather_geo_api(self):
         calls = []
-        session = Session([Reply(GEOCODED), Reply({"code": "200", "now": {
-            "temp": "22", "text": "小雨", "icon": "305", "humidity": "75",
-            "windSpeed": "12", "obsTime": "2026-09-30T15:00+08:00"}})], calls)
+        session = Session([Reply(GEOCODED), Reply({
+            "temperature": {"value": 22, "unit": "°C"}, "condition": {"text": "小雨", "code": "305"},
+            "validTime": "2026-09-30T15:00+08:00"})], calls)
         port = QWeatherWeatherPort(self.credentials, now=lambda: NOW)
         with patch("astrbot_host.qweather_weather.aiohttp.ClientSession", return_value=session):
             snapshot = await port.fetch(self.location)
@@ -74,15 +74,15 @@ class QWeatherLocationTests(unittest.IsolatedAsyncioTestCase):
         # No "range": the lookup must not be confined to one country.
         self.assertEqual(calls[0][1]["params"], {"location": self.location.name,
             "number": 10, "lang": "zh", "adm": "测试市"})
-        self.assertEqual(calls[1][0], f"https://{API_HOST}/v7/weather/now")
-        self.assertEqual(calls[1][1]["params"], {"location": "56.78,12.34", "lang": "zh"})
+        self.assertEqual(calls[1][0], f"https://{API_HOST}/weather/v1/current/12.34/56.78")
+        self.assertEqual(calls[1][1]["params"], {"lang": "zh"})
 
     async def test_a_role_abroad_resolves_without_a_country_filter(self):
         """``range=cn`` made the whole chain unavailable for any role outside China."""
         calls = []
-        session = Session([Reply(VIENNA), Reply({"code": "200", "now": {
-            "temp": "8", "text": "多云", "icon": "101", "humidity": "72",
-            "windSpeed": "15", "obsTime": "2026-09-30T09:00+02:00"}})], calls)
+        session = Session([Reply(VIENNA), Reply({
+            "temperature": {"value": 8, "unit": "°C"}, "condition": {"text": "多云", "code": "101"},
+            "validTime": "2026-09-30T09:00+02:00"})], calls)
         location = WeatherLocation("维也纳", None, None)
         port = QWeatherWeatherPort(self.credentials, now=lambda: NOW)
         with patch("astrbot_host.qweather_weather.aiohttp.ClientSession", return_value=session):
@@ -91,11 +91,8 @@ class QWeatherLocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("range", calls[0][1]["params"])
         self.assertEqual(snapshot.location, "维也纳")
         self.assertEqual(snapshot.weather_code, 2)
-        params = calls[1][1]["params"]
-        self.assertEqual(params["location"], "16.37,48.21")
-        # The language parameter is added by the concurrent language fix; accept the
-        # request with or without it so both changes can land in either order.
-        self.assertEqual(params.get("lang", "zh"), "zh")
+        self.assertEqual(calls[1][0], f"https://{API_HOST}/weather/v1/current/48.21/16.37")
+        self.assertEqual(calls[1][1]["params"], {"lang": "zh"})
 
     async def test_a_same_named_domestic_place_still_wins_over_a_foreign_one(self):
         """Dropping the filter must not let a foreign hit shadow the usual result."""

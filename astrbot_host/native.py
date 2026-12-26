@@ -23,8 +23,8 @@ from sqlmodel import select
 
 from companion_v2.adapters.astrbot.native import (
     NATIVE_LOOKUP_SLOW_SECONDS, HostPersona, NativePrivateBridge, account_number, bounded_native_lookup,
-    configured_default_persona_id, native_client_connected, persona_instruction, report_slow_native_lookup,
-    resolve_host_persona_selection, supported_platform_name,
+    configured_default_persona_id, native_client_connected, native_user_subject_id, persona_instruction,
+    report_slow_native_lookup, resolve_host_persona_selection, safe_platform_client, supported_platform_name,
 )
 from companion_v2.adapters.astrbot.provider import looks_like_text_provider, provider_fingerprint
 from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings, assemble_providers
@@ -369,7 +369,7 @@ class NativeProbeService:
         metadata = platform.meta()
         if not supported_platform_name(metadata.name) or metadata.id != settings.platform_id:
             raise HostControlError("staging_platform_unsupported", "the configured platform is not a supported selected instance")
-        client = platform.get_client()
+        client, _ = safe_platform_client(platform)
         if metadata.name == "aiocqhttp":
             clients = getattr(client, "_wsr_api_clients", {})
             if not isinstance(clients, dict):
@@ -424,7 +424,7 @@ class NativeProbeService:
         platform = self.context.get_platform_inst(settings.platform_id)
         assert platform is not None
         metadata = platform.meta()
-        client = platform.get_client()
+        client, _ = safe_platform_client(platform)
         if not native_client_connected(platform, settings.account_id, client):
             raise HostControlError("staging_account_unavailable", "the configured native account is not connected")
 
@@ -488,7 +488,8 @@ class NativeProbeService:
             scope=scope,
             host_id=HOST_ID,
             ecosystem_id=ECOSYSTEM_ID,
-            subject=SubjectRef(installation_id, SubjectKind.HUMAN, "onebot-user:" + settings.participant_id),
+            subject=SubjectRef(installation_id, SubjectKind.HUMAN,
+                               native_user_subject_id(metadata.name, settings.participant_id)),
             persona=HostPersona(settings.bot_id, selected, role, digest(instruction)),
             authority_ref="astrbot-dashboard:" + settings.profile_id,
             valid_from=valid_from or self.now(),

@@ -115,7 +115,7 @@ window.CompanionScreenAccess = (() => {
           : action ? `<button class="button small ${status?.consented ? "secondary" : "primary"}" type="button" data-screen-access-action="${action}" ${busy ? "disabled" : ""}>${busy ? "正在保存…" : label}</button>` : ""}
           ${!issue && canManage && status?.upgrade_available ? `<button class="button small primary" type="button" data-screen-access-action="upgrade" ${busy ? "disabled" : ""}>升级屏幕陪伴</button>` : ""}</div>
       </article>${sourceForm(canManage)}`;
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(node?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function nonce() { return crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
   async function load(ticket = generation) {

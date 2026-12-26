@@ -229,6 +229,15 @@ def _sleep_execution_text(simulation, *, timezone_name=None):
             return "正在休息，计划 " + _format_local_hhmm(execution["planned_wake_at"], tz) + " 醒来"
         return "正在休息"
     if state == "interrupted":
+        awake_minutes = execution.get("awake_minutes")
+        if type(awake_minutes) is int and awake_minutes >= 0:
+            if awake_minutes > 20:
+                return f"夜里已经醒着聊了一阵（约 {awake_minutes} 分钟），不再是刚被吵醒的状态"
+            if awake_minutes >= 6:
+                return "夜里醒了一会儿，人已经清醒些"
+            if execution.get("early_interruptions"):
+                return "刚入睡不久被唤醒，人还有点迷糊"
+            return "睡眠刚被唤醒，人还有点困意"
         if execution.get("early_interruptions"):
             return "刚入睡不久被唤醒，人还有点迷糊"
         return "睡眠刚被唤醒，人还有点困意"
@@ -247,7 +256,12 @@ def is_sleepy(simulation):
     execution = simulation.get("sleep_execution")
     if isinstance(execution, dict):
         state = execution.get("state")
-        if state in ("sleeping", "interrupted"):
+        if state == "sleeping":
+            return True
+        if state == "interrupted":
+            awake_minutes = execution.get("awake_minutes")
+            if type(awake_minutes) is int and awake_minutes > 20:
+                return False
             return True
         if state == "awake":
             awake_minutes = execution.get("awake_minutes")

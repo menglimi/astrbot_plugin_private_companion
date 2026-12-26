@@ -25,8 +25,14 @@ API_KEY = "0123456789abcdef0123456789abcdef"
 
 
 def body(**overrides):
-    return {"code": "200", "now": {"temp": "22", "text": "小雨", "icon": "305",
-        "humidity": "75", "windSpeed": "12", "obsTime": "2026-09-28T17:00+08:00", **overrides}}
+    return {
+        "validTime": "2026-09-28T17:00+08:00",
+        "condition": {"text": "小雨", "code": "305"},
+        "temperature": {"value": 22, "unit": "°C"},
+        "humidity": 0.75,
+        "wind": {"speed": {"value": 4.74, "unit": "m/s"}},
+        **overrides,
+    }
 
 
 class WeatherCodeMappingTests(unittest.TestCase):
@@ -80,63 +86,54 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(snapshot.temperature_c, 22)
         self.assertEqual(snapshot.condition, "小雨")
         self.assertEqual(snapshot.humidity_pct, 75)
-        self.assertEqual(snapshot.wind_kph, 12)
+        self.assertAlmostEqual(snapshot.wind_kph, 17.064)
         self.assertEqual(snapshot.weather_code, 61)
         # The observation time is what the freshness window is measured against, so a
         # provider that omits it must fail rather than be stamped with "now".
         self.assertEqual(snapshot.observed_at, datetime(2026, 9, 28, 9, 0, tzinfo=timezone.utc))
 
     def test_missing_optional_fields_stay_absent_instead_of_becoming_zero(self):
-        snapshot = normalize_qweather_now({"code": "200",
-            "now": {"temp": 22, "text": "晴", "icon": "100", "obsTime": "2026-09-28T17:00+08:00"}},
-            LOCATION)
+        payload = body(condition={"text": "晴", "code": "100"})
+        del payload["wind"], payload["humidity"]
+        snapshot = normalize_qweather_now(payload, LOCATION)
         self.assertIsNone(snapshot.humidity_pct)
         self.assertIsNone(snapshot.wind_kph)
         self.assertEqual(snapshot.weather_code, 0)
 
     def test_bad_bodies_are_rejected(self):
         for payload in (
-            {"code": "404", "now": body()["now"]},          # provider-reported failure
-            {"code": "200"},                                 # no observation
-            {"code": "200", "now": {**body()["now"], "temp": None}},
-            {"code": "200", "now": {**body()["now"], "obsTime": ""}},
-            {"code": "200", "now": {**body()["now"], "obsTime": "2026-09-28T17:00"}},  # naive
-            {"code": "200", "now": {**body()["now"], "obsTime": "not-a-time"}},
+            {"status": 403, "title": "Forbidden"},
+            body(temperature=None),
+            body(temperature={"value": 70, "unit": "°F"}),
+            body(temperature={"unit": "°C"}),
+            body(condition=None),
+            body(humidity=75),
+            body(humidity=-0.1),
+            body(humidity=True),
+            body(wind={"speed": {"value": 5, "unit": "mph"}}),
+            body(validTime=""),
+            body(validTime="2026-09-28T17:00"),
+            body(validTime="not-a-time"),
             [],
             None,
         ):
-            with self.subTest(payload=payload):
-                with self.assertRaises(ValueError):
-                    normalize_qweather_now(payload, LOCATION)
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                normalize_qweather_now(payload, LOCATION)
 
     def test_blank_condition_text_still_yields_an_observation(self):
-        """The sky is known from the icon; a missing label must not discard the reading."""
-        snapshot = normalize_qweather_now({"code": "200", "now": {**body()["now"], "text": "  "}},
-                                          LOCATION)
+        snapshot = normalize_qweather_now(body(condition={"code": "305", "text": " "}), LOCATION)
         self.assertEqual(snapshot.condition, "小雨")
         self.assertEqual(snapshot.weather_code, 61)
 
-    def test_unknown_icon_is_never_published_as_clear_sky(self):
-        # The provider's text is still a real label, but no code is claimed, so the
-        # weather-change detector cannot see "晴" where nothing is actually known.
-        snapshot = normalize_qweather_now({"code": "200",
-            "now": {**body()["now"], "icon": "999", "text": "未知"}}, LOCATION)
+    def test_unknown_code_uses_the_provider_label_without_inventing_clear_sky(self):
+        snapshot = normalize_qweather_now(body(condition={"code": "999", "text": "未知"}), LOCATION)
         self.assertIsNone(snapshot.weather_code)
         self.assertEqual(snapshot.condition, "未知")
 
-    def test_icons_that_are_not_sky_states_fail_closed_without_a_label(self):
-        # Haze/dust have no label-bearing WMO code; 900/901/999 are not sky states.
-        for icon in ("999", "900", "901", "502", "503", "504", "507", "508"):
-            with self.subTest(icon=icon):
-                with self.assertRaises(ValueError):
-                    normalize_qweather_now({"code": "200",
-                        "now": {**body()["now"], "icon": icon, "text": " "}}, LOCATION)
-
-    def test_observation_with_neither_label_nor_usable_icon_is_rejected(self):
-        with self.assertRaises(ValueError):
-            normalize_qweather_now({"code": "200",
-                "now": {"temp": 22, "text": "", "icon": "1234", "obsTime": "2026-09-28T17:00+08:00"}},
-                LOCATION)
+    def test_observation_with_neither_label_nor_usable_sky_code_is_rejected(self):
+        for code in ("999", "900", "901", "502", "503", "504", "507", "508", "511", "512", "513", "1234", None):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                normalize_qweather_now(body(condition={"code": code, "text": " "}), LOCATION)
 
 
 class QWeatherWeatherPortTests(unittest.IsolatedAsyncioTestCase):
@@ -151,7 +148,7 @@ class QWeatherWeatherPortTests(unittest.IsolatedAsyncioTestCase):
                   "private_key_pem": self.pem, **kwargs}
         return QWeatherWeatherPort(QWeatherCredentials(**fields), now=lambda: NOW)
 
-    async def _fetch(self, port, payload):
+    async def _fetch(self, port, payload, *, http_status=200, mime="application/json"):
         calls = []
 
         class Content:
@@ -160,7 +157,8 @@ class QWeatherWeatherPortTests(unittest.IsolatedAsyncioTestCase):
                 return json.dumps(payload).encode("utf-8")
 
         class Reply:
-            status = 200
+            status = http_status
+            content_type = mime
             content_length = None
             content = Content()
 
@@ -188,16 +186,21 @@ class QWeatherWeatherPortTests(unittest.IsolatedAsyncioTestCase):
             snapshot = await port.fetch(LOCATION)
         return snapshot, calls
 
-    async def test_location_uses_longitude_first_query_parameter_and_bounded_body(self):
+    async def test_location_uses_latitude_first_path_and_bounded_body(self):
         snapshot, calls = await self._fetch(self._port(), body())
         request = next(item for item in calls if item[0] == "request")
-        self.assertEqual(request[1], "https://example.xy.qweatherapi.com/v7/weather/now")
-        self.assertEqual(request[2], {"location": "121.47,31.23", "lang": "zh"})
+        self.assertEqual(request[1], "https://example.xy.qweatherapi.com/weather/v1/current/31.23/121.47")
+        self.assertEqual(request[2], {"lang": "zh"})
         self.assertFalse(request[4])
         self.assertEqual(next(item for item in calls if item[0] == "options")[1:],
                          (TOTAL_TIMEOUT_SECONDS, False))
         self.assertEqual(next(item for item in calls if item[0] == "limit")[1], 65537)
         self.assertEqual(snapshot.weather_code, 61)
+
+    async def test_http_and_problem_responses_are_not_observations(self):
+        for status, mime in ((429, "application/json"), (403, "application/problem+json"), (200, "application/problem+json")):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "response is unavailable"):
+                await self._fetch(self._port(), body(), http_status=status, mime=mime)
 
     async def test_api_key_header_is_mutually_exclusive_with_jwt(self):
         port = QWeatherWeatherPort(QWeatherCredentials(

@@ -183,9 +183,11 @@
   .perception-config-page-heading{margin-bottom:var(--sp-2);padding-bottom:var(--sp-2)}
   .perception-config-page-heading h2{font-size:var(--fs-lead)}
   .perception-jump-pills{margin-left:0;width:100%}
+  .perception-jump-pill{min-height:40px}
   .perception-subpanel>summary{padding-inline:var(--sp-3)}
   .perception-subpanel-body{padding-inline:var(--sp-3)}
 }
+@media(pointer:coarse){.perception-jump-pill{min-height:40px}}
 @media(prefers-reduced-motion:reduce){.perception-config-nav button,.perception-jump-pill{transition:none}}
 :root[data-motion="off"] .perception-config-nav button,:root[data-motion="off"] .perception-jump-pill{transition:none}
 
@@ -204,13 +206,23 @@
 .reality-config-pane[hidden]{display:none!important}
 @container perception-workspace (max-width:960px){
   .reality-config-shell{grid-template-columns:minmax(0,1fr)}
-  .reality-config-rail{position:static;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);overflow-x:auto}
+  .reality-config-rail{position:static;grid-auto-flow:column;grid-auto-columns:minmax(max-content,1fr);overflow-x:auto;scrollbar-width:none}
+  .reality-config-rail::-webkit-scrollbar{display:none}
   .reality-config-rail button{justify-content:center;text-align:center;white-space:nowrap}
 }
 @media(max-width:1180px){
   .reality-config-shell{grid-template-columns:minmax(0,1fr)}
-  .reality-config-rail{position:static;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);overflow-x:auto}
+  .reality-config-rail{position:static;grid-auto-flow:column;grid-auto-columns:minmax(max-content,1fr);overflow-x:auto;scrollbar-width:none}
+  .reality-config-rail::-webkit-scrollbar{display:none}
   .reality-config-rail button{justify-content:center;text-align:center;white-space:nowrap}
+}
+@container perception-workspace (max-width:560px){
+  .reality-config-rail{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-columns:auto;gap:var(--sp-1);overflow-x:visible}
+  .reality-config-rail button{min-height:44px;padding:var(--sp-2)}
+}
+@media(max-width:560px){
+  .reality-config-rail{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-columns:auto;gap:var(--sp-1);overflow-x:visible}
+  .reality-config-rail button{min-height:44px;padding:var(--sp-2)}
 }
 
 /* Huawei Health account binding, embedded under Perception. */

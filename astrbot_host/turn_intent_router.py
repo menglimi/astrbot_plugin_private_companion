@@ -12,27 +12,35 @@ out, this module gracefully returns ``None`` and NEVER blocks or breaks a turn.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Collection, Mapping
 from datetime import datetime, timezone
+import inspect
 import logging
 from time import perf_counter
 from typing import Any
 
 from companion_v2.decision.contract import CONFIGURABLE_DECISION_FIELDS, deterministic_skip_reason
 from companion_v2.decision.prompt import decision_questions
-from companion_v2.decision.service import _apply_followup_confidence_gate
+from companion_v2.decision.service import LayaDecisionService, _apply_followup_confidence_gate
 from companion_v2.decision.turn_intent_bundle import (
     TurnIntentBundle,
     coerce_turn_intent_bundle,
     compose_turn_intent_questions,
+    fit_turn_questions,
     parse_turn_intent_bundle,
     render_turn_intent_state,
 )
 from companion_v2.foundation.refs import ScopeKind
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-from .core_reply_decision import core_decision_facts
-from .laya_client import _decision_from_result
+from .core_reply_decision import core_decision_facts, resolve_service_decision_context_limits
+from .laya_client import (
+    DECISION_TIER_GEMINI,
+    DECISION_TIER_OFFICIAL_JEV,
+    _decision_from_result,
+    resolve_decision_context_limits,
+)
 from .turn_semantics_bus import publish_turn_semantics
 
 
@@ -396,6 +404,145 @@ def _extract_bundled_group_decision(
     return response
 
 
+_TURN_BUNDLE_MAX_IMAGES = 2
+_TURN_BUNDLE_MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+
+def _backend_supports_multimodal_bundle(
+    service: Any,
+    client: Any,
+    store_values: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when the active decision backend supports multi-head multimodal inputs (e.g. GD2)."""
+    if isinstance(store_values, Mapping) and store_values.get("multimodal_image_enabled", True) is False:
+        return False
+    mode = str((store_values or {}).get("mode") or getattr(client, "mode", "") or "").strip().lower()
+    target = service if service is not None else client
+    caps_getter = getattr(target, "_backend_multimodal_capabilities", None)
+    caps: Mapping[str, Any] | None = None
+    if callable(caps_getter) and isinstance(store_values, Mapping):
+        try:
+            raw_caps = caps_getter(dict(store_values))
+            if isinstance(raw_caps, Mapping):
+                caps = raw_caps
+        except Exception:
+            caps = None
+    if caps is None:
+        raw_caps = getattr(target, "multimodal_image_capabilities", None)
+        if isinstance(raw_caps, Mapping):
+            caps = raw_caps
+    if isinstance(caps, Mapping):
+        if caps.get("supported") is not True or caps.get("negative_cached"):
+            return False
+        if caps.get("single_question"):
+            return False
+        return True
+    if mode == "gemini_decision":
+        return True
+    return False
+
+
+def _extract_turn_input_images(
+    captured: Any,
+    *,
+    max_images: int = _TURN_BUNDLE_MAX_IMAGES,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Extract up to ``max_images`` incoming user images for multimodal TurnIntentBundle.
+
+    Smart resolution policy: ``"medium"`` (529 tok) for a single image (sharper Chinese text/memes,
+    $0 extra on per-request billing) and ``"low"`` (256 tok/img) for 2-image batches.
+    """
+    raw_images = getattr(captured, "images", None)
+    if not raw_images:
+        return [], None
+    collected: list[tuple[str, str]] = []
+    for item in raw_images:
+        if len(collected) >= max_images:
+            break
+        mime = ""
+        b64 = ""
+        if isinstance(item, str):
+            text = item.strip()
+            if text.startswith("data:image/") and ";base64," in text:
+                header, b64 = text.split(";base64,", 1)
+                mime = header[5:].strip()
+        elif isinstance(item, Mapping):
+            mime = str(item.get("mime_type") or item.get("mimeType") or "").strip()
+            b64 = str(item.get("data") or item.get("base64") or "").strip()
+            if not b64 and isinstance(item.get("data_url"), str) and ";base64," in item["data_url"]:
+                header, b64 = item["data_url"].split(";base64,", 1)
+                mime = header[5:].strip() if header.startswith("data:") else mime
+        else:
+            desc = getattr(item, "descriptor", None)
+            mime = str(getattr(desc, "mime_type", "") or getattr(item, "mime_type", "") or "").strip()
+            raw_bytes = getattr(item, "content", None)
+            raw_b64 = getattr(item, "data_base64", None)
+            if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= _TURN_BUNDLE_MAX_IMAGE_BYTES:
+                b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+            elif isinstance(raw_b64, str) and raw_b64.strip():
+                b64 = raw_b64.strip()
+        if mime.lower().startswith("image/") and b64:
+            collected.append((mime, b64))
+    if not collected:
+        return [], None
+    resolution = "medium" if len(collected) == 1 else "low"
+    blocks = [
+        {"type": "image", "mime_type": mime, "data": b64, "resolution": resolution}
+        for mime, b64 in collected
+    ]
+    return blocks, resolution
+
+
+def _detect_piggyback_gates(
+    application: Any,
+    context: Any,
+    *,
+    scope_kind: str,
+    active_capabilities: Collection[str] | Mapping[str, bool],
+) -> dict[str, bool]:
+    """Detect active lightweight micro-gates eligible for 0-extra-RTT TurnIntentBundle piggybacking."""
+    caps_set = (
+        {str(k).strip().lower() for k, v in active_capabilities.items() if v}
+        if isinstance(active_capabilities, Mapping)
+        else {str(item).strip().lower() for item in (active_capabilities or ())}
+    )
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    harassment_active = False
+    if scope_kind == "private" and runtime is not None:
+        try:
+            from companion_v2.relationships import harassment as rel_harassment
+
+            h_cfg = rel_harassment.read_settings(runtime)
+            harassment_active = bool(h_cfg.get("enabled") and h_cfg.get("judge_enabled"))
+        except Exception:
+            harassment_active = False
+    group_repeat_active = False
+    if scope_kind == "group" and runtime is not None and context is not None:
+        try:
+            from companion_v2.conversation.participation import group_participation_settings
+
+            gp_cfg = group_participation_settings(runtime, context)
+            group_repeat_active = bool(gp_cfg.get("enable_group_repeat_follow", gp_cfg.get("group_repeat_enabled")))
+        except Exception:
+            group_repeat_active = False
+    return {
+        "include_harassment_triage": harassment_active,
+        "include_qq_reaction_emoji": "qq_reaction" in caps_set,
+        "include_group_repeat_worthy": group_repeat_active,
+        "include_sticker_appropriate": "reactions" in caps_set,
+    }
+
+
+def _supports_classify_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 async def prepare_turn_intent_bundle(
     *,
     event: Any = None,
@@ -424,6 +571,10 @@ async def prepare_turn_intent_bundle(
     client: Any = None,
     enabled: bool | None = None,
     include_group_decision: bool = False,
+    include_harassment_triage: bool | None = None,
+    include_qq_reaction_emoji: bool | None = None,
+    include_group_repeat_worthy: bool | None = None,
+    include_sticker_appropriate: bool | None = None,
     timeout_seconds: float | None = DEFAULT_BUNDLE_TIMEOUT_SECONDS,
 ) -> TurnIntentBundle | None:
     """Evaluate the single-pass multi-head Laya turn intent bundle once per turn.
@@ -497,8 +648,14 @@ async def prepare_turn_intent_bundle(
                     synth_prepared.setdefault("group_admission", dict(group_admission))
                 if group_trigger is not None:
                     synth_prepared.setdefault("group_trigger", dict(group_trigger))
+                collect_limits = resolve_service_decision_context_limits(
+                    local_service if local_service is not None else client,
+                    fallback_values=store_vals,
+                )
                 try:
-                    facts_val = core_decision_facts(event, synth_prepared, application, at=now)
+                    facts_val = core_decision_facts(
+                        event, synth_prepared, application, at=now, context_limits=collect_limits,
+                    )
                 except Exception:
                     facts_val = {"scope_kind": scope_kind, "message_kind": "text", "user_text": user_text[:4000]}
             else:
@@ -624,6 +781,60 @@ async def prepare_turn_intent_bundle(
         else effective_memory_active
     )
 
+    ctx_limits = (
+        resolve_decision_context_limits(
+            store_values,
+            astrbot_context=getattr(service, "astrbot_context", None),
+        )
+        if isinstance(store_values, Mapping) and store_values
+        else resolve_service_decision_context_limits(service if service is not None else client)
+    )
+    active_tier = str(ctx_limits.get("tier") or "")
+
+    limit = (service.turn_question_limit(store_values or {}) if isinstance(service, LayaDecisionService)
+             else getattr(service or client, "max_questions", None))
+    if type(limit) is not int or limit <= 0:
+        limit = None
+
+    # Conditionally piggyback active lightweight micro-gates into the single
+    # TurnIntentBundle call (0 extra HTTP requests) when backend has headroom
+    # (GD2 128-head, official Jev 64-head shared-prefix, or >=24q provider).
+    has_piggyback_headroom = (
+        active_tier in {DECISION_TIER_GEMINI, DECISION_TIER_OFFICIAL_JEV}
+        or (limit is not None and limit >= 24)
+    )
+    detected_piggyback = (
+        await asyncio.to_thread(
+            _detect_piggyback_gates,
+            application,
+            context,
+            scope_kind=scope_kind,
+            active_capabilities=caps,
+        )
+        if has_piggyback_headroom
+        else {}
+    )
+    eff_harassment = (
+        bool(include_harassment_triage)
+        if include_harassment_triage is not None
+        else bool(detected_piggyback.get("include_harassment_triage"))
+    )
+    eff_qq_react = (
+        bool(include_qq_reaction_emoji)
+        if include_qq_reaction_emoji is not None
+        else bool(detected_piggyback.get("include_qq_reaction_emoji"))
+    )
+    eff_group_repeat = (
+        bool(include_group_repeat_worthy)
+        if include_group_repeat_worthy is not None
+        else bool(detected_piggyback.get("include_group_repeat_worthy"))
+    )
+    eff_sticker_app = (
+        bool(include_sticker_appropriate)
+        if include_sticker_appropriate is not None
+        else bool(detected_piggyback.get("include_sticker_appropriate"))
+    )
+
     questions = compose_turn_intent_questions(
         scope_kind=scope_kind,
         active_capabilities=caps,
@@ -641,6 +852,10 @@ async def prepare_turn_intent_bundle(
             and group_trigger and group_trigger.get("mentioned")
             and not group_trigger.get("bare_mention"),
         ),
+        include_harassment_triage=eff_harassment,
+        include_qq_reaction_emoji=eff_qq_react,
+        include_group_repeat_worthy=eff_group_repeat,
+        include_sticker_appropriate=eff_sticker_app,
     )
 
     # Optionally piggyback enabled group DECISION_QUESTIONS into the exact same
@@ -668,15 +883,45 @@ async def prepare_turn_intent_bundle(
                 if isinstance(prepared, dict):
                     prepared["_laya_bundle_included_group_decision"] = True
 
+    selected = fit_turn_questions(questions, limit, recent_sticker=recent_sticker)
+    plan = {"count": len(selected), "limit": limit, "asked": list(selected),
+            "omitted": [key for key in questions if key not in selected]}
+    questions = selected
+    if isinstance(prepared, dict):
+        prepared["_laya_question_plan"] = plan
+    if piggybacked_fields is not None:
+        piggybacked_fields = {key: active and key in questions for key, active in piggybacked_fields.items()}
+
+    # [ROI #2] When user sent 1-2 images and backend supports multi-head multimodal
+    # (e.g. GD2), attach them directly into the exact same TurnIntentBundle pass.
+    turn_images: list[dict[str, Any]] = []
+    turn_image_resolution: str | None = None
+    if (facts.get("has_image") or getattr(captured, "images", None)) and _backend_supports_multimodal_bundle(
+        service, client, store_values,
+    ):
+        turn_images, turn_image_resolution = await asyncio.to_thread(_extract_turn_input_images, captured)
     bundle_context = {
         "rest_or_busy_active": rest_busy,
         "prior_closing_active": prior_closing,
         "has_recent_sticker": recent_sticker,
         "narrow_style_rules_present": narrow_style,
         "pending_host_signals": list(host_signals) if isinstance(host_signals, (list, tuple, set, frozenset)) else [],
+        **({"turn_images_attached": len(turn_images)} if turn_images else {}),
     }
-    model_state = render_turn_intent_state(facts, questions, bundle_context=bundle_context)
+    model_state = render_turn_intent_state(
+        facts, questions, bundle_context=bundle_context, context_limits=ctx_limits,
+    )
     started = perf_counter()
+
+    def _build_classify_kwargs(classify_fn: Any, *, include_plan: bool, include_images: bool) -> dict[str, Any]:
+        kw: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if include_plan:
+            kw["question_plan"] = plan
+        if include_images and turn_images and _supports_classify_kwarg(classify_fn, "images"):
+            kw["images"] = turn_images
+            if turn_image_resolution and _supports_classify_kwarg(classify_fn, "image_resolution"):
+                kw["image_resolution"] = turn_image_resolution
+        return kw
 
     try:
         if service is not None:
@@ -691,12 +936,45 @@ async def prepare_turn_intent_bundle(
                     or getattr(captured, "event_id", None)
                 )
                 trace(event_ref=event_ref, source="turn_intent_bundle")
-            coro = classify(model_state, questions, timeout_seconds=timeout_seconds)
-            response = await (
-                asyncio.wait_for(coro, timeout=timeout_seconds)
-                if timeout_seconds is not None and timeout_seconds > 0
-                else coro
-            )
+            if isinstance(service, LayaDecisionService):
+                # Let the service own its deadline so timeout is recorded exactly once.
+                response = await classify(
+                    model_state,
+                    questions,
+                    **_build_classify_kwargs(classify, include_plan=True, include_images=True),
+                )
+                if (
+                    turn_images
+                    and isinstance(response, Mapping)
+                    and response.get("status") == "skipped"
+                    and response.get("reason") == "laya_multimodal_unsupported"
+                ):
+                    response = await classify(
+                        model_state,
+                        questions,
+                        **_build_classify_kwargs(classify, include_plan=True, include_images=False),
+                    )
+            else:
+                coro = classify(
+                    model_state,
+                    questions,
+                    **_build_classify_kwargs(classify, include_plan=False, include_images=True),
+                )
+                response = await (asyncio.wait_for(coro, timeout=timeout_seconds)
+                                  if timeout_seconds is not None and timeout_seconds > 0 else coro)
+                if (
+                    turn_images
+                    and isinstance(response, Mapping)
+                    and response.get("status") == "skipped"
+                    and response.get("reason") == "laya_multimodal_unsupported"
+                ):
+                    coro = classify(
+                        model_state,
+                        questions,
+                        **_build_classify_kwargs(classify, include_plan=False, include_images=False),
+                    )
+                    response = await (asyncio.wait_for(coro, timeout=timeout_seconds)
+                                      if timeout_seconds is not None and timeout_seconds > 0 else coro)
             if not isinstance(response, Mapping) or response.get("status") != "ok":
                 reason = str(response.get("reason") or "laya_bundle_failed") if isinstance(response, Mapping) else "laya_response_invalid"
                 _mark_outcome("bundle_failed", reason, elapsed_ms=round((perf_counter() - started) * 1000))
@@ -708,12 +986,31 @@ async def prepare_turn_intent_bundle(
             if not callable(classify):
                 _mark_outcome("laya_custom_questions_unsupported", "laya_custom_questions_unsupported")
                 return None
-            coro = classify(model_state, questions, timeout_seconds=timeout_seconds)
-            raw = await (
-                asyncio.wait_for(coro, timeout=timeout_seconds)
-                if timeout_seconds is not None and timeout_seconds > 0
-                else coro
-            )
+            try:
+                coro = classify(
+                    model_state,
+                    questions,
+                    **_build_classify_kwargs(classify, include_plan=False, include_images=True),
+                )
+                raw = await (
+                    asyncio.wait_for(coro, timeout=timeout_seconds)
+                    if timeout_seconds is not None and timeout_seconds > 0
+                    else coro
+                )
+            except Exception as mm_err:
+                if turn_images and getattr(mm_err, "code", None) == "laya_multimodal_unsupported":
+                    coro = classify(
+                        model_state,
+                        questions,
+                        **_build_classify_kwargs(classify, include_plan=False, include_images=False),
+                    )
+                    raw = await (
+                        asyncio.wait_for(coro, timeout=timeout_seconds)
+                        if timeout_seconds is not None and timeout_seconds > 0
+                        else coro
+                    )
+                else:
+                    raise
             if not isinstance(raw, Mapping):
                 _mark_outcome("bundle_failed", "laya_response_invalid", elapsed_ms=round((perf_counter() - started) * 1000))
                 return None

@@ -11,33 +11,25 @@ from astrbot.api import logger
 from astrbot.core.agent.message import Message
 from astrbot.core.message.components import Plain, Record
 
+from companion_v2.conversation.multimodal_gate import is_text_only_request
 from companion_v2.conversation.segment_control import controlled_parts
 from companion_v2.conversation.voice_reply import (
+    VoiceIntentTier,
     VoiceReplyPolicy,
     authored_singing,
     capability_instruction,
     detected_speech_language,
     separate_spoken,
 )
-from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_telemetry import observe_core_stateless_request
 from .core_reply_tool_dispatch import active_core_runner
-from .core_reply_voice import observe_core_voice_response, remember_core_voice_instructions
-
-
-def is_text_only_request(text, *, turn_intent_bundle=None):
-    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
-        return bundle.media_request == "text_only"
-    if not isinstance(text, str) or not text.strip():
-        return False
-    return bool(re.search(
-        r"(?:^|[。！？!?，,；;\n])\s*(?:请|这次|这回|本轮|现在|接下来)?\s*(?:"
-        r"(?:只(?:用|要|发|回)?|仅(?:用|要)?|纯)\s*(?:文字|文本)"
-        r"|(?:不要|别|不用|不需要|取消|停止).{0,8}(?:语音|音频|朗读|tts)"
-        r"|(?:text\s*only|no\s+(?:voice|audio)|(?:don't|do not)\s+(?:speak|read aloud))\b)",
-        text, re.I))
+from .core_reply_voice import (
+    compute_deferred_repair_timeout,
+    observe_core_voice_response,
+    remember_core_voice_instructions,
+    resolve_voice_intent_tier,
+)
 
 
 def _should_repair(core, response, *, final=True):
@@ -65,7 +57,18 @@ def _should_repair(core, response, *, final=True):
         and detected_speech_language(speech) != policy.language
         for _, speech in spoken
     )
-    return not spoken or wrong_language
+    if wrong_language:
+        return True
+    if spoken:
+        return False
+    # In conversion_scope="partial" on AMBIENT turns, 0 authored <pc_tts> spans
+    # represents intentional text-only omission (e.g. explaining an issue or
+    # choosing not to speak). Never force a second LLM call to fabricate speech.
+    if policy.conversion_scope == "partial":
+        tier = resolve_voice_intent_tier(prepared, spans=())
+        if tier is not VoiceIntentTier.EXPLICIT:
+            return False
+    return True
 
 
 def _reply_parts(core, draft):
@@ -242,6 +245,7 @@ async def _repair_stateless(
     raw_draft: str | None = None,
     segmented: bool = True,
     store_on_core: bool = True,
+    timeout_seconds: float | None = None,
 ):
     """Run voice authoring repair via stateless direct provider call (never re-entering runner)."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -271,12 +275,25 @@ async def _repair_stateless(
     session_id = getattr(req, "session_id", None) if req is not None else None
     conversation = getattr(req, "conversation", None) if req is not None else None
     conversation_id = getattr(conversation, "cid", None) if conversation is not None else None
+    if timeout_seconds is not None:
+        effective_timeout = float(timeout_seconds)
+    elif isinstance(core.get("_voice_repair_timeout_override"), (int, float)):
+        effective_timeout = float(core["_voice_repair_timeout_override"])
+    elif isinstance(core.get("_voice_deferred_deadline"), (int, float)):
+        effective_timeout = compute_deferred_repair_timeout(
+            float(core["_voice_deferred_deadline"]) - time.monotonic(),
+            policy_timeout=policy.timeout_seconds,
+        )
+    else:
+        effective_timeout = float(policy.timeout_seconds)
     started_monotonic = time.monotonic()
     authored = None
     ttft_ms = None
     caught_error = None
     try:
-        async with asyncio.timeout(policy.timeout_seconds):
+        if effective_timeout <= 0:
+            raise TimeoutError("voice_repair_deadline_exceeded")
+        async with asyncio.timeout(effective_timeout):
             authored, chunk_texts, ttft_ms, partial_usage = await _call_provider_stateless(
                 provider,
                 repair_messages,
@@ -356,7 +373,13 @@ async def _repair(event, runner, response, *, segmented=True):
     )
 
 
-async def run_deferred_voice_authoring_repair(event, spec, *, visible_text=None):
+async def run_deferred_voice_authoring_repair(
+    event,
+    spec,
+    *,
+    visible_text=None,
+    timeout_seconds: float | None = None,
+):
     """Run deferred whole-voice authoring repair AFTER text delivery and session_lock release."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
     if not isinstance(core, dict) or not isinstance(spec, dict):
@@ -366,6 +389,22 @@ async def run_deferred_voice_authoring_repair(event, spec, *, visible_text=None)
     abort_signal = spec.get("abort_signal")
     if abort_signal is not None and callable(getattr(abort_signal, "is_set", None)) and abort_signal.is_set():
         return None
+    resolved_timeout = timeout_seconds
+    if resolved_timeout is None:
+        policy = core.get("prepared", {}).get("voice_reply_policy")
+        policy_timeout = float(getattr(policy, "timeout_seconds", 60) or 60) if isinstance(policy, VoiceReplyPolicy) else 60.0
+        if isinstance(core.get("_voice_repair_timeout_override"), (int, float)):
+            resolved_timeout = float(core["_voice_repair_timeout_override"])
+        elif isinstance(core.get("_voice_deferred_deadline"), (int, float)):
+            resolved_timeout = compute_deferred_repair_timeout(
+                float(core["_voice_deferred_deadline"]) - time.monotonic(),
+                policy_timeout=policy_timeout,
+            )
+        else:
+            resolved_timeout = compute_deferred_repair_timeout(
+                policy_timeout,
+                policy_timeout=policy_timeout,
+            )
     plan = await _repair_stateless(
         event,
         provider=spec.get("provider"),
@@ -378,6 +417,7 @@ async def run_deferred_voice_authoring_repair(event, spec, *, visible_text=None)
         raw_draft=visible_text if isinstance(visible_text, str) and visible_text.strip() else spec.get("raw_draft", ""),
         segmented=False,
         store_on_core=visible_text is None,
+        timeout_seconds=resolved_timeout,
     )
     if isinstance(plan, dict) and plan.get("spans") and visible_text is None:
         core["_voice_authored"] = plan

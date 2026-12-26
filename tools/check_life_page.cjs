@@ -63,7 +63,7 @@ async function run({browser, outputDir}) {
     assert.doesNotMatch(await page.locator('body').innerText(),/bot-test|10001|20002/);
     assert.match(await page.locator('#sleep-active-wake').textContent(),/2026/);
     assert.equal(await page.locator('#sleep-pressure').textContent(),'68 / 100');
-    assert.equal(await page.locator('#sleep-debt').textContent(),'95 分钟');
+    assert.equal(await page.locator('#sleep-debt').textContent(),'1 小时 35 分（95 分钟）');
     assert.equal(await page.locator('#sleep-workload').textContent(),'54 / 100');
     assert.equal(await page.locator('#sleep-recommended').textContent(),'8.5 小时');
     assert.equal(await page.locator('#sleep_window_minutes').inputValue(),'120');

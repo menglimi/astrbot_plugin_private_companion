@@ -1,5 +1,6 @@
 """Role-level sleep pressure, recovery, workload and bounded sleep quality."""
 
+from datetime import timedelta
 import math
 
 from companion_v2.execution.models import digest
@@ -34,6 +35,16 @@ NAP_RELIEF_RATE = 0.25
 CIRCADIAN_DRIVE_MAX = 14.0
 CIRCADIAN_TAU_MINUTES = 75.0
 LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES = 45
+SLEEP_DEBT_HORIZON_DAYS = 14
+SLEEP_DEBT_HEALTHY_NIGHT_RATIO = 0.90
+SLEEP_DEBT_HEALTHY_NIGHT_DECAY = 0.30
+SLEEP_DEBT_DAILY_DECAY_RATE = 0.15
+SLEEP_DEBT_ZENO_SNAP_MINUTES = 5.0
+SLEEP_PRESSURE_DEBT_WEIGHT = 0.08
+SLEEP_PRESSURE_DEBT_MAX = 30.0
+MANUAL_MAJOR_MIN_SLEPT_MINUTES = 240
+_MANUAL_MAJOR_MIN_SLEPT_MINUTES = MANUAL_MAJOR_MIN_SLEPT_MINUTES
+_PAUSED_MAJOR_MIN_SLEPT_SECONDS = 180 * 60
 
 
 def is_nap_activity(activity) -> bool:
@@ -49,30 +60,89 @@ def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
     now = normalize_utc(now, field="sleep observation")
     episodes = sorted((item for item in episodes if item.state is not State.CANCELLED),
                       key=lambda item: (item.started_at, item.activity_id))
+    horizon_cutoff = now - timedelta(days=SLEEP_DEBT_HORIZON_DAYS)
     debt = 0.0
     latest_major = None
     completed_naps = []
+    prev_debt_ts = None
     for activity in episodes:
         if activity.state in (State.ACTIVE, State.PAUSED, State.PLANNED):
             if activity.state is State.PAUSED and not is_nap_activity(activity):
-                latest_major = activity
+                paused_receipt = activity.sleep
+                paused_base = paused_receipt.base_need_minutes if paused_receipt else _legacy_base_need(activity)
+                # Only treat a paused sleep as a wake anchor after substantial real sleep;
+                # a brief 5-10m interruption must never drop homeostatic sleep_pressure to 0.
+                if actual_sleep_seconds(activity, now) >= max(
+                    _PAUSED_MAJOR_MIN_SLEPT_SECONDS, round(paused_base * 60 * 0.5)
+                ):
+                    latest_major = activity
             continue
         receipt = activity.sleep
         base = receipt.base_need_minutes if receipt else _legacy_base_need(activity)
         slept = actual_sleep_seconds(activity, now) / 60
         quality = ((receipt.quality_min + receipt.quality_max) / 200) if receipt else 0.78
+        in_horizon = activity.updated_at >= horizon_cutoff or activity.started_at >= horizon_cutoff
+        if in_horizon and prev_debt_ts is not None and debt > 0.0:
+            extra_gap_days = int(max(0.0, (activity.started_at - prev_debt_ts).total_seconds() / 86400.0 - 1.0))
+            if extra_gap_days > 0:
+                debt *= (1.0 - SLEEP_DEBT_DAILY_DECAY_RATE) ** extra_gap_days
+                if debt <= SLEEP_DEBT_ZENO_SNAP_MINUTES:
+                    debt = 0.0
         if is_nap_activity(activity):
-            debt = max(0.0, debt - slept * quality * 0.12)
+            if in_horizon:
+                debt = max(0.0, debt - slept * quality * 0.12)
+                if 0.0 < debt <= SLEEP_DEBT_ZENO_SNAP_MINUTES:
+                    debt = 0.0
+                prev_debt_ts = activity.updated_at
             completed_naps.append((activity, slept, quality))
+        elif receipt is not None and receipt.kind == "manual":
+            # Manual sleep can only reduce (never inflate) sleep debt. Shorter catch-up
+            # sleeps (< base_need or early-woken) credit supplemental recovery; full
+            # manual sleeps (>= 4h) also anchor the major wake clock.
+            if slept >= _MANUAL_MAJOR_MIN_SLEPT_MINUTES:
+                latest_major = activity
+            else:
+                completed_naps.append((activity, slept, quality))
+            if in_horizon:
+                if (
+                    receipt.target_minutes < base
+                    or slept < base * SLEEP_DEBT_HEALTHY_NIGHT_RATIO
+                    or base < _MANUAL_MAJOR_MIN_SLEPT_MINUTES
+                ):
+                    debt = max(0.0, debt - slept * quality * 0.5)
+                else:
+                    surplus_repay = min(debt, max(0.0, slept - base) * quality * 0.75)
+                    debt = max(0.0, debt - surplus_repay)
+                    debt *= (1.0 - SLEEP_DEBT_HEALTHY_NIGHT_DECAY)
+                if 0.0 < debt <= SLEEP_DEBT_ZENO_SNAP_MINUTES:
+                    debt = 0.0
+                prev_debt_ts = activity.updated_at
         else:
             latest_major = activity
-            debt += max(0.0, base - slept)
-            debt = max(0.0, debt - min(debt, max(0.0, slept - base) * quality * 0.75))
-        debt = min(720.0, debt)
+            if in_horizon:
+                if slept >= base * SLEEP_DEBT_HEALTHY_NIGHT_RATIO:
+                    if slept < base:
+                        debt = debt * (1.0 - SLEEP_DEBT_HEALTHY_NIGHT_DECAY) + (base - slept)
+                    else:
+                        surplus_repay = min(debt, (slept - base) * quality * 0.75)
+                        debt = max(0.0, debt - surplus_repay)
+                        debt *= (1.0 - SLEEP_DEBT_HEALTHY_NIGHT_DECAY)
+                else:
+                    debt += max(0.0, base - slept)
+                if 0.0 < debt <= SLEEP_DEBT_ZENO_SNAP_MINUTES:
+                    debt = 0.0
+                prev_debt_ts = activity.updated_at
+        debt = min(720.0, max(0.0, debt))
 
     workload_score = max(0, min(100, int(workload_score)))
     latest = episodes[-1] if episodes else None
     active_episode = next((item for item in reversed(episodes) if item.state is State.ACTIVE), None)
+    if prev_debt_ts is not None and debt > 0.0 and active_episode is None:
+        tail_extra_days = int(max(0.0, (now - prev_debt_ts).total_seconds() / 86400.0 - 1.75))
+        if tail_extra_days > 0:
+            debt *= (1.0 - SLEEP_DEBT_DAILY_DECAY_RATE) ** tail_extra_days
+            if debt <= SLEEP_DEBT_ZENO_SNAP_MINUTES:
+                debt = 0.0
     if latest is None:
         awake_minutes = None
         pressure = None
@@ -98,7 +168,8 @@ def sleep_profile(episodes, *, workload_score, now, sleep_enabled=True):
                         and nap_activity.updated_at >= latest_major.updated_at):
                     nap_relief += slept * quality * NAP_RELIEF_RATE
             nap_relief = min(NAP_RELIEF_MAX, nap_relief)
-        raw_pressure = awake_minutes / 60 * 4.0 + debt * 0.14 + workload_score * 0.12 - nap_relief
+        debt_pressure = min(SLEEP_PRESSURE_DEBT_MAX, debt * SLEEP_PRESSURE_DEBT_WEIGHT)
+        raw_pressure = awake_minutes / 60 * 4.0 + debt_pressure + workload_score * 0.12 - nap_relief
         pressure = max(0, min(100, round(raw_pressure)))
     return {"sleep_pressure": pressure, "sleep_debt_minutes": round(debt),
             "workload_score": workload_score, "awake_minutes": awake_minutes,
@@ -203,7 +274,7 @@ def nap_ready(profile, *, local_minutes):
     pressure = profile.get("sleep_pressure")
     return (profile.get("has_sleep_history") is True and profile.get("awake_minutes") is not None
             and profile["awake_minutes"] >= 300 and in_nap_window(local_minutes)
-            and pressure is not None and pressure >= 40
+            and pressure is not None and pressure >= 38
             and (profile.get("workload_score", 0) >= 40 or profile.get("sleep_debt_minutes", 0) >= 90))
 
 

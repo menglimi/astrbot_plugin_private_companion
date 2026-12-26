@@ -429,3 +429,114 @@ test("a malformed bridge response is unconfirmed and keeps the key", async () =>
   await flush();
   h.page.unmount();
 });
+
+test("endpoint test translates all image error codes and renders redacted diagnostic cards", async () => {
+  const cases = [
+    ["native_endpoint_rejected", 401, "unauthorized", "account", "code=invalid_api_key Bearer sk-topsecret1234567890",
+      /端点拒绝了生图请求/, /401 鉴权失败（请检查 API Key）/, /invalid_api_key/],
+    ["native_endpoint_rejected", 402, "payment_required", "account", "insufficient balance",
+      /端点拒绝了生图请求/, /402 余额不足/, /insufficient balance/],
+    ["native_endpoint_rejected", 403, "forbidden", "endpoint", "model group denied",
+      /端点拒绝了生图请求/, /403 无权访问该模型或分组/, /model group denied/],
+    ["native_endpoint_rejected", 400, "bad_request", "endpoint", "unknown parameter response_format",
+      /端点拒绝了生图请求/, /400 请求参数被拒（可检查返回格式\/尺寸\/协议）/, /unknown parameter response_format/],
+    ["native_endpoint_rejected", 422, "unprocessable", "content", "content_policy violation",
+      /端点拒绝了生图请求/, /422 请求参数被拒（可检查返回格式\/尺寸\/协议）/, /内容审核拦截/],
+    ["native_endpoint_rejected", 404, "endpoint_not_found", "endpoint", "path not found",
+      /端点拒绝了生图请求/, /404 接口路径不存在/, /path not found/],
+    ["backend_rate_limited", 429, "rate_limited", "rate", "too many requests",
+      /触发服务商限流/, /429 触发限流（建议 30 秒后重试）/, /too many requests/],
+    ["backend_request_invalid", 400, "reference_limit", "endpoint", "max=1 provided=3",
+      /请求参数或参考图配置不被该服务商接受/, /400 请求参数被拒/, /max=1 provided=3/],
+    ["native_endpoints_rejected", 403, "forbidden", "endpoint", "all rejected",
+      /已配置的生图端点均拒绝了请求/, /403 无权访问该模型或分组/, /all rejected/],
+    ["native_endpoint_unconfigured", 0, "endpoint_unavailable", "endpoint", "",
+      /该模型未启用或缺少接口地址与模型 ID/, /生图端点暂不可用/, /生图端点暂不可用/],
+    ["backend_image_url_invalid", 0, "download_redirect_failed", "unconfirmed", "blocked redirect",
+      /图片下载地址无效或被安全策略拦截/, /图片下载重定向次数过多或地址无效/, /blocked redirect/],
+    ["comfyui_rejected", 400, "bad_request", "endpoint", "invalid prompt graph",
+      /ComfyUI 拒绝了工作流请求/, /400 请求参数被拒/, /invalid prompt graph/],
+    ["sd_webui_rejected", 422, "unprocessable", "endpoint", "invalid sampler",
+      /SD WebUI 拒绝了生图请求/, /422 请求参数被拒/, /invalid sampler/],
+  ];
+
+  for (const [errorCode, statusCode, reason, scope, detail, errRe, httpRe, detailRe] of cases) {
+    const h = harness();
+    const node = await open(h);
+    clickTest(node);
+    const post = testPosts(h)[0];
+    post.resolve({
+      status: "failed",
+      elapsed_ms: 180,
+      error: errorCode,
+      diagnostics: [{
+        endpoint_id: "primary",
+        status: statusCode,
+        reason,
+        scope,
+        retry_after: statusCode === 429 ? "30" : "",
+        detail,
+      }],
+    });
+    await flush();
+    assert.match(node.innerHTML, errRe, `${errorCode} must show Chinese error summary`);
+    assert.match(node.innerHTML, /data-img-endpoint-diag="primary"/, `${errorCode} must render diagnostic card`);
+    assert.match(node.innerHTML, httpRe, `${errorCode} must show Chinese HTTP category`);
+    assert.match(node.innerHTML, detailRe, `${errorCode} must show detail/hint`);
+    assert.doesNotMatch(node.innerHTML, new RegExp(`生成失败 · ${errorCode}`),
+      `${errorCode} must never leak raw English error code in status line`);
+    assert.doesNotMatch(node.innerHTML, /sk-topsecret1234567890/,
+      "frontend redaction must strip any leaked API key/Bearer token");
+    h.page.unmount();
+  }
+});
+
+test("diagnostics survive unsettled reload redacted and bounded, and hide raw unknown codes", async () => {
+  const session = new Map();
+  const first = harness(session);
+  const firstNode = await open(first);
+
+  clickTest(firstNode);
+  const leakedDetail = "upstream 503 api_key=mysecretvalue12345 https://admin:topsecret@relay.test/v1 " + "x".repeat(260);
+  testPosts(first)[0].resolve({
+    status: "unknown",
+    elapsed_ms: 6200,
+    error: "backend_result_unconfirmed",
+    diagnostics: Array.from({length: 6}, (_, idx) => ({
+      endpoint_id: "primary",
+      status: 503,
+      reason: "server_error",
+      scope: "unconfirmed",
+      detail: `${idx}: ${leakedDetail}`,
+    })),
+  });
+  await flush();
+
+  assert.match(firstNode.innerHTML, /结果未知 · 服务商未返回可确认结果，请核对原测试/);
+  assert.doesNotMatch(firstNode.innerHTML, /backend_result_unconfirmed/);
+  assert.match(firstNode.innerHTML, /503 服务商临时异常/);
+  assert.match(firstNode.innerHTML, /model-img-diag-card is-warn/);
+  assert.doesNotMatch(firstNode.innerHTML, /mysecretvalue12345|topsecret/);
+
+  const persistedRaw = [...session.values()][0] || "";
+  assert.doesNotMatch(persistedRaw, /mysecretvalue12345|topsecret/,
+    "sessionStorage must never persist unredacted secrets");
+  const persisted = JSON.parse(persistedRaw);
+  assert.equal(persisted.primary.diagnostics.length, 4,
+    "persisted diagnostics must be bounded to 4 entries");
+  first.page.unmount();
+
+  const second = harness(session, "reload-diag");
+  const secondNode = await open(second);
+  assert.match(secondNode.innerHTML, /data-img-endpoint-diag="primary"/,
+    "unsettled diagnostic card must survive reload");
+  assert.match(secondNode.innerHTML, /503 服务商临时异常/);
+  assert.doesNotMatch(secondNode.innerHTML, /mysecretvalue12345|topsecret/);
+
+  clickTest(secondNode);
+  testPosts(second).at(-1).resolve({status: "succeeded", elapsed_ms: 8, error: "", diagnostics: []});
+  await flush();
+  assert.doesNotMatch(secondNode.innerHTML, /data-img-endpoint-diag="primary"/);
+  assert.equal(session.size, 0);
+  second.page.unmount();
+});

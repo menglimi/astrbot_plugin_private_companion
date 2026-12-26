@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import math
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
@@ -74,7 +75,20 @@ CONFIG_DEFAULTS = {
     "group_repeat_interrupt_probability": 0.10,
     "group_repeat_interrupt_probability_step": 0.12,
     "group_repeat_interrupt_text": "禁止复读",
+    "group_repeat_interrupt_mode": "pool",
+    "group_repeat_interrupt_provider_id": "",
+    "group_repeat_interrupt_thinking_effort": "follow",
+    "group_repeat_interrupt_timeout_seconds": 8.0,
+    "group_repeat_interrupt_speculative_prefetch": True,
+    "group_repeat_interrupt_prewarm_enabled": True,
+    "group_repeat_interrupt_cancel_after_other_msgs": 2,
+    "group_repeat_interrupt_quote_on_interleave": True,
     "group_repeat_interrupt_image_path": "",
+    "group_repeat_interrupt_images": "[]",
+    "group_repeat_interrupt_media_strategy": "image_only",
+    "group_repeat_decision_engine": "probability",
+    "group_repeat_laya_confidence_threshold": 0.60,
+    "group_repeat_interrupt_cooldown_minutes": 5,
     "group_repeat_window_seconds": 120,
     "group_context_max_age_hours": 12,
     "enable_group_behavior_learning": True,
@@ -89,17 +103,50 @@ CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_max_daily": (0, 20),
                  "group_interject_feedback_window_seconds": (60, 86400),
                  "group_repeat_trigger_threshold": (3, 20),
+                 "group_repeat_interrupt_timeout_seconds": (1.0, 30.0),
+                 "group_repeat_interrupt_cancel_after_other_msgs": (0, 10),
+                 "group_repeat_laya_confidence_threshold": (0.30, 0.95),
+                 "group_repeat_interrupt_cooldown_minutes": (0, 60),
                  "group_repeat_window_seconds": (10, 600),
                  "group_context_max_age_hours": (1, 168)}
+CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
+CONFIG_INTERRUPT_MODE = "group_repeat_interrupt_mode"
+CONFIG_INTERRUPT_PROVIDER_ID = "group_repeat_interrupt_provider_id"
+CONFIG_INTERRUPT_THINKING_EFFORT = "group_repeat_interrupt_thinking_effort"
+CONFIG_INTERRUPT_TIMEOUT = "group_repeat_interrupt_timeout_seconds"
+CONFIG_INTERRUPT_SPECULATIVE_PREFETCH = "group_repeat_interrupt_speculative_prefetch"
+CONFIG_INTERRUPT_PREWARM_ENABLED = "group_repeat_interrupt_prewarm_enabled"
+CONFIG_INTERRUPT_CANCEL_AFTER = "group_repeat_interrupt_cancel_after_other_msgs"
+CONFIG_INTERRUPT_QUOTE_INTERLEAVE = "group_repeat_interrupt_quote_on_interleave"
+CONFIG_INTERRUPT_IMAGE = "group_repeat_interrupt_image_path"
+CONFIG_INTERRUPT_IMAGES = "group_repeat_interrupt_images"
+CONFIG_INTERRUPT_MEDIA_STRATEGY = "group_repeat_interrupt_media_strategy"
+CONFIG_DECISION_ENGINE = "group_repeat_decision_engine"
+CONFIG_LAYA_CONFIDENCE_THRESHOLD = "group_repeat_laya_confidence_threshold"
+CONFIG_INTERRUPT_COOLDOWN_MINUTES = "group_repeat_interrupt_cooldown_minutes"
+CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD)
 CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
 CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
-CONFIG_PROBABILITIES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is float)
-CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
-CONFIG_INTERRUPT_IMAGE = "group_repeat_interrupt_image_path"
-CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+CONFIG_PROBABILITIES = tuple(
+    key for key, value in CONFIG_DEFAULTS.items()
+    if type(value) is float and key not in CONFIG_WEIGHTS
+)
+GROUP_REPEAT_INTERRUPT_MODES = ("pool", "llm", "hybrid")
+GROUP_REPEAT_INTERRUPT_THINKING_EFFORTS = ("follow", "off", "minimal", "low", "medium", "high")
+GROUP_REPEAT_INTERRUPT_MEDIA_STRATEGIES = ("image_only", "mixed", "text_then_image")
+GROUP_REPEAT_DECISION_ENGINES = ("probability", "auto_jev", "laya_only")
+GROUP_REPEAT_IMAGE_SOURCES = ("upload", "sticker", "manual")
 SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
 MAX_INTERRUPT_TEXT = 80
+MAX_INTERRUPT_LINES = 20
+MAX_INTERRUPT_TEXT_TOTAL = 1600
+MAX_INTERRUPT_PROVIDER_ID = 128
 MAX_INTERRUPT_IMAGE_PATH = 4096
+MAX_INTERRUPT_IMAGES = 10
+MAX_INTERRUPT_IMAGE_LABEL = 60
+MAX_INTERRUPT_IMAGE_ID = 128
+MAX_INTERRUPT_IMAGES_JSON = 16384
 
 
 def configuration_fields():
@@ -107,27 +154,103 @@ def configuration_fields():
     fields = []
     for name, default in CONFIG_DEFAULTS.items():
         low, high = CONFIG_LIMITS.get(name, (None, None))
+        if name in CONFIG_WEIGHTS:
+            kind = ValueKind.WEIGHT
+        else:
+            kind = {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY,
+                    str: ValueKind.TEXT}[type(default)]
+        max_chars = (
+            1200 if name == "group_behavior_guidance"
+            else MAX_INTERRUPT_TEXT_TOTAL if name == CONFIG_INTERRUPT_TEXT
+            else MAX_INTERRUPT_PROVIDER_ID if name == CONFIG_INTERRUPT_PROVIDER_ID
+            else MAX_INTERRUPT_IMAGES_JSON if name == CONFIG_INTERRUPT_IMAGES
+            else None
+        )
+        decimal_places = 2 if kind is ValueKind.WEIGHT else 6
         fields.append(FieldDefinition(
             CONFIG_GROUP + "." + name, CONFIG_GROUP, CONFIG_GROUP,
-            {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY,
-             str: ValueKind.TEXT}[type(default)], default,
-            minimum=low, maximum=high, maximum_chars=1200 if name == "group_behavior_guidance" else None,
+            kind, default,
+            minimum=low, maximum=high, maximum_chars=max_chars,
+            decimal_places=decimal_places,
             apply_mode=ApplyMode.IMMEDIATE, core_only=True, owner_id=CONFIG_OWNER))
     return tuple(fields)
 
 
-def validate_interrupt_text(text):
-    """The one rule the registry cannot state: a single short, printable line.
+def parse_interrupt_text_pool(raw: str) -> tuple[str, ...]:
+    """Split multi-line interrupt text into clean unique non-empty lines."""
+    if type(raw) is not str or not raw:
+        return ()
+    seen: list[str] = []
+    for part in raw.splitlines():
+        line = part.strip()
+        if line and line not in seen:
+            seen.append(line)
+    return tuple(seen)
 
-    Shared by the read path and the owner's write path so the two cannot drift --
-    a value this refuses must never be storable, and a stored value must never be
-    what makes the next group turn raise.
+
+def validate_interrupt_text(text):
+    """Validate 1..20 printable interrupt lines (each <= 80 chars, total <= 1600).
+
+    100% backward-compatible with legacy single-line strings like ``"禁止复读"``.
+    Allows ``\\n`` / ``\\r`` as line delimiters while continuing to reject all
+    other control characters (``ord(c) < 32`` or ``ord(c) == 127``).
     """
-    if (type(text) is not str or not text.strip() or len(text) > MAX_INTERRUPT_TEXT
-            or any(ord(char) < 32 for char in text)):
-        raise ConfigurationError("group_participation_configuration",
-                                 "the repeat interrupt text must be one short line")
+    if (type(text) is not str or len(text) > MAX_INTERRUPT_TEXT_TOTAL
+            or any((ord(char) < 32 and char not in ("\n", "\r")) or ord(char) == 127 for char in text)):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "the repeat interrupt text must be 1 to 20 printable lines (each at most 80 chars, total at most 1600 chars)",
+        )
+    lines = [part.strip() for part in text.splitlines() if part.strip()]
+    if not lines or len(lines) > MAX_INTERRUPT_LINES or any(len(line) > MAX_INTERRUPT_TEXT for line in lines):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "the repeat interrupt text must be 1 to 20 printable lines (each at most 80 chars, total at most 1600 chars)",
+        )
     return text
+
+
+def validate_interrupt_mode(mode):
+    """Closed enum for group repeat interruption mode."""
+    if type(mode) is not str or mode not in GROUP_REPEAT_INTERRUPT_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_mode must be one of: pool, llm, hybrid",
+        )
+    return mode
+
+
+def validate_interrupt_provider_id(provider_id):
+    """Optional live AstrBot text provider ID (blank means auto-follow)."""
+    if (type(provider_id) is not str or len(provider_id) > MAX_INTERRUPT_PROVIDER_ID
+            or any(ord(char) < 32 or ord(char) == 127 for char in provider_id)):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_provider_id must be a printable provider ID (at most 128 chars)",
+        )
+    return provider_id
+
+
+def validate_interrupt_thinking_effort(effort):
+    """Closed enum for user-selected repeat interruption thinking effort."""
+    if type(effort) is not str or effort not in GROUP_REPEAT_INTERRUPT_THINKING_EFFORTS:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_thinking_effort must be one of: follow, off, minimal, low, medium, high",
+        )
+    return effort
+
+
+def validate_interrupt_timeout_seconds(timeout):
+    """User-selected repeat interruption timeout in seconds (1.0..30.0)."""
+    low, high = CONFIG_LIMITS[CONFIG_INTERRUPT_TIMEOUT]
+    if (type(timeout) not in (int, float) or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or not low <= float(timeout) <= high):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"{CONFIG_INTERRUPT_TIMEOUT} must be between {low} and {high} seconds",
+        )
+    return float(timeout)
 
 
 def validate_interrupt_image_path(path):
@@ -137,6 +260,176 @@ def validate_interrupt_image_path(path):
         raise ConfigurationError("group_participation_configuration",
                                  "the repeat interrupt image must be a printable local path")
     return path
+
+
+def validate_interrupt_images(raw):
+    """Validate up to 10 interrupt gallery entries and return canonical JSON string.
+
+    Accepts either a JSON array string (storage/API wire form) or a Python list/tuple
+    of dicts. Each item must carry ``{id, path, source, label}`` with strict bounds.
+    """
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif type(raw) is str:
+        if len(raw) > MAX_INTERRUPT_IMAGES_JSON:
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "group_repeat_interrupt_images exceeds maximum serialized length",
+            )
+        if not raw.strip():
+            items = []
+        else:
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError) as error:
+                raise ConfigurationError(
+                    "group_participation_configuration",
+                    "group_repeat_interrupt_images must be a valid JSON list",
+                ) from error
+            if type(parsed) is not list:
+                raise ConfigurationError(
+                    "group_participation_configuration",
+                    "group_repeat_interrupt_images must be a list of image entries",
+                )
+            items = parsed
+    else:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_images must be a JSON string or list of image entries",
+        )
+    if len(items) > MAX_INTERRUPT_IMAGES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"group_repeat_interrupt_images allows at most {MAX_INTERRUPT_IMAGES} images",
+        )
+    normalized = []
+    seen_ids = set()
+    allowed_keys = {"id", "path", "source", "label"}
+    for entry in items:
+        if type(entry) is not dict or set(entry) - allowed_keys:
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "each repeat interrupt image entry must be an object with id, path, source, and optional label",
+            )
+        item_id = entry.get("id")
+        if (type(item_id) is not str or not item_id.strip() or len(item_id) > MAX_INTERRUPT_IMAGE_ID
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in item_id)):
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "each repeat interrupt image id must be a non-empty printable string",
+            )
+        item_id = item_id.strip()
+        if item_id in seen_ids:
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "repeat interrupt image ids must be unique",
+            )
+        seen_ids.add(item_id)
+        item_path = entry.get("path")
+        if (type(item_path) is not str or not item_path.strip() or len(item_path) > MAX_INTERRUPT_IMAGE_PATH
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in item_path)):
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "each repeat interrupt image path must be a non-empty printable local path",
+            )
+        item_path = item_path.strip()
+        lower_path = item_path.lower()
+        if lower_path.startswith(("http://", "https://", "data:", "file://")):
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "repeat interrupt image path must be a local file or sticker reference, never a URL",
+            )
+        source = entry.get("source", "upload")
+        if type(source) is not str or source not in GROUP_REPEAT_IMAGE_SOURCES:
+            raise ConfigurationError(
+                "group_participation_configuration",
+                "repeat interrupt image source must be one of: upload, sticker, manual",
+            )
+        label = entry.get("label", "")
+        if (type(label) is not str or len(label) > MAX_INTERRUPT_IMAGE_LABEL
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in label)):
+            raise ConfigurationError(
+                "group_participation_configuration",
+                f"repeat interrupt image label must be printable text (at most {MAX_INTERRUPT_IMAGE_LABEL} chars)",
+            )
+        normalized.append({
+            "id": item_id,
+            "path": item_path,
+            "source": source,
+            "label": label.strip(),
+        })
+    encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > MAX_INTERRUPT_IMAGES_JSON:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_images exceeds maximum serialized length",
+        )
+    return encoded
+
+
+def parse_interrupt_images(raw) -> list[dict]:
+    """Parse ``group_repeat_interrupt_images`` into clean normalized dicts."""
+    if raw is None or raw == "" or raw == "[]":
+        return []
+    canonical = validate_interrupt_images(raw)
+    return json.loads(canonical)
+
+
+def resolve_interrupt_image_candidates(settings) -> list[dict]:
+    """Return deduplicated candidate interrupt images, transparently honoring legacy single path."""
+    candidates: list[dict] = []
+    seen_paths: set[str] = set()
+    raw_gallery = settings.get(CONFIG_INTERRUPT_IMAGES) if isinstance(settings, dict) else None
+    if raw_gallery:
+        try:
+            for item in parse_interrupt_images(raw_gallery):
+                path = str(item.get("path") or "").strip()
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    candidates.append(dict(item))
+        except ConfigurationError:
+            pass
+    legacy_path = str((settings or {}).get(CONFIG_INTERRUPT_IMAGE) or "").strip() if isinstance(settings, dict) else ""
+    if legacy_path and legacy_path not in seen_paths:
+        candidates.append({
+            "id": "legacy",
+            "path": legacy_path,
+            "source": "manual",
+            "label": "",
+        })
+    return candidates
+
+
+def validate_interrupt_media_strategy(strategy):
+    """Closed enum for group repeat text/image media strategy."""
+    if type(strategy) is not str or strategy not in GROUP_REPEAT_INTERRUPT_MEDIA_STRATEGIES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_interrupt_media_strategy must be one of: image_only, mixed, text_then_image",
+        )
+    return strategy
+
+
+def validate_repeat_decision_engine(engine):
+    """Closed enum for group repeat trigger decision engine."""
+    if type(engine) is not str or engine not in GROUP_REPEAT_DECISION_ENGINES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_repeat_decision_engine must be one of: probability, auto_jev, laya_only",
+        )
+    return engine
+
+
+def validate_laya_confidence_threshold(threshold):
+    """User-configurable Laya confidence floor for group repeat decisions (0.30..0.95)."""
+    low, high = CONFIG_LIMITS[CONFIG_LAYA_CONFIDENCE_THRESHOLD]
+    if (type(threshold) not in (int, float) or isinstance(threshold, bool)
+            or not math.isfinite(threshold) or not low <= float(threshold) <= high):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"{CONFIG_LAYA_CONFIDENCE_THRESHOLD} must be between {low} and {high}",
+        )
+    return float(threshold)
 
 
 def validate_sleep_mute_allow_wake(mode):
@@ -162,27 +455,62 @@ class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
 
     owner_id = CONFIG_OWNER
 
+    @staticmethod
+    def _normalize_changes(changes):
+        if not changes:
+            return changes
+        full_key = CONFIG_GROUP + "." + CONFIG_INTERRUPT_IMAGES
+        if full_key in changes and isinstance(changes[full_key], (list, tuple)):
+            updated = dict(changes)
+            updated[full_key] = validate_interrupt_images(changes[full_key])
+            return updated
+        return changes
+
     def preview_set(self, target, fields, *, changes):
-        result = super().preview_set(target, fields, changes=changes)
+        result = super().preview_set(target, fields, changes=self._normalize_changes(changes))
         _check_interrupt_text(result)
         return result
 
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
         with self.store.transaction():
-            result = super().write(target, fields, changes=changes, reset=reset,
+            result = super().write(target, fields, changes=self._normalize_changes(changes), reset=reset,
                                    expected_revision=expected_revision, observed_at=observed_at)
             _check_interrupt_text(self.read(target, fields).fields)
             return result
 
 
 def _check_interrupt_text(fields):
-    """Validate both literal interruption settings before storing a snapshot."""
+    """Validate group repeat interruption and enum settings before storing a snapshot."""
     item = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_TEXT)
     if item is not None:
         validate_interrupt_text(item.value)
+    mode = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_MODE)
+    if mode is not None:
+        validate_interrupt_mode(mode.value)
+    provider_id = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_PROVIDER_ID)
+    if provider_id is not None:
+        validate_interrupt_provider_id(provider_id.value)
+    effort = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_THINKING_EFFORT)
+    if effort is not None:
+        validate_interrupt_thinking_effort(effort.value)
+    timeout = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_TIMEOUT)
+    if timeout is not None:
+        validate_interrupt_timeout_seconds(timeout.value)
     image = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_IMAGE)
     if image is not None:
         validate_interrupt_image_path(image.value)
+    images = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_IMAGES)
+    if images is not None:
+        validate_interrupt_images(images.value)
+    media_strategy = fields.get(CONFIG_GROUP + "." + CONFIG_INTERRUPT_MEDIA_STRATEGY)
+    if media_strategy is not None:
+        validate_interrupt_media_strategy(media_strategy.value)
+    decision_engine = fields.get(CONFIG_GROUP + "." + CONFIG_DECISION_ENGINE)
+    if decision_engine is not None:
+        validate_repeat_decision_engine(decision_engine.value)
+    laya_conf = fields.get(CONFIG_GROUP + "." + CONFIG_LAYA_CONFIDENCE_THRESHOLD)
+    if laya_conf is not None:
+        validate_laya_confidence_threshold(laya_conf.value)
     guidance = fields.get(CONFIG_GROUP + ".group_behavior_guidance")
     if guidance is not None and (type(guidance.value) is not str or len(guidance.value) > 1200):
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
@@ -212,8 +540,16 @@ def group_participation_settings(runtime, context):
         value = settings[name]
         if type(value) not in (int, float) or isinstance(value, bool) or not 0 <= value <= 1:
             raise ConfigurationError("group_participation_configuration", f"{name} must be a fraction between 0 and 1")
+    validate_interrupt_timeout_seconds(settings[CONFIG_INTERRUPT_TIMEOUT])
     validate_interrupt_text(settings[CONFIG_INTERRUPT_TEXT])
+    validate_interrupt_mode(settings[CONFIG_INTERRUPT_MODE])
+    validate_interrupt_provider_id(settings[CONFIG_INTERRUPT_PROVIDER_ID])
+    validate_interrupt_thinking_effort(settings[CONFIG_INTERRUPT_THINKING_EFFORT])
     validate_interrupt_image_path(settings[CONFIG_INTERRUPT_IMAGE])
+    settings[CONFIG_INTERRUPT_IMAGES] = parse_interrupt_images(settings[CONFIG_INTERRUPT_IMAGES])
+    validate_interrupt_media_strategy(settings[CONFIG_INTERRUPT_MEDIA_STRATEGY])
+    validate_repeat_decision_engine(settings[CONFIG_DECISION_ENGINE])
+    validate_laya_confidence_threshold(settings[CONFIG_LAYA_CONFIDENCE_THRESHOLD])
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
     validate_sleep_mute_allow_wake(settings[CONFIG_SLEEP_MUTE_ALLOW_WAKE])
@@ -514,7 +850,12 @@ class GroupParticipation:
             interrupt_text=values["group_repeat_interrupt_text"],
             window_seconds=values["group_repeat_window_seconds"],
             cooldown_seconds=values["group_interject_min_interval_minutes"] * 60,
-            max_daily=values["group_interject_max_daily"])
+            max_daily=values["group_interject_max_daily"],
+            interrupt_media_strategy=values.get(CONFIG_INTERRUPT_MEDIA_STRATEGY, "image_only"),
+            decision_engine=values.get(CONFIG_DECISION_ENGINE, "probability"),
+            laya_confidence_threshold=float(values.get(CONFIG_LAYA_CONFIDENCE_THRESHOLD, 0.60)),
+            interrupt_cooldown_minutes=int(values.get(CONFIG_INTERRUPT_COOLDOWN_MINUTES, 5)),
+            interrupt_images=tuple(resolve_interrupt_image_candidates(values)))
 
     @staticmethod
     def _act_for(repeat, facts):

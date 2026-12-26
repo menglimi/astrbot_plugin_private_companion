@@ -1,6 +1,7 @@
 """Dashboard model routing overrides for one configured group and role."""
 
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,8 @@ from .model_api import (
 from .perception_summary_cache import invalidate_perception_cache
 from .settings import HostControlError
 from .web_api import outcome_response
+
+logger = logging.getLogger(__name__)
 
 
 class GroupModelWebAPI:
@@ -117,15 +120,29 @@ class GroupModelWebAPI:
     def _laya_client_failure(error, service=None):
         """Build an ok-enveloped failure payload so the host bridge keeps safe reasons."""
         api_key = ""
+        fallback_api_key = ""
         if service is not None:
             try:
-                api_key = str(service.store.raw().get("api_key") or "")
+                raw = service.store.raw()
+                api_key = str(raw.get("api_key") or "")
+                fallback_api_key = str(raw.get("fallback_api_key") or "")
             except Exception:
                 api_key = ""
+                fallback_api_key = ""
+        code = getattr(error, "code", "laya_unavailable")
+        reason = safe_laya_client_error_reason(error, api_key=api_key)
+        if fallback_api_key and fallback_api_key in reason:
+            reason = reason.replace(fallback_api_key, "<hidden>")
+        logger.warning(
+            "[CompanionV2] 群聊 Laya 请求失败 code=%s status=%s error=%s",
+            code,
+            getattr(error, "http_status", None),
+            reason,
+        )
         return {
             "status": "failed",
-            "code": getattr(error, "code", "laya_unavailable"),
-            "reason": safe_laya_client_error_reason(error, api_key=api_key),
+            "code": code,
+            "reason": reason,
         }
 
     async def laya_status(self):
@@ -163,7 +180,9 @@ class GroupModelWebAPI:
                 decorate_laya_payload(payload, astrbot_context=astrbot_context)
                 return payload
 
-            return outcome_response(Outcome.success(await asyncio.to_thread(_save)))
+            payload = await asyncio.to_thread(_save)
+            invalidate_perception_cache(self.controller, "model")
+            return outcome_response(Outcome.success(payload))
         except (TaskError, LayaSettingsError, ValueError, TypeError, KeyError, UnicodeError,
                 RecursionError, OverflowError) as error:
             return self._laya_failure(error)
@@ -387,7 +406,9 @@ class GroupModelWebAPI:
                 result["task"]["scope_kind"] = "group"
                 return result
 
-            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
+            result = await asyncio.to_thread(_apply)
+            invalidate_perception_cache(self.controller, "model")
+            return outcome_response(Outcome.success(result))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except ConfigurationError as error:
@@ -408,6 +429,7 @@ class GroupModelWebAPI:
 
             allowed_ids = await asyncio.to_thread(_allowed)
             saved = await save_global_model_defaults(self.controller, data, allowed_provider_ids=allowed_ids)
+            invalidate_perception_cache(self.controller, "model")
             return outcome_response(Outcome.success(saved))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

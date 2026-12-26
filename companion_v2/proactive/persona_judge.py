@@ -10,9 +10,11 @@ import math
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState,
                                                   PromptMaterial, PromptRequest, SealedForegroundContext)
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
+from companion_v2.decision.client import resolve_effective_timeout
 from companion_v2.decision.prompt import (
     PROACTIVE_JUDGE_PRESCREEN_CHOICES,
     proactive_judge_prescreen_question,
+    proactive_judge_prescreen_questions,
     render_proactive_judge_prescreen_state,
 )
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
@@ -40,6 +42,12 @@ DECISIONS = ("send", "drop", "rewrite")
 PRESCREEN_CHOICES = ("send", "drop", "needs_rewrite")
 DEFAULT_PRESCREEN_MIN_CONFIDENCE = 0.78
 DEFAULT_PRESCREEN_DROP_MIN_CONFIDENCE = 0.90
+DEFAULT_PRESCREEN_QUALITY_MIN_SCORE = 3.5
+DEFAULT_PRESCREEN_QUALITY_MIN_CONFIDENCE = 0.55
+DEFAULT_PRESCREEN_DUPLICATE_HARD_DROP = 0.88
+DEFAULT_PRESCREEN_DUPLICATE_ESCALATE = 0.60
+DEFAULT_PRESCREEN_TIMING_HARD_DROP = 0.12
+DEFAULT_PRESCREEN_TIMING_ESCALATE = 0.40
 PRESCREEN_TIMEOUT_SECONDS = 1.5
 REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling", "cringe_self_talk"})
 _logger = logging.getLogger(__name__)
@@ -47,7 +55,7 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PrescreenVerdict:
-    """Fast ~30ms Laya pre-screen result before invoking full generative proactive.judge LLM."""
+    """Fast Laya/GD2 multi-head pre-screen result before invoking full generative proactive.judge LLM."""
 
     resolved: bool
     triage: str
@@ -55,6 +63,59 @@ class PrescreenVerdict:
     reason: str
     confidence: float | None = None
     engine: str = ""
+    quality_score: float | None = None
+    quality_confidence: float | None = None
+    is_duplicate_prob: float | None = None
+    timing_ok_prob: float | None = None
+
+
+def _coerce_unit_prob(raw) -> float | None:
+    if type(raw) in (int, float) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        val = float(raw)
+        if -1e-9 <= val <= 1.0 + 1e-9:
+            return min(1.0, max(0.0, val))
+    return None
+
+
+def _extract_noul_prob(answer) -> float | None:
+    if not isinstance(answer, dict):
+        return None
+    for key in ("probability", "noul"):
+        val = _coerce_unit_prob(answer.get(key))
+        if val is not None:
+            return val
+    if isinstance(answer.get("value"), bool):
+        conf = _coerce_unit_prob(answer.get("answer_confidence") or answer.get("confidence"))
+        if conf is not None:
+            return conf if answer["value"] else (1.0 - conf)
+        return 1.0 if answer["value"] else 0.0
+    return None
+
+
+def _normalize_quality_score_1_to_5(raw_score: float, *, probs: dict | None = None) -> float:
+    """Normalize a 5-level score output to a canonical 1.0..5.0 scale."""
+    if 0.0 <= raw_score <= 1.0 and (not probs or all(str(k) not in {"2", "3", "4", "5"} for k in probs)):
+        return 1.0 + raw_score * 4.0
+    if probs and "0" in probs and "5" not in probs and 0.0 <= raw_score <= 4.0:
+        return raw_score + 1.0
+    return max(1.0, min(5.0, raw_score))
+
+
+def _resolve_prescreen_wait_budget(laya_service, timeout_seconds: float) -> float:
+    base = max(0.2, float(timeout_seconds))
+    store = getattr(laya_service, "store", None)
+    raw_fn = getattr(store, "raw", None)
+    if callable(raw_fn):
+        try:
+            cfg = raw_fn()
+            if isinstance(cfg, dict):
+                parent = float(cfg.get("timeout_seconds") or base)
+                mode = str(cfg.get("mode") or "")
+                eff = resolve_effective_timeout(parent, base, mode=mode)
+                return max(base, eff) + 0.5
+        except Exception:
+            pass
+    return base + 0.25
 
 
 async def prescreen_proactive_draft(
@@ -65,20 +126,49 @@ async def prescreen_proactive_draft(
     threshold: int = 70,
     timeout_seconds: float = PRESCREEN_TIMEOUT_SECONDS,
 ) -> PrescreenVerdict:
-    """Triage a proactive draft into send / drop / needs_rewrite via Laya before calling LLM.
+    """Multi-head GD2/Laya pre-screen (triage + 5-level quality score + duplicate/timing noul).
 
-    - High-confidence ``send`` (score >= threshold and confidence >= min_confidence)
-      resolves immediately without spending generative ``proactive.judge`` tokens.
-    - High-confidence ``drop`` (confidence >= min_confidence) short-circuits safely.
-    - ``needs_rewrite``, low-confidence results, or any Laya unavailability/error
-      silently escalate (``resolved=False``) to the full generative ``proactive.judge`` LLM.
+    Fires 1 single shared-prefix decision call:
+    - High-confidence ``send`` corroborated by tight spread-aware 5-level quality score,
+      non-duplicate, and good timing resolves immediately without generative LLM calls.
+    - High-confidence ``drop``, high-probability duplicate, or bad timing short-circuits safely.
+    - ``needs_rewrite``, low spread-aware quality confidence (bimodal uncertainty),
+      borderline scores, or Laya unavailability cleanly escalate (``resolved=False``) to
+      the full generative ``proactive.judge`` LLM.
+    - Backward-compatible with legacy single-head responses returning only ``proactive_judge_triage``.
     """
     classify_fn = getattr(laya_service, "classify_questions", None)
     if not callable(classify_fn):
         return PrescreenVerdict(False, "unavailable", 0, "laya_unavailable")
+    wait_budget = _resolve_prescreen_wait_budget(laya_service, timeout_seconds)
+    ctx_limits = None
+    ctx_getter = getattr(laya_service, "context_limits", None)
+    if callable(ctx_getter):
+        try:
+            cand = ctx_getter()
+            if isinstance(cand, dict):
+                ctx_limits = cand
+        except Exception:
+            ctx_limits = None
+    elif isinstance(ctx_getter, dict):
+        ctx_limits = dict(ctx_getter)
+    if ctx_limits is None:
+        raw_store = getattr(laya_service, "store", None)
+        raw_fn = getattr(raw_store, "raw", None)
+        if callable(raw_fn):
+            try:
+                from companion_v2.decision.store import resolve_decision_context_limits
+
+                raw_cfg = raw_fn()
+                if isinstance(raw_cfg, dict):
+                    ctx_limits = resolve_decision_context_limits(
+                        raw_cfg, astrbot_context=getattr(laya_service, "astrbot_context", None)
+                    )
+            except Exception:
+                ctx_limits = None
     try:
-        state = render_proactive_judge_prescreen_state(entry)
-        questions = proactive_judge_prescreen_question()
+        state = render_proactive_judge_prescreen_state(entry, context_limits=ctx_limits)
+        questions = proactive_judge_prescreen_questions(multi_head=True)
         result = await asyncio.wait_for(
             classify_fn(
                 state,
@@ -86,7 +176,7 @@ async def prescreen_proactive_draft(
                 logical_source="proactive_judge_prescreen",
                 timeout_seconds=timeout_seconds,
             ),
-            timeout=max(0.2, float(timeout_seconds) + 0.2),
+            timeout=wait_budget,
         )
     except asyncio.CancelledError:
         raise
@@ -96,33 +186,126 @@ async def prescreen_proactive_draft(
 
     if not isinstance(result, dict) or result.get("status") != "ok":
         return PrescreenVerdict(False, "unavailable", 0, str((result or {}).get("reason") or "prescreen_skipped"))
-    answer = (result.get("answers") or {}).get("proactive_judge_triage")
+    answers = result.get("answers") or {}
+    answer = answers.get("proactive_judge_triage")
     if not isinstance(answer, dict):
         return PrescreenVerdict(False, "unavailable", 0, "prescreen_answer_missing")
     triage = str(answer.get("choice") or "").strip()
     if triage not in PROACTIVE_JUDGE_PRESCREEN_CHOICES:
         return PrescreenVerdict(False, "unavailable", 0, "prescreen_choice_invalid")
-    raw_conf = answer.get("answer_confidence")
-    confidence = (
-        float(raw_conf)
-        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
-        else None
+    confidence = _coerce_unit_prob(
+        answer.get("answer_confidence") if answer.get("answer_confidence") is not None else answer.get("confidence")
     )
     engine = f"laya:{result.get('mode') or 'laya'}"
+
+    # Optional GD2 multi-head signals (gracefully ignored if absent on legacy text-only stubs).
+    quality_ans = answers.get("proactive_draft_quality")
+    quality_score: float | None = None
+    quality_conf: float | None = None
+    if isinstance(quality_ans, dict):
+        raw_q = quality_ans.get("score")
+        if type(raw_q) in (int, float) and not isinstance(raw_q, bool) and math.isfinite(float(raw_q)):
+            probs = quality_ans.get("probabilities") if isinstance(quality_ans.get("probabilities"), dict) else None
+            quality_score = round(_normalize_quality_score_1_to_5(float(raw_q), probs=probs), 3)
+        quality_conf = _coerce_unit_prob(
+            quality_ans.get("answer_confidence")
+            if quality_ans.get("answer_confidence") is not None
+            else quality_ans.get("confidence")
+        )
+    dup_prob = _extract_noul_prob(answers.get("proactive_is_duplicate"))
+    timing_prob = _extract_noul_prob(answers.get("proactive_timing_ok"))
+
+    extra_fields = {
+        "quality_score": quality_score,
+        "quality_confidence": quality_conf,
+        "is_duplicate_prob": round(dup_prob, 4) if dup_prob is not None else None,
+        "timing_ok_prob": round(timing_prob, 4) if timing_prob is not None else None,
+    }
+
+    # High-confidence multi-head noul short-circuits for obvious duplicate or bad timing.
+    if dup_prob is not None and dup_prob >= DEFAULT_PRESCREEN_DUPLICATE_HARD_DROP:
+        drop_score = max(0, min(100, round((1.0 - dup_prob) * 100)))
+        return PrescreenVerdict(
+            True,
+            "drop",
+            drop_score,
+            "Laya 多头预筛拦截：草稿与近期消息重复",
+            confidence=confidence if confidence is not None else dup_prob,
+            engine=engine,
+            **extra_fields,
+        )
+    if timing_prob is not None and timing_prob <= DEFAULT_PRESCREEN_TIMING_HARD_DROP:
+        drop_score = max(0, min(100, round(timing_prob * 100)))
+        return PrescreenVerdict(
+            True,
+            "drop",
+            drop_score,
+            "Laya 多头预筛拦截：当前时段或节奏不适合发送",
+            confidence=confidence if confidence is not None else (1.0 - timing_prob),
+            engine=engine,
+            **extra_fields,
+        )
+
     if triage == "needs_rewrite":
-        return PrescreenVerdict(False, "needs_rewrite", 0, "需要完整复核模型润色与判定", confidence=confidence, engine=engine)
+        return PrescreenVerdict(
+            False, "needs_rewrite", 0, "需要完整复核模型润色与判定",
+            confidence=confidence, engine=engine, **extra_fields,
+        )
     if confidence is None or confidence < float(min_confidence):
-        return PrescreenVerdict(False, triage, round((confidence or 0.0) * 100), "预筛置信度不足，交由完整复核模型", confidence=confidence, engine=engine)
+        return PrescreenVerdict(
+            False, triage, round((confidence or 0.0) * 100),
+            "预筛置信度不足，交由完整复核模型",
+            confidence=confidence, engine=engine, **extra_fields,
+        )
     if triage == "send":
-        score = max(0, min(100, round(confidence * 100)))
+        # Multi-head corroboration: reject auto-send when quality spread-aware confidence
+        # indicates bimodal disagreement, quality is low, or duplicate/timing raises caution.
+        if dup_prob is not None and dup_prob >= DEFAULT_PRESCREEN_DUPLICATE_ESCALATE:
+            return PrescreenVerdict(
+                False, "send", round(confidence * 100),
+                "预筛提示可能重复，交由完整复核模型确认",
+                confidence=confidence, engine=engine, **extra_fields,
+            )
+        if timing_prob is not None and timing_prob <= DEFAULT_PRESCREEN_TIMING_ESCALATE:
+            return PrescreenVerdict(
+                False, "send", round(confidence * 100),
+                "预筛提示时机存疑，交由完整复核模型确认",
+                confidence=confidence, engine=engine, **extra_fields,
+            )
+        if quality_score is not None:
+            if quality_conf is not None and quality_conf < DEFAULT_PRESCREEN_QUALITY_MIN_CONFIDENCE:
+                return PrescreenVerdict(
+                    False, "send", round(((quality_score - 1.0) / 4.0) * 100),
+                    "预筛质量分歧较大（spread-aware 低置信），交由完整复核模型确认",
+                    confidence=confidence, engine=engine, **extra_fields,
+                )
+            if quality_score < DEFAULT_PRESCREEN_QUALITY_MIN_SCORE:
+                return PrescreenVerdict(
+                    False, "send", round(((quality_score - 1.0) / 4.0) * 100),
+                    "预筛质量评分未达直放标准，交由完整复核模型确认",
+                    confidence=confidence, engine=engine, **extra_fields,
+                )
+            quality_100 = max(0, min(100, round(((quality_score - 1.0) / 4.0) * 100)))
+            score = max(0, min(100, round((confidence * 100 + quality_100) / 2.0)))
+        else:
+            score = max(0, min(100, round(confidence * 100)))
         if score < int(threshold):
-            return PrescreenVerdict(False, "send", score, "预筛得分低于发送阈值，交由完整复核模型", confidence=confidence, engine=engine)
-        return PrescreenVerdict(True, "send", score, "Laya 快速预筛通过：草稿自然合时宜", confidence=confidence, engine=engine)
-    # Unilateral drop requires higher confidence so spoken edges, playful retorts,
-    # or brief name-call openers are reviewed by the full persona judge instead of
-    # being prematurely killed by a fast classifier.
+            return PrescreenVerdict(
+                False, "send", score, "预筛得分低于发送阈值，交由完整复核模型",
+                confidence=confidence, engine=engine, **extra_fields,
+            )
+        return PrescreenVerdict(
+            True, "send", score, "Laya 快速预筛通过：草稿自然合时宜",
+            confidence=confidence, engine=engine, **extra_fields,
+        )
+    # Unilateral drop requires higher confidence (unless corroborated by clearly low multi-head quality).
     drop_floor = max(float(min_confidence), DEFAULT_PRESCREEN_DROP_MIN_CONFIDENCE)
-    if confidence < drop_floor:
+    quality_corroborated_drop = (
+        quality_score is not None
+        and quality_score <= 2.2
+        and (quality_conf is None or quality_conf >= 0.65)
+    )
+    if confidence < drop_floor and not quality_corroborated_drop:
         return PrescreenVerdict(
             False,
             "drop",
@@ -130,9 +313,13 @@ async def prescreen_proactive_draft(
             "预筛拦截置信度未达硬拦截线，交由完整复核模型确认",
             confidence=confidence,
             engine=engine,
+            **extra_fields,
         )
     drop_score = max(0, min(100, round((1.0 - confidence) * 100)))
-    return PrescreenVerdict(True, "drop", drop_score, "Laya 快速预筛拦截：草稿不合时宜或重复打扰", confidence=confidence, engine=engine)
+    return PrescreenVerdict(
+        True, "drop", drop_score, "Laya 快速预筛拦截：草稿不合时宜或重复打扰",
+        confidence=confidence, engine=engine, **extra_fields,
+    )
 INSTRUCTION = PROACTIVE_JUDGE_GUIDANCE + "\n" + PROACTIVE_JUDGE_FORMAT + "\n"
 EXPRESSION_REVIEW_INSTRUCTION = (
     "若本轮提供 expression_style_rule，一并核对草稿是否生硬照搬、照抄用户或泄露内部规则。"

@@ -17,6 +17,8 @@ window.CompanionDecisionPage = (() => {
   let activeView = "overview";
   let replyStatus = null;
   let unsubExperience = null;
+  let tabsScrollList = null;
+  let resizeBound = false;
   /* 当前窗口的作用域（private / group）。由挂载方给出；空串表示还没读到，
      按「不知道」处理，只显示不分作用域的页签。 */
   let scopeKind = "";
@@ -159,6 +161,18 @@ window.CompanionDecisionPage = (() => {
       speaker_burst: "活跃群·按发言人",
       group_burst: "活跃群·同题合并",
       custom: "高级自定义",
+    })[preset] || "标准合并";
+  };
+  const groupDebounceBadge = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return "—";
+    return ({
+      off: "已关闭",
+      standard: "标准合并",
+      smart_natural: "智能自然",
+      speaker_burst: "按发言人",
+      group_burst: "同题合并",
+      custom: "自定义",
     })[preset] || "标准合并";
   };
   const groupDebounceNote = settings => {
@@ -473,6 +487,36 @@ window.CompanionDecisionPage = (() => {
     }
     const atmosphere = ["enable_group_mood_detection", "enable_group_roleplay_strength",
       "enable_group_moments", "enable_group_moment_portrait"].filter(key => on(g, key)).length;
+    const repeatModeLabels = {pool: "多句轮换", llm: "人设即兴", hybrid: "混合模式"};
+    const repeatEngineLabels = {probability: "固定概率", auto_jev: "自动优先 Laya", laya_only: "仅 Laya 语义"};
+    const repeatModeText = g.group_repeat_interrupt_mode
+      ? (repeatModeLabels[g.group_repeat_interrupt_mode] || g.group_repeat_interrupt_mode)
+      : "";
+    const repeatEngineText = g.group_repeat_decision_engine && g.group_repeat_decision_engine !== "probability"
+      ? (repeatEngineLabels[g.group_repeat_decision_engine] || g.group_repeat_decision_engine)
+      : "";
+    const repeatQuoteCount = typeof g.group_repeat_interrupt_text === "string"
+      ? g.group_repeat_interrupt_text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).length
+      : 0;
+    let repeatImageCount = 0;
+    if (Array.isArray(g.group_repeat_interrupt_images)) {
+      repeatImageCount = g.group_repeat_interrupt_images.length;
+    } else if (typeof g.group_repeat_interrupt_images === "string" && g.group_repeat_interrupt_images.trim() && g.group_repeat_interrupt_images.trim() !== "[]") {
+      try {
+        const parsedImgs = JSON.parse(g.group_repeat_interrupt_images);
+        if (Array.isArray(parsedImgs)) repeatImageCount = parsedImgs.length;
+      } catch {}
+    }
+    if (!repeatImageCount && typeof g.group_repeat_interrupt_image_path === "string" && g.group_repeat_interrupt_image_path.trim()) {
+      repeatImageCount = 1;
+    }
+    const repeatDetailParts = [];
+    if (repeatEngineText) repeatDetailParts.push(repeatEngineText);
+    if (repeatModeText || repeatQuoteCount) {
+      repeatDetailParts.push(`${repeatModeText || "多句轮换"}${repeatQuoteCount ? `（${repeatQuoteCount} 句）` : ""}`);
+    }
+    if (repeatImageCount) repeatDetailParts.push(`${repeatImageCount} 张打断图`);
+    const repeatDetailSuffix = repeatDetailParts.length ? ` · ${repeatDetailParts.join(" · ")}` : "";
     /* 四张卡各自的来源（与配置分区声明一致）：话题线、氛围、复读来自角色层
        默认挂载点；主动插话整段挂在本群窗口挂载点（那里只上报 5 个插话键）。 */
     return `${groupMasterCardMarkup()}
@@ -488,19 +532,51 @@ window.CompanionDecisionPage = (() => {
           : "该能力未开启")}
       ${card("复读跟读", "role", flag(g, "enable_group_repeat_follow"),
         on(g, "enable_group_repeat_follow")
-          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}`
+          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}${repeatDetailSuffix}`
           : "该能力未开启")}
     </div>`;
+  }
+
+  function hydrateLucide(containers) {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const list = Array.isArray(containers) ? containers : [containers];
+    const nodes = [];
+    let sawDomContainer = false;
+    for (const box of list) {
+      if (typeof box?.querySelectorAll !== "function") continue;
+      sawDomContainer = true;
+      const found = box.querySelectorAll("[data-lucide]:not(svg)");
+      if (found?.length) {
+        for (const node of found) nodes.push(node);
+      }
+    }
+    if (!sawDomContainer && typeof root?.querySelectorAll === "function") {
+      const found = root.querySelectorAll("[data-lucide]:not(svg)");
+      const fallback = found?.length ? found : root.querySelectorAll("[data-lucide]");
+      for (const node of fallback || []) {
+        if (String(node?.tagName || "").toUpperCase() !== "SVG") nodes.push(node);
+      }
+    }
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
   }
 
   function renderPanels(onlyViews = null) {
     if (!root) return;
     const filterSet = Array.isArray(onlyViews) && onlyViews.length ? new Set(onlyViews) : null;
+    const updatedPanels = [];
     for (const [view] of views) {
       if (view === "laya") continue;
       if (filterSet && !filterSet.has(view)) continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
-      if (panel) panel.innerHTML = panelMarkup(view);
+      if (panel) {
+        panel.innerHTML = panelMarkup(view);
+        updatedPanels.push(panel);
+      }
     }
     const current = root.querySelector?.("[data-decision-current]");
     if (current) {
@@ -510,15 +586,63 @@ window.CompanionDecisionPage = (() => {
         laya: "统一调度 · 一键预设与模块矩阵",
         overview: "四段独立 · 只回应不发起",
         response: `总闸 · ${replyReady ? on(s, "group_wakeup_enabled") ? "默认开" : "已关闭" : "读取中"}`,
-        tempo: `群聊防抖 · ${groupDebounceSummary(s)} · 冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
+        tempo: `群聊防抖 · ${groupDebounceBadge(s)} · 冷群 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
         safety: `沉默 · ${flag(s, "recall_silence_enabled")} · 护栏 ${replyReady ? ["enable_group_injection_guard", "enable_group_privacy_guard", "enable_group_reality_promise_guard"].filter(key => on(s, key)).length + " / 3" : "读取中"}`,
         guard: !harassmentApplies() ? "只对私聊窗口生效"
-          : harassment.data ? `已拦截 ${harassment.data.entries.length} 人 · ${harassment.data.settings.enabled ? "已开启" : "未开启"}` : "读取中",
+          : harassment.data ? `已拦截 ${(harassment.data.entries || []).length} 人 · ${harassment.data.settings?.enabled ? "已开启" : "未开启"}` : "读取中",
         group: `复读跟读 · ${sourceFlag("role", g, "enable_group_repeat_follow")}`,
       };
       current.textContent = states[activeView] || states.overview;
+      current.title = current.textContent;
     }
-    window.lucide?.createIcons?.({nodes: root.querySelectorAll?.("[data-lucide]")});
+    hydrateLucide(updatedPanels);
+  }
+
+  function syncTabsOverflow() {
+    const list = root?.querySelector?.(".decision-tab-list");
+    if (!list || !list.dataset) return;
+    const maxScroll = Math.max(0, (list.scrollWidth || 0) - (list.clientWidth || 0));
+    const left = list.scrollLeft || 0;
+    list.dataset.fadeLeft = left > 4 ? "1" : "0";
+    list.dataset.fadeRight = maxScroll - left > 4 ? "1" : "0";
+  }
+
+  function bindTabsOverflow() {
+    const list = root?.querySelector?.(".decision-tab-list") || null;
+    if (tabsScrollList && tabsScrollList !== list) {
+      tabsScrollList.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollList = null;
+    }
+    if (list && tabsScrollList !== list && typeof list.addEventListener === "function") {
+      list.addEventListener("scroll", syncTabsOverflow, {passive: true});
+      tabsScrollList = list;
+    }
+    if (!resizeBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", syncTabsOverflow, {passive: true});
+      resizeBound = true;
+    }
+    syncTabsOverflow();
+  }
+
+  function scrollActiveTabIntoView(view) {
+    const activeBtn = root?.querySelector?.(`[data-decision-tab="${view}"]`);
+    if (!activeBtn || typeof activeBtn.scrollIntoView !== "function") {
+      syncTabsOverflow();
+      return;
+    }
+    const reduced = (typeof document !== "undefined" && (
+      document.documentElement?.dataset?.motion === "off"
+      || document.body?.classList?.contains?.("reduce-motion")
+    )) || (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    try {
+      activeBtn.scrollIntoView({behavior: reduced ? "instant" : "smooth", inline: "center", block: "nearest"});
+    } catch {
+      try { activeBtn.scrollIntoView(); } catch {}
+    }
+    syncTabsOverflow();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(syncTabsOverflow);
+    }
   }
 
   function setView(view) {
@@ -531,6 +655,7 @@ window.CompanionDecisionPage = (() => {
       button.tabIndex = active ? 0 : -1;
       button.classList.toggle("is-active", active);
     }
+    scrollActiveTabIntoView(view);
     for (const panel of root.querySelectorAll?.("[data-decision-panel]") || []) {
       panel.hidden = panel.dataset.decisionPanel !== view;
     }
@@ -556,6 +681,7 @@ window.CompanionDecisionPage = (() => {
           onSaved: () => {
             if (harassment.endpoint && harassmentApplies()) void loadHarassment();
             void window.CompanionReplyPage?.state?.instance?.refresh?.();
+            void root?.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor?.refresh?.({force: true, quiet: true});
           },
         });
       }
@@ -626,7 +752,9 @@ window.CompanionDecisionPage = (() => {
   }
 
   function onGroupInput(event) {
-    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) renderPanels();
+    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) {
+      renderPanels(["overview", "group"]);
+    }
   }
 
   function render(groupSettingsMarkup = "") {
@@ -676,6 +804,12 @@ window.CompanionDecisionPage = (() => {
     root.addEventListener?.("click", onGuardClick);
     root.addEventListener?.("input", onGuardInput);
     root.addEventListener?.("change", onGuardInput);
+    bindTabsOverflow();
+    hydrateLucide([
+      root.querySelector?.(".decision-tabs"),
+      root.querySelector?.("[data-decision-domain-link]"),
+      root.querySelector?.("[data-experience-preset-card]"),
+    ]);
     setView(activeView);
   }
 
@@ -1075,6 +1209,14 @@ window.CompanionDecisionPage = (() => {
   function unmount() {
     window.CompanionLayaControlCenter?.unmount?.();
     if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
+    if (tabsScrollList) {
+      tabsScrollList.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollList = null;
+    }
+    if (resizeBound && typeof window !== "undefined") {
+      window.removeEventListener?.("resize", syncTabsOverflow);
+      resizeBound = false;
+    }
     if (root) {
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("keydown", onKeydown);

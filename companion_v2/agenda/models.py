@@ -5,10 +5,11 @@ from __future__ import annotations
 from calendar import monthrange
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import json
+import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef, normalize_utc
@@ -82,11 +83,63 @@ def stamp(value: datetime) -> str:
     return normalize_utc(value, field="timestamp").isoformat(timespec="microseconds")
 
 
-def open_item_expiry(created_at: datetime, schedule: Schedule | None = None, sequence: int = 0) -> datetime:
+_EXPLICIT_DEADLINE_DATE_RE = re.compile(
+    r"(?<!\d)(?P<year>20\d{2})"
+    r"(?:-(?P<m_iso>0?[1-9]|1[0-2])-(?P<d_iso>0?[1-9]|[12]\d|3[01])"
+    r"|/(?P<m_sl>0?[1-9]|1[0-2])/(?P<d_sl>0?[1-9]|[12]\d|3[01])"
+    r"|年(?P<m_zh>0?[1-9]|1[0-2])月(?P<d_zh>0?[1-9]|[12]\d|3[01])日?)(?!\d)"
+)
+
+
+def extract_explicit_deadline(text: str, *, created_at: datetime | None = None) -> datetime | None:
+    """Extract the latest explicit future calendar date (YYYY-MM-DD / YYYY/MM/DD / YYYY年M月D日).
+
+    Returns end-of-day UTC (next day 00:00:00Z) so date-bound open_loop memos
+    never expire prematurely in any timezone while still ignoring historical or
+    same-day reference dates (``<= created_at.date()``).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    anchor_date = (
+        normalize_utc(created_at, field="created_at").date()
+        if created_at is not None
+        else None
+    )
+    latest_date: date | None = None
+    for match in _EXPLICIT_DEADLINE_DATE_RE.finditer(text):
+        year = int(match.group("year"))
+        month = int(match.group("m_iso") or match.group("m_sl") or match.group("m_zh"))
+        day = int(match.group("d_iso") or match.group("d_sl") or match.group("d_zh"))
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue
+        if anchor_date is not None and candidate <= anchor_date:
+            continue
+        if latest_date is None or candidate > latest_date:
+            latest_date = candidate
+    if latest_date is None:
+        return None
+    return datetime(latest_date.year, latest_date.month, latest_date.day, tzinfo=timezone.utc) + timedelta(days=1)
+
+
+def open_item_expiry(
+    created_at: datetime,
+    schedule: Schedule | None = None,
+    sequence: int = 0,
+    *,
+    text: str = "",
+) -> datetime:
     created_at = normalize_utc(created_at, field="created_at")
     due_at = schedule.at(sequence) if schedule is not None else None
-    expiry = (due_at + OPEN_ITEM_AFTER_DUE_GRACE
-              if due_at is not None and due_at > created_at else created_at + OPEN_ITEM_TTL)
+    if due_at is not None and due_at > created_at:
+        expiry = due_at + OPEN_ITEM_AFTER_DUE_GRACE
+    else:
+        expiry = created_at + OPEN_ITEM_TTL
+        if schedule is None and text:
+            deadline = extract_explicit_deadline(text, created_at=created_at)
+            if deadline is not None:
+                expiry = min(expiry, deadline + OPEN_ITEM_AFTER_DUE_GRACE)
     return min(expiry, created_at + OPEN_ITEM_MAX_LIFETIME)
 
 
@@ -267,8 +320,20 @@ class Memo:
             raise AgendaError("invalid_activity_count", "open-loop activity counters must be nonnegative integers")
 
     def expired(self, at: datetime) -> bool:
-        return (self.state == "active" and self.purpose == "open_loop" and self.expires_at is not None
-                and normalize_utc(at, field="observed_at") >= self.expires_at)
+        if self.state != "active" or self.purpose != "open_loop":
+            return False
+        effective_expiry = self.expires_at
+        if self.schedule is None and self.created_at is not None:
+            # Cap date-bound unscheduled open_loop memos to deadline + grace unless
+            # the memo was explicitly reopened beyond its original default TTL.
+            if effective_expiry is None or effective_expiry <= self.created_at + OPEN_ITEM_TTL:
+                text_expiry = open_item_expiry(
+                    self.created_at, None, self.sequence, text=f"{self.title}\n{self.body}"
+                )
+                effective_expiry = (
+                    text_expiry if effective_expiry is None else min(effective_expiry, text_expiry)
+                )
+        return effective_expiry is not None and normalize_utc(at, field="observed_at") >= effective_expiry
 
 
 @dataclass(frozen=True)

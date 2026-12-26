@@ -16,7 +16,7 @@ from companion_v2.decision.contract import (
     REPLY_STYLES,
 )
 from companion_v2.decision.conversation import decision_advice
-from companion_v2.decision.store import LayaSettingsError
+from companion_v2.decision.store import LayaSettingsError, resolve_decision_context_limits
 from companion_v2.execution.models import require, stamp
 from .group_admission import group_trigger_facts
 
@@ -38,33 +38,85 @@ _PRE_GATE_FALLBACK_REASONS = frozenset({
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
-def _recent_private_messages(application, context, event_id, at):
-    """Read a small, authorized history window and keep the current turn separate."""
+def resolve_service_decision_context_limits(service=None, *, fallback_values=None) -> dict:
+    """Resolve effective 3-tier + manual override context limits from a Laya service or settings dict."""
+    if service is not None:
+        getter = getattr(service, "context_limits", None)
+        if callable(getter):
+            try:
+                res = getter()
+                if isinstance(res, Mapping):
+                    return dict(res)
+            except Exception:
+                pass
+        elif isinstance(getter, Mapping):
+            return dict(getter)
+        raw_store = getattr(service, "store", None)
+        raw_reader = getattr(raw_store, "raw", None)
+        if callable(raw_reader):
+            try:
+                cfg = raw_reader()
+                if isinstance(cfg, Mapping):
+                    return resolve_decision_context_limits(
+                        cfg, astrbot_context=getattr(service, "astrbot_context", None)
+                    )
+            except Exception:
+                pass
+    if isinstance(fallback_values, Mapping):
+        return resolve_decision_context_limits(fallback_values)
+    return resolve_decision_context_limits({})
+
+
+def resolve_application_decision_context_limits(application, context=None, *, service=None) -> dict:
+    """Resolve effective decision context limits via ``application.laya_decision_resolver``."""
+    svc = service
+    if svc is None and application is not None:
+        resolver = getattr(application, "laya_decision_resolver", None)
+        if callable(resolver):
+            try:
+                svc = resolver(context)
+            except Exception:
+                svc = None
+    return resolve_service_decision_context_limits(svc)
+
+
+def _recent_private_messages(application, context, event_id, at, *, context_limits=None):
+    """Read a bounded, authorized history window sized to the active decision tier."""
+    limits = context_limits if isinstance(context_limits, Mapping) else resolve_application_decision_context_limits(application, context)
+    eff_private = max(4, int(limits.get("private_messages") or 6))
+    eff_chars = max(360, int(limits.get("private_msg_chars") or 360))
+    fetch_limit = max(6, eff_private + 2)
+    fetch_max_chars = max(2400, eff_private * max(600, eff_chars + 120))
+    per_msg_cap = max(600, eff_chars)
     try:
         from companion_v2.conversation.private_history import PrivateConversationHistory
 
         history = PrivateConversationHistory(application.background_history)
-        snapshot = history.capture(context, at, limit=6, max_chars=2400,
+        snapshot = history.capture(context, at, limit=fetch_limit, max_chars=fetch_max_chars,
                                   exclude_event_id=event_id, action="conversation.reply")
         items = history.read(snapshot, context, at, action="conversation.reply")
     except Exception as error:
         logger.debug("[CompanionV2] Laya 私聊历史暂不可用 error_type=%s", type(error).__name__)
         return []
-    recent, remaining = [], 1800
+    recent, remaining = [], max(1800, eff_private * max(480, eff_chars + 80))
     for item in items:
         role = item.get("role")
         body = str(item.get("text", "")).strip()
         if role not in ("user", "assistant") or not body or remaining <= 0:
             continue
-        body = body[:min(600, remaining)]
+        body = body[:min(per_msg_cap, remaining)]
         recent.append({"role": role, "text": body,
                        "at": item.get("received_at") or item.get("delivered_at") or ""})
         remaining -= len(body)
-    return recent
+    return recent[-eff_private:]
 
 
-def _recent_group_bot_messages(application, context, event_id, at):
+def _recent_group_bot_messages(application, context, event_id, at, *, context_limits=None):
     """Read only this authorized group's actual bot send returns across all speakers."""
+    limits = context_limits if isinstance(context_limits, Mapping) else resolve_application_decision_context_limits(application, context)
+    eff_bot = max(4, int(limits.get("group_bot_messages") or 8))
+    eff_chars = max(280, int(limits.get("group_msg_chars") or 280))
+    fetch_limit = max(12, eff_bot + 4)
     try:
         messages = application.messages
         require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
@@ -77,12 +129,12 @@ def _recent_group_bot_messages(application, context, event_id, at):
 
         use_group = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
         candidates = (
-            group_rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=12)
+            group_rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=fetch_limit)
             if use_group
-            else rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=12)
+            else rows(messages.runtime, context, end=stamp(at), kind="assistant", limit=fetch_limit)
         )
         recent = []
-        remaining = 2800
+        remaining = max(2800, eff_bot * max(400, eff_chars + 120))
         with validation_batch(messages.runtime, at):
             obs_ids = [
                 row["observation_id"]
@@ -152,8 +204,13 @@ def _role_state_summary(application, context, *, at=None):
     return summary or None
 
 
-def core_decision_facts(event, prepared, application, *, at):
+def core_decision_facts(event, prepared, application, *, at, context_limits=None):
     native, context = prepared.get("native_input"), prepared.get("context")
+    resolved_limits = (
+        context_limits
+        if isinstance(context_limits, Mapping)
+        else resolve_application_decision_context_limits(application, context)
+    )
     scope = getattr(context, "scope", None)
     account = str(getattr(scope, "account_id", "") or "")
     sender = str(getattr(getattr(native, "principal", None), "native_account_id", "") or "")
@@ -229,9 +286,12 @@ def core_decision_facts(event, prepared, application, *, at):
         if participation is not None:
             items, turns = participation.admission.native_participation_history(
                 context, prepared.get("instruction", ""), at=at)
-            remaining, recent = 9600, []
+            eff_group = max(8, int(resolved_limits.get("group_member_messages") or resolved_limits.get("group_messages") or 18))
+            eff_bot = max(4, int(resolved_limits.get("group_bot_messages") or 8))
+            eff_grp_chars = max(280, int(resolved_limits.get("group_msg_chars") or 280))
+            remaining, recent = max(9600, eff_group * max(500, eff_grp_chars + 160)), []
             current_event_id = prepared.get("event_id") or getattr(native, "event_id", None)
-            for item in reversed(items[-20:]):
+            for item in reversed(items[-(eff_group + 2):]):
                 if current_event_id and item.get("event_id") == current_event_id:
                     continue
                 body = str(item.get("text", ""))[:min(800, remaining)]
@@ -249,9 +309,9 @@ def core_decision_facts(event, prepared, application, *, at):
                 remaining -= len(body)
                 if remaining <= 0:
                     break
-            facts["recent_group_messages"] = list(reversed(recent))
+            facts["recent_group_messages"] = list(reversed(recent))[-eff_group:]
             bot_msgs = _recent_group_bot_messages(
-                application, context, current_event_id, at)
+                application, context, current_event_id, at, context_limits=resolved_limits)
             if not bot_msgs:
                 recent_bot_fn = getattr(participation.admission, "recent_bot_messages", None)
                 if callable(recent_bot_fn):
@@ -259,12 +319,12 @@ def core_decision_facts(event, prepared, application, *, at):
                         hydrated = recent_bot_fn(context, prepared.get("instruction", ""), at=at)
                         bot_msgs = [
                             {"text": str(m.get("text", ""))[:500], "returned_at": str(m.get("returned_at", ""))}
-                            for m in (hydrated or ())[-8:]
+                            for m in (hydrated or ())[-eff_bot:]
                             if isinstance(m, Mapping) and str(m.get("text", "")).strip()
                         ]
                     except Exception:
                         bot_msgs = []
-            facts["recent_group_bot_messages"] = bot_msgs
+            facts["recent_group_bot_messages"] = bot_msgs[-eff_bot:]
             from companion_v2.conversation.group_observation import parse_moment
             facts["recent_bot_send_returns"] = [{"addressed_speaker_id": turn.get("speaker_id"),
                 "returned_at": turn.get("returned_at"),
@@ -272,7 +332,8 @@ def core_decision_facts(event, prepared, application, *, at):
                 for turn in turns[-3:] if parse_moment(turn.get("returned_at")) is not None]
     elif context is not None:
         facts["recent_private_messages"] = _recent_private_messages(
-            application, context, prepared.get("event_id") or getattr(native, "event_id", None), at)
+            application, context, prepared.get("event_id") or getattr(native, "event_id", None), at,
+            context_limits=resolved_limits)
     state_summary = _role_state_summary(application, context, at=at)
     if state_summary:
         facts["role_state_summary"] = state_summary

@@ -650,7 +650,7 @@ def clear_local_probe_cache(api_base: str | None = None) -> None:
         if api_base is None:
             _LOCAL_PROBE_CACHE.clear()
         else:
-            _LOCAL_PROBE_CACHE.pop(str(api_base).rstrip("/"), None)
+            _LOCAL_PROBE_CACHE.pop(str(api_base).strip().rstrip("/"), None)
 
 
 def _read_ref_audio_cached(path: str) -> bytes | None:
@@ -1114,8 +1114,9 @@ def ensure_breeze_provider(logger=None) -> str:
                         ):
                             impl = LOCAL_IMPL_OFFICIAL
                             probe_info = info
-                    elif 400 <= status < 500:
-                        # 404/405/400 definitively indicate an MLX/non-official endpoint.
+                    elif status in (400, 404, 405):
+                        # 404/405/400 definitively indicate an MLX/non-official endpoint;
+                        # 401/403 (auth failure) or 429 (rate limit) must not be cached as MLX.
                         deterministic = True
                 except Exception as error:  # 探测只是择优，瞬时失败当次按 mlx 兜底但不永锁
                     _DEFAULT_LOGGER.debug(

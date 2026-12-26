@@ -48,6 +48,7 @@ from .retention import (
 
 
 logger = getLogger(__name__)
+INPUT_CHANGE_REASONS = frozenset({"planning_inputs_changed", "state_inputs_changed"})
 
 
 def outcome(method):
@@ -841,7 +842,8 @@ class TaskSupervisor:
     @outcome
     def abandon(self, claim: TaskClaim, *, reason: str) -> TaskRecord:
         """Fence an attempt whose worker may still run. Keep its physical slot reserved."""
-        if reason not in ("timeout", "worker_error", "permission_changed", "runner_cancelled", "supervisor_restart"):
+        if reason not in INPUT_CHANGE_REASONS and reason not in (
+                "timeout", "worker_error", "permission_changed", "runner_cancelled", "supervisor_restart"):
             raise ValueError("unknown abandonment reason")
         with self.runtime.transaction():
             self._active()
@@ -874,7 +876,8 @@ class TaskSupervisor:
     @outcome
     def stop(self, claim: TaskClaim, *, reason: str) -> TaskRecord:
         """Called only after the supervised coroutine has actually terminated."""
-        if reason not in ("timeout", "worker_error", "permission_changed", "runner_cancelled", "cancelled"):
+        if reason not in INPUT_CHANGE_REASONS and reason not in (
+                "timeout", "worker_error", "permission_changed", "runner_cancelled", "cancelled"):
             raise ValueError("unknown stop reason")
         with self.runtime.transaction():
             self._active()

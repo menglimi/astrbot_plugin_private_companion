@@ -142,6 +142,40 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         with self.assertRaises(TaskError):
             qzone_image(album, other_role, image_ids[0].split(":")[1], 0)
 
+    async def test_cover_above_chat_budget_uses_the_same_verified_native_receipt(self):
+        from companion_v2.conversation.content.cover_assets import ContentCoverService
+        from companion_v2.storage.image_payloads import load_image
+
+        self.grant(self.important, SCOPE, "extension.tool.invoke")
+        app = (await self.image_host()).application
+        context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
+                              AudienceRef(SCOPE, (self.important.subject,)))
+        with BytesIO() as buffer:
+            Image.new("RGB", (1400, 1300)).save(buffer, format="PNG", compress_level=0)
+            raw = buffer.getvalue()
+        self.assertGreater(len(raw), MAX_IMAGE_BYTES)
+
+        async def large_image(invocation, references, before_dispatch):
+            await before_dispatch()
+            self.image_backend.calls.append((invocation, references))
+            return self.image_backend.result_type(images=(raw,), receipt={"backend": "synthetic"})
+
+        self.image_backend.execute = large_image
+        request = dict(work_id="work", version_id="draft", title="城市", operation_key="auto-cover")
+        asset = await app.work_covers.generate(context, **request)
+        self.assertIsNotNone(asset)
+        self.assertEqual(load_image(self.runtime.data_root, asset["marker"].encode("ascii")), raw)
+        covers = ContentCoverService(self.runtime, context=context)
+        covers.associate(work_id="work", version_id="draft", basis_hash=digest("text"), asset=asset,
+                         settings={"cover_enabled": True, "max_covers_per_work": 2})
+        self.assertEqual(covers.for_version("work", "draft").asset, asset)
+        task = self.runtime.read_one("SELECT * FROM execution_tasks WHERE kind = 'content.work.cover'", ())
+        record = json.loads(task["record_json"])
+        self.assertEqual((task["state"], record["effect"]), ("succeeded", "committed"))
+        self.assertTrue(record["operation_id"] and record["receipt_ref"])
+        await app.work_covers.generate(context, **request)
+        self.assertEqual(len(self.image_backend.calls), 1)
+
     async def test_oversized_outfit_keeps_native_receipt_and_shows_local_failure(self):
         from companion_v2.references.configuration import configuration_fields as reference_fields
 

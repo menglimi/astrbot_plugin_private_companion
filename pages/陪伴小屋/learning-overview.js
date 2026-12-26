@@ -452,7 +452,7 @@ window.CompanionLearningOverviewPage = (() => {
       ${track}
       ${data.confirming?`<div class="lh-review-confirm" role="alertdialog" aria-label="确认${ACTIONS[data.confirming.action]}"><span>${ACTIONS[data.confirming.action]}这条记录？</span><button type="button" data-lh-confirm="yes">确认${ACTIONS[data.confirming.action]}</button><button type="button" data-lh-confirm="no">取消</button></div>`:""}
       ${data.loading&&!data.settled?`<p class="lh-empty">正在读取…</p>`:""}`;
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
 
   function openRecord(item) {

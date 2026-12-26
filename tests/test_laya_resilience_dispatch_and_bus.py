@@ -1439,10 +1439,11 @@ def test_invoke_default_post_enforces_wall_clock_timeout_on_slow_drip(monkeypatc
     assert snap["consecutive_failures"] == 0
     assert snap["state"] == "closed"
 
-    # A real (>= 1.0s) timeout DOES record against the breaker.
+    # A real (>= 1.0s) timeout DOES record against the breaker (operator parent=1.0s).
+    client_real = LayaDecisionClient(mode="remote", endpoint=endpoint, timeout_seconds=1.0)
     with pytest.raises(LayaClientError) as err_real:
         asyncio.run(
-            client.classify_passive_posture(
+            client_real.classify_passive_posture(
                 {"scope_kind": "private", "user_text": "测试真实超时"},
                 timeout_seconds=1.0,
             )
@@ -2056,11 +2057,12 @@ def test_laya_lane_concurrency_limits_and_background_timeout_cap(monkeypatch):
     fg_client = LayaDecisionClient(mode="remote", endpoint=endpoint, timeout_seconds=3, lane=LANE_REALTIME_CHAT,
                                    foreground_max_concurrency=8)
 
-    # Explicit child timeouts are never clamped downward by a shorter parent
+    # Explicit child timeouts are never clamped downward by a shorter parent;
+    # remote modes lift short 1.5s local-4B timeouts up to min(parent=3.0, 5.0)=3.0.
     assert fg_client._effective_timeout(5.0) == 5.0
     assert bg_client._effective_timeout(4.5) == 4.5
     assert bg_client._effective_timeout(15.0) == 15.0
-    assert fg_client._effective_timeout(1.5) == 1.5
+    assert fg_client._effective_timeout(1.5) == 3.0
     assert fg_client._effective_timeout(None) == 3.0
 
     bg_active = {"cur": 0, "max": 0}

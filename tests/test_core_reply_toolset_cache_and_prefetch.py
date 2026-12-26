@@ -781,6 +781,91 @@ class CoreReplyToolsetCacheAndPrefetchTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 rt.close()
 
+    def test_manifest_cache_invalidates_immediately_when_image_backend_or_switches_change(self):
+        from astrbot_host.core_reply_tools import CoreReplyToolSession, clear_core_reply_tool_caches
+
+        clear_core_reply_tool_caches()
+        ctx = _make_context(ScopeKind.PRIVATE)
+        image_spec = ToolSpec(
+            action="image.generate",
+            description="Generate an image",
+            parameters_json='{"type":"object","properties":{"prompt":{"type":"string"}}}',
+        )
+        runtime = SimpleNamespace(_write_epoch=1, _write_owner_thread_id=None, read_one=lambda *a, **kw: None)
+        backend_box = {"backend": SimpleNamespace(revision="rev-off", operations=())}
+        image_enabled = {"image.generate": True, "image.edit": True, "image.mask_edit": True}
+
+        class _NativePortStub:
+            def __init__(self):
+                self.image_enabled = image_enabled
+
+            def image_extension_api(self):
+                return SimpleNamespace(
+                    companion_v2_native=lambda: SimpleNamespace(
+                        owner=SimpleNamespace(backend=backend_box["backend"]),
+                    ),
+                )
+
+        native_port = _NativePortStub()
+        provider_sentinel = object()
+
+        def _catalog_for(_context):
+            if (native_port.image_enabled.get("image.generate")
+                    and "generate" in backend_box["backend"].operations):
+                return (image_spec,)
+            return ()
+
+        app = SimpleNamespace(
+            runtime=runtime,
+            messages=SimpleNamespace(reference_materials=None, memory_context=None),
+            state_maintenance=None,
+            phone_actions=None,
+            relay_settings=None,
+            native_tool_port=native_port,
+            config={},
+            require_running=lambda: None,
+            tasks=SimpleNamespace(now=lambda: NOW),
+        )
+        app.tools = SimpleNamespace(
+            catalog=(),
+            agenda=False,
+            diagnostics=None,
+            memory=None,
+            calendar=None,
+            group_participation=None,
+            group_memory=None,
+            acquaintance=None,
+            weather=None,
+            semantic=None,
+            external=SimpleNamespace(providers={"image.generate": provider_sentinel}, catalog_for=_catalog_for),
+            authoring=None,
+            _memory_is_external=lambda _c: False,
+        )
+        state = {
+            "prepared": {"context": ctx, "event_id": "turn-hot-reload"},
+            "authorize": lambda *a, **kw: True,
+        }
+        event = _DummyEvent(state)
+
+        # 1) Boot with V2 image backend disabled -> manifest cached WITHOUT image.generate.
+        s1 = CoreReplyToolSession(event, state, app)
+        actions_before = [item.spec.action for item in s1.catalog()]
+        self.assertNotIn("image.generate", actions_before)
+
+        # 2) User enables V2 image backend in dashboard (same SQLite _write_epoch=1, same external.providers id!).
+        backend_box["backend"] = SimpleNamespace(revision="rev-on", operations=("generate", "edit"))
+        s2 = CoreReplyToolSession(event, state, app)
+        actions_after_enable = [item.spec.action for item in s2.catalog()]
+        self.assertIn("image.generate", actions_after_enable,
+                      "enabling V2 image backend must bust manifest cache immediately without AstrBot restart")
+
+        # 3) User toggles image.generate switch OFF in model_image_routes.json -> immediately removed.
+        native_port.image_enabled = {**native_port.image_enabled, "image.generate": False}
+        s3 = CoreReplyToolSession(event, state, app)
+        actions_after_toggle = [item.spec.action for item in s3.catalog()]
+        self.assertNotIn("image.generate", actions_after_toggle,
+                         "toggling image.generate switch must bust manifest cache immediately without restart")
+
 
 if __name__ == "__main__":
     unittest.main()

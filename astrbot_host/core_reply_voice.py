@@ -1,10 +1,14 @@
 """Apply configured TTS to authorized AstrBot core replies."""
 
+from collections import OrderedDict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import asyncio
 import inspect
 import re
-import asyncio
-from collections.abc import Mapping
+import threading
+import time
 from typing import Any
 
 from astrbot.api import logger
@@ -55,13 +59,296 @@ from companion_v2.conversation.voice_markup import (
 from .voice import VoiceAudioTooLargeError, _http_status_code, _sanitize_tts_error_detail, singsing_config_origin
 
 
+from companion_v2.execution.models import digest
+from companion_v2.foundation.refs import normalize_utc
 from companion_v2.storage.tuning_config import active_tts_max_concurrency
 
 MAX_CONCURRENT_TTS = 3
 MAX_CHUNK_ESTIMATED_SECONDS = 75.0
+MAX_DEFERRED_REPAIR_TIMEOUT_SECONDS = 20.0
+DEFERRED_REPAIR_BUDGET_FRACTION = 0.4
 # Turns are synthesized segment by segment; the turn-wide <pc_instr> note is
 # lifted once and cached on the reply context under this key.
 TURN_INSTRUCTIONS_KEY = "_voice_turn_instructions"
+
+_VOICE_RUNTIME_EVENTS_LOCK = threading.Lock()
+_VOICE_RUNTIME_EVENTS_MAX_ROUTES = 64
+_VOICE_RUNTIME_EVENTS_MAX_PER_ROUTE = 12
+_VOICE_RUNTIME_EVENTS: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+
+
+def voice_route_key(context) -> str:
+    """Return the exact redacted route fingerprint shared with ``conversation_voice_cooldowns``."""
+    scope = getattr(context, "scope", None)
+    role_binding = getattr(context, "role_binding", None)
+    role = getattr(role_binding, "role", None)
+    if scope is None or role is None:
+        return ""
+    kind = getattr(getattr(scope, "kind", None), "value", None)
+    installation_id = getattr(scope, "installation_id", None)
+    platform = getattr(scope, "platform", None)
+    bot_id = getattr(scope, "bot_id", None)
+    account_id = getattr(scope, "account_id", None)
+    conversation_id = getattr(scope, "conversation_id", None)
+    if not (installation_id and platform and kind and conversation_id):
+        return ""
+    try:
+        return digest([
+            installation_id,
+            platform,
+            kind,
+            bot_id,
+            account_id,
+            conversation_id,
+            role,
+        ])
+    except Exception:
+        return ""
+
+
+def _parse_utc_iso(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def inspect_voice_route_cooldown(delivery_or_runtime, context, *, now: datetime | None = None) -> dict[str, Any]:
+    """Read-only inspection of active window voice cooldown for ``context`` (never mutates DB)."""
+    result: dict[str, Any] = {"active": False, "until_at": None, "remaining_seconds": None}
+    if delivery_or_runtime is None or context is None:
+        return result
+    rem_getter = getattr(delivery_or_runtime, "remaining_core_route_cooldown", None)
+    if callable(rem_getter):
+        try:
+            raw_rem = rem_getter(context)
+            if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool):
+                rem = max(0.0, float(raw_rem))
+                result["active"] = rem > 0
+                result["remaining_seconds"] = round(rem, 1)
+                return result
+        except Exception:
+            pass
+    runtime = getattr(delivery_or_runtime, "runtime", None)
+    if runtime is None and callable(getattr(delivery_or_runtime, "read_one", None)):
+        runtime = delivery_or_runtime
+    if runtime is None or not callable(getattr(runtime, "read_one", None)):
+        return result
+    route_key = voice_route_key(context)
+    if not route_key:
+        return result
+    try:
+        row = runtime.read_one(
+            "SELECT part_id, until_at FROM conversation_voice_cooldowns WHERE route_key = ?",
+            (route_key,),
+        )
+    except Exception:
+        return result
+    if row is None:
+        return result
+    until_raw = row["until_at"] if isinstance(row, Mapping) or hasattr(row, "keys") else getattr(row, "until_at", None)
+    until_dt = _parse_utc_iso(until_raw)
+    if until_dt is None:
+        return result
+    clock_now = now
+    if clock_now is None:
+        clock = getattr(delivery_or_runtime, "now", None)
+        if callable(clock):
+            try:
+                clock_now = clock()
+            except Exception:
+                clock_now = None
+    if clock_now is None:
+        clock_now = datetime.now(timezone.utc)
+    try:
+        now_dt = normalize_utc(clock_now, field="voice_cooldown_clock")
+    except Exception:
+        now_dt = clock_now if clock_now.tzinfo is not None else clock_now.replace(tzinfo=timezone.utc)
+    remaining = (until_dt - now_dt).total_seconds()
+    if remaining <= 0:
+        return {"active": False, "until_at": None, "remaining_seconds": 0.0}
+    return {
+        "active": True,
+        "until_at": until_dt.isoformat(),
+        "remaining_seconds": round(remaining, 1),
+    }
+
+
+def record_voice_runtime_event(
+    context,
+    *,
+    state: str,
+    reason: str = "",
+    event_ref: str = "",
+    gate_reason: str = "",
+    error_type: str = "",
+    http_status: int | None = None,
+    cooldown_seconds: int | None = None,
+    remaining_seconds: float | None = None,
+    provider_id: str = "",
+    tier: str = "",
+    observed_at: str | None = None,
+) -> dict[str, Any]:
+    """Append a bounded, secret-free voice delivery/skip record for read-only diagnostics."""
+    entry: dict[str, Any] = {
+        "state": str(state or "unknown"),
+        "observed_at": observed_at or datetime.now(timezone.utc).isoformat(),
+    }
+    if reason:
+        entry["reason"] = str(reason)
+    if event_ref:
+        entry["event_ref"] = str(event_ref)[:64]
+    if gate_reason:
+        entry["gate_reason"] = str(gate_reason)[:80]
+    if error_type:
+        entry["error_type"] = str(error_type)[:80]
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        entry["http_status"] = http_status
+    if isinstance(cooldown_seconds, int) and not isinstance(cooldown_seconds, bool):
+        entry["cooldown_seconds"] = cooldown_seconds
+    if isinstance(remaining_seconds, (int, float)) and not isinstance(remaining_seconds, bool):
+        entry["remaining_seconds"] = round(max(0.0, float(remaining_seconds)), 1)
+    if provider_id:
+        entry["provider_id"] = str(provider_id)[:80]
+    if tier:
+        entry["tier"] = str(tier)[:32]
+    key = voice_route_key(context)
+    if not key:
+        return entry
+    with _VOICE_RUNTIME_EVENTS_LOCK:
+        bucket = _VOICE_RUNTIME_EVENTS.get(key)
+        if bucket is None:
+            bucket = deque(maxlen=_VOICE_RUNTIME_EVENTS_MAX_PER_ROUTE)
+            _VOICE_RUNTIME_EVENTS[key] = bucket
+        else:
+            _VOICE_RUNTIME_EVENTS.move_to_end(key)
+        bucket.append(entry)
+        while len(_VOICE_RUNTIME_EVENTS) > _VOICE_RUNTIME_EVENTS_MAX_ROUTES:
+            _VOICE_RUNTIME_EVENTS.popitem(last=False)
+    return entry
+
+
+def get_recent_voice_runtime_events(context, *, limit: int = 8) -> tuple[dict[str, Any], ...]:
+    """Return recent secret-free voice runtime events for ``context`` (oldest to newest)."""
+    key = voice_route_key(context)
+    if not key:
+        return ()
+    capped = max(1, min(int(limit), _VOICE_RUNTIME_EVENTS_MAX_PER_ROUTE))
+    with _VOICE_RUNTIME_EVENTS_LOCK:
+        bucket = _VOICE_RUNTIME_EVENTS.get(key)
+        if not bucket:
+            return ()
+        return tuple(dict(item) for item in list(bucket)[-capped:])
+
+
+def reset_voice_runtime_events(context=None) -> None:
+    """Clear recorded in-memory voice runtime diagnostic events (all or one route)."""
+    with _VOICE_RUNTIME_EVENTS_LOCK:
+        if context is None:
+            _VOICE_RUNTIME_EVENTS.clear()
+            return
+        key = voice_route_key(context)
+        if key:
+            _VOICE_RUNTIME_EVENTS.pop(key, None)
+
+
+def _deferred_voice_total_budget(policy: VoiceReplyPolicy) -> float:
+    budget = tts_wait_budget(policy, segment_index=0, segment_count=1, whole_reply=True)
+    if isinstance(budget, (int, float)) and budget > 0:
+        return float(budget)
+    raw = getattr(policy, "timeout_seconds", 60)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = 60.0
+    return max(1.0, val)
+
+
+def compute_deferred_repair_timeout(
+    remaining_seconds: float,
+    *,
+    policy_timeout: float | None = None,
+) -> float:
+    """Cap deferred voice authoring repair at ``min(20s, remaining * 0.4)``."""
+    rem = max(0.0, float(remaining_seconds))
+    cap = min(MAX_DEFERRED_REPAIR_TIMEOUT_SECONDS, rem * DEFERRED_REPAIR_BUDGET_FRACTION)
+    if isinstance(policy_timeout, (int, float)) and policy_timeout > 0:
+        cap = min(cap, float(policy_timeout))
+    return cap
+
+
+_TEXT_ONLY_SUPPRESSION_REASONS = frozenset({"explicit_text_only", "user_text_only_request"})
+
+
+def _apply_explicit_voice_gate_exemption(delivery_gate, tier: VoiceIntentTier):
+    """Align ``VoiceIntentTier.EXPLICIT`` exemption across all voice delivery entrypoints.
+
+    Explicit voice / ASMR / singing requests are never silently dropped by ambient
+    Tier-1 or delivery heuristics — only an explicit ``text_only`` request overrides them.
+    """
+    if (
+        not delivery_gate.allow
+        and tier is VoiceIntentTier.EXPLICIT
+        and delivery_gate.reason not in _TEXT_ONLY_SUPPRESSION_REASONS
+    ):
+        reason = (
+            "explicit_voice_exempt_from_min_chars"
+            if delivery_gate.reason == "short_reply_below_min_speech_chars"
+            else "explicit_voice_exempt"
+        )
+        return replace(delivery_gate, allow=True, reason=reason)
+    return delivery_gate
+
+
+def _handle_voice_cooldown_skip(
+    core,
+    prepared,
+    note: dict[str, Any],
+    delivery,
+    context,
+    cooldown: int,
+    *,
+    tier: VoiceIntentTier | None = None,
+) -> dict[str, Any]:
+    """Log and record a structured redacted cooldown skip when ``claim_core_route`` returns None."""
+    event_ref = str(prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown")
+    cd_state = inspect_voice_route_cooldown(delivery, context)
+    remaining = cd_state.get("remaining_seconds")
+    cooldown_int = int(cooldown)
+    note["state"] = "cooldown"
+    note["cooldown_seconds"] = cooldown_int
+    if remaining is not None:
+        note["remaining_seconds"] = remaining
+    skip_record: dict[str, Any] = {
+        "reason": "cooldown",
+        "remaining_seconds": remaining,
+        "cooldown_seconds": cooldown_int,
+        "event_ref": event_ref,
+    }
+    if isinstance(core, dict):
+        core["last_voice_skip"] = dict(skip_record)
+    record_voice_runtime_event(
+        context,
+        state="cooldown",
+        reason="cooldown",
+        event_ref=event_ref,
+        cooldown_seconds=cooldown_int,
+        remaining_seconds=remaining,
+        tier=tier.value if tier is not None else "",
+    )
+    logger.info(
+        "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=cooldown "
+        "cooldown_seconds=%d remaining_seconds=%s",
+        event_ref,
+        cooldown_int,
+        f"{remaining:.1f}" if isinstance(remaining, (int, float)) else "unknown",
+    )
+    return skip_record
 
 
 def _max_concurrent_tts(policy=None) -> int:
@@ -963,8 +1250,8 @@ def _voice_only_plain_fallback_speech(core, prepared, visible, policy, *, checke
             return ""
     if isinstance(prepared, Mapping):
         original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
-        from .core_reply_voice_authoring import is_text_only_request
-        if is_text_only_request(original, turn_intent_bundle=prepared.get("laya_turn_bundle")):
+        from companion_v2.conversation.multimodal_gate import is_text_only_request
+        if is_text_only_request(original, turn_intent_bundle=_prepared_turn_intent_bundle(prepared)):
             return ""
     detected = detected_speech_language(visible)
     if policy.language != "zh" and detected and detected != policy.language:
@@ -1094,11 +1381,25 @@ async def _render_chunk(
     whole,
     chunk_index: int | None = None,
     chunk_count: int = 1,
+    deadline: float | None = None,
 ):
     language = detected_speech_language(chunk) or policy.language
+    effective_timeout = float(policy.timeout_seconds)
+    budget = tts_wait_budget(
+        policy,
+        segment_index=segment_index,
+        segment_count=segment_count,
+        whole_reply=whole,
+    )
+    if deadline is not None:
+        remaining_deadline = deadline - time.monotonic()
+        if remaining_deadline <= 0:
+            raise TimeoutError("voice_turn_deadline_exceeded")
+        effective_timeout = min(effective_timeout, remaining_deadline)
+        budget = min(budget, remaining_deadline) if budget is not None else remaining_deadline
     render_options = {
         "provider_id": policy.provider_for_language(kind, language=language),
-        "timeout_seconds": policy.timeout_seconds,
+        "timeout_seconds": effective_timeout,
     }
     failure_report: dict[str, Any] = {}
     if _callable_accepts_kwarg(renderer, "failure_report"):
@@ -1141,12 +1442,6 @@ async def _render_chunk(
             platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
         render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
     render = renderer(context, chunk, **render_options)
-    budget = tts_wait_budget(
-        policy,
-        segment_index=segment_index,
-        segment_count=segment_count,
-        whole_reply=whole,
-    )
     if budget is not None:
         audio = await asyncio.wait_for(render, timeout=budget)
     else:
@@ -1187,6 +1482,7 @@ async def _render_chunk_with_retry(
     chunk_index: int | None = None,
     chunk_count: int = 1,
     retry_backoff_seconds: float = 0.5,
+    deadline: float | None = None,
 ):
     """Render one chunk, bisecting once on oversize/timeout or retrying transient multi-chunk errors."""
     async def run_once(piece):
@@ -1196,13 +1492,13 @@ async def _render_chunk_with_retry(
                     event, context, piece, policy,
                     kind=kind, singing=singing, renderer=renderer,
                     segment_index=segment_index, segment_count=segment_count, whole=whole,
-                    chunk_index=chunk_index, chunk_count=chunk_count,
+                    chunk_index=chunk_index, chunk_count=chunk_count, deadline=deadline,
                 )
         return await _render_chunk(
             event, context, piece, policy,
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
-            chunk_index=chunk_index, chunk_count=chunk_count,
+            chunk_index=chunk_index, chunk_count=chunk_count, deadline=deadline,
         )
 
     try:
@@ -1211,6 +1507,8 @@ async def _render_chunk_with_retry(
     except asyncio.CancelledError:
         raise
     except Exception as first_error:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise
         visible_len = len(visible_speech(chunk))
         if isinstance(first_error, (VoiceAudioTooLargeError, TimeoutError)) and visible_len > 80:
             halves = speech_chunks(chunk, max(40, visible_len // 2))
@@ -1224,6 +1522,8 @@ async def _render_chunk_with_retry(
                 and not isinstance(first_error, VoiceAudioTooLargeError)
                 and not (isinstance(first_error, ValueError) and str(first_error).startswith("tts_audio_unavailable"))):
             backoff = max(0.0, float(retry_backoff_seconds))
+            if deadline is not None and time.monotonic() + backoff >= deadline:
+                raise
             if backoff > 0:
                 await asyncio.sleep(backoff)
             record, language = await run_once(chunk)
@@ -1246,6 +1546,7 @@ async def iter_synthesized_chunks_ordered(
     authorize=None,
     semaphore=None,
     report=None,
+    deadline: float | None = None,
 ):
     """Synthesize chunks concurrently and yield ``(idx, total, records, language)`` strictly in order.
 
@@ -1272,6 +1573,7 @@ async def iter_synthesized_chunks_ordered(
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 semaphore=sem, allow_transient_retry=allow_retry,
                 chunk_index=idx, chunk_count=total_chunks,
+                deadline=deadline,
             )
         )
         for idx, chunk in enumerate(chunks)
@@ -1775,6 +2077,7 @@ class DeferredVoiceStreamPlan:
     core: dict[str, Any] | None
     renderer: Any
     authorize: Any
+    deadline: float | None = None
 
 
 async def prepare_deferred_whole_voice_stream(
@@ -1799,6 +2102,11 @@ async def prepare_deferred_whole_voice_stream(
         return None
     diagnostics = core.setdefault("_voice_reply_diagnostics", []) if isinstance(core, dict) else []
     singsing = bool(prepared.get("voice_singsing_enabled"))
+    context = prepared.get("context")
+    event_ref = str(prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown")
+    turn_deadline = time.monotonic() + _deferred_voice_total_budget(policy)
+    if isinstance(core, dict):
+        core["_voice_deferred_deadline"] = turn_deadline
     note = {
         "segment": 1,
         "language": policy.language,
@@ -1819,12 +2127,44 @@ async def prepare_deferred_whole_voice_stream(
             note["state"] = "multimodal_gate_suppressed"
             note["gate_reason"] = str(slot_gate.get("reason") or "slot_voice_suppressed")
             note["gate_tier"] = str(slot_gate.get("tier") or "tier1_rule")
+            record_voice_runtime_event(
+                context,
+                state="multimodal_gate_suppressed",
+                reason=note["gate_reason"],
+                gate_reason=note["gate_reason"],
+                event_ref=event_ref,
+            )
             return None
 
-    if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
+    has_wrong_lang = _spans_have_wrong_language(spans, policy)
+    pre_repair_tier = resolve_voice_intent_tier(
+        prepared,
+        spans=spans,
+        singing=bool(singing and singsing),
+        slot_context=slot_context,
+    )
+    should_run_repair = callable(repair_fn) and (
+        has_wrong_lang
+        or (
+            not spans
+            and (
+                policy.conversion_scope != "partial"
+                or pre_repair_tier is VoiceIntentTier.EXPLICIT
+            )
+        )
+    )
+    if should_run_repair:
+        repair_budget = compute_deferred_repair_timeout(
+            turn_deadline - time.monotonic(),
+            policy_timeout=policy.timeout_seconds,
+        )
+        if isinstance(core, dict):
+            core["_voice_repair_timeout_override"] = repair_budget
         try:
+            if repair_budget <= 0:
+                raise TimeoutError("voice_repair_deadline_exceeded")
             await authorize()
-            repaired_spans = await repair_fn()
+            repaired_spans = await asyncio.wait_for(repair_fn(), timeout=repair_budget)
             if repaired_spans:
                 spans = tuple(repaired_spans)
         except asyncio.CancelledError:
@@ -1833,9 +2173,12 @@ async def prepare_deferred_whole_voice_stream(
             note["repair_error_type"] = type(error).__name__
             logger.warning(
                 "[CompanionV2] 核心回复异步整轮语音补全失败 event_ref=%s error_type=%s",
-                prepared.get("event_ref", "unknown"),
+                event_ref,
                 type(error).__name__,
             )
+        finally:
+            if isinstance(core, dict):
+                core.pop("_voice_repair_timeout_override", None)
 
     speech = _join_deferred_whole_speech(visible_text, spans, policy, singsing=singsing)
     effective_singing = bool(singing and singsing)
@@ -1849,6 +2192,13 @@ async def prepare_deferred_whole_voice_stream(
     note["intent_tier"] = tier.value
     if not speech:
         note["state"] = "no_authored_speech"
+        record_voice_runtime_event(
+            context,
+            state="no_authored_speech",
+            reason="no_authored_speech",
+            event_ref=event_ref,
+            tier=tier.value,
+        )
         return None
 
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
@@ -1859,14 +2209,26 @@ async def prepare_deferred_whole_voice_stream(
         authored_spans=bool(spans),
         slot_context=slot_context,
     )
-    # Explicit voice / ASMR requests are never silently dropped by ambient delivery heuristics
-    # (only an explicit text_only request may override).
-    if not delivery_gate.allow and not (
-        tier is VoiceIntentTier.EXPLICIT and delivery_gate.reason != "explicit_text_only"
-    ):
+    delivery_gate = _apply_explicit_voice_gate_exemption(delivery_gate, tier)
+    if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
         note["gate_tier"] = delivery_gate.tier
+        record_voice_runtime_event(
+            context,
+            state="multimodal_gate_suppressed",
+            reason=delivery_gate.reason,
+            gate_reason=delivery_gate.reason,
+            event_ref=event_ref,
+            tier=tier.value,
+        )
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+            "reason=%s tier=%s segment=1/1",
+            event_ref,
+            delivery_gate.reason,
+            delivery_gate.tier,
+        )
         return None
 
     chunks = progressive_speech_chunks(
@@ -1881,7 +2243,6 @@ async def prepare_deferred_whole_voice_stream(
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
-    context = prepared.get("context")
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
@@ -1896,7 +2257,7 @@ async def prepare_deferred_whole_voice_stream(
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
-            note["state"] = "cooldown"
+            _handle_voice_cooldown_skip(core, prepared, note, delivery, context, cooldown, tier=tier)
             return None
 
     return DeferredVoiceStreamPlan(
@@ -1913,6 +2274,7 @@ async def prepare_deferred_whole_voice_stream(
         core=core if isinstance(core, dict) else None,
         renderer=renderer,
         authorize=authorize,
+        deadline=turn_deadline,
     )
 
 
@@ -1926,6 +2288,7 @@ async def stream_deferred_whole_voice(
     """Yield ordered per-chunk ``MessageChain`` payloads from ``plan`` as each chunk finishes."""
     chunk_report = report if isinstance(report, dict) else {}
     yielded_any = False
+    event_ref = str(prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown")
     try:
         await plan.authorize()
         if isinstance(plan.core, dict) and plan.claim is not None:
@@ -1944,6 +2307,7 @@ async def stream_deferred_whole_voice(
             authorize=None,
             semaphore=None,
             report=chunk_report,
+            deadline=plan.deadline,
         ):
             plan.note["language"] = language
             yielded_any = True
@@ -1962,9 +2326,18 @@ async def stream_deferred_whole_voice(
         plan.note["state"] = "synthesis_failed"
         plan.note["error_type"] = type(error).__name__
         plan.note["error_reason"] = reason
+        record_voice_runtime_event(
+            plan.context,
+            state="synthesis_failed",
+            reason=type(error).__name__,
+            error_type=type(error).__name__,
+            http_status=_http_status_code(error),
+            event_ref=event_ref,
+            tier=plan.tier.value,
+        )
         logger.warning(
             "[CompanionV2] 核心回复渐进式整轮 TTS 异常 event_ref=%s error_type=%s reason=%s",
-            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            event_ref,
             type(error).__name__,
             reason,
         )
@@ -1973,6 +2346,9 @@ async def stream_deferred_whole_voice(
             if isinstance(plan.core, dict):
                 plan.core.pop("_voice_reply_pending_claim", None)
         return
+    finally:
+        if isinstance(plan.core, dict):
+            plan.core.pop("_voice_deferred_deadline", None)
 
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:
@@ -1982,9 +2358,18 @@ async def stream_deferred_whole_voice(
         plan.note["state"] = "synthesis_failed"
         if reasons != "-":
             plan.note["error_reason"] = reasons
+        first_err_type = (chunk_report.get("errors") or ("TTSUnavailable",))[0]
+        record_voice_runtime_event(
+            plan.context,
+            state="synthesis_failed",
+            reason=str(first_err_type),
+            error_type=str(first_err_type),
+            event_ref=event_ref,
+            tier=plan.tier.value,
+        )
         logger.warning(
             "[CompanionV2] 核心回复渐进式整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s reasons=%s",
-            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            event_ref,
             failed_chunks,
             reasons,
         )
@@ -1995,9 +2380,15 @@ async def stream_deferred_whole_voice(
         return
 
     plan.note["state"] = "ready"
+    record_voice_runtime_event(
+        plan.context,
+        state="ready",
+        event_ref=event_ref,
+        tier=plan.tier.value,
+    )
     logger.info(
         "[CompanionV2] 核心回复渐进式整轮 TTS 交付完成 event_ref=%s language=%s chars=%s chunks=%s failed=%s tier=%s",
-        prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+        event_ref,
         plan.note.get("language") or plan.policy.language,
         len(plan.speech),
         chunk_report.get("succeeded", 0),
@@ -2021,6 +2412,7 @@ async def _synthesize_chunks(
     authorize=None,
     semaphore=None,
     report=None,
+    deadline: float | None = None,
 ):
     """Synthesize speech chunks concurrently with per-chunk fault isolation and order preservation."""
     if authorize is not None:
@@ -2031,6 +2423,7 @@ async def _synthesize_chunks(
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
             semaphore=semaphore, chunk_index=0, chunk_count=1,
+            deadline=deadline,
         )
         if isinstance(report, dict):
             report.update(total=1, succeeded=1, failed=0, errors=[])
@@ -2046,6 +2439,7 @@ async def _synthesize_chunks(
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 semaphore=sem, allow_transient_retry=True,
                 chunk_index=idx, chunk_count=total_chunks,
+                deadline=deadline,
             )
         )
         for idx, chunk in enumerate(chunks)
@@ -2580,16 +2974,21 @@ async def prepare_core_reply_voice_message(
         singing=singing,
         core=core,
     )
-    if (
-        not delivery_gate.allow
-        and delivery_gate.reason == "short_reply_below_min_speech_chars"
-        and resolve_voice_intent_tier(prepared, speech=speech, singing=singing) is VoiceIntentTier.EXPLICIT
-    ):
-        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
+    tier = resolve_voice_intent_tier(prepared, speech=speech, singing=singing)
+    note["intent_tier"] = tier.value
+    delivery_gate = _apply_explicit_voice_gate_exemption(delivery_gate, tier)
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
         note["gate_tier"] = delivery_gate.tier
+        record_voice_runtime_event(
+            prepared.get("context") if isinstance(prepared, Mapping) else None,
+            state="multimodal_gate_suppressed",
+            reason=delivery_gate.reason,
+            gate_reason=delivery_gate.reason,
+            event_ref=str(prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown"),
+            tier=tier.value,
+        )
         logger.info(
             "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
             "reason=%s tier=%s segment=%s/%s",
@@ -2613,7 +3012,7 @@ async def prepare_core_reply_voice_message(
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
-            note["state"] = "cooldown"
+            _handle_voice_cooldown_skip(core, prepared, note, delivery, context, cooldown, tier=tier)
             return cleaned_message
 
     chunk_report = {}
@@ -2637,6 +3036,13 @@ async def prepare_core_reply_voice_message(
             result = await _wait_for_whole_reply_prefetch(whole_task, signal)
             if result is None:
                 note["state"] = "interrupted"
+                record_voice_runtime_event(
+                    context,
+                    state="interrupted",
+                    reason="interrupted",
+                    event_ref=str(prepared.get("event_ref", "unknown")),
+                    tier=tier.value,
+                )
                 return cleaned_message
             records, language = result
             chunk_report = prefetch["whole_report"]
@@ -2662,6 +3068,15 @@ async def prepare_core_reply_voice_message(
         note["state"] = "synthesis_failed"
         note["error_type"] = type(error).__name__
         note["error_reason"] = reason
+        record_voice_runtime_event(
+            context,
+            state="synthesis_failed",
+            reason=type(error).__name__,
+            error_type=type(error).__name__,
+            http_status=_http_status_code(error),
+            event_ref=str(prepared.get("event_ref", "unknown")),
+            tier=tier.value,
+        )
         logger.warning("[CompanionV2] 核心回复 TTS 降级为文字 event_ref=%s error_type=%s reason=%s",
                        prepared.get("event_ref", "unknown"), type(error).__name__, reason)
         if claim is not None:
@@ -2675,12 +3090,27 @@ async def prepare_core_reply_voice_message(
         note["state"] = "synthesis_failed"
         if reasons != "-":
             note["error_reason"] = reasons
+        first_err_type = (chunk_report.get("errors") or ("TTSUnavailable",))[0]
+        record_voice_runtime_event(
+            context,
+            state="synthesis_failed",
+            reason=str(first_err_type),
+            error_type=str(first_err_type),
+            event_ref=str(prepared.get("event_ref", "unknown")),
+            tier=tier.value,
+        )
         logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s reasons=%s",
                        prepared.get("event_ref", "unknown"), failed_chunks, reasons)
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return cleaned_message
     note["state"] = "ready"
+    record_voice_runtime_event(
+        context,
+        state="ready",
+        event_ref=str(prepared.get("event_ref", "unknown")),
+        tier=tier.value,
+    )
     if isinstance(core, dict) and claim is not None:
         core["_voice_reply_pending_claim"] = (delivery, claim)
     hide_text, hide_reason = _should_hide_text(
@@ -2853,10 +3283,41 @@ async def synthesize_deferred_whole_voice(
             )
             return None
 
-    if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
+    context = prepared.get("context")
+    event_ref = str(prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown")
+    turn_deadline = time.monotonic() + _deferred_voice_total_budget(policy)
+    if isinstance(core, dict):
+        core["_voice_deferred_deadline"] = turn_deadline
+
+    has_wrong_lang = _spans_have_wrong_language(spans, policy)
+    pre_repair_tier = resolve_voice_intent_tier(
+        prepared,
+        spans=spans,
+        singing=bool(singing and singsing),
+        slot_context=slot_context,
+    )
+    should_run_repair = callable(repair_fn) and (
+        has_wrong_lang
+        or (
+            not spans
+            and (
+                policy.conversion_scope != "partial"
+                or pre_repair_tier is VoiceIntentTier.EXPLICIT
+            )
+        )
+    )
+    if should_run_repair:
+        repair_budget = compute_deferred_repair_timeout(
+            turn_deadline - time.monotonic(),
+            policy_timeout=policy.timeout_seconds,
+        )
+        if isinstance(core, dict):
+            core["_voice_repair_timeout_override"] = repair_budget
         try:
+            if repair_budget <= 0:
+                raise TimeoutError("voice_repair_deadline_exceeded")
             await authorize()
-            repaired_spans = await repair_fn()
+            repaired_spans = await asyncio.wait_for(repair_fn(), timeout=repair_budget)
             if repaired_spans:
                 spans = tuple(repaired_spans)
         except asyncio.CancelledError:
@@ -2865,17 +3326,26 @@ async def synthesize_deferred_whole_voice(
             note["repair_error_type"] = type(error).__name__
             logger.warning(
                 "[CompanionV2] 核心回复异步整轮语音补全失败 event_ref=%s error_type=%s",
-                prepared.get("event_ref", "unknown"),
+                event_ref,
                 type(error).__name__,
             )
+        finally:
+            if isinstance(core, dict):
+                core.pop("_voice_repair_timeout_override", None)
 
     speech = _join_deferred_whole_speech(visible_text, spans, policy, singsing=singsing)
     if not speech:
+        if isinstance(core, dict):
+            core.pop("_voice_deferred_deadline", None)
         note["state"] = "no_authored_speech"
         logger.info("[CompanionV2][media] stage=delivery event_ref=%s media=voice state=%s segment=1/1",
-                    prepared.get("event_ref", "unknown"), note["state"])
+                    event_ref, note["state"])
         return None
     effective_singing = bool(singing and singsing)
+    tier = resolve_voice_intent_tier(
+        prepared, speech=speech, spans=spans, singing=effective_singing, slot_context=slot_context,
+    )
+    note["intent_tier"] = tier.value
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible_text,
@@ -2884,32 +3354,36 @@ async def synthesize_deferred_whole_voice(
         authored_spans=bool(spans),
         slot_context=slot_context,
     )
-    if (
-        not delivery_gate.allow
-        and delivery_gate.reason == "short_reply_below_min_speech_chars"
-        and resolve_voice_intent_tier(
-            prepared, speech=speech, spans=spans, singing=effective_singing, slot_context=slot_context,
-        ) is VoiceIntentTier.EXPLICIT
-    ):
-        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
+    delivery_gate = _apply_explicit_voice_gate_exemption(delivery_gate, tier)
     if not delivery_gate.allow:
+        if isinstance(core, dict):
+            core.pop("_voice_deferred_deadline", None)
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
         note["gate_tier"] = delivery_gate.tier
+        record_voice_runtime_event(
+            context,
+            state="multimodal_gate_suppressed",
+            reason=delivery_gate.reason,
+            gate_reason=delivery_gate.reason,
+            event_ref=event_ref,
+            tier=tier.value,
+        )
         logger.info(
             "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
             "reason=%s tier=%s segment=1/1",
-            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            event_ref,
             delivery_gate.reason, delivery_gate.tier,
         )
         return None
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
+        if isinstance(core, dict):
+            core.pop("_voice_deferred_deadline", None)
         note["state"] = "no_authored_speech"
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
-    context = prepared.get("context")
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
@@ -2919,7 +3393,9 @@ async def synthesize_deferred_whole_voice(
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
-            note["state"] = "cooldown"
+            if isinstance(core, dict):
+                core.pop("_voice_deferred_deadline", None)
+            _handle_voice_cooldown_skip(core, prepared, note, delivery, context, cooldown, tier=tier)
             return None
 
     chunk_report = {}
@@ -2930,6 +3406,7 @@ async def synthesize_deferred_whole_voice(
             kind=kind, singing=effective_singing, renderer=renderer,
             segment_index=0, segment_count=1, whole=True,
             authorize=None, semaphore=None, report=chunk_report,
+            deadline=turn_deadline,
         )
         note["language"] = language
     except asyncio.CancelledError:
@@ -2941,11 +3418,23 @@ async def synthesize_deferred_whole_voice(
         note["state"] = "synthesis_failed"
         note["error_type"] = type(error).__name__
         note["error_reason"] = reason
+        record_voice_runtime_event(
+            context,
+            state="synthesis_failed",
+            reason=type(error).__name__,
+            error_type=type(error).__name__,
+            http_status=_http_status_code(error),
+            event_ref=event_ref,
+            tier=tier.value,
+        )
         logger.warning("[CompanionV2] 核心回复异步整轮 TTS 跳过 event_ref=%s error_type=%s reason=%s",
-                       prepared.get("event_ref", "unknown"), type(error).__name__, reason)
+                       event_ref, type(error).__name__, reason)
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return None
+    finally:
+        if isinstance(core, dict):
+            core.pop("_voice_deferred_deadline", None)
 
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:

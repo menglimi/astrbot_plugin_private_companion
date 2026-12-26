@@ -438,12 +438,23 @@ class LayaTurnCompleteness:
             "input_count": resolved_count,
         }
         if recent_dialogue:
+            deb_limit = 2
+            deb_chars = 150
+            if (
+                getattr(service, "context_limits", None) is not None
+                or getattr(service, "store", None) is not None
+            ):
+                from .core_reply_decision import resolve_service_decision_context_limits
+
+                ctx_limits = resolve_service_decision_context_limits(service)
+                deb_limit = max(2, int(ctx_limits.get("debounce_messages") or 2))
+                deb_chars = max(150, int(ctx_limits.get("debounce_msg_chars") or 150))
             bounded_recent = []
-            for item in list(recent_dialogue)[-2:]:
+            for item in list(recent_dialogue)[-deb_limit:]:
                 if not isinstance(item, dict):
                     continue
                 speaker = item.get("speaker") or item.get("role")
-                body = str(item.get("text") or "").strip()[:150]
+                body = str(item.get("text") or "").strip()[:deb_chars]
                 if speaker in {"user", "assistant"} and body:
                     bounded_recent.append({"speaker": speaker, "text": body})
             if bounded_recent:

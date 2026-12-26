@@ -68,19 +68,35 @@ class SpeculativePrewarmBundle:
         return (current - self.created_monotonic) <= ttl_seconds
 
 
-def read_recent_private_dialogue(application: Any, context: Any, *, at: Any, limit: int = 2) -> tuple[dict[str, str], ...]:
-    """Read the last ``limit`` private turns (<=150 chars each) for JEV context."""
+def read_recent_private_dialogue(
+    application: Any,
+    context: Any,
+    *,
+    at: Any,
+    limit: int = 2,
+    max_chars_per_msg: int = 150,
+) -> tuple[dict[str, str], ...]:
+    """Read the last ``limit`` private turns (<=``max_chars_per_msg`` chars each) for Laya debounce."""
     if application is None or context is None or context.scope.kind is not ScopeKind.PRIVATE:
         return ()
     messages = getattr(application, "messages", None)
     if messages is None:
         return ()
+    safe_limit = max(2, int(limit or 2))
+    safe_chars = max(80, int(max_chars_per_msg or 150))
     try:
         from companion_v2.conversation.native_history import dialogue
         from companion_v2.conversation.text_processing import strip_internal_expression_protocol
         from companion_v2.conversation.voice_reply import strip_voice_markup
 
-        rows = dialogue(messages, context, at, end=stamp(at), limit=max(2, limit * 2))
+        rows = dialogue(
+            messages,
+            context,
+            at,
+            end=stamp(at),
+            limit=max(2, safe_limit * 2),
+            max_chars=max(2000, safe_limit * max(240, safe_chars + 80)),
+        )
     except Exception:
         return ()
     result: list[dict[str, str]] = []
@@ -96,8 +112,8 @@ def read_recent_private_dialogue(application: Any, context: Any, *, at: Any, lim
         clean = strip_voice_markup(strip_internal_expression_protocol(raw_text)).strip()
         if not clean:
             continue
-        result.append({"speaker": speaker, "text": clean[:150]})
-    return tuple(result[-limit:])
+        result.append({"speaker": speaker, "text": clean[:safe_chars]})
+    return tuple(result[-safe_limit:])
 
 
 def _build_expression_preferences_block(reply_snapshot: Any, *, scope: str = "private") -> str | None:

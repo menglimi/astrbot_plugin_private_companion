@@ -68,6 +68,68 @@ _UNSET = object()
 _STATIC_TOOL_TEMPLATE_LOCK = threading.Lock()
 _STATIC_TOOL_TEMPLATE_CACHE: dict[tuple[Any, ...], Any] = {}
 _STATIC_TOOL_TEMPLATE_CACHE_MAX = 512
+# Platforms whose AstrBot ``send_streaming`` delegates back to ``event.send()``
+# (so ``prepare_core_reply_outbound_message`` still runs on the first text bubble).
+_SEND_DELEGATING_STREAM_PLATFORMS = frozenset({"aiocqhttp", "discord"})
+# Platforms whose AstrBot ``send_streaming`` writes natively without re-entering
+# ``event.send()`` (or defaults ``support_streaming_message=True``).
+_NATIVE_STREAM_PLATFORMS = frozenset({"webchat", "telegram", "lark", "qq_official", "qqofficial", "dingtalk"})
+
+
+def _is_unmanaged_native_stream(event, state=None) -> bool:
+    """Return True when *event* will deliver an unmanaged native ``STREAMING_RESULT``.
+
+    In AstrBot, ``ResultDecorateStage`` skips ``STREAMING_RESULT`` (running
+    hooks only at ``STREAMING_FINISH``), and native streaming adapters such as
+    ``webchat`` stream directly without calling ``event.send()``. Any image
+    stashed in ``_pending_auto_send_images`` for
+    ``prepare_core_reply_outbound_message`` would therefore be silently lost
+    unless ``uses_managed_core_stream(event)`` owns downstream delivery.
+    """
+    if event is None:
+        return False
+    from .core_reply_segmentation import (
+        _host_streaming_response_enabled,
+        uses_managed_core_stream,
+    )
+    if uses_managed_core_stream(event):
+        return False
+
+    getter = getattr(event, "get_extra", None)
+    live = (getter("action_type") == "live") if callable(getter) else False
+    streaming = live
+    if not streaming:
+        explicit = getter("enable_streaming") if callable(getter) else None
+        if explicit is not None:
+            streaming = bool(explicit)
+        else:
+            boundary = state.get("_streaming_boundary") if isinstance(state, Mapping) else None
+            if isinstance(boundary, Mapping) and boundary.get("effective_enable_streaming") is not None:
+                streaming = bool(boundary["effective_enable_streaming"])
+            else:
+                astrbot_context = state.get("astrbot_context") if isinstance(state, Mapping) else None
+                streaming = _host_streaming_response_enabled(
+                    astrbot_context,
+                    umo=getattr(event, "unified_msg_origin", None),
+                )
+    if not streaming:
+        return False
+
+    platform_getter = getattr(event, "get_platform_name", None)
+    platform = platform_getter() if callable(platform_getter) else None
+    if not platform:
+        platform = getattr(getattr(event, "platform_meta", None), "name", None)
+    platform_name = str(platform or "").strip().lower()
+    if platform_name in _SEND_DELEGATING_STREAM_PLATFORMS:
+        return False
+
+    meta = getattr(event, "platform_meta", None)
+    support_streaming = getattr(meta, "support_streaming_message", None)
+    if support_streaming is False:
+        return False
+    if support_streaming is True:
+        return True
+    return platform_name in _NATIVE_STREAM_PLATFORMS
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE_BY_APP: WeakKeyDictionary = WeakKeyDictionary()
 _MANIFEST_CACHE_MAX_PER_APP = 128
@@ -243,8 +305,9 @@ LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
     "web_search_",
     "web_fetch_",
     "tavily_",
-    "bsk_search",
-    "bsk_fetch",
+    "bsk_session",
+    "bsk_page",
+    "bsk_inspect",
     "game_companion_",
 )
 
@@ -972,6 +1035,25 @@ class CoreReplyToolSession:
         from .core_reply_background_research import is_background_research_enabled
         return is_background_research_enabled(self.application, self.prepared)
 
+    def _semantic_manifest_token(self):
+        """Return semantic.db settings revision and closed state for manifest cache keys."""
+        tools = getattr(self.application, "tools", None)
+        semantic = getattr(tools, "semantic", None)
+        if semantic is None:
+            return None
+        closed = bool(getattr(semantic, "closed", False))
+        sem_store = getattr(semantic, "store", None)
+        sem_settings_fn = getattr(sem_store, "settings", None)
+        sem_revision = None
+        if callable(sem_settings_fn):
+            try:
+                sem_cfg = sem_settings_fn()
+                if isinstance(sem_cfg, Mapping):
+                    sem_revision = sem_cfg.get("revision")
+            except Exception:
+                sem_revision = None
+        return (sem_revision, closed)
+
     def _manifest_cache_key(self, revision, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
         if revision is None:
@@ -1025,6 +1107,40 @@ class CoreReplyToolSession:
             getattr(app, "relay_settings", None) is not None,
             phone_configured,
         )
+        native_port = getattr(app, "native_tool_port", None)
+        image_state_key = ()
+        if native_port is not None:
+            img_enabled = getattr(native_port, "image_enabled", None)
+            img_enabled_key = (
+                tuple(sorted((str(k), bool(v)) for k, v in img_enabled.items()))
+                if isinstance(img_enabled, Mapping)
+                else None
+            )
+            img_ops = None
+            api_getter = getattr(native_port, "image_extension_api", None)
+            if callable(api_getter):
+                try:
+                    img_api = api_getter()
+                    img_provider = (
+                        img_api.companion_v2_native()
+                        if img_api is not None and callable(getattr(img_api, "companion_v2_native", None))
+                        else None
+                    )
+                    img_backend = getattr(getattr(img_provider, "owner", None), "backend", None)
+                    if img_backend is not None:
+                        img_ops = (
+                            getattr(img_backend, "revision", None),
+                            tuple(getattr(img_backend, "operations", ()) or ()),
+                        )
+                except Exception:
+                    img_ops = None
+            image_cfg_fp = None
+            try:
+                from .model_route_material import image_configuration_fingerprint
+                image_cfg_fp = image_configuration_fingerprint(native_port)
+            except Exception:
+                image_cfg_fp = None
+            image_state_key = (img_enabled_key, img_ops, image_cfg_fp)
         return (
             revision,
             id(app),
@@ -1043,6 +1159,7 @@ class CoreReplyToolSession:
             group_sensitive_tools_allowed(runtime, context) if scope.kind is ScopeKind.GROUP else False,
             platform_name,
             ext_key,
+            image_state_key,
             tools_catalog_actions,
             component_flags,
             mem_external,
@@ -1050,15 +1167,18 @@ class CoreReplyToolSession:
             grp_people_external,
             self._background_research_enabled(),
             _field(self.prepared, "native_input") is not None,
+            self._semantic_manifest_token(),
         )
 
     def catalog(self, *, include_folded_capabilities: bool = False):
         app = self.application
         # A private grant can change while a tool is awaiting a model response.
         revision = capability_config_epoch_token(getattr(app, "runtime", None))
+        semantic_token = self._semantic_manifest_token()
+        turn_token = (revision, semantic_token) if revision is not None else None
         cache_slot = bool(include_folded_capabilities)
         cached_turn = self._catalog_cache.get(cache_slot)
-        if revision is not None and cached_turn is not None and cached_turn[0] == revision:
+        if turn_token is not None and cached_turn is not None and cached_turn[0] == turn_token:
             return cached_turn[1]
         app.require_running()
         cache_key = self._manifest_cache_key(
@@ -1069,7 +1189,7 @@ class CoreReplyToolSession:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                self._catalog_cache[cache_slot] = (revision, cached)
+                self._catalog_cache[cache_slot] = (turn_token, cached)
                 return cached
         result = self._build_catalog(
             include_folded_capabilities=include_folded_capabilities,
@@ -1082,7 +1202,7 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-            self._catalog_cache[cache_slot] = (revision, result)
+            self._catalog_cache[cache_slot] = (turn_token, result)
         return result
 
     def _build_catalog(self, *, include_folded_capabilities: bool = False):
@@ -1204,8 +1324,8 @@ class CoreReplyToolSession:
                 offered.extend(_OfferedTool(spec, "authoring") for spec in authoring.catalog_for(
                     context, (spec.action for spec in native_tools)))
         offered.append(_OfferedTool(EVIDENCE_SPEC, "evidence"))
-        if (context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
-                and getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") != "wechat_native"):
+        poke_platform = str(getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") or "")
+        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and poke_platform in ("", "aiocqhttp"):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
         if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and self._background_research_enabled():
             offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))
@@ -2157,7 +2277,19 @@ class CoreReplyToolSession:
         delivered_count = len(delivered_indices)
 
         clean_caption = " ".join(str(caption or "").split()).strip()[:300]
-        bundle_with_text = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
+        wants_bundle = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
+        unmanaged_stream = (
+            wants_bundle
+            and delivered_count > 0
+            and _is_unmanaged_native_stream(self.event, self.state)
+        )
+        if unmanaged_stream:
+            logger.info(
+                "[CompanionV2][image] stage=auto_send event_ref=%s action=fallback_direct_send "
+                "reason=unmanaged_native_stream",
+                (self.prepared or {}).get("event_ref", "unknown") if isinstance(self.prepared, Mapping) else "unknown",
+            )
+        bundle_with_text = wants_bundle and not unmanaged_stream
         if bundle_with_text and delivered_count > 0:
             pending_list = self.state.setdefault("_pending_auto_send_images", [])
             if isinstance(pending_list, list):

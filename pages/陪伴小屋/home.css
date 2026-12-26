@@ -268,7 +268,7 @@
      「角色地点未设置 · 正在读取天气设置…」要折成三行，
      右侧「20:25 / 10月17日星期六 / Asia/Shanghai · 夜间」也各占一行。 */
   .home-environment{
-    grid-template-columns:24px minmax(0,1fr) 40px;
+    grid-template-columns:24px minmax(0,1fr) 44px;
     grid-template-areas:"icon copy refresh" "clock clock clock";
     align-items:center;gap:var(--sp-1) var(--sp-2);
     width:100%;min-width:0;min-height:0;padding:var(--sp-2) var(--sp-3);
@@ -296,7 +296,8 @@
   }
   .home-environment-clock > *{white-space:nowrap}
   .home-environment-clock time{font-size:var(--fs-lead)}
-  .home-environment-refresh{grid-area:refresh;width:40px;height:40px}
+  .home-environment-refresh{grid-area:refresh;width:44px;height:44px;min-width:44px;min-height:44px}
+  .home-side-action{min-height:44px}
   .home-stage-side{grid-template-columns:minmax(0,1fr)}
   .room-doors{grid-template-columns:repeat(2,minmax(0,1fr))}
   .room-doors button+button{padding-left:0}
@@ -583,13 +584,16 @@
 .home-state-hero{position:relative;display:grid;grid-template-columns:30px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2) calc(var(--sp-3) + var(--sp-3)) var(--sp-2) calc(var(--sp-3) + 6px);border:1px solid color-mix(in srgb,var(--t-ok) 18%,var(--t-line));border-radius:var(--r-sm);background:var(--t-ok-quiet);--accent-bar:var(--t-ok)}
 .home-state-hero::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--accent-bar,var(--t-ok));pointer-events:none}
 .home-state-hero[data-tone="rest"]{--accent-bar:var(--t-accent);border-color:color-mix(in srgb,var(--t-accent) 22%,var(--t-line));background:var(--t-accent-quiet)}
+.home-state-hero[data-tone="warn"]{--accent-bar:var(--t-warn);border-color:color-mix(in srgb,var(--t-warn) 28%,var(--t-line));background:var(--t-warn-quiet)}
 .home-state-hero-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:color-mix(in srgb,var(--t-surface) 82%,transparent);color:var(--t-ok-ink)}
 .home-state-hero[data-tone="rest"] .home-state-hero-icon{color:var(--t-accent-ink)}
+.home-state-hero[data-tone="warn"] .home-state-hero-icon{color:var(--t-warn-ink)}
 .home-state-hero-icon svg{width:16px;height:16px}
 .home-state-hero-copy{display:grid;gap:1px;min-width:0}
 .home-state-hero-copy small{font-size:var(--fs-micro);line-height:1.35;color:var(--t-text-faint)}
 .home-state-hero-copy strong{font-size:var(--fs-tiny);line-height:1.4;font-weight:650;color:var(--t-ok-ink);overflow-wrap:anywhere}
 .home-state-hero[data-tone="rest"] .home-state-hero-copy strong{color:var(--t-accent-ink)}
+.home-state-hero[data-tone="warn"] .home-state-hero-copy strong{color:var(--t-warn-ink)}
 .home-state-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-1)}
 .home-state-row{display:grid;grid-template-columns:22px minmax(0,1fr);align-items:center;gap:var(--sp-2);min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);text-align:left}
 .home-state-row.is-wide{grid-column:1/-1}
@@ -705,6 +709,10 @@
   .home-agenda-item:is([data-tone="active"],[data-tone="current"]) .home-agenda-body{display:block}
   .home-lede-nav button,.home-tabs button{min-height:44px}
   .shell-side .home-agenda-scroll{max-height:none;overflow:visible;overscroll-behavior:auto;padding-right:0;-webkit-mask-image:none;mask-image:none}
+}
+@media(max-width:760px),(pointer:coarse){
+  .home-agenda-list-head{min-height:40px;padding-block:var(--sp-2)}
+  .home-agenda-detail-more{min-height:40px;padding-inline:var(--sp-1)}
 }
 @media(max-width:560px){
   .room-doors{grid-template-columns:repeat(2,minmax(0,1fr))}

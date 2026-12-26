@@ -28,9 +28,16 @@ from .client import (
     error_http_status,
     infer_laya_lane,
     normalize_laya_lane,
+    resolve_effective_timeout,
 )
 from .contract import LayaDecision
-from .store import MODE_MODELS, LayaSettingsStore
+from .store import (
+    DECISION_CONTEXT_KNOB_LIMITS,
+    MODE_MODELS,
+    LayaSettingsStore,
+    resolve_decision_capability_tier,
+    resolve_decision_context_limits,
+)
 from companion_v2.foundation.refs import ScopeRef
 from companion_v2.sources.privacy import redact_secret_text
 
@@ -979,6 +986,9 @@ class LayaDecisionService:
         mm_caps = self._backend_multimodal_capabilities(raw_values)
         status["multimodal_capabilities"] = mm_caps
         status["supports_multimodal"] = self._backend_supports_multimodal(raw_values)
+        ctx_limits = self.context_limits(raw_values)
+        status["capability_tier"] = ctx_limits["tier"]
+        status["context_limits"] = ctx_limits
         status["onnx_available"] = self._onnx_available()
         status["endpoint_configured"] = self._endpoint_configured(status)
         status["breaker"] = self.breaker_state(lane=LANE_REALTIME_CHAT)
@@ -1062,6 +1072,10 @@ class LayaDecisionService:
             if isinstance(max_bt, int) and not isinstance(max_bt, bool):
                 kwargs["max_batch_tokens"] = max_bt
         if getattr(self.client_factory, "supports_extended_transport", False):
+            for knob_key in DECISION_CONTEXT_KNOB_LIMITS:
+                knob_val = values.get(knob_key, 0)
+                if isinstance(knob_val, int) and not isinstance(knob_val, bool):
+                    kwargs[knob_key] = knob_val
             kwargs["multimodal_image_enabled"] = bool(values.get("multimodal_image_enabled", True))
             bg_conc = values.get("background_max_concurrency", 2)
             if isinstance(bg_conc, int) and not isinstance(bg_conc, bool):
@@ -1125,6 +1139,75 @@ class LayaDecisionService:
             "laya_astrbot_provider_error",
             "laya_astrbot_provider_unavailable",
         }
+
+    async def _run_with_fallback(
+        self,
+        values: dict,
+        runner,
+        *,
+        lane: str | None = None,
+        state_holder: dict | None = None,
+    ):
+        """Run ``runner(client, target_values, is_fallback)`` with automatic fallback failover."""
+        active_values = values
+        client = self._client(values, lane=lane) if lane is not None else self._client(values)
+        if state_holder is not None:
+            state_holder["client"] = client
+            state_holder["values"] = active_values
+        try:
+            result = await runner(client, values, False)
+            return result, client, active_values
+        except LayaClientError as primary_error:
+            fb_values = (
+                self._fallback_values(values)
+                if self._is_fallback_eligible_error(primary_error)
+                else None
+            )
+            if fb_values is None:
+                raise
+            fb_client = self._client(fb_values, lane=lane) if lane is not None else self._client(fb_values)
+            active_values = fb_values
+            if state_holder is not None:
+                state_holder["client"] = fb_client
+                state_holder["values"] = active_values
+            result = await runner(fb_client, fb_values, True)
+            return result, fb_client, active_values
+
+    @staticmethod
+    def _should_strip_images_on_fallback(
+        primary_values: dict,
+        fallback_values: dict,
+        fallback_client: object,
+        *,
+        images,
+        question_count: int,
+    ) -> bool:
+        """Return True when failover from multimodal primary to fallback should drop images cleanly."""
+        if not images:
+            return False
+        if not getattr(fallback_client, "supports_multimodal_images", False):
+            return True
+        primary_mode = str(primary_values.get("mode") or "").strip().lower()
+        fb_mode = str(fallback_values.get("mode") or "").strip().lower()
+        # Text-only / SystemOne relays (e.g. StarBridge jev-latest) should never receive
+        # GD2 multi-image/multi-head payloads during failover.
+        if primary_mode == "gemini_decision" and fb_mode != "gemini_decision":
+            if fb_mode in {"remote", "jev", "workers_ai", "local"}:
+                return True
+        caps = getattr(fallback_client, "multimodal_image_capabilities", None)
+        if isinstance(caps, dict):
+            if caps.get("supported") is False:
+                return True
+            if caps.get("single_question") and question_count > 1:
+                return True
+            max_imgs = caps.get("max_images")
+            if isinstance(max_imgs, int) and max_imgs > 0:
+                try:
+                    if len(images) > max_imgs:
+                        return True
+                except TypeError:
+                    pass
+        return False
 
     def supports_multimodal_images(self) -> bool:
         """Whether the active enabled Laya backend supports native inline images."""
@@ -1259,11 +1342,16 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
+        holder: dict = {"client": None, "values": values}
         try:
-            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
-            choice = await client.classify_intervention(facts)
+            choice, client, active_values = await self._run_with_fallback(
+                values,
+                lambda c, _v, _fb: c.classify_intervention(facts),
+                lane=LANE_BACKGROUND_COMPANION,
+                state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1277,14 +1365,15 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"intervention_need": choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_turn_completeness(self, facts: dict, *,
                                          timeout_seconds: float | None = None) -> dict:
@@ -1294,14 +1383,19 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
             if timeout_seconds is not None:
-                choice = await client.classify_turn_completeness(facts, timeout_seconds=timeout_seconds)
-            else:
-                choice = await client.classify_turn_completeness(facts)
+                return await c.classify_turn_completeness(facts, timeout_seconds=timeout_seconds)
+            return await c.classify_turn_completeness(facts)
+
+        try:
+            choice, client, active_values = await self._run_with_fallback(
+                values, _call, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1315,14 +1409,15 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"turn_state": choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_multimodal_gate(
         self,
@@ -1337,19 +1432,26 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values)
-            classify = getattr(client, "classify_multimodal_gate", None)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
+            classify = getattr(c, "classify_multimodal_gate", None)
             if not callable(classify):
-                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
-                                         reason_code="laya_multimodal_gate_unsupported")
-                return {"status": "skipped", "reason": "laya_multimodal_gate_unsupported"}
+                return None, "laya_multimodal_gate_unsupported"
             if timeout_seconds is not None:
-                choice = await classify(facts, question_key=question_key, timeout_seconds=timeout_seconds)
-            else:
-                choice = await classify(facts, question_key=question_key)
+                return await classify(facts, question_key=question_key, timeout_seconds=timeout_seconds), None
+            return await classify(facts, question_key=question_key), None
+
+        try:
+            (choice, skip_code), client, active_values = await self._run_with_fallback(
+                values, _call, state_holder=holder,
+            )
+            if skip_code is not None:
+                await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
+                                         reason_code=skip_code)
+                return {"status": "skipped", "reason": skip_code}
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1363,14 +1465,15 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {question_key: choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_passive_posture(self, facts: dict, *,
                                        timeout_seconds: float | None = None) -> dict:
@@ -1380,14 +1483,19 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
             if timeout_seconds is not None:
-                choice = await client.classify_passive_posture(facts, timeout_seconds=timeout_seconds)
-            else:
-                choice = await client.classify_passive_posture(facts)
+                return await c.classify_passive_posture(facts, timeout_seconds=timeout_seconds)
+            return await c.classify_passive_posture(facts)
+
+        try:
+            choice, client, active_values = await self._run_with_fallback(
+                values, _call, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                                          reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1401,6 +1509,7 @@ class LayaDecisionService:
                                      http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                                      reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                                      trace=_intervention_trace(client))
@@ -1409,12 +1518,12 @@ class LayaDecisionService:
         trace = _intervention_trace(client)
         confidence = (trace or {}).get("processing", {}).get("confidence") if isinstance(trace, dict) else None
         result = {"turn_posture": choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=trace)
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=trace)
         return {
             "status": "ok",
             **result,
             "confidence": confidence,
-            "mode": values["mode"],
+            "mode": active_values["mode"],
             "elapsed_ms": elapsed_ms,
         }
 
@@ -1426,26 +1535,32 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        intensity = "normal"
-        intensity_from_semantic = False
-        try:
-            client = self._client(values, lane=LANE_REALTIME_CHAT)
-            dual_fn = getattr(client, "classify_poke_decision", None)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
+            dual_fn = getattr(c, "classify_poke_decision", None)
             if isinstance(facts, dict) and facts.get("super_poke_enabled") is True and callable(dual_fn):
                 if timeout_seconds is not None:
                     dual = await dual_fn(facts, timeout_seconds=timeout_seconds)
                 else:
                     dual = await dual_fn(facts)
-                choice = dual["poke_action"]
-                intensity = str(dual.get("poke_back_intensity") or "normal")
-                intensity_from_semantic = bool(dual.get("intensity_from_semantic", False))
+                return (
+                    dual["poke_action"],
+                    str(dual.get("poke_back_intensity") or "normal"),
+                    bool(dual.get("intensity_from_semantic", False)),
+                )
+            if timeout_seconds is not None:
+                c_choice = await c.classify_poke_action(facts, timeout_seconds=timeout_seconds)
             else:
-                if timeout_seconds is not None:
-                    choice = await client.classify_poke_action(facts, timeout_seconds=timeout_seconds)
-                else:
-                    choice = await client.classify_poke_action(facts)
+                c_choice = await c.classify_poke_action(facts)
+            return (c_choice, "normal", False)
+
+        try:
+            (choice, intensity, intensity_from_semantic), client, active_values = await self._run_with_fallback(
+                values, _call, lane=LANE_REALTIME_CHAT, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1459,6 +1574,7 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
@@ -1467,13 +1583,13 @@ class LayaDecisionService:
         result = {"poke_action": choice}
         if intensity_from_semantic:
             result["poke_back_intensity"] = intensity
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {
             "status": "ok",
             "poke_action": choice,
             "poke_back_intensity": intensity,
             "intensity_from_semantic": intensity_from_semantic,
-            "mode": values["mode"],
+            "mode": active_values["mode"],
             "elapsed_ms": elapsed_ms,
         }
 
@@ -1485,14 +1601,19 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
             if timeout_seconds is not None:
-                should_join = await client.classify_poke_context_gate(facts, timeout_seconds=timeout_seconds)
-            else:
-                should_join = await client.classify_poke_context_gate(facts)
+                return await c.classify_poke_context_gate(facts, timeout_seconds=timeout_seconds)
+            return await c.classify_poke_context_gate(facts)
+
+        try:
+            should_join, client, active_values = await self._run_with_fallback(
+                values, _call, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1506,6 +1627,7 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
@@ -1513,9 +1635,9 @@ class LayaDecisionService:
         elapsed_ms = round((perf_counter() - started) * 1000)
         choice = "join" if should_join else "skip"
         result = {"poke_context_join": choice, "should_join": bool(should_join)}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
         return {"status": "ok", "should_join": bool(should_join), "choice": choice,
-                "mode": values["mode"], "elapsed_ms": elapsed_ms}
+                "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_choice(self, head: str, question: dict, state: str, *,
                               allowed_choices, timeout_seconds: float | None = None,
@@ -1539,18 +1661,30 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled", source=call_source)
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values, lane=resolved_lane)
-            classify = getattr(client, "classify_choice", None)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
+            classify = getattr(c, "classify_choice", None)
             if not callable(classify):
+                return None, "laya_client_unsupported"
+            return await classify(
+                head,
+                question,
+                state,
+                allowed_choices=allowed_choices,
+                timeout_seconds=timeout_seconds,
+            ), None
+
+        try:
+            (choice, skip_code), client, active_values = await self._run_with_fallback(
+                values, _call, lane=resolved_lane, state_holder=holder,
+            )
+            if skip_code is not None:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
-                                         reason_code="laya_client_unsupported", source=call_source)
-                return {"status": "skipped", "reason": "laya_client_unsupported"}
-            choice = await classify(head, question, state,
-                                    allowed_choices=allowed_choices,
-                                    timeout_seconds=timeout_seconds)
+                                         reason_code=skip_code, source=call_source)
+                return {"status": "skipped", "reason": skip_code}
         except LayaClientError as error:
+            client = holder["client"]
             elapsed_ms = round((perf_counter() - started) * 1000)
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_endpoint_missing", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", elapsed_ms,
@@ -1566,15 +1700,16 @@ class LayaDecisionService:
                                      http_status=http_status)
             return {"status": "failed", "reason": error.code}
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                                      reason_code=type(error).__name__,
                                      reason=_safe_log_reason(type(error).__name__, str(error)),
                                      trace=_intervention_trace(client), source=call_source)
             return {"status": "failed", "reason": type(error).__name__}
         elapsed_ms = round((perf_counter() - started) * 1000)
-        await self._record_async(values, "ok", elapsed_ms, decision={head: choice},
+        await self._record_async(active_values, "ok", elapsed_ms, decision={head: choice},
                                  trace=_intervention_trace(client), source=call_source)
-        return {"status": "ok", "choice": choice, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        return {"status": "ok", "choice": choice, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_state_delta(self, facts: dict, *,
                                    timeout_seconds: float | None = None) -> dict:
@@ -1584,14 +1719,19 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
             if timeout_seconds is not None:
-                choice = await client.classify_state_delta(facts, timeout_seconds=timeout_seconds)
-            else:
-                choice = await client.classify_state_delta(facts)
+                return await c.classify_state_delta(facts, timeout_seconds=timeout_seconds)
+            return await c.classify_state_delta(facts)
+
+        try:
+            choice, client, active_values = await self._run_with_fallback(
+                values, _call, lane=LANE_BACKGROUND_COMPANION, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1605,14 +1745,15 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"state_delta_present": choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_qzone_gate(self, kind: str, facts: dict, *,
                                   timeout_seconds: float | None = None) -> dict:
@@ -1622,14 +1763,19 @@ class LayaDecisionService:
             await self._record_async(values, "skipped", 0, reason_code="laya_disabled")
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
-        client = None
-        try:
-            client = self._client(values, lane=LANE_BACKGROUND_COMPANION)
+        holder: dict = {"client": None, "values": values}
+
+        async def _call(c, _v, _fb):
             if timeout_seconds is not None:
-                choice = await client.classify_qzone_gate(kind, facts, timeout_seconds=timeout_seconds)
-            else:
-                choice = await client.classify_qzone_gate(kind, facts)
+                return await c.classify_qzone_gate(kind, facts, timeout_seconds=timeout_seconds)
+            return await c.classify_qzone_gate(kind, facts)
+
+        try:
+            choice, client, active_values = await self._run_with_fallback(
+                values, _call, lane=LANE_BACKGROUND_COMPANION, state_holder=holder,
+            )
         except LayaClientError as error:
+            client = holder["client"]
             if error.code in {"laya_initializing", "laya_gpu_unavailable", "laya_circuit_open"}:
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
                     reason_code=error.code, reason=error.reason, trace=_intervention_trace(client))
@@ -1643,14 +1789,15 @@ class LayaDecisionService:
                 http_status=http_status)
             raise
         except Exception as error:
+            client = holder["client"]
             await self._record_async(values, "failed", round((perf_counter() - started) * 1000),
                 reason_code=type(error).__name__, reason=_safe_log_reason(type(error).__name__, str(error)),
                 trace=_intervention_trace(client))
             raise
         elapsed_ms = round((perf_counter() - started) * 1000)
         result = {"kind": kind, "choice": choice}
-        await self._record_async(values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
-        return {"status": "ok", **result, "mode": values["mode"], "elapsed_ms": elapsed_ms}
+        await self._record_async(active_values, "ok", elapsed_ms, decision=result, trace=_intervention_trace(client))
+        return {"status": "ok", **result, "mode": active_values["mode"], "elapsed_ms": elapsed_ms}
 
     async def classify_dsh_task(self, summary: dict) -> dict:
         """Reuse the global decision backend without granting task actions."""
@@ -1658,8 +1805,14 @@ class LayaDecisionService:
         if not values["enabled"]:
             return {"status": "skipped", "reason": "laya_disabled"}
         started = perf_counter()
+        holder: dict = {"client": None, "values": values}
         try:
-            result = await self._client(values, lane=LANE_BACKGROUND_COMPANION).classify_dsh_task(summary)
+            result, _client, active_values = await self._run_with_fallback(
+                values,
+                lambda c, _v, _fb: c.classify_dsh_task(summary),
+                lane=LANE_BACKGROUND_COMPANION,
+                state_holder=holder,
+            )
         except LayaClientError as error:
             if error.code == "laya_circuit_open":
                 await self._record_async(values, "skipped", round((perf_counter() - started) * 1000),
@@ -1674,9 +1827,33 @@ class LayaDecisionService:
                                      reason_code=getattr(error, "code", type(error).__name__),
                                      reason="DSH completion classification unavailable")
             raise
-        await self._record_async(values, "ok", round((perf_counter() - started) * 1000),
+        await self._record_async(active_values, "ok", round((perf_counter() - started) * 1000),
                                  decision={"task": "dsh_completion", **result})
         return {"status": "ok", **result}
+
+    def capability_tier(self, values: dict | None = None) -> str:
+        """Resolve the active 3-tier decision capability profile for this service."""
+        cfg = values
+        if cfg is None:
+            try:
+                cfg = self.store.raw()
+            except Exception:
+                cfg = {}
+        return resolve_decision_capability_tier(cfg, astrbot_context=self.astrbot_context)
+
+    def context_limits(self, values: dict | None = None) -> dict:
+        """Resolve effective 3-tier + manual override decision context limits."""
+        cfg = values
+        if cfg is None:
+            try:
+                cfg = self.store.raw()
+            except Exception:
+                cfg = {}
+        return resolve_decision_context_limits(cfg, astrbot_context=self.astrbot_context)
+
+    def turn_question_limit(self, values: dict) -> int | None:
+        inspect_limit = getattr(self.client_factory, "question_limit", None)
+        return inspect_limit(values, self.astrbot_context) if callable(inspect_limit) else None
 
     async def classify_questions(
         self,
@@ -1686,6 +1863,7 @@ class LayaDecisionService:
         logical_source: str | None = None,
         timeout_seconds: float | None = None,
         images=None,
+        image_resolution: str | None = None,
         allow_partial: bool | None = None,
         question_plan: dict | None = None,
         lane: str | None = None,
@@ -1710,33 +1888,50 @@ class LayaDecisionService:
             return trace
         active_values = values
 
-        async def _run_classify(target_values: dict):
+        async def _run_classify(target_values: dict, *, is_fallback: bool = False):
             nonlocal client
             client = self._client(target_values, lane=resolved_lane)
             classify = getattr(client, "classify_questions", None)
             if not callable(classify):
                 return None, "laya_custom_questions_unsupported"
-            if images and not getattr(client, "supports_multimodal_images", False):
+            effective_images = images
+            if is_fallback and self._should_strip_images_on_fallback(
+                values,
+                target_values,
+                client,
+                images=images,
+                question_count=len(questions) if isinstance(questions, dict) else 1,
+            ):
+                effective_images = None
+            elif effective_images and not getattr(client, "supports_multimodal_images", False):
                 return None, "laya_multimodal_unsupported"
             explicit_timeout = coerce_positive_timeout(timeout_seconds)
             options = {"timeout_seconds": explicit_timeout}
-            if images is not None:
-                options["images"] = images
+            if effective_images is not None:
+                options["images"] = effective_images
+                if image_resolution is not None:
+                    options["image_resolution"] = image_resolution
             if allow_partial is True or (allow_partial is None and call_source == "turn_intent_bundle"):
                 options["allow_partial"] = True
             request = classify(state, questions, **options)
             if question_plan and explicit_timeout is not None:
+                parent_t = coerce_positive_timeout(target_values.get("timeout_seconds")) or explicit_timeout
+                effective_outer = resolve_effective_timeout(
+                    parent_t,
+                    explicit_timeout,
+                    mode=str(target_values.get("mode") or ""),
+                )
                 try:
-                    # Leave headroom above explicit_timeout so inner LayaDecisionClient._invoke
+                    # Leave headroom above effective_outer so inner LayaDecisionClient._invoke
                     # fires its own TimeoutError first and records the failure on its breaker.
-                    return await asyncio.wait_for(request, explicit_timeout + 0.35), None
+                    return await asyncio.wait_for(request, effective_outer + 0.35), None
                 except asyncio.TimeoutError as exc:
                     raise LayaClientError("laya_inference_timeout", "本轮意图判断超时") from exc
             return await request, None
 
         try:
             try:
-                raw, skip_code = await _run_classify(values)
+                raw, skip_code = await _run_classify(values, is_fallback=False)
             except LayaClientError as primary_error:
                 fb_values = (
                     self._fallback_values(values)
@@ -1746,7 +1941,7 @@ class LayaDecisionService:
                 if fb_values is None:
                     raise
                 active_values = fb_values
-                raw, skip_code = await _run_classify(fb_values)
+                raw, skip_code = await _run_classify(fb_values, is_fallback=True)
             if skip_code is not None:
                 return {"status": "skipped", "reason": skip_code}
             elapsed_ms = round((perf_counter() - started) * 1000)

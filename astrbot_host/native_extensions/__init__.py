@@ -781,13 +781,23 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def read_qzone_life_image(self, spec, operation_id, receipt_ref, *, load_content=True):
         from companion_v2.qzone.life_images import CALL_ID
 
+        return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID, load_content=load_content)
+
+    def read_work_cover_image(self, spec, operation_id, receipt_ref):
+        from companion_v2.conversation.content.cover_generator import CALL_ID, KIND
+
+        if spec.kind != KIND:
+            raise TaskError("work_cover_invalid", "the task is not a work cover request")
+        return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID)
+
+    def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, load_content=True):
         for declaration, lease in self._entries.values():
             if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             read = getattr(lease.port, "read_background_original", None)
             if callable(read):
                 return read(json.loads(encode(spec.context)), origin_key=spec.context.key,
-                            task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                            task_id=spec.task_id, invocation_id=spec.request_ref, call_id=call_id,
                             operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
         return None
 

@@ -1944,6 +1944,7 @@ async def evaluate_post_gen_freshness_gate(
     min_new_messages: int = POST_GEN_FRESHNESS_MIN_NEW_MESSAGES,
     min_elapsed_seconds: float = POST_GEN_FRESHNESS_MIN_ELAPSED_SECONDS,
     timeout_seconds: float = POST_GEN_FRESHNESS_TIMEOUT_SECONDS,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> PostGenFreshnessDecision:
     """Before flushing bubble 1 in group chat, verify draft still fits after >=2 new msgs & >15s.
 
@@ -1970,11 +1971,22 @@ async def evaluate_post_gen_freshness_gate(
         render_post_gen_still_fits_state,
     )
 
+    resolved_limits = context_limits
+    if resolved_limits is None:
+        owner = getattr(laya_evaluator, "__self__", None)
+        if owner is not None and (
+            getattr(owner, "context_limits", None) is not None
+            or getattr(owner, "store", None) is not None
+        ):
+            from .core_reply_decision import resolve_service_decision_context_limits
+
+            resolved_limits = resolve_service_decision_context_limits(owner)
     state_json = render_post_gen_still_fits_state(
         draft_reply,
         new_group_messages=new_group_messages,
         trigger_text=trigger_text,
         generation_elapsed_seconds=generation_elapsed_seconds,
+        context_limits=resolved_limits,
     )
     questions = post_gen_still_fits_question()
     try:

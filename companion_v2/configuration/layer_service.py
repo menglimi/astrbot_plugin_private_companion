@@ -35,9 +35,11 @@ from companion_v2.storage.runtime import StorageRuntime
 from .models import ConfigLayer, ConfigTarget, ConfigurationError, encode, fingerprint
 from .role_settings import RoleSharedSettingsOwner, _scope_summary
 from .service import ConfigurationService
+from companion_v2.proactive.rhythm_configuration import superseded_legacy_window_contact_fields
 
 LAYER_AUDIT_GROUP = "configuration.layers"
 LAYER_AUDIT_OWNER = "configuration.layers"
+_IGNORED_LEGACY_REASON = "已被全局/个人设置覆盖，当前不生效"
 _LAYER_ORDER = {
     ConfigLayer.INSTALLATION.value: 0,
     ConfigLayer.ROLE.value: 1,
@@ -445,6 +447,9 @@ class ConfigurationLayerService:
                     (self.runtime.installation_id,),
                 )
                 role_names = self._role_display_names()
+                superseded_by_target = superseded_legacy_window_contact_fields(
+                    self.runtime, store=self.store
+                )
 
             fields_by_target: dict[str, list[str]] = {}
             for row in value_rows:
@@ -509,6 +514,22 @@ class ConfigurationLayerService:
                     status = "active"
                     status_reason = "正在生效中。"
 
+                superseded_fields = (
+                    superseded_by_target.get(target_key, {})
+                    if layer == ConfigLayer.WINDOW.value
+                    else {}
+                )
+                ignored_legacy_fields = sorted(superseded_fields)
+                if status == "active" and ignored_legacy_fields:
+                    if len(ignored_legacy_fields) >= field_count:
+                        status = "ignored_legacy"
+                        status_reason = f"{_IGNORED_LEGACY_REASON}，可安全清理。"
+                    else:
+                        status_reason = (
+                            f"正在生效中（其中 {len(ignored_legacy_fields)} 项旧版主动联系配置"
+                            f"{_IGNORED_LEGACY_REASON}）。"
+                        )
+
                 item = {
                     "target_key": target_key,
                     "layer": layer,
@@ -530,6 +551,8 @@ class ConfigurationLayerService:
                     "protected": protected,
                     "status": status,
                     "status_reason": status_reason,
+                    "ignored_legacy_field_count": len(ignored_legacy_fields),
+                    "ignored_legacy_fields": ignored_legacy_fields,
                 }
                 parsed_items.append(item)
                 if not protected and status == "active":
@@ -561,6 +584,7 @@ class ConfigurationLayerService:
                 "orphaned": sum(1 for i in parsed_items if i["status"] == "orphaned"),
                 "empty_ghost": sum(1 for i in parsed_items if i["status"] == "empty_ghost"),
                 "legacy_duplicate": sum(1 for i in parsed_items if i["status"] == "legacy_duplicate"),
+                "ignored_legacy": sum(1 for i in parsed_items if i["status"] == "ignored_legacy"),
                 "by_layer": {
                     layer.value: sum(1 for i in parsed_items if i["layer"] == layer.value)
                     for layer in ConfigLayer
@@ -609,9 +633,12 @@ class ConfigurationLayerService:
                     parent_targets = chain[:-1]
 
                 parent_values: dict[str, tuple[Any, str]] = {}
+                by_key_field: dict[tuple[str, str], Any] = {}
+                parent_key_by_layer: dict[str, str] = {}
                 if parent_targets and val_rows:
                     parent_keys = [parent.key for parent in parent_targets]
                     parent_layer_by_key = {parent.key: parent.layer.value for parent in parent_targets}
+                    parent_key_by_layer = {parent.layer.value: parent.key for parent in parent_targets}
                     p_placeholders = ",".join("?" for _ in parent_keys)
                     f_ids = [str(r["field_id"]) for r in val_rows]
                     f_placeholders = ",".join("?" for _ in f_ids)
@@ -631,10 +658,18 @@ class ConfigurationLayerService:
                         for fid in f_ids:
                             if (p_key, fid) in by_key_field:
                                 parent_values[fid] = (by_key_field[(p_key, fid)], p_layer)
+                superseded_fields = (
+                    superseded_legacy_window_contact_fields(
+                        self.runtime, store=self.store, target_keys=(target_key,)
+                    ).get(target_key, {})
+                    if str(doc.get("layer") or "") == ConfigLayer.WINDOW.value and val_rows
+                    else {}
+                )
 
             registry_fields = self.configuration.registry.fields
             layer_str = str(doc.get("layer") or "")
             diff_fields: list[dict[str, Any]] = []
+            ignored_legacy_ids: list[str] = []
             for vrow in val_rows:
                 fid = str(vrow["field_id"])
                 try:
@@ -644,12 +679,32 @@ class ConfigurationLayerService:
                 definition = registry_fields.get(fid)
                 group_id = definition.group_id if definition is not None else self._group_from_field(fid, registry_fields)
                 short_name = fid.removeprefix(group_id + ".") if fid.startswith(group_id + ".") else fid
-                if fid in parent_values:
-                    fallback_value, fallback_source = parent_values[fid]
-                elif definition is not None:
-                    fallback_value, fallback_source = definition.default, "default"
+                superseded_meta = superseded_fields.get(fid)
+                if superseded_meta is not None:
+                    ignored_legacy_ids.append(fid)
+                    sup_layer = str(superseded_meta.get("superseded_by") or "")
+                    sup_key = parent_key_by_layer.get(sup_layer)
+                    if sup_key is not None and (sup_key, fid) in by_key_field:
+                        fallback_value, fallback_source = by_key_field[(sup_key, fid)], sup_layer
+                    elif fid in parent_values:
+                        fallback_value, fallback_source = parent_values[fid]
+                    elif definition is not None:
+                        fallback_value, fallback_source = definition.default, "default"
+                    else:
+                        fallback_value, fallback_source = None, "none"
+                    field_status = "ignored_legacy"
+                    field_status_reason = _IGNORED_LEGACY_REASON
+                    superseded_by = sup_layer or None
                 else:
-                    fallback_value, fallback_source = None, "none"
+                    if fid in parent_values:
+                        fallback_value, fallback_source = parent_values[fid]
+                    elif definition is not None:
+                        fallback_value, fallback_source = definition.default, "default"
+                    else:
+                        fallback_value, fallback_source = None, "none"
+                    field_status = "active"
+                    field_status_reason = ""
+                    superseded_by = None
                 diff_fields.append(
                     {
                         "field_id": fid,
@@ -660,6 +715,9 @@ class ConfigurationLayerService:
                         "fallback_source": fallback_source,
                         "revision": int(vrow["revision"]),
                         "registered": definition is not None,
+                        "status": field_status,
+                        "status_reason": field_status_reason,
+                        "superseded_by": superseded_by,
                     }
                 )
             return Outcome.success(
@@ -670,6 +728,8 @@ class ConfigurationLayerService:
                     "updated_at": str(row["updated_at"]),
                     "protected": layer_str == ConfigLayer.INSTALLATION.value,
                     "field_count": len(diff_fields),
+                    "ignored_legacy_count": len(ignored_legacy_ids),
+                    "ignored_legacy_fields": ignored_legacy_ids,
                     "fields": diff_fields,
                 }
             )

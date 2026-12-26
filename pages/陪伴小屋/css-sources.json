@@ -2,6 +2,7 @@
   "tokens.css",
   "styles.css",
   "confirmation-dialog.css",
+  "entity-picker.css",
   "tokens-bridge.css",
   "memory-page.css",
   "workspace-loading.css",

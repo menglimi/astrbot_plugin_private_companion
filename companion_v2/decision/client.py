@@ -180,21 +180,46 @@ def coerce_positive_timeout(raw: object) -> float | None:
     return val
 
 
+REMOTE_DECISION_MIN_TIMEOUT_SECONDS = 5.0
+REMOTE_DECISION_FLOOR_APPLY_MIN_SECONDS = 0.5
+REMOTE_DECISION_MODES = frozenset({"gemini_decision", "remote", "jev", "workers_ai", "astrbot"})
+
+
 def resolve_effective_timeout(
     parent_timeout: float,
     child_timeout: float | None = None,
+    *,
+    mode: str = "",
+    is_remote: bool | None = None,
+    remote_floor: float = REMOTE_DECISION_MIN_TIMEOUT_SECONDS,
 ) -> float:
-    """Resolve an effective timeout without clamping an explicit child to a shorter parent.
+    """Resolve an effective timeout with remote micro-timeout floor protection.
 
-    Implements the explicit-child-timeout-first rule:
-    - ``parent=6.0, child=8.0 -> 8.0`` (explicit child expands past shorter parent)
-    - ``parent=6.0, child=1.5 -> 1.5`` (shorter explicit/soft timeout honored promptly)
-    - ``parent=6.0, child=None -> 6.0`` (inherits parent default)
+    - Local / unspecified callers preserve the explicit-child-timeout-first rule:
+      ``parent=6.0, child=8.0 -> 8.0``, ``parent=6.0, child=1.5 -> 1.5``, ``child=None -> 6.0``.
+    - Remote backends (``gemini_decision``, ``remote``, ``jev``, ``workers_ai``, remote
+      ``astrbot``) enforce a clean floor ``max(child, min(parent, remote_floor))`` for
+      normal caller budgets (``>= 0.5s``, e.g. legacy 0.8s-3.0s local-4B timeouts) so
+      real remote HTTP calls are not prematurely guillotined, while still preserving
+      explicit child timeouts longer than ``parent``, never exceeding an operator's
+      configured ``parent`` below ``remote_floor``, and honoring ultra-short ``< 0.5s``
+      soft-deadline probes.
     """
+    parent = float(parent_timeout)
     explicit = coerce_positive_timeout(child_timeout)
-    if explicit is not None:
+    if explicit is None:
+        return parent
+    remote = (
+        bool(is_remote)
+        if is_remote is not None
+        else (str(mode or "").strip().lower() in REMOTE_DECISION_MODES)
+    )
+    if not remote:
         return explicit
-    return float(parent_timeout)
+    if explicit >= parent or explicit < REMOTE_DECISION_FLOOR_APPLY_MIN_SECONDS:
+        return explicit
+    floor = max(0.0, float(remote_floor))
+    return max(explicit, min(parent, floor))
 
 
 def expand_outer_timeout(

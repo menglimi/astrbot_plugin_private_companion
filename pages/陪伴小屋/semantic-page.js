@@ -134,10 +134,10 @@ window.CompanionSemanticPage = (() => {
     "reactions_collection_group_probability"]);
   const selectFields = [
     ["vision_review_engine","识图复核方式",[
-      ["auto","自动选择（优先多模态判断模型，拿不准时交由视觉模型复核）"],
-      ["decision_multimodal","仅多模态判断模型（如 NeoHorse-Jev / decision-2）"],
-      ["vlm","仅视觉对话模型（稳定直看原图）"],
-      ["decision_text","仅纯文本判断模型（按入库描述极速复核）"],
+      ["auto","自动选择（多模态优先）"],
+      ["decision_multimodal","仅多模态判断模型"],
+      ["vlm","仅视觉对话模型"],
+      ["decision_text","仅纯文本判断模型"],
     ]],
     ["reactions_delivery_mode","发送位置",[["separate_after","正文后单独发送"],
       ["same_message","与正文同条发送"],["separate_before","正文前单独发送"]]],
@@ -325,7 +325,7 @@ window.CompanionSemanticPage = (() => {
     if(typeof document==="undefined"||typeof root?.insertAdjacentHTML!=="function"){
       root.innerHTML=mainHtml+(editing?editor(editing):"");
       syncAutoLoader();
-      window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+      { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       if(anchorTop!==null)restoreDedupAnchor(anchorTop);
       return;
     }
@@ -369,7 +369,7 @@ window.CompanionSemanticPage = (() => {
       }
     }
     syncAutoLoader();
-    window.lucide?.createIcons({nodes:root.querySelectorAll("[data-lucide]")});
+    { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     if(anchorTop!==null)restoreDedupAnchor(anchorTop);
   }
   function pendingAnalysis(item) {

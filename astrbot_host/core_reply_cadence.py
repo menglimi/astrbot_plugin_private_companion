@@ -180,7 +180,15 @@ def _read_recent_turns_sync(
     """Read up to the last 5 sent assistant turns (plus user context) from V2 history."""
     if application is None or not isinstance(context, TaskContext):
         return (), (), []
+    from .core_reply_decision import resolve_application_decision_context_limits
+
+    ctx_limits = resolve_application_decision_context_limits(application, context)
+    eff_private = max(6, int(ctx_limits.get("private_messages") or 6))
+    eff_priv_chars = max(360, int(ctx_limits.get("private_msg_chars") or 360))
+    eff_group = max(18, int(ctx_limits.get("group_messages") or 18))
     if channel == "private":
+        priv_fetch_limit = max(14, eff_private + 2)
+        priv_fetch_chars = max(5000, eff_private * max(480, eff_priv_chars + 120))
         background_history = getattr(application, "background_history", None)
         if background_history is not None:
             try:
@@ -188,7 +196,7 @@ def _read_recent_turns_sync(
 
                 history = PrivateConversationHistory(background_history)
                 snapshot = history.capture(
-                    context, at, limit=14, max_chars=5000,
+                    context, at, limit=priv_fetch_limit, max_chars=priv_fetch_chars,
                     exclude_event_id=event_id, action="conversation.reply",
                 )
                 rows = history.read(
@@ -212,7 +220,7 @@ def _read_recent_turns_sync(
                 from companion_v2.conversation.native_history import dialogue
 
                 require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
-                rows = dialogue(messages, context, at, limit=14, max_chars=5000)
+                rows = dialogue(messages, context, at, limit=priv_fetch_limit, max_chars=priv_fetch_chars)
                 items = [
                     {
                         "role": str(item.get("speaker") or ""),
@@ -237,10 +245,11 @@ def _read_recent_turns_sync(
 
         require(messages.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
         use_group = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+        grp_fetch_limit = max(20, eff_group + 4)
         candidates = (
-            group_rows(messages.runtime, context, end=stamp(at), limit=20)
+            group_rows(messages.runtime, context, end=stamp(at), limit=grp_fetch_limit)
             if use_group
-            else native_rows(messages.runtime, context, end=stamp(at), limit=18)
+            else native_rows(messages.runtime, context, end=stamp(at), limit=max(18, eff_private + 4))
         )
         items: list[dict[str, str]] = []
         for row in reversed(candidates):
@@ -358,12 +367,30 @@ async def _classify_posture_via_jev(
         except Exception:
             pass
 
+    from .core_reply_decision import resolve_service_decision_context_limits
+
+    has_real_ctx = (
+        getattr(service, "context_limits", None) is not None
+        or getattr(service, "store", None) is not None
+    )
+    ctx_limits = resolve_service_decision_context_limits(service) if has_real_ctx else None
+    is_group_scope = channel == "group"
+    eff_limit = (
+        max(4, int(ctx_limits["group_messages" if is_group_scope else "private_messages"]))
+        if isinstance(ctx_limits, dict)
+        else 4
+    )
+    eff_chars = (
+        max(240, int(ctx_limits["group_msg_chars" if is_group_scope else "private_msg_chars"]))
+        if isinstance(ctx_limits, dict)
+        else 240
+    )
     facts = {
-        "scope_kind": "group" if channel == "group" else "private",
+        "scope_kind": "group" if is_group_scope else "private",
         "user_text": visible_text(current_user_text)[:1200],
         "recent_dialogue": [
-            {"role": item["role"], "text": item["text"][:240]}
-            for item in recent_dialogue[-4:]
+            {"role": item["role"], "text": item["text"][:eff_chars]}
+            for item in recent_dialogue[-eff_limit:]
         ],
     }
     try:

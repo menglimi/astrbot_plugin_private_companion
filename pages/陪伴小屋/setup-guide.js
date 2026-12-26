@@ -182,6 +182,9 @@ window.CompanionSetup = (() => {
       staging_not_initialized: "角色数据尚未就绪，请先在账号与会话中初始化。",
       host_account_offline: "绑定的 Bot 账号离线。请在 AstrBot 中确认这个账号已登录、适配器已连接，再用已绑定的管理员账号私聊 Bot，点「重新读取」。",
       host_platform_unavailable: "绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，在「账号与会话」核对平台和 Bot 账号后点「重新读取」。",
+      host_platform_changed: "绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致。请确认该平台已启用且未改名，在「账号与会话」核对绑定后点「重新读取」。",
+      host_account_changed: "绑定的 Bot 账号身份发生变化。请回到「账号与会话」核对当前平台与 Bot 账号后重试。",
+      host_account_identity_unavailable: "暂时无法核验当前 Bot 账号身份。请确认该消息平台适配器已就绪并重载后，点「重新读取」。",
       host_poke_settings_invalid: "戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
       unbound_identity: "当前管理账号尚未关联本地身份。请在 Bot 上线后重新登录 AstrBot 管理页面，再重新读取。",
       host_context_unavailable: "角色私聊尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发一条私聊消息，再重新读取。",
@@ -734,7 +737,7 @@ window.CompanionSetup = (() => {
     const connected = info.state === "connected" || info.state === "external_other";
     const summary = connected
       ? `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`
-      : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」（astrbot_plugin_memory_companion）。";
+      : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」。";
     return `<section class="mc-hint-card ${connected ? "is-ok" : "is-warn"}" data-mc-hint-card data-mc-hint-state="${escape(info.state || "missing")}"><div class="mc-hint-head"><strong class="mc-hint-title">${connected ? "长期记忆搭档已就绪" : "当前仅启用轻量内置记忆"}</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
   }
 
@@ -815,7 +818,7 @@ window.CompanionSetup = (() => {
           return `<li class="setup-window-row${isCurrent ? " is-active" : ""}">
             <div class="setup-window-meta">
               <strong>${escape(legacyTargetLabel(win))}</strong>
-              <small>${escape(product()?.platformLabel?.(win) || win.platform_id || "QQ")} · ${escape(legacyAccountLabel(win))}</small>
+              <small>${escape(product()?.platformLabel?.(win) || win.platform_id || "当前平台")} · ${escape(legacyAccountLabel(win))}</small>
             </div>
             ${isCurrent
               ? `<span class="setup-status-pill is-ok">当前管理员窗口</span>`
@@ -864,6 +867,7 @@ window.CompanionSetup = (() => {
       <p>在希望当前版本接收管理员指令、也作为主动消息主要投递窗口的私聊中，发送固定指令：</p>
       <div class="setup-command-row"><p class="setup-command"><code>${escape(command)}</code></p><button type="button" class="button small" data-setup-action="copy-bind-command">复制指令</button></div>
       <p>回到这里核对平台、Bot 账号、私聊对象和人格，再由管理面板确认。若该账号使用多个人格，可发送 <code>我会永远陪着你 人格名</code> 指定。</p>
+      <p class="setup-confirm-copy">暂未接入 QQ / 微信等外部机器人时，也可直接在 AstrBot 内置 ChatUI（WebChat）里发送上述指令完成绑定，无需额外配置适配器。</p>
       <p class="setup-confirm-copy">绑定指令不会触发聊天回复，结果以本页核对为准。如果之前试过、页面却一直停在这里，先在该私聊发送 <code>companion_unbind</code>，再重新发送绑定指令。</p>
       ${connectionDiagnostic()}
       ${state?.settings_error ? `<p class="setup-inline-error">${escape(product()?.errorLabel?.(state.settings_error) || "运行设置尚未就绪，请核对账号、人格与模型。")}</p>` : ""}

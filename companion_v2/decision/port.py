@@ -22,8 +22,10 @@ from .client import (
     coerce_positive_timeout,
     infer_laya_lane,
     normalize_laya_lane,
+    resolve_effective_timeout,
 )
 from .service import _default_breaker_snapshot, _default_health_24h
+from .store import resolve_decision_context_limits
 
 
 LAYA_DECISION_PORT_ATTR = "_companion_v2_laya_decision_port"
@@ -94,11 +96,14 @@ class LayaDecisionPort:
         """Return a secret-free status snapshot from the underlying LayaDecisionService."""
         service = self._resolve_service()
         if service is None:
+            default_limits = resolve_decision_context_limits({})
             return {
                 "enabled": False,
                 "mode": "",
                 "endpoint_configured": False,
                 "supports_multimodal": False,
+                "capability_tier": default_limits["tier"],
+                "context_limits": default_limits,
                 "onnx_available": False,
                 "breaker": _default_breaker_snapshot(),
                 "health_24h": _default_health_24h(),
@@ -108,18 +113,55 @@ class LayaDecisionPort:
             if isinstance(raw, Mapping):
                 cleaned = dict(raw)
                 cleaned.pop("api_key", None)
+                if "context_limits" not in cleaned or "capability_tier" not in cleaned:
+                    limits = self.context_limits()
+                    cleaned.setdefault("capability_tier", limits["tier"])
+                    cleaned.setdefault("context_limits", limits)
                 return cleaned
         except Exception:
             pass
+        default_limits = resolve_decision_context_limits({})
         return {
             "enabled": False,
             "mode": "",
             "endpoint_configured": False,
             "supports_multimodal": False,
+            "capability_tier": default_limits["tier"],
+            "context_limits": default_limits,
             "onnx_available": False,
             "breaker": self.breaker_state(),
             "health_24h": _default_health_24h(),
         }
+
+    def capability_tier(self) -> str:
+        """Return the active 3-tier decision capability profile for sibling plugins."""
+        return str(self.context_limits().get("tier") or "compact_4b")
+
+    def context_limits(self) -> dict[str, Any]:
+        """Return effective 3-tier + manual override decision context limits (zero I/O fast path)."""
+        service = self._resolve_service()
+        if service is None:
+            return resolve_decision_context_limits({})
+        getter = getattr(service, "context_limits", None)
+        if callable(getter):
+            try:
+                res = getter()
+                if isinstance(res, Mapping):
+                    return dict(res)
+            except Exception:
+                pass
+        raw_store = getattr(service, "store", None)
+        raw_reader = getattr(raw_store, "raw", None)
+        if callable(raw_reader):
+            try:
+                cfg = raw_reader()
+                if isinstance(cfg, Mapping):
+                    return resolve_decision_context_limits(
+                        cfg, astrbot_context=getattr(service, "astrbot_context", None)
+                    )
+            except Exception:
+                pass
+        return resolve_decision_context_limits({})
 
     def is_ready(self, *, lane: str | None = None) -> bool:
         """Return True iff Laya is enabled, backend-ready, and the requested lane breaker is not open.
@@ -169,6 +211,7 @@ class LayaDecisionPort:
         logical_source: str = "external_plugin",
         timeout_seconds: float | None = None,
         images=None,
+        image_resolution: str | None = None,
         lane: str | None = None,
     ) -> dict[str, Any]:
         """Run bounded custom decision heads through the shared Laya service."""
@@ -189,6 +232,23 @@ class LayaDecisionPort:
         classify_fn = getattr(service, "classify_questions", None)
         if not callable(classify_fn):
             return {"status": "skipped", "reason": "laya_custom_questions_unsupported"}
+        outer_timeout = effective_timeout
+        if effective_timeout is not None:
+            raw_store = getattr(service, "store", None)
+            raw_reader = getattr(raw_store, "raw", None)
+            if callable(raw_reader):
+                try:
+                    raw_cfg = raw_reader()
+                    if isinstance(raw_cfg, Mapping):
+                        parent_t = coerce_positive_timeout(raw_cfg.get("timeout_seconds"))
+                        mode_str = str(raw_cfg.get("mode") or "")
+                        if parent_t is not None:
+                            outer_timeout = max(
+                                effective_timeout,
+                                resolve_effective_timeout(parent_t, effective_timeout, mode=mode_str),
+                            )
+                except Exception:
+                    pass
         try:
             call_kwargs: dict[str, Any] = {
                 "logical_source": str(logical_source or "external_plugin")[:64],
@@ -196,13 +256,19 @@ class LayaDecisionPort:
                 "images": images,
                 "lane": resolved_lane,
             }
+            if image_resolution is not None:
+                call_kwargs["image_resolution"] = image_resolution
             try:
                 coro = classify_fn(state, questions, **call_kwargs)
             except TypeError:
-                call_kwargs.pop("lane", None)
-                coro = classify_fn(state, questions, **call_kwargs)
-            if effective_timeout is not None:
-                result = await asyncio.wait_for(coro, timeout=effective_timeout + 0.25)
+                call_kwargs.pop("image_resolution", None)
+                try:
+                    coro = classify_fn(state, questions, **call_kwargs)
+                except TypeError:
+                    call_kwargs.pop("lane", None)
+                    coro = classify_fn(state, questions, **call_kwargs)
+            if outer_timeout is not None:
+                result = await asyncio.wait_for(coro, timeout=outer_timeout + 0.50)
             else:
                 result = await coro
         except asyncio.CancelledError:
@@ -214,6 +280,57 @@ class LayaDecisionPort:
         if not isinstance(result, Mapping):
             return {"status": "failed", "reason": "laya_response_invalid"}
         return dict(result)
+
+    def _prefers_native_noul(self, service: object) -> bool:
+        """Return True when the active backend natively supports ``noul`` boolean questions."""
+        if service is None:
+            return False
+        raw_cfg: Mapping[str, Any] | None = None
+        raw_store = getattr(service, "store", None)
+        raw_reader = getattr(raw_store, "raw", None)
+        if callable(raw_reader):
+            try:
+                candidate = raw_reader()
+                if isinstance(candidate, Mapping):
+                    raw_cfg = candidate
+            except Exception:
+                raw_cfg = None
+        if raw_cfg is None:
+            status_fn = getattr(service, "status", None)
+            if callable(status_fn):
+                try:
+                    candidate = status_fn()
+                    if isinstance(candidate, Mapping):
+                        raw_cfg = candidate
+                except Exception:
+                    raw_cfg = None
+        if not isinstance(raw_cfg, Mapping):
+            return False
+        mode = str(raw_cfg.get("mode") or "").strip().lower()
+        if mode == "gemini_decision":
+            return True
+        if mode == "remote":
+            return str(raw_cfg.get("request_format") or "native").strip().lower() != "cloudflare"
+        if mode == "astrbot":
+            astrbot_ctx = getattr(service, "astrbot_context", None)
+            if astrbot_ctx is not None:
+                try:
+                    from astrbot_host.astrbot_decision_compat import resolve_astrbot_decision_provider
+
+                    pid = str(raw_cfg.get("astrbot_provider_id") or "").strip() or None
+                    provider = resolve_astrbot_decision_provider(astrbot_ctx, pid)
+                    if provider is not None:
+                        p_cfg = getattr(provider, "provider_config", None)
+                        p_type = str(
+                            (p_cfg.get("type") if isinstance(p_cfg, Mapping) else "")
+                            or getattr(provider, "provider_type", "")
+                            or type(provider).__name__
+                        ).strip().lower()
+                        if any(tag in p_type for tag in ("gemini_decision", "system_one", "systemone")):
+                            return True
+                except Exception:
+                    pass
+        return False
 
     async def ask_boolean(
         self,
@@ -240,16 +357,31 @@ class LayaDecisionPort:
         if not head or not instr or not state_text:
             return {"status": "failed", "answer": None, "reason": "laya_facts_invalid"}
         started = perf_counter()
-        questions = {
-            head: {
-                "type": "choice",
-                "instructions": instr,
-                "criteria": {
-                    "yes": str(true_criteria or "").strip() or "是 / 满足该条件。",
-                    "no": str(false_criteria or "").strip() or "否 / 不满足该条件。",
-                },
+        true_desc = str(true_criteria or "").strip() or "是 / 满足该条件。"
+        false_desc = str(false_criteria or "").strip() or "否 / 不满足该条件。"
+        service = self._resolve_service()
+        if self._prefers_native_noul(service):
+            questions = {
+                head: {
+                    "type": "noul",
+                    "instructions": instr,
+                    "criteria": {
+                        "true": true_desc,
+                        "false": false_desc,
+                    },
+                }
             }
-        }
+        else:
+            questions = {
+                head: {
+                    "type": "choice",
+                    "instructions": instr,
+                    "criteria": {
+                        "yes": true_desc,
+                        "no": false_desc,
+                    },
+                }
+            }
         result = await self.classify_questions(
             state_text,
             questions,
@@ -282,6 +414,16 @@ class LayaDecisionPort:
                     parsed_bool = False
                 if confidence is None and isinstance(raw_answer.get("probabilities"), Mapping):
                     confidence = _coerce_confidence(raw_answer["probabilities"].get(raw_answer["choice"]))
+            if parsed_bool is None:
+                raw_prob = _coerce_confidence(
+                    raw_answer.get("probability")
+                    if raw_answer.get("probability") is not None
+                    else raw_answer.get("noul")
+                )
+                if raw_prob is not None:
+                    parsed_bool = raw_prob >= 0.5
+                    if confidence is None:
+                        confidence = max(raw_prob, 1.0 - raw_prob)
         if parsed_bool is None:
             return {"status": "failed", "answer": None, "reason": "laya_response_invalid"}
         elapsed_ms = result.get("elapsed_ms")

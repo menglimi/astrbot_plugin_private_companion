@@ -2318,6 +2318,18 @@
   }
 }
 
+@media (max-width: 760px), (pointer: coarse) {
+  .qw-unit-switch button {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .qw-threshold-trigger {
+    min-height: 40px;
+    min-width: 40px;
+    padding: var(--sp-1) var(--sp-2);
+  }
+}
+
 @media (max-width: 560px) {
   .qw-hero,
   .qw-awareness-panel {
@@ -2343,10 +2355,29 @@
   .qw-btn,
   .qw-toggle-pill,
   .qw-btn.small,
-  .qw-chip-check {
+  .qw-chip-check,
+  .qw-threshold-trigger {
     min-height: 44px;
   }
+  .qw-btn.small {
+    min-width: 44px;
+  }
   .qw-unit-switch button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .qw-unit-switch button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .qw-threshold-trigger {
+    min-height: 44px;
+  }
+  .qw-btn.small {
+    min-width: 44px;
     min-height: 44px;
   }
 }

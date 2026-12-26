@@ -23,7 +23,7 @@ _NAP_NEAR_WAKE_FINISH_SECONDS = 10 * 60
 _DEFAULT_WAKE_GRACE_MINUTES = 30
 _NOMINAL_WAKE_CUTOFF_GRACE_SECONDS = 30 * 60
 _SUSTAINED_WAKE_MIN_INTERRUPTIONS = 2
-_SUSTAINED_WAKE_MIN_SLEPT_RATIO = 0.55
+_SUSTAINED_WAKE_MIN_SLEPT_RATIO = 0.75
 _SUSTAINED_WAKE_MIN_WALL_ELAPSED_RATIO = 0.70
 _NOMINAL_WAKE_CUTOFF_MIN_SLEPT_RATIO = 0.50
 _NAP_NOMINAL_END_MIN_SLEPT_RATIO = 0.25
@@ -241,6 +241,10 @@ def coordinate_active_reply_wakeup(
     }
     if runtime_or_app is None or context is None:
         return noop
+    # Group-chat replies and repeats share the role but must never interrupt,
+    # pause, or early-complete a private night sleep.
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return noop
 
     coordinator = None
     app = None
@@ -285,9 +289,20 @@ def coordinate_active_reply_wakeup(
         )
 
     active_sleeps = body_clock.active(context, "sleep")
-    if not active_sleeps:
-        return noop
-    activity = active_sleeps[0]
+    is_paused_sleep = False
+    if active_sleeps:
+        activity = active_sleeps[0]
+    else:
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return noop
+        paused_sleeps = tuple(
+            item for item in body_clock.pending_sleep(context)
+            if item.state is State.PAUSED
+        )
+        if not paused_sleeps:
+            return noop
+        activity = paused_sleeps[0]
+        is_paused_sleep = True
 
     should_finish = _should_finish_sleep_on_wakeup(activity, utc_now, explicit_awake=explicit_awake)
     if should_finish:
@@ -337,6 +352,41 @@ def coordinate_active_reply_wakeup(
                     )
                 except Exception:
                     pass
+    elif is_paused_sleep:
+        effective_grace = grace_minutes
+        if effective_grace is None:
+            from . import rest_gate
+
+            try:
+                effective_grace = rest_gate.read_settings(runtime, context).rest_reply_awake_grace_minutes
+            except Exception:
+                effective_grace = _DEFAULT_WAKE_GRACE_MINUTES
+        changed = body_clock.extend_pause_if_active_chat(
+            context,
+            utc_now,
+            max(1, int(effective_grace or _DEFAULT_WAKE_GRACE_MINUTES)),
+        )
+        if changed is None:
+            return noop
+        notify = getattr(app, "notify", None) if app is not None else None
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
+        return {
+            "transitioned": True,
+            "state": "interrupted",
+            "action": "sleep.pause_extended",
+            "activity_id": changed.activity_id,
+            "revision": changed.revision,
+            "wake_until": (
+                stamp(changed.sleep.wake_until)
+                if getattr(changed, "sleep", None) is not None and changed.sleep.wake_until is not None
+                else None
+            ),
+            "wake_refresh_scheduled": False,
+        }
     else:
         effective_grace = grace_minutes
         if effective_grace is None:
@@ -631,8 +681,9 @@ class RoleLifeCoordinator:
                 if next_at else None,
             "rhythm": rhythm, "sleep_state": active_sleep["state"] if active_sleep else None,
             "active_wake_at": (active_sleep["planned_wake_at"] if active_sleep and active_sleep["state"] == "sleeping"
-                                else active_sleep["wake_until"] if active_sleep and active_sleep["state"] == "interrupted"
-                                else None)}
+                                else None),
+            "pause_wake_until": (active_sleep["wake_until"] if active_sleep and active_sleep["state"] == "interrupted"
+                                 else None)}
 
     @staticmethod
     def _window_descriptor(routine):

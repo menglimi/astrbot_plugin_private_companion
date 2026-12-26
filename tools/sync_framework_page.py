@@ -30,6 +30,7 @@ HOME_CSS_SOURCES = frozenset({
     "tokens.css",
     "styles.css",
     "confirmation-dialog.css",
+    "entity-picker.css",
     "tokens-bridge.css",
     "workspace-loading.css",
     "home.css",

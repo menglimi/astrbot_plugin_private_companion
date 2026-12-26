@@ -59,6 +59,18 @@ def _image_config_file_fingerprint(api):
     return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
 
 
+def _image_backend_revision(api):
+    getter = getattr(api, "companion_v2_native", None)
+    if not callable(getter):
+        return None
+    try:
+        provider = getter()
+        backend = getattr(getattr(provider, "owner", None), "backend", None)
+        return getattr(backend, "revision", None)
+    except Exception:
+        return None
+
+
 def image_configuration_fingerprint(native_tool_port):
     """Return a lightweight fingerprint for the active image extension config file, or None."""
     api = _resolve_image_extension_api(native_tool_port)
@@ -67,7 +79,7 @@ def image_configuration_fingerprint(native_tool_port):
     fp = _image_config_file_fingerprint(api)
     if fp is None:
         return None
-    return (id(api), getattr(api, "enabled", True), fp)
+    return (id(api), getattr(api, "enabled", True), fp, _image_backend_revision(api))
 
 KEYWORDS = ("模型", "视觉", "生图", "画图", "语音", "tts", "provider")
 INSTRUCTION = (
@@ -106,7 +118,7 @@ def _image_configuration(native_tool_port):
         return None
     fp = _image_config_file_fingerprint(api)
     if fp is not None:
-        cache_key = (getattr(api, "enabled", True), fp)
+        cache_key = (getattr(api, "enabled", True), fp, _image_backend_revision(api))
         now_mono = time.monotonic()
         with _IMAGE_CONFIG_CACHE_LOCK:
             cached = _IMAGE_CONFIG_CACHE.get(api)
@@ -397,14 +409,187 @@ def _route_from_snapshot(snapshot, *kinds):
     return None
 
 
+def _companion_voice_policy(application, context, at):
+    """Resolve private_companion's effective VoiceReplyPolicy across role/window/host layers."""
+    from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, voice_policy
+    from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+
+    if application is None:
+        return None
+    observed_at = at if at is not None else _now(application)
+    reply_settings = getattr(application, "reply_settings", None)
+    if (
+        reply_settings is not None
+        and callable(getattr(reply_settings, "capture", None))
+        and context is not None
+        and getattr(context, "scope", None) is not None
+        and getattr(context, "role_binding", None) is not None
+        and getattr(context, "actor", None) is not None
+        and observed_at is not None
+    ):
+        try:
+            captured = reply_settings.capture(context, observed_at)
+            settings = captured.get("settings") if isinstance(captured, dict) else None
+            if isinstance(settings, dict) and "voice_enabled" in settings:
+                return voice_policy(settings)
+        except Exception:
+            pass
+    configuration = getattr(application, "configuration", None)
+    actor = getattr(context, "actor", None)
+    target = _configuration_target(context)
+    if (
+        configuration is not None
+        and callable(getattr(configuration, "read", None))
+        and actor is not None
+        and target is not None
+        and observed_at is not None
+    ):
+        try:
+            snapshot = _unwrap_read(
+                configuration.read(actor, target=target, group_id=REPLY_GROUP, observed_at=observed_at)
+            )
+            raw_fields = (
+                snapshot.get("fields", {})
+                if isinstance(snapshot, dict)
+                else getattr(snapshot, "fields", None)
+            )
+            if isinstance(raw_fields, dict) and (REPLY_GROUP + ".voice_enabled") in raw_fields:
+                values = {}
+                prefix = REPLY_GROUP + "."
+                for key, item in raw_fields.items():
+                    short = key[len(prefix):] if key.startswith(prefix) else key
+                    values[short] = (
+                        item.get("value") if isinstance(item, dict) else getattr(item, "value", None)
+                    )
+                return voice_policy(values)
+        except Exception:
+            pass
+    generator_policy = getattr(getattr(application, "generator", None), "voice_policy", None)
+    if isinstance(generator_policy, VoiceReplyPolicy):
+        return generator_policy
+    direct_policy = getattr(application, "voice_policy", None)
+    if isinstance(direct_policy, VoiceReplyPolicy):
+        return direct_policy
+    return None
+
+
+def _tts_provider_model_name(provider, meta=None) -> str:
+    try:
+        from .fish_audio import provider_model_name
+
+        model = provider_model_name(provider)
+        if model:
+            return model
+    except Exception:
+        pass
+    return _model_of(meta) if meta is not None else ""
+
+
+def _tts_route_summary(application, host_context, umo, context, at) -> dict[str, Any]:
+    """Resolve effective TTS route from private_companion policy chain + live loaded providers + cooldowns."""
+    from .live_provider_catalog import provider_id_of, resolve_live_tts_provider
+    from .voice import _active_tts_provider_cooldown
+
+    unavailable = {"state": "unavailable", "reason": "没有启用或没有选中 TTS Provider"}
+    policy = _companion_voice_policy(application, context, at)
+    scope = getattr(context, "scope", None)
+    scope_kind = getattr(getattr(scope, "kind", None), "value", "")
+    channel = "group" if scope_kind == "group" else ("private" if scope_kind == "private" else "")
+
+    chain: tuple[str, ...] = ()
+    if policy is not None:
+        chain_getter = getattr(policy, "provider_chain_for_language", None)
+        if callable(chain_getter):
+            try:
+                chain = tuple(pid for pid in chain_getter(channel) if isinstance(pid, str) and pid.strip())
+            except Exception:
+                chain = ()
+
+    if chain and host_context is not None:
+        loaded_candidates: list[tuple[str, Any]] = []
+        for pid in chain:
+            try:
+                provider, matched_id = resolve_live_tts_provider(host_context, (pid,))
+            except Exception:
+                provider, matched_id = None, ""
+            if provider is not None:
+                loaded_candidates.append((matched_id or pid, provider))
+        if loaded_candidates:
+            cooldown_skipped: list[dict[str, Any]] = []
+            for pid, provider in loaded_candidates:
+                cooled = _active_tts_provider_cooldown(pid, provider)
+                if cooled is not None:
+                    rem, entry = cooled
+                    cooldown_skipped.append({
+                        "provider": pid,
+                        "cooldown_remaining_seconds": round(rem, 1),
+                        **({"http_status": entry.http_status} if entry.http_status is not None else {}),
+                    })
+                    continue
+                meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
+                model = _tts_provider_model_name(provider, meta)
+                result = _entry(pid, model)
+                if len(chain) > 1:
+                    result["providers"] = list(chain)
+                if cooldown_skipped:
+                    result["cooldown_skipped"] = cooldown_skipped
+                return result
+            first_id, first_provider = loaded_candidates[0]
+            first_meta = first_provider.meta() if callable(getattr(first_provider, "meta", None)) else None
+            first_model = _tts_provider_model_name(first_provider, first_meta)
+            first_skip = cooldown_skipped[0]
+            cooled_result: dict[str, Any] = {
+                "state": "cooldown",
+                "provider": first_id,
+                "reason": "语音 Provider 处于配额冷却中",
+                "cooldown_remaining_seconds": first_skip["cooldown_remaining_seconds"],
+                "cooldown_skipped": cooldown_skipped,
+            }
+            if first_model:
+                cooled_result["model"] = first_model
+            if len(chain) > 1:
+                cooled_result["providers"] = list(chain)
+            return cooled_result
+
+    try:
+        provider, meta = _host_provider(host_context, "get_using_tts_provider", umo)
+    except Exception as error:
+        return {"state": "unavailable", "reason": type(error).__name__}
+    if provider is not None:
+        pid = _label(meta) if meta is not None else provider_id_of(provider)
+        model = _tts_provider_model_name(provider, meta)
+        cooled = _active_tts_provider_cooldown(pid or "default", provider)
+        if cooled is not None:
+            rem, entry = cooled
+            cooled_host: dict[str, Any] = {
+                "state": "cooldown",
+                "provider": pid or "default",
+                "reason": "语音 Provider 处于配额冷却中",
+                "cooldown_remaining_seconds": round(rem, 1),
+            }
+            if entry.http_status is not None:
+                cooled_host["http_status"] = entry.http_status
+            if model:
+                cooled_host["model"] = model
+            return cooled_host
+        if meta is not None or pid:
+            return _entry(pid, model)
+    if chain:
+        return {
+            "state": "unavailable",
+            "reason": "配置的语音 Provider 未加载",
+            "configured_providers": list(chain),
+        }
+    return unavailable
+
+
 def build_summary(application, host_context, umo, context, at, native_tool_port=None):
     """汇总四类模型；配置读取失败时只退回当前宿主对话 Provider。"""
     summary: dict[str, Any] = {}
     snapshot = route_snapshot(application, context)
     for title, kinds, getter, reason in (
             ("对话", ("conversation.reply",), "get_using_provider", "宿主没有返回当前对话 Provider"),
-            ("视觉理解", VISION_KINDS, None, "视觉任务路由未配置"),
-            ("语音合成", (), "get_using_tts_provider", "没有启用或没有选中 TTS Provider")):
+            ("视觉理解", VISION_KINDS, None, "视觉任务路由未配置")):
         entry = _route_from_snapshot(snapshot, *kinds) if kinds else None
         # Accept snapshots produced by older material providers while all new
         # snapshots use the registered task kinds above.
@@ -419,6 +604,7 @@ def build_summary(application, host_context, umo, context, at, native_tool_port=
                               else {"state": "unavailable", "reason": reason})
         except Exception as error:
             summary[title] = {"state": "unavailable", "reason": type(error).__name__}
+    summary["语音合成"] = _tts_route_summary(application, host_context, umo, context, at)
     image_summary = image_route_snapshot(native_tool_port)
     if image_summary.get("state") == "unavailable":
         image_summary = _route_from_snapshot(snapshot, "image.generate") or image_summary

@@ -590,6 +590,8 @@ class MultiHostSession:
         self.native_context = native_context
         from .group_roster import GroupRosterService
         self.group_roster = group_roster if isinstance(group_roster, GroupRosterService) else GroupRosterService()
+        from .group_repeat import GroupRepeatRuntime
+        self.group_repeat_runtime = GroupRepeatRuntime()
         self._provider_fingerprint = provider_fingerprint
         self._config_reader = config_reader
         self.native_tool_port = native_tool_port
@@ -1832,6 +1834,17 @@ class MultiHostSession:
                         already_observed=callable(observe_early),
                     )
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
+                repeat_runtime = getattr(self, "group_repeat_runtime", None)
+                if repeat_runtime is not None:
+                    from companion_v2.memory.group.access import owner_key as _repeat_owner_key
+                    repeat_runtime.on_group_message(
+                        _repeat_owner_key(context),
+                        text=speaker_text,
+                        event_id=captured.event_id,
+                        message_id=str(
+                            getattr(getattr(event, "message_obj", None), "message_id", "") or captured.event_id
+                        ),
+                    )
                 steering_runtime = getattr(self, "reply_steering", None)
                 steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
                 def record_group_observation():
@@ -2003,6 +2016,22 @@ class MultiHostSession:
                                     reason, gate.get("decision"), gate.get("score"),
                                     gate.get("pending"), gate.get("replies"))
                                 reason = ""
+                    repeat_runtime = getattr(self, "group_repeat_runtime", None)
+                    if (
+                        repeat_runtime is not None
+                        and not reason
+                        and values.get("enable_group_repeat_follow")
+                        and values.get("group_repeat_interrupt_mode") in ("llm", "hybrid")
+                        and values.get("group_repeat_interrupt_speculative_prefetch", True)
+                    ):
+                        repeat_runtime.maybe_prefetch_from_observation(
+                            session=self,
+                            context=context,
+                            native=captured,
+                            settings=values,
+                            participation=participation,
+                            event=event,
+                        )
                     if not reason and resolved_talk_value > 0.0:
                         rhythm_runtime = getattr(self, "group_rhythm", None)
                         if rhythm_runtime is not None:
@@ -2163,9 +2192,17 @@ class MultiHostSession:
                 and debounce.semantic_mode == "laya"
             ):
                 try:
+                    from .core_reply_decision import resolve_application_decision_context_limits
                     from .private_debounce_prewarm import read_recent_private_dialogue
+
+                    deb_limits = resolve_application_decision_context_limits(self.application, context)
                     recent_dialogue = await asyncio.to_thread(
-                        read_recent_private_dialogue, self.application, context, at=self.now(), limit=2,
+                        read_recent_private_dialogue,
+                        self.application,
+                        context,
+                        at=self.now(),
+                        limit=max(2, int(deb_limits.get("debounce_messages") or 2)),
+                        max_chars_per_msg=max(150, int(deb_limits.get("debounce_msg_chars") or 150)),
                     )
                 except Exception:
                     recent_dialogue = ()
@@ -4317,6 +4354,9 @@ class MultiHostSession:
         rhythm_runtime = getattr(self, "group_rhythm", None)
         if rhythm_runtime is not None:
             await rhythm_runtime.close()
+        repeat_runtime = getattr(self, "group_repeat_runtime", None)
+        if repeat_runtime is not None:
+            await repeat_runtime.close()
         steering_runtime = getattr(self, "reply_steering", None)
         if steering_runtime is not None:
             steering_runtime.close()

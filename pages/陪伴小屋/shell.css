@@ -460,10 +460,13 @@
     gap: calc(var(--sp-1) * .5);
     padding: var(--sp-1) calc(var(--sp-1) * 1.75);
   }
+  .shell-nav-link:has(.shell-cep-badge) {
+    min-width: 56px;
+  }
   .shell-nav-link .shell-cep-badge {
     position: absolute;
-    top: 4px;
-    right: 6px;
+    top: 2px;
+    right: 2px;
     margin-left: 0;
     min-width: 15px;
     height: 15px;
@@ -536,29 +539,55 @@
 
   .stage-overlay-button {
     position: relative;
-    min-height: 36px;
-    height: 36px;
+    min-height: 40px;
+    min-width: 40px;
+    height: 40px;
+    padding: 0 var(--sp-2);
   }
   .stage-overlay-button::after {
     content: "";
     position: absolute;
-    inset: -4px -2px;
+    inset: -4px 0;
   }
   .stage-topbar > .stage-role {
-    min-height: 36px;
+    min-height: 44px;
     display: inline-flex;
     align-items: center;
-    padding: var(--sp-1) var(--sp-2);
+    padding: 0 var(--sp-2);
   }
-  #shellPanel .button.small { min-height: 44px; }
+  .stage-topbar .stage-role-picker {
+    min-height: 44px;
+    align-self: stretch;
+  }
+  #shellPanel .button,
+  #shellPanel .button.small,
+  .shell-panel-head .reply-diagnostics-link,
+  .shell-panel-head .shell-panel-secondary-action { min-height: 44px; }
   .search-scope button { min-height: 44px; }
   .rail-brand,
   .rail-foot .shell-nav-link,
   .stage-overlay-button,
   .stage-furniture-strip button,
+  #shellPanel .button,
   #shellPanel .button.small { touch-action: manipulation; }
-
-
+}
+@media (max-width: 420px) {
+  #homeShell .rail {
+    gap: calc(var(--sp-1) * .5);
+    padding-inline: max(var(--sp-1), env(safe-area-inset-left, 0px)) max(var(--sp-1), env(safe-area-inset-right, 0px));
+  }
+  #shellNav {
+    gap: calc(var(--sp-1) * .5);
+    padding-inline: calc(var(--sp-1) * .5) var(--sp-4);
+  }
+  .shell-nav-link {
+    min-width: 46px;
+    padding: var(--sp-1);
+  }
+  .rail-foot {
+    gap: 0;
+    padding-left: calc(var(--sp-1) * .5);
+  }
 }
 
 /* 配置页保留小屋缩略卡片，主面板独占内容区。 */
@@ -726,6 +755,18 @@
 }
 .stage-overlay-button:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .stage-overlay-button :is(i, svg) { width: 12px; height: 12px; flex: 0 0 auto; }
+@media (max-width: 760px) {
+  .stage-overlay-button {
+    min-height: 40px;
+    min-width: 40px;
+    height: 40px;
+    padding: 0 var(--sp-2);
+  }
+  .stage-topbar > .stage-role {
+    min-height: 40px;
+    height: 40px;
+  }
+}
 
 /* 角色标题与切换器固定在场景内部（20px 舞台内缩 12px，同心圆角 20 - 12 = 8px）。 */
 .stage-role {
@@ -1164,6 +1205,8 @@ body.room-editing-exit .shell-side { pointer-events: none; }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) {
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas: "body";
+  background-image: none;
+  background-color: var(--t-canvas);
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) > .rail,
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .stage-region,
@@ -1179,16 +1222,17 @@ body.room-editing-exit .shell-side { pointer-events: none; }
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .shell-panel {
   min-width: 0;
+  min-height: 100dvh;
   overflow: visible;
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: var(--t-canvas);
 }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) .shell-panel-body { padding: 0; }
 #homeShell:has(#self-panel-questionnaire:not([hidden])) #self-panel-questionnaire .product-workspace {
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: var(--t-canvas);
 }
 
 /* 缩略卡片的角色名始终可见；空白区域保留返回小屋和拖动行为。
@@ -1234,11 +1278,11 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   visibility: visible;
   pointer-events: auto;
   opacity: .96;
-  transition: opacity var(--dur-fast, .16s ease), transform var(--dur-fast, .16s) cubic-bezier(.22, 1, .36, 1);
+  transition: opacity var(--dur-fast, .16s ease);
 }
 @media (min-width: 761px) {
-  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])) .stage-region:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]) {
-    transform: translateY(calc(-1 * var(--shell-dirty-bar-avoid-h, 72px)));
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden]), .wb-actions:not([hidden])) .stage-region:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]):not([data-role-card-collapsed="true"]) {
+    bottom: calc(var(--role-card-bottom, var(--shell-pad)) + var(--shell-dirty-bar-avoid-h, 72px));
   }
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region .room-stage {
@@ -1270,8 +1314,16 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within 
   padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
   scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
 }
+#homeShell[data-away="true"] .shell-panel-body :where(input, textarea, select, button, .product-workspace) {
+  scroll-margin-bottom: calc(max(var(--shell-pip-avoid-h, 104px), var(--shell-pip-h, 104px)) + var(--sp-6));
+}
 #homeShell[data-away="true"] #shellPanel {
   scroll-padding-bottom: calc(max(var(--shell-pip-avoid-h, 128px), var(--shell-pip-h, 128px), 128px) + var(--sp-6) + var(--shell-pad));
+}
+#homeShell[data-away="true"][data-pip-collapsed="true"] .shell-view,
+#homeShell[data-away="true"][data-pip-collapsed="true"] .shell-panel-body {
+  padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 0px) + var(--shell-pad));
+  scroll-padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 0px) + var(--shell-pad));
 }
 @media (min-width: 761px) {
   #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden])):not(:has(.stage-region[data-role-card-collapsed="true"], .stage-region[data-role-card-docked="true"])) .shell-view,
@@ -1503,6 +1555,9 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-collapsed="true"] {
     right: 8px;
     bottom: 12px;
+  }
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.laya-hub-dirty-bar:not([hidden]), [data-sticky-action-bar]:not([hidden]), .wb-actions:not([hidden])) .stage-region[data-role-card-collapsed="true"]:not([data-role-card-docked="true"]):not([data-role-card-dragging="true"]) {
+    transform: translateY(calc(-1 * var(--shell-dirty-bar-avoid-h, 72px)));
   }
   body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([hidden]) {
     gap: 0;

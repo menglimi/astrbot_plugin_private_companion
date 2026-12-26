@@ -30,6 +30,7 @@ from .management_identity import authorize_dashboard_request, current_request_us
 from .integration_registry import UnifiedCompanionExtensionAPI
 from .native_extensions.builtins import MANAGED_EXTENSIONS
 from .native_extensions.image_native.nai_backend import NAIImageBackend
+from .perception_summary_cache import invalidate_perception_cache
 
 logger = logging.getLogger(__name__)
 
@@ -475,6 +476,7 @@ class IntegrationWebAPI:
                     if context is not None:
                         ensure_content_access(runtime, context, observed_at=observed_at)
                 installation = require(CapabilityRepository(runtime).installation(extension_id=extension_id))
+                invalidate_perception_cache(controller, "extensions")
                 return outcome_response(Outcome.success({"receipt": receipt, "installation": installation,
                     "role_selection": role_selection, "runtime": registry.status(extension_id)}))
         except TaskError as error:

@@ -660,6 +660,11 @@ details.settings-card > summary:hover {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
 }
 .plan-card[data-tone="active"] strong { color: var(--accent-strong); }
+.plan-card[data-tone="warn"] {
+  background: color-mix(in srgb, var(--warning-soft) 60%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--line));
+}
+.plan-card[data-tone="warn"] strong { color: var(--warning); }
 
 #notice {
   position: relative;
@@ -708,6 +713,10 @@ details.settings-card > summary:hover {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px 18px;
 }
+:root[data-embedded="true"] .config-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.config-grid label { margin: 0; min-width: 0; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0; }
 input:not([type=checkbox]), textarea, select {
   width: 100%;
@@ -743,7 +752,9 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
   border-radius: var(--r-md, 12px);
   background: var(--surface-muted);
   overflow-x: auto;
+  scrollbar-width: none;
 }
+.tabs::-webkit-scrollbar { display: none; }
 .tabs button {
   min-height: 34px;
   padding: 6px 14px;
@@ -752,6 +763,7 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
   border: 1px solid transparent;
   border-radius: var(--r-sm, 8px);
   font-weight: 500;
+  white-space: nowrap;
 }
 .tabs button:hover {
   color: var(--ink);
@@ -894,6 +906,8 @@ aside {
 .backfill-sublabel { font-size: 12px; font-weight: 600; color: var(--muted); }
 .backfill-chips { display: flex; flex-wrap: wrap; gap: 7px; }
 .backfill-chip {
+  flex: 0 1 auto;
+  max-width: 100%;
   min-height: 32px;
   padding: 4px 11px;
   border-radius: var(--r-pill, 999px);
@@ -901,8 +915,9 @@ aside {
   background: var(--surface-muted);
   color: var(--ink);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .backfill-chip:hover:not(:disabled) {
   border-color: var(--accent);
@@ -925,7 +940,7 @@ aside {
   border-color: var(--accent-strong);
   background: var(--accent-soft);
   color: var(--accent-strong);
-  font-weight: 650;
+  font-weight: 600;
   box-shadow: 0 0 0 1px var(--accent-strong);
 }
 .backfill-match-note {
@@ -1010,11 +1025,15 @@ dialog::backdrop { background: var(--backdrop); }
   .sleep-summary-pills { margin-left: 0; }
 }
 @media (max-width: 430px) {
-  .config-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .config-grid,
+  :root[data-embedded="true"] .config-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .section-head { flex-wrap: wrap; }
   .activity { padding: 14px 15px; }
-  dialog { padding: 18px; }
-  .tabs button { padding: 6px 9px; font-size: 12.5px; }
+  dialog { padding: 16px; }
+  .tabs { gap: 2px; padding: 3px; }
+  .tabs button { flex: 1 0 auto; min-height: 44px; padding: 6px 4px; font-size: 12px; text-align: center; }
+  .backfill-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .backfill-chip { width: 100%; justify-content: center; padding: 4px 8px; font-size: 12px; text-align: center; }
 }
 @media (max-width: 350px) {
   .sleep-physiology { grid-template-columns: minmax(0, 1fr); }

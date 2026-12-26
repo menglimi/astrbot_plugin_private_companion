@@ -5,7 +5,7 @@
   <style>
     /* 夜间主题首帧防滚动条闪白：在 home-bundle.css 就绪前即锁定暗色 color-scheme 与底色。 */
     html[data-theme="night"], html[data-theme="dark"], html[data-theme="walnut"] { color-scheme: dark; }
-    html[data-theme="night"] { background: #15171f; }
+    html[data-theme="night"], html[data-theme="dark"] { background: #15171f; }
     html[data-theme="walnut"] { background: #1d1a16; }
     /* 品牌图标首帧防闪：在 home-bundle.css 与 brand-icon/meta 就绪前隐藏默认图标，绝不先闪默认屋标。 */
     html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > svg,
@@ -42,8 +42,9 @@
         var DARK={night:1,walnut:1};
         var CANVAS={courtyard:"#eef3ec",dawn:"#f4f1ea",dusk:"#faf1e8",night:"#15171f",walnut:"#1d1a16",contrast:"#ffffff"};
         var root=document.documentElement;
+        var storageBlocked=false;
         var storageGet=function(key){
-          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){return null;}
+          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){storageBlocked=true;return null;}
         };
         var read=function(key,allowed,fallback){
           var value=storageGet(key);
@@ -51,7 +52,8 @@
         };
         var theme=storageGet("companion-v2-theme")||"";
         theme=LEGACY[theme]||theme;
-        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        var prefersDark=storageBlocked&&typeof window!=="undefined"&&typeof window.matchMedia==="function"&&window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:(prefersDark?"night":FALLBACK);
         root.dataset.theme=resolvedTheme;
         var scheme=DARK[resolvedTheme]?"dark":"light";
         if(root.style)root.style.colorScheme=scheme;
@@ -136,10 +138,10 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="home-bundle.css?v=3965472e3d5ade3b" data-home-style>
+  <link rel="stylesheet" href="home-bundle.css?v=f59186e3518cf7bd" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=4e34656259f6b26a"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=71c552ed3d049644"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
@@ -148,39 +150,40 @@
     <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
     <script defer src="entrance.js?v=adf699d32cf2"></script>
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
-    <script defer src="home-sidebar.js?v=d562b01a7214"></script>
+    <script defer src="home-sidebar.js?v=b6f76562ad0e"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=cb2aa827e3ba"></script>
+    <script defer src="product-page.js?v=9b3be71dc907"></script>
     <script defer src="confirmation-dialog.js?v=9f7f4d0d1fd0"></script>
-    <script defer src="home-environment.js?v=70ab4d9c7275"></script>
+    <script defer src="entity-picker.js?v=93b94ec85bde"></script>
+    <script defer src="home-environment.js?v=c44d84b5f8bb"></script>
     <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
-    <script defer src="brand-icon.js?v=4d3a55d66a80"></script>
+    <script defer src="brand-icon.js?v=edcfdefc2898"></script>
     <script defer src="config-tiers.js?v=cb5bec44582f"></script>
     <!-- 惰性路由分包：静态 src 留在 inert template 中供宿主改写 asset_token，按路由依赖 DAG 按需加载。 -->
-    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=9e231e0b915e"></script><script src="search-engine.js?v=a5111ca4d09c"></script><script src="experience-presets.js?v=6f6ba7e8833a"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
+    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=ce9bf5c3dc42"></script><script src="search-engine.js?v=e2f0f5391d78"></script><script src="experience-presets.js?v=a2e777c00f80"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
     <!-- 外壳先挂载，独立管理模块按路由惰性加载并在就绪后补绘。 -->
-    <script defer src="app.js?v=db4563764534"></script>
-    <script defer src="role-card.js?v=ce7c50d7b458"></script>
+    <script defer src="app.js?v=8bbc345105bc"></script>
+    <script defer src="role-card.js?v=6ac4f8b991b2"></script>
     <script defer src="optional-modules.js?v=10a4989dcce2"></script>
     <script defer src="room-animation.js?v=2547bfe9dff5"></script>
     <template data-route-bundle="room-editor"><script src="room-editor.js?v=674d98907b16"></script></template>
-    <template data-route-bundle="shared"><script src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script><script src="local-qr-svg.js"></script><script src="companion-tour.js?v=ddddec7889cf"></script><script src="quota-currency.js?v=f2d5a4d2dc92"></script><script src="workbench-page.js?v=2cdb312bde98"></script><script src="config-editor.js?v=3c4e4635efbc"></script><script src="host-options-page.js?v=785e9973c738"></script><script src="cep-capability-slots.js?v=988ffcdbd377"></script></template>
-    <template data-route-bundle="native-extensions"><script src="native-extension-management.js?v=8fd9bbbfc318"></script><script src="native-extension-panel.js?v=6946389c573d"></script><script src="screen-observation.js?v=590e73238c86"></script></template>
-    <template data-route-bundle="semantic"><script src="semantic-page.js?v=ba75835f6980"></script></template>
-    <template data-route-bundle="state"><script src="state-weekly-schedule.js?v=0207759f888c"></script><script src="state-maintenance.js?v=98b891396118"></script><script src="state-contact.js?v=42ea6c4d5ee7"></script><script src="calendar-editor.js?v=dd4f5937abfd"></script><script src="state-editor.js?v=d38c440c3fc3"></script><script src="state-page.js?v=f826cffdc3be"></script></template>
-    <template data-route-bundle="expression"><script src="reply-page.js?v=3fb133b5d62a"></script><script src="expression-page.js?v=4395c1edac30"></script><script src="understanding-page.js?v=ccab361960bc"></script></template>
-    <template data-route-bundle="decision"><script src="laya-control-center.js?v=60dcd2fec5c0"></script><script src="decision-page.js?v=c36bc5eb48a8"></script><script src="cep-authorization.js?v=6b806ac2b920"></script></template>
-    <template data-route-bundle="models"><script src="pricing-workbench.js?v=176c6829beaf"></script><script src="quota-workbench.js?v=b544590ace50"></script><script src="models-page.js?v=d7abf9b4081c"></script></template>
-    <template data-route-bundle="perception"><script src="perception-native-page.js?v=f806c3ecf807"></script><script src="huawei-health-page.js?v=2bcb535fa5c0"></script><script src="weather-source-page.js?v=052277f1c355"></script><script src="perception-overview.js?v=7cbbc2a5c615"></script><script src="reality-access.js?v=1c78859e3f67"></script><script src="perception-page.js?v=6f780a1696ea"></script><script src="screen-access.js?v=972c536755fa"></script></template>
-    <template data-route-bundle="memory"><script src="memory-page.js?v=87e59ac42d95"></script><script src="memory-settings-section.js?v=5bd535b5f575"></script></template>
-    <template data-route-bundle="governance"><script src="self-relationship.js?v=935faac0d205"></script><script src="soul-panel.js?v=8e7c5607deda"></script><script src="role-profile-draft.js?v=e6cc4c3a2e24"></script><script src="role-profile-migration.js?v=23c1752f74ee"></script><script src="role-profile-transfer.js?v=d7519a7c7fe4"></script></template>
-    <template data-route-bundle="contact"><script src="contact-page.js?v=bd41f382359b"></script></template>
-    <template data-route-bundle="learning"><script src="learning-page.js?v=7e0d1892ee2d"></script><script src="behavior-page.js?v=dd4470f94dab"></script><script src="learning-overview.js?v=5c6ab58d1a4b"></script><script src="learning-review-page.js?v=8f2619b89f5e"></script><script src="expression-signals-page.js?v=7d12564df781"></script><script src="expression-samples-page.js?v=e9cf728024a3"></script><script src="self-review-page.js?v=3ce1f629b8b6"></script></template>
-    <template data-route-bundle="output"><script src="output-page.js?v=475d0d74dc08"></script><script src="image-materials-page.js?v=f683a6c958ef"></script></template>
-    <template data-route-bundle="maintenance"><script src="maintenance-page.js?v=5e048958ce1f"></script><script src="soul-sandbox-panel.js?v=41e67e99e143"></script><script src="context-editor-panel.js?v=3b7c33442016"></script><script src="reply-diagnostics.js?v=96b326e1bb7c"></script><script src="delivery-audit-panel.js?v=1077534ab82b"></script></template>
-    <template data-route-bundle="data"><script src="config-port-page.js?v=b541275e1dff"></script><script src="layers-page.js?v=4a73b3ac317e"></script><script src="backup-page.js?v=5b6d9db97791"></script><script src="storage-page.js?v=fc4e962b37f6"></script><script src="tuning-page.js?v=149d21b93e32"></script></template>
-    <template data-route-bundle="setup"><script src="migration-config-review.js?v=c7e63aeab56f"></script><script src="migration-config-table.js?v=415a19f08c44"></script><script src="legacy-migration-wizard.js?v=03d16a163655"></script><script src="quickstart-wizard.js?v=dd5eda9c5d01"></script><script src="setup-guide.js?v=5c23860f0e62"></script></template>
-    <template data-route-bundle="phone"><script src="phone-setup.js?v=a521f3a97fe7"></script><script src="phone-flow.js?v=cacfe9ec9ad2"></script><script src="phone-usage.js?v=88ef62a8e2fe"></script></template>
+    <template data-route-bundle="shared"><script src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script><script src="local-qr-svg.js"></script><script src="companion-tour.js?v=ddddec7889cf"></script><script src="quota-currency.js?v=f2d5a4d2dc92"></script><script src="workbench-page.js?v=c76e6b2ee7ac"></script><script src="config-editor.js?v=b7b70f705fcc"></script><script src="host-options-page.js?v=785e9973c738"></script><script src="cep-capability-slots.js?v=078a814d69a6"></script></template>
+    <template data-route-bundle="native-extensions"><script src="native-extension-management.js?v=8fd9bbbfc318"></script><script src="native-extension-panel.js?v=f800337f1336"></script><script src="screen-observation.js?v=590e73238c86"></script></template>
+    <template data-route-bundle="semantic"><script src="semantic-page.js?v=66cd872856d1"></script></template>
+    <template data-route-bundle="state"><script src="state-weekly-schedule.js?v=0207759f888c"></script><script src="state-maintenance.js?v=98b891396118"></script><script src="state-contact.js?v=42ea6c4d5ee7"></script><script src="calendar-editor.js?v=57cac712317f"></script><script src="state-editor.js?v=d38c440c3fc3"></script><script src="state-page.js?v=3f246f6eea48"></script></template>
+    <template data-route-bundle="expression"><script src="reply-page.js?v=9200a0027b7c"></script><script src="expression-page.js?v=4395c1edac30"></script><script src="understanding-page.js?v=657e148d6933"></script></template>
+    <template data-route-bundle="decision"><script src="laya-control-center.js?v=91ee13d9cd5f"></script><script src="decision-page.js?v=d2fe2d4df362"></script><script src="cep-authorization.js?v=21405da01d0b"></script></template>
+    <template data-route-bundle="models"><script src="pricing-workbench.js?v=176c6829beaf"></script><script src="quota-workbench.js?v=b544590ace50"></script><script src="models-page.js?v=6b2d322290ec"></script></template>
+    <template data-route-bundle="perception"><script src="perception-native-page.js?v=f806c3ecf807"></script><script src="huawei-health-page.js?v=2bcb535fa5c0"></script><script src="weather-source-page.js?v=052277f1c355"></script><script src="perception-overview.js?v=9bda0130e94d"></script><script src="reality-access.js?v=5cd54fe666d8"></script><script src="perception-page.js?v=6f780a1696ea"></script><script src="screen-access.js?v=525fa67c1e87"></script></template>
+    <template data-route-bundle="memory"><script src="memory-page.js?v=d0817b147cb7"></script><script src="memory-settings-section.js?v=5bd535b5f575"></script></template>
+    <template data-route-bundle="governance"><script src="self-relationship.js?v=aa5de5121c36"></script><script src="soul-panel.js?v=28fbd3b09e8a"></script><script src="role-profile-draft.js?v=312345b87f7b"></script><script src="role-profile-migration.js?v=4c76e0d69219"></script><script src="role-profile-transfer.js?v=d7519a7c7fe4"></script></template>
+    <template data-route-bundle="contact"><script src="contact-page.js?v=2e935003acab"></script></template>
+    <template data-route-bundle="learning"><script src="learning-page.js?v=7e0d1892ee2d"></script><script src="behavior-page.js?v=dd4470f94dab"></script><script src="learning-overview.js?v=cdeb4dca56c9"></script><script src="learning-review-page.js?v=ff1c348f14a1"></script><script src="expression-signals-page.js?v=3f14f56e717d"></script><script src="expression-samples-page.js?v=e9cf728024a3"></script><script src="self-review-page.js?v=d825647b3888"></script></template>
+    <template data-route-bundle="output"><script src="output-page.js?v=7948d0329ba4"></script><script src="image-materials-page.js?v=d950209eebfd"></script></template>
+    <template data-route-bundle="maintenance"><script src="maintenance-page.js?v=7c1c025a407f"></script><script src="soul-sandbox-panel.js?v=41e67e99e143"></script><script src="context-editor-panel.js?v=3b7c33442016"></script><script src="reply-diagnostics.js?v=96b326e1bb7c"></script><script src="delivery-audit-panel.js?v=773749cd29ff"></script></template>
+    <template data-route-bundle="data"><script src="config-port-page.js?v=b541275e1dff"></script><script src="layers-page.js?v=37bbfb64abcd"></script><script src="backup-page.js?v=5b6d9db97791"></script><script src="storage-page.js?v=fc4e962b37f6"></script><script src="tuning-page.js?v=149d21b93e32"></script></template>
+    <template data-route-bundle="setup"><script src="migration-config-review.js?v=c7e63aeab56f"></script><script src="migration-config-table.js?v=415a19f08c44"></script><script src="legacy-migration-wizard.js?v=03d16a163655"></script><script src="quickstart-wizard.js?v=dd5eda9c5d01"></script><script src="setup-guide.js?v=a27040b38197"></script></template>
+    <template data-route-bundle="phone"><script src="phone-setup.js?v=3d56c6b5e375"></script><script src="phone-flow.js?v=cacfe9ec9ad2"></script><script src="phone-usage.js?v=a6c9e5e8d5f1"></script></template>
     <template data-route-bundle="appearance"><script src="appearance-page.js?v=c5d7763f32ca"></script></template>
     <template data-route-bundle="modules-ready"><script src="module-ready.js?v=f8c28a5c4832"></script></template>
 
@@ -215,12 +218,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=bcffa3e573c7"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=4b2311f74bf0"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=cbe894a111dd"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=d856fc10069e"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=523ca5cb9691"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=a069f74c9fb6"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=28902e7aad3f"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=a7b70df647ca"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=747120656d31"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=a7b1fbdf4bdc"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=82249eb6e539"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=a2147d4fc562"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

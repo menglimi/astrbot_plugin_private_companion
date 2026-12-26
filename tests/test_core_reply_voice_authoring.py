@@ -61,7 +61,7 @@ def voice_plan(*speeches):
 
 class CoreVoiceAuthoringTests(unittest.IsolatedAsyncioTestCase):
     async def run_reply(self, outputs, *, prompt="在干嘛呢", policy=None, provider_instruction="",
-                        segmentation=None, presentation=None):
+                        segmentation=None, presentation=None, extra_prepared=None):
         event = FakeEvent()
         event.get_platform_name = lambda: "aiocqhttp"
         policy = policy or VoiceReplyPolicy(generation_mode="model_tag", segment_mode="each",
@@ -69,6 +69,8 @@ class CoreVoiceAuthoringTests(unittest.IsolatedAsyncioTestCase):
         prepared = {"context": object(), "event_id": "voice-turn", "event_ref": "voice-reference",
                     "channel": "private", "native_input": NS(text=prompt), "voice_reply_policy": policy,
                     "voice_provider_instruction": provider_instruction}
+        if isinstance(extra_prepared, dict):
+            prepared.update(extra_prepared)
         if segmentation is not None:
             prepared["segmentation_settings"] = {**asdict(segmentation), "part_gap_ms": 0}
         if presentation is not None:
@@ -134,7 +136,14 @@ class CoreVoiceAuthoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.sent[0].get_plain_text(), "晚安，好好休息。")
 
     async def test_text_only_request_does_not_repair_or_synthesize(self):
-        _, _, provider = await self.run_reply(["好，这次用文字陪你。"], prompt="这次只发文字，不要语音")
+        from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
+
+        text_only_bundle = parse_turn_intent_bundle({"media_request": "text_only"})
+        _, _, provider = await self.run_reply(
+            ["好，这次用文字陪你。"],
+            prompt="这次只发文字，不要语音",
+            extra_prepared={"laya_turn_bundle": text_only_bundle},
+        )
         self.assertEqual(len(provider.calls), 1)
         self.assertEqual(self.rendered, [])
 
@@ -210,10 +219,30 @@ class CoreVoiceAuthoringTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(provider.calls), 2)
 
     async def test_partial_voice_can_leave_unsuitable_segments_without_speech(self):
-        event, _, _ = await self.run_reply(["我在这儿。你慢慢看。", voice_plan("ここにいるよ。", "")],
-            policy=VoiceReplyPolicy(generation_mode="model_tag", language="ja", conversion_scope="partial",
-                                    foreign_text_mode="translation"),
-            segmentation=SegmentationPolicy(min_segment_chars=2))
+        partial_policy = VoiceReplyPolicy(
+            generation_mode="model_tag", language="ja", conversion_scope="partial",
+            foreign_text_mode="translation",
+        )
+        # Ambient partial turn with 0 authored <pc_tts> spans respects intentional text-only omission.
+        event_ambient, _, provider_ambient = await self.run_reply(
+            ["我在这儿。你慢慢看。"],
+            policy=partial_policy,
+            segmentation=SegmentationPolicy(min_segment_chars=2),
+        )
+        self.assertEqual(len(provider_ambient.calls), 1)
+        self.assertEqual(self.rendered, [])
+        self.assertEqual(
+            [message.get_plain_text() for message in event_ambient.sent if message.get_plain_text()],
+            ["我在这儿。", "你慢慢看。"],
+        )
+
+        # Explicit voice request in partial scope still repairs and allows leaving unsuitable segments empty.
+        event, _, _ = await self.run_reply(
+            ["我在这儿。你慢慢看。", voice_plan("ここにいるよ。", "")],
+            policy=partial_policy,
+            segmentation=SegmentationPolicy(min_segment_chars=2),
+            extra_prepared={"voice_explicit_request": True},
+        )
         self.assertEqual(self.rendered, ["ここにいるよ。"])
         self.assertEqual([message.get_plain_text() for message in event.sent if message.get_plain_text()],
                          ["我在这儿。", "你慢慢看。"])

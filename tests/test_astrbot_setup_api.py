@@ -1383,7 +1383,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         legacy = recovered_session.application.configuration.store.read_one(
             "SELECT value_json FROM configuration_values WHERE target_key = ? AND field_id = ?",
             (target_for(context).key, GROUP + ".enabled"))
-        self.assertEqual(legacy["value_json"], "false")
+        self.assertIsNone(legacy)
         self.assertEqual(self.message_calls(), [])
 
         started = await self.controller.start()

@@ -31,11 +31,11 @@ MATERIAL_CHARS = 16384
 INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=12)
 
 
-def _intervention_dialogue(app, context, at):
-    """Read the same bounded, validated private dialogue used by Laya."""
+def _intervention_dialogue(app, context, at, *, validate_at=None):
+    """Freeze the dialogue window at capture while rechecking current access."""
     from companion_v2.conversation.native_history import dialogue
 
-    return dialogue(app.messages, context, at,
+    return dialogue(app.messages, context, validate_at or at,
                     start=stamp(at - INTERVENTION_DIALOGUE_WINDOW), end=stamp(at),
                     limit=16, max_chars=8000)
 
@@ -1345,7 +1345,7 @@ def validate(planner, job, at, *, committed=False):
             != job["input_epoch"]):
         raise TaskError("planning_inputs_changed", "new conversation input superseded this schedule intervention")
     if job.get("intervention"):
-        dialogue = _intervention_dialogue(app, context, at)
+        dialogue = _intervention_dialogue(app, context, job["at"], validate_at=at)
         if _dialogue_fingerprint(dialogue) != job.get("intervention_dialogue_fingerprint"):
             raise TaskError("planning_inputs_changed", "the intervention dialogue changed")
     from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy

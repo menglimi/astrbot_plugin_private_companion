@@ -94,11 +94,31 @@
   function activitySignature(item) {
     return {
       activity_id: item.activity_id, revision: item.revision, kind: item.kind, state: item.state,
-      title: item.title, started_at: item.started_at, due_at: item.due_at,
+      title: item.title, started_at: item.started_at, updated_at: item.updated_at || null, due_at: item.due_at,
+      checkpoint: item.checkpoint || null, sleep: item.sleep || null,
       book_progress: item.book_progress || null, unavailable_reason: item.unavailable_reason || null,
       reflection: item.reflection || null, task_state: item.task?.state || null,
       view_token: item.view_token || null,
     };
+  }
+  function formatSleepDuration(minutes) {
+    const total = Math.max(0, Math.round(Number(minutes) || 0));
+    if (total < 60) return `${total} 分钟`;
+    const hours = Math.floor(total / 60), mins = total % 60;
+    return mins ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  }
+  function formatSleepDebt(debtMinutes) {
+    const debt = Math.max(0, Math.round(Number(debtMinutes) || 0));
+    if (debt < 60) return `${debt} 分钟`;
+    return `${formatSleepDuration(debt)}（${debt} 分钟）`;
+  }
+  function formatClockTime(value) {
+    if (!value) return "";
+    try {
+      return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(value));
+    } catch (_) {
+      return date(value);
+    }
   }
   function pollDelay(currentState) {
     if (!currentState || document.hidden) return 0;
@@ -504,11 +524,38 @@
         card.append(node("p", `${date(item.started_at)}${item.due_at ? " · 计划醒来 " + date(item.due_at) : ""}`, "muted"));
         if (type === "reading" && item.book_progress && !item.unavailable_reason) {
           const {completed, total} = item.book_progress;
-          card.append(node("p", `${Math.floor(completed * 100 / total)}% · 全书 ${completed} / ${total} 片段已读`, "muted"));
+          if (Number.isFinite(total) && total > 0) {
+            card.append(node("p", `${Math.floor(completed * 100 / total)}% · 全书 ${completed} / ${total} 片段已读`, "muted"));
+          }
           if (item.state === "planned" && state.config.reading_enabled) {
             card.append(node("p", state.next_reading_at
               ? "下次阅读时段 " + date(state.next_reading_at) : "等待日历中的阅读时段", "muted"));
           }
+        }
+        if (type === "sleep" && item.sleep) {
+          const baseSleptSec = Math.max(0, Number(item.sleep.slept_seconds) || 0);
+          let sleptMin = Math.round(baseSleptSec / 60);
+          if (item.state === "active" && item.updated_at) {
+            const updatedMs = Date.parse(item.updated_at);
+            if (Number.isFinite(updatedMs)) {
+              sleptMin = Math.max(0, Math.round((baseSleptSec + Math.max(0, (Date.now() - updatedMs) / 1000)) / 60));
+            }
+          }
+          const targetMin = Math.max(0, Math.round(Number(item.sleep.target_minutes) || 0));
+          const interruptions = Math.max(0, Math.round(Number(item.sleep.interruptions) || 0));
+          const earlyInterruptions = Math.max(0, Math.round(Number(item.sleep.early_interruptions) || 0));
+          const parts = [`实睡 ${formatSleepDuration(sleptMin)}`];
+          if (targetMin > 0) parts[0] += ` / 目标 ${formatSleepDuration(targetMin)}`;
+          parts.push(earlyInterruptions > 0
+            ? `中断 ${interruptions} 次（早醒 ${earlyInterruptions} 次）`
+            : `中断 ${interruptions} 次`);
+          if (item.state === "paused" && item.sleep.wake_until) {
+            parts.push(`清醒宽限至 ${formatClockTime(item.sleep.wake_until)}`);
+          }
+          card.append(node("p", parts.join(" · "), "muted sleep-card-metrics"));
+        }
+        if (type === "sleep" && item.checkpoint && ["paused", "cancelled", "completed"].includes(item.state)) {
+          card.append(node("p", item.checkpoint, "muted sleep-card-checkpoint"));
         }
         if (item.unavailable_reason) card.append(node("p", "原文已不可用，停止后续阅读并隐藏读后感。", "prose"));
         else if (item.reflection) card.append(node("p", item.reflection, "prose"));
@@ -629,20 +676,38 @@
         : executorName;
     $("sleep-next").textContent = plan.next_sleep_at
       ? `${date(plan.next_sleep_at)} · ${date(plan.next_wake_at)}` : "未安排";
-    $("sleep-active-wake").textContent = plan.active_wake_at ? date(plan.active_wake_at) : "当前没有进行中的睡眠";
-    setTone("sleep-active-wake-card", plan.active_wake_at ? "active" : "");
+    const isInterrupted = plan.sleep_state === "interrupted";
+    const isSleeping = plan.sleep_state === "sleeping" || (!isInterrupted && Boolean(plan.active_wake_at));
+    const pauseWakeUntil = plan.pause_wake_until || (isInterrupted ? plan.active_wake_at : null);
+    if (isSleeping) {
+      $("sleep-active-wake").textContent = plan.active_wake_at ? date(plan.active_wake_at) : "睡眠中";
+      setTone("sleep-active-wake-card", "active");
+    } else if (isInterrupted) {
+      $("sleep-active-wake").textContent = pauseWakeUntil
+        ? `睡眠中断 · 清醒宽限至 ${formatClockTime(pauseWakeUntil)}`
+        : "睡眠中断 · 清醒宽限中";
+      setTone("sleep-active-wake-card", "warn");
+    } else {
+      $("sleep-active-wake").textContent = "当前没有进行中的睡眠";
+      setTone("sleep-active-wake-card", "");
+    }
     const profile = plan.physiology || {};
     const pressure = profile.sleep_pressure == null ? null : Number(profile.sleep_pressure);
     const pressureTone = pressure == null ? "" : pressure >= 90 ? "danger" : pressure >= 75 ? "warn" : pressure >= 45 ? "accent" : "ok";
     $("sleep-pressure").textContent = pressure == null ? "暂无记录" : `${profile.sleep_pressure} / 100`;
     setTone("sleep-pressure-card", pressureTone);
     setMeter("sleep-pressure-bar", pressure ?? 0);
-    const debt = Math.round(profile.sleep_debt_minutes || 0);
-    const debtTone = !profile.has_sleep_history ? "" : debt >= 90 ? "warn" : debt > 0 ? "accent" : "ok";
-    $("sleep-debt").textContent = profile.has_sleep_history ? `${debt} 分钟` : "暂无记录";
+    const debt = Math.max(0, Math.round(Number(profile.sleep_debt_minutes) || 0));
+    const debtTone = !profile.has_sleep_history ? "" : debt >= 240 ? "danger" : debt >= 90 ? "warn" : debt > 0 ? "accent" : "ok";
+    $("sleep-debt").textContent = profile.has_sleep_history ? formatSleepDebt(debt) : "暂无记录";
     setTone("sleep-debt-card", debtTone);
     $("sleep-debt-hint").textContent = !profile.has_sleep_history ? "累计睡眠缺口"
-      : debt >= 90 ? "建议尽早补觉" : debt > 0 ? "轻度睡眠缺口" : "作息充足稳定";
+      : isSleeping && debt > 0 ? "正在睡眠恢复中，醒来后结算最新欠睡"
+      : isSleeping ? "正在睡眠中，醒来后更新恢复状态"
+      : debt >= 240 ? "重度欠睡，建议尽早补足睡眠"
+      : debt >= 90 ? "建议尽早补觉"
+      : debt > 0 ? "轻度睡眠缺口"
+      : "作息充足稳定";
     const workload = Math.round(profile.workload_score || 0);
     const workloadTone = workload >= 75 ? "warn" : workload >= 45 ? "accent" : "ok";
     $("sleep-workload").textContent = `${workload} / 100`;
@@ -653,9 +718,10 @@
     $("sleep-recommended").textContent = recommendedHours != null ? `${recommendedHours} 小时` : "—";
     setTone("sleep-recommended-card", recommendedHours != null ? "accent" : "");
     const summaryPills = [];
-    if (plan.active_wake_at) summaryPills.push(["睡眠中", "accent"]);
+    if (isSleeping) summaryPills.push(["睡眠中", "accent"]);
+    else if (isInterrupted) summaryPills.push([pauseWakeUntil ? `睡眠中断 · 清醒宽限至 ${formatClockTime(pauseWakeUntil)}` : "睡眠中断", "warn"]);
     if (pressure != null) summaryPills.push([`压力 ${profile.sleep_pressure}/100`, pressureTone]);
-    if (profile.has_sleep_history) summaryPills.push([`欠睡 ${debt} 分钟`, debtTone]);
+    if (profile.has_sleep_history) summaryPills.push([`欠睡 ${debt >= 60 ? formatSleepDuration(debt) : `${debt} 分钟`}`, debtTone]);
     if (recommendedHours != null) summaryPills.push([`推荐 ${recommendedHours} 小时`, ""]);
     renderSleepSummaryPills(summaryPills);
   }
@@ -787,8 +853,13 @@
     const note = $("backfill-match-note");
     const submit = $("dialog-submit");
     const secondary = $("dialog-secondary-submit");
+    const errorBox = $("dialog-error");
+    const today = todayLocalDate();
+    const minDate = shiftIsoDate(today, -backfillMaxDays());
     const existingActive = (state.journals || []).some(j => j.kind === "diary" && j.state === "active" && j.local_date === chosen);
     if (!chosen) {
+      errorBox.hidden = true;
+      errorBox.textContent = "";
       note.hidden = true;
       note.textContent = "";
       submit.textContent = "开始补写日记";
@@ -796,6 +867,38 @@
       secondary.hidden = true;
       return;
     }
+    if (!ISO_DATE_RE.test(chosen)) {
+      errorBox.textContent = errors.journal_date_invalid;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期格式有误";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    if (chosen > today) {
+      errorBox.textContent = errors.journal_trigger_in_future;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期超出范围";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    if (minDate && chosen < minDate) {
+      errorBox.textContent = errors.journal_trigger_too_old;
+      errorBox.hidden = false;
+      note.hidden = true;
+      note.textContent = "";
+      submit.textContent = "日期超出范围";
+      submit.disabled = true;
+      secondary.hidden = true;
+      return;
+    }
+    errorBox.hidden = true;
+    errorBox.textContent = "";
     if (backfillAbandonItem) {
       note.textContent = `${chosen} 存在一条卡死的未知记录，解锁后会保留原模型计费回执并允许重新生成。`;
       note.hidden = false;
@@ -896,7 +999,9 @@
     }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("backfill-date").required = action === "backfill";
+    $("editor-form").noValidate = action === "backfill";
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
+    if (action === "backfill") syncBackfillSelection();
     const triggerEl = document.activeElement;
     const triggerRect = triggerEl && typeof triggerEl.getBoundingClientRect === "function" ? triggerEl.getBoundingClientRect() : null;
     lastDialogAnchorTop = triggerRect && Number.isFinite(triggerRect.top) ? Math.max(0, triggerRect.top + (Number.isFinite(window.scrollY) ? window.scrollY : 0)) : null;
@@ -1091,12 +1196,21 @@
     if (document.hidden) { clearTimeout(polling); polling = null; return; }
     if (bridge && !busy) load(true, true);
   });
+  const VALID_TABS = ["archive", "reading", "sleep", "receipts"];
+  function applyInitialTab(candidate) {
+    if (VALID_TABS.includes(candidate)) {
+      if (candidate !== tab) switchTab(candidate);
+      else syncSleepOverviewForTab(candidate);
+    } else {
+      syncSleepOverviewForTab(tab);
+    }
+  }
   document.addEventListener("companion-mappings-change", () => { if (bridge && !busy) void load(true, true); });
   document.addEventListener("companion-context-change", event => {
     syncEmbeddedMode();
     if (event?.detail?.tab) {
       sleepOverviewUserToggled = false;
-      syncSleepOverviewForTab(event.detail.tab);
+      applyInitialTab(event.detail.tab);
     }
   });
   (async () => {
@@ -1104,7 +1218,7 @@
       await window.AstrBotPluginPage.ready();
       bridge = window.AstrBotPluginPage;
       syncEmbeddedMode();
-      syncSleepOverviewForTab(bridge?.getContext?.()?.tab || tab);
+      applyInitialTab(bridge?.getContext?.()?.tab);
       await load();
     } catch (_) { notice("无法连接管理界面，请从 AstrBot 插件页面重新打开。", true); }
   })();

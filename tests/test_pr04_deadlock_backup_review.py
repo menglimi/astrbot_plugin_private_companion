@@ -105,7 +105,7 @@ class SplitStoreAtomicityTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 owner.write(
                     target, fields,
-                    changes={PARTICIPATION_GROUP + ".group_repeat_interrupt_text": "bad\nline"},
+                    changes={PARTICIPATION_GROUP + ".group_repeat_interrupt_text": "bad\x07line"},
                     reset=(), expected_revision=written.revision, observed_at=NOW + timedelta(seconds=1),
                 )
             self.assertEqual(main_tx_calls, 0)

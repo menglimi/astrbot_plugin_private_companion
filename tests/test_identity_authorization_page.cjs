@@ -1222,22 +1222,29 @@ test("熟人卡只管理互动记忆，人工关系资料独立呈现", async ()
           provenance: {acquaintance_learning_enabled: {explicit: "acquaintance_learning_enabled" in learningChanges}}},
       }};
     }});
+  const activeCardDialog = () => findAll(h.body, "member-dialog-host member-card-host").filter(item => !item.removed).at(-1) || null;
   const detail = await open(h, "阿澈", "熟人卡");
-  assert.ok(findInput(detail, "使用熟人卡"));
-  assert.ok(findInput(detail, "持续更新熟人卡"));
-  assert.ok(findInput(detail, "熟人卡字数上限"));
+  const card = activeCardDialog();
+  assert.ok(card, "熟人卡弹窗应挂载在 document.body 上以避免被变换祖先裁切");
+  assert.equal(findAll(detail, "member-card-host").length, 0, "熟人卡弹窗不应挂载在 person-detail 内部");
+  assert.ok(findInput(card, "使用熟人卡"));
+  assert.ok(findInput(card, "持续更新熟人卡"));
+  assert.ok(findInput(card, "熟人卡字数上限"));
   assert.doesNotMatch(flat(detail), /称呼与关系|相处方式|对用户的称呼/);
   findControl(detail, "联系偏好").handlers.click();
+  assert.equal(activeCardDialog(), null, "切到其他分区时应清理 document.body 上的熟人卡弹窗");
   assert.doesNotMatch(flat(detail), /使用熟人卡|持续更新熟人卡/);
   findControl(detail, "熟人卡").handlers.click();
-  const enabled = findInput(detail, "使用熟人卡");
+  const reopenedCard = activeCardDialog();
+  assert.ok(reopenedCard);
+  const enabled = findInput(reopenedCard, "使用熟人卡");
   assert.equal(enabled.checked, true);
   enabled.checked = false;
   enabled.handlers.change();
-  const learning = findInput(detail, "持续更新熟人卡");
+  const learning = findInput(activeCardDialog(), "持续更新熟人卡");
   learning.checked = false;
   learning.handlers.change();
-  findControl(detail, "保存资料").handlers.click();
+  findControl(activeCardDialog(), "保存资料").handlers.click();
   await h.send(request => request.method === "POST");
   const saved = h.requests.find(request => request.method === "POST");
   assert.equal(saved.route, "acquaintance/settings");
@@ -1245,10 +1252,10 @@ test("熟人卡只管理互动记忆，人工关系资料独立呈现", async ()
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body.sections.person_learning.changes)),
     {acquaintance_learning_enabled: false});
 
-  const restore = findControl(h.element("person-detail"), "恢复角色默认");
+  const restore = findControl(activeCardDialog(), "恢复角色默认");
   assert.ok(restore);
   restore.handlers.click();
-  findControl(h.element("person-detail"), "保存资料").handlers.click();
+  findControl(activeCardDialog(), "保存资料").handlers.click();
   await h.send(request => request.method === "POST");
   const reset = h.requests.filter(request => request.method === "POST").at(-1);
   assert.deepEqual(JSON.parse(JSON.stringify(reset.body.sections.person.reset_to_inherit)), ["acquaintance_enabled"]);
@@ -1476,9 +1483,12 @@ test("关系网和私聊、群聊视图按 V2 记录互相跳转", async () => {
   assert.equal(findControl(h.element("person-detail"), "身份与权限").getAttribute("aria-selected"), "true");
   cardTrigger.handlers.click();
   assert.equal(findControl(h.element("person-detail"), "熟人卡").getAttribute("aria-expanded"), "true");
-  assert.match(flat(h.element("person-detail")), /自动积累|持续更新熟人卡/);
+  const openCard = findAll(h.body, "member-dialog-host member-card-host").filter(item => !item.removed).at(-1);
+  assert.ok(openCard, "熟人卡弹窗应挂载在 document.body 上");
+  assert.match(flat(openCard), /自动积累|持续更新熟人卡/);
 
   findControl(h.element("person-detail"), "往来记录").handlers.click();
+  assert.equal(findAll(h.body, "member-dialog-host member-card-host").filter(item => !item.removed).length, 0);
   const contextGroup = findAll(h.element("person-detail"), "context-group").find((item) => flat(item).includes("1001"));
   assert.ok(contextGroup?.handlers?.click, "成员详情中的群记录应当可返回对应群详情");
   assert.doesNotThrow(() => contextGroup.handlers.click());

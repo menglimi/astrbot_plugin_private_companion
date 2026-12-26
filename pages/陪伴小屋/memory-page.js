@@ -155,7 +155,7 @@ window.CompanionMemoryPage = (() => {
     return {catalog:null, target:-1, role:0, area:"facts", tab:"facts",
       /* 语料：一次预读多页，本地筛选。corpus 是全量（含已归档提示），
          filter 只影响渲染，不改动数据。 */
-      corpus:[], cursors:[""], page:0, next:null, hasMore:false, overview:null, history:false,
+      corpus:[], cursors:[""], page:0, next:null, hasMore:false, overview:null, history:false, pendingCount:null,
       filter:"all", search:"", selId:null,
       detail:null, detailId:null, factDetail:null, revisions:[], clearPreview:null,
       queryText:"", queryKind:"all", queryResult:null, querySession:null, sourceResult:null,
@@ -358,8 +358,45 @@ window.CompanionMemoryPage = (() => {
     ["migrate","迁移",ICON.migrate,"导出可审阅的事实包，或校验后导入另一安装的包"],
     ["clear","范围清理",ICON.clear,"按范围逻辑遗忘当前私聊关系的事实"],
   ];
+  function overviewPendingReflections() {
+    const byState = data?.overview?.local?.reflections?.by_state;
+    if (!byState || typeof byState !== "object") return null;
+    return Object.entries(byState).reduce(
+      (sum, [key, value]) => sum + (["complete", "empty", "abandoned"].includes(key) ? 0 : Math.max(0, Number(value) || 0)),
+      0,
+    );
+  }
+  function isNarrowReflectionViewport() {
+    return Boolean(window.matchMedia?.("(max-width: 880px)")?.matches);
+  }
+  function syncPendingCount(listed = null) {
+    if (!data) return;
+    const fromOverview = overviewPendingReflections();
+    if (fromOverview !== null) {
+      data.pendingCount = fromOverview;
+      return;
+    }
+    if (listed && typeof listed.pending_count === "number" && Number.isFinite(listed.pending_count)) {
+      data.pendingCount = Math.max(0, listed.pending_count);
+      return;
+    }
+    if (listed && !data.history && Array.isArray(listed.items)) {
+      data.pendingCount = listed.items.length;
+    }
+  }
+  function pendingReflectionCount() {
+    if (typeof data?.pendingCount === "number" && Number.isFinite(data.pendingCount)) {
+      return Math.max(0, data.pendingCount);
+    }
+    const fromOverview = overviewPendingReflections();
+    if (fromOverview !== null) return fromOverview;
+    if (data?.area === "reflections" && !data.history && Array.isArray(data.items)) {
+      return data.items.length;
+    }
+    return 0;
+  }
   function railMarkup() {
-    const pendingBatches = data.area === "reflections" && data.items.length ? data.items.length : 0;
+    const pendingBatches = pendingReflectionCount();
     return `<nav class="mem-rail" aria-label="事实与经历工作区">${AREAS.map(([id,label,icon,hint])=>{
       const working = id === "reflections" && pendingBatches > 0;
       return `<button id="memory-area-${id}" type="button" title="${e(hint)}"
@@ -685,11 +722,10 @@ window.CompanionMemoryPage = (() => {
   }
 
   function reflectionViewsInnerMarkup() {
-    const byState = data.overview?.local?.reflections?.by_state || {};
-    const pendingCount = Object.entries(byState).reduce((sum, [key, value]) =>
-      sum + (["complete", "empty"].includes(key) ? 0 : Number(value) || 0), 0);
+    const pendingCount = pendingReflectionCount();
+    const totalCount = data.overview ? num(data.overview.local?.reflections?.total || 0) : "—";
     return `<button type="button" data-reflection-view="pending" aria-pressed="${!data.history}">待处理 <b>${num(pendingCount)}</b></button>
-      <button type="button" data-reflection-view="history" aria-pressed="${data.history}">全部批次 <b>${num(data.overview?.local?.reflections?.total || 0)}</b></button>`;
+      <button type="button" data-reflection-view="history" aria-pressed="${data.history}">全部批次 <b>${totalCount}</b></button>`;
   }
 
   function reflectionListBarInnerMarkup() {
@@ -1107,11 +1143,13 @@ window.CompanionMemoryPage = (() => {
     detailEl.classList?.toggle?.("is-open", Boolean(data.detailId));
     detailEl.innerHTML = detailMarkup(changed);
     const railCount = root.querySelector?.(".mem-rail-count");
+    const pendingBatches = pendingReflectionCount();
     if (railCount) {
-      const pendingBatches = data.area === "reflections" && data.items.length ? data.items.length : 0;
       railCount.textContent = num(pendingBatches);
       railCount.hidden = !pendingBatches;
     }
+    const reflBtn = root.querySelector?.("#memory-area-reflections");
+    reflBtn?.classList?.toggle?.("is-working", pendingBatches > 0);
     syncNoticeSlot();
     syncRecoverySlot();
     restoreScrollPositions(saved);
@@ -1356,6 +1394,7 @@ window.CompanionMemoryPage = (() => {
         const preload = preloadResult.value;
         data.corpus = preload.items; data.next = preload.next; data.hasMore = preload.hasMore;
         data.overview = overviewResult.status === "fulfilled" ? overviewResult.value : null;
+        syncPendingCount();
         /* 已打开的事实如果被改过版本就关掉详情，避免显示过期内容。 */
         if (data.selId && !data.corpus.some(item=>item.atom_id===data.selId)) {
           data.selId = null; data.factDetail = null; data.revisions = []; data.sourceResult = null;
@@ -1385,7 +1424,9 @@ window.CompanionMemoryPage = (() => {
         if (!Array.isArray(listed.items) || (detail && detail.batch_id !== data.detailId)) throw problem("invalid_response");
         data.items = listed.items; data.next = listed.next_cursor || null;
         data.overview = overviewResult.status === "fulfilled" ? overviewResult.value : null;
-        data.detail = detail || listed.items.find(item => item.batch_id === data.detailId) || listed.items[0] || null;
+        syncPendingCount(listed);
+        const matchedDetail = detail || listed.items.find(item => item.batch_id === data.detailId) || null;
+        data.detail = matchedDetail || (isNarrowReflectionViewport() ? null : (listed.items[0] || null));
         data.detailId = data.detail?.batch_id || null;
         notice(overviewResult.status === "rejected" ? "整理批次已读取；全量状态统计暂不可用。" : "",
           overviewResult.status === "rejected");
@@ -1459,12 +1500,16 @@ window.CompanionMemoryPage = (() => {
       if (overviewResult.status === "fulfilled" && overviewResult.value) {
         data.overview = overviewResult.value;
       }
+      syncPendingCount(listed);
       if (detail) {
         data.detail = detail;
         data.detailId = detail.batch_id;
       } else if (targetId && listed.items.some(item => item.batch_id === targetId)) {
         data.detail = listed.items.find(item => item.batch_id === targetId);
         data.detailId = targetId;
+      } else if (isNarrowReflectionViewport()) {
+        data.detail = null;
+        data.detailId = null;
       } else {
         const fallback = listed.items[Math.min(prevIndex, Math.max(0, listed.items.length - 1))] || null;
         data.detail = fallback;

@@ -7,9 +7,25 @@ from .native import route_id
 
 
 def native_presence_port(bridge, scope, *, reverse_api_type, authorize, now):
-    if bridge.platform_name(scope) == "telegram":
+    platform_name = bridge.platform_name(scope)
+    if platform_name == "telegram":
         return TelegramPresencePort(bridge, authorize=authorize, now=now)
-    return OneBotPresencePort(bridge, reverse_api_type=reverse_api_type, authorize=authorize, now=now)
+    if platform_name == "aiocqhttp":
+        return OneBotPresencePort(bridge, reverse_api_type=reverse_api_type, authorize=authorize, now=now)
+    return UnsupportedPresencePort()
+
+
+class UnsupportedPresencePort:
+    """Explicit no-op presence port for platforms without typing/status APIs."""
+
+    async def typing(self, context, *, before_dispatch=None):
+        return {"state": "not_started", "code": "presence_unsupported"}
+
+    async def custom_status(self, context, wording, *, before_dispatch=None):
+        return {"state": "not_started", "code": "presence_unsupported"}
+
+    async def online_status(self, context, mode, *, before_dispatch=None):
+        return {"state": "not_started", "code": "presence_unsupported"}
 
 
 class TelegramPresencePort:

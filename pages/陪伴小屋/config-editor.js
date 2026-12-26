@@ -322,6 +322,9 @@ window.CompanionConfigEditors = (() => {
     document.querySelectorAll("[data-profile-avatar-remove]").forEach(button => {
       button.hidden = !avatarUrl;
     });
+    document.querySelectorAll("[data-profile-avatar-label]").forEach(label => {
+      label.textContent = avatarUrl ? "更换头像" : "上传头像";
+    });
     const first = (...keys) => keys.map(key => String(settings[key] || "").trim()).find(Boolean) || "待补充";
     const identity = document.querySelector('[data-profile-signal="identity"]');
     const appearance = document.querySelector('[data-profile-signal="appearance"]');
@@ -1482,11 +1485,24 @@ window.CompanionConfigEditors = (() => {
         enable_group_repeat_follow: "开启复读参与（跟读／打断）",
         group_repeat_count_distinct_users_only: "只在多人重复时触发",
         group_repeat_trigger_threshold: "触发复读动作的重复次数",
+        group_repeat_decision_engine: "触发决策方式",
+        group_repeat_laya_confidence_threshold: "Laya 触发置信门槛",
+        group_repeat_interrupt_cooldown_minutes: "打断冷却间隔（分钟）",
         group_repeat_follow_probability: "跟读概率",
         group_repeat_interrupt_probability: "打断复读的初始概率",
         group_repeat_interrupt_probability_step: "未命中后概率递增",
-        group_repeat_interrupt_text: "打断复读时说的话",
-        group_repeat_interrupt_image_path: "打断复读时发的图片",
+        group_repeat_interrupt_mode: "打断复读方式",
+        group_repeat_interrupt_text: "自定义打断语池（最多 20 句）",
+        group_repeat_interrupt_provider_id: "打断专用模型",
+        group_repeat_interrupt_thinking_effort: "打断思考强度",
+        group_repeat_interrupt_timeout_seconds: "生成超时上限（秒）",
+        group_repeat_interrupt_speculative_prefetch: "第 N-1 条提前抢跑",
+        group_repeat_interrupt_prewarm_enabled: "后台预热人设打断池",
+        group_repeat_interrupt_cancel_after_other_msgs: "切话题自动取消条数",
+        group_repeat_interrupt_quote_on_interleave: "中途插话自动引用",
+        group_repeat_interrupt_images: "图形化打断图库（最多 10 张）",
+        group_repeat_interrupt_media_strategy: "有图时的出招方式",
+        group_repeat_interrupt_image_path: "打断复读时发的图片（兼容旧版路径）",
         group_repeat_window_seconds: "统计重复的时间窗（秒）",
         group_context_max_age_hours: "群聊历史回看时长（小时）",
         enable_group_behavior_learning: "学习群聊互动习惯",
@@ -1515,11 +1531,24 @@ window.CompanionConfigEditors = (() => {
         enable_group_repeat_follow: "遇到大家刷屏复读时，复读只会跟读原句或打断，不会生成长回答；关闭后完全不参与复读。",
         group_repeat_count_distinct_users_only: "只把多位不同群友的重复计入复读，避免同一人连刷触发跟读。",
         group_repeat_trigger_threshold: "连续重复达到这次数后才考虑跟读或打断（图片、语音等占位消息不计数）。",
+        group_repeat_decision_engine: "「固定概率」沿用下方概率抽签（兼容旧配置）；「自动优先 Laya」优先由 Laya 语义判定并保护祝福/严肃队形，Laya 离线时平滑回退概率抽签；「仅 Laya 语义」完全由 Laya 结合语境与冷却克制触发，并自动隐藏下方概率项。",
+        group_repeat_laya_confidence_threshold: "Laya 判定的把握达到该门槛才允许跟读或打断，避免每次刷屏都机械出手（范围 0.30–0.95，默认 0.60）。",
+        group_repeat_interrupt_cooldown_minutes: "本群刚打断过一次复读后，至少间隔多少分钟才允许再次打断（0 表示不限冷却，默认 5 分钟；同时传入 Laya 语境防连刷）。",
         group_repeat_follow_probability: "越接近 1 越容易顺手跟一句（范围 0–1）。",
         group_repeat_interrupt_probability: "命中时发送下方打断图或打断语（范围 0–1；与跟读共用每日主动插话额度）。",
         group_repeat_interrupt_probability_step: "达标但未触发时，下一次自动提高的触发概率（单次连续复读最多触发一次）。",
-        group_repeat_interrupt_text: "打断复读时发出的俏皮短句（最多 80 字、限单行；打断图不可用时也会回落用这句）。",
-        group_repeat_interrupt_image_path: "打断复读时优先发送的本地图片（填 AstrBot 所在机器的完整路径；留空或文件不存在时自动改发打断语）。",
+        group_repeat_interrupt_mode: "「多句轮换」零消耗毫秒发送并自动去重不连抽；「人设即兴」结合当前刷屏原句与近几句群聊现场发挥；「混合模式」优先人设即兴，同时拿下方台词作口吻参考，并用预热池零延迟兜底。",
+        group_repeat_interrupt_text: "每句一行（最多 20 句、单句不超过 80 字）。多句轮换模式自动去重轮播；混合模式下作为口吻示例与兜底句池；打断图不可用时也会回落这里。",
+        group_repeat_interrupt_provider_id: "自由选择任意已加载的 AstrBot 聊天模型；留空默认依次跟随「群聊快聊模型 → 戳一戳模型 → 主对话模型」。",
+        group_repeat_interrupt_thinking_effort: "完全尊重你的选择：「跟随模型默认」不改写模型原有思考设置；其余档位按需显式指定思考强度。",
+        group_repeat_interrupt_timeout_seconds: "允许 1–30 秒（步长 0.5 秒），自由设定生成等待上限；超时自动无感回落到预热池或自定义打断语。",
+        group_repeat_interrupt_speculative_prefetch: "开启后，群里连续复读到第 N-1 条时静默异步起草打断语；第 N 条一到即可 0ms 瞬发，未达阈值或被打断则静默取消。",
+        group_repeat_interrupt_prewarm_enabled: "开启后，闲时无状态后台预热 12–16 句贴合原人格的打断短句（不污染主对话上下文），余量不足一半时自动补充；混合模式下超时瞬间兜底。",
+        group_repeat_interrupt_cancel_after_other_msgs: "生成期间若群里新来了达到该条数的非复读消息，动态取消发送且不扣每日插话额度；填 0 表示永不自动取消。",
+        group_repeat_interrupt_quote_on_interleave: "生成期间若群里穿插了少量其他消息（未达取消条数），自动引用最后一条复读消息发出打断语，像真人一样自然对上楼层。",
+        group_repeat_interrupt_images: "上传本地图片（PNG/JPG/WebP/GIF，单张 ≤ 12 MiB）或从当前角色表情包库一键挑选（最多 10 张）；可附简短适用备注供 Laya 同次推理挑图，内置最近 4 张不连发防重环。",
+        group_repeat_interrupt_media_strategy: "配置了打断图时的发送方式：「仅发打断图」沿用旧行为直接发图；「图文随机混发」自然交替发文字或打断图（Laya 可按梗选出招）；「先字后图连击」先发打断短句，停顿 0.8–1.4 秒再补发一张契合图。",
+        group_repeat_interrupt_image_path: "保留兼容旧版配置的本机单图路径（若已填写且不在上方图库中，运行时仍会自动纳入候选池）。",
         group_repeat_window_seconds: "调大更容易把稍隔几秒的重复算在一起（统计窗口，单位秒）。",
         group_context_max_age_hours: "决定角色回看多久以内的群聊记录（单位小时；更早的发言不会带入本轮上下文）。",
         enable_group_behavior_learning: "从本群已认证成员的日常发言里默默整理互动习惯笔记，只记录不主动发言。",
@@ -1529,16 +1558,135 @@ window.CompanionConfigEditors = (() => {
         sleep_mute_group_allow_wake: "决定睡着时能不能叫醒：「完全屏蔽」连 @ 也不回；「仅允许 @ 我」有人 @ 才回；「仅 @ 我 且紧急」只有 @ 且说急事才醒。",
       },
       choices: {
+        group_repeat_decision_engine: {
+          probability: "固定概率",
+          auto_jev: "自动优先 Laya",
+          laya_only: "仅 Laya 语义",
+        },
+        group_repeat_interrupt_mode: {
+          pool: "多句轮换",
+          llm: "人设即兴",
+          hybrid: "混合模式",
+        },
+        group_repeat_interrupt_media_strategy: {
+          image_only: "仅发打断图",
+          mixed: "图文随机混发",
+          text_then_image: "先字后图连击",
+        },
+        group_repeat_interrupt_thinking_effort: {
+          follow: "跟随模型默认",
+          off: "关闭",
+          minimal: "极低",
+          low: "低",
+          medium: "中",
+          high: "高",
+        },
         sleep_mute_group_allow_wake: {
           none: "完全屏蔽（连 @ 也不回）",
           mention: "仅允许 @ 我 破冰",
           urgent_mention: "仅允许 @ 我 且紧急唤醒",
         },
       },
+      segmentedChoices: [
+        "group_repeat_decision_engine",
+        "group_repeat_interrupt_mode",
+        "group_repeat_interrupt_media_strategy",
+      ],
+      inputs: {
+        group_repeat_interrupt_text: "quotes",
+        group_repeat_interrupt_images: "repeat-image-gallery",
+        group_repeat_interrupt_image_path: "legacy-path-fold",
+      },
+      listFields: {
+        group_repeat_interrupt_text: {minItems: 1, maxItems: 20, lineMaxChars: 80},
+        group_repeat_interrupt_images: {maxItems: 10, labelMaxChars: 60},
+      },
+      steps: {
+        group_repeat_interrupt_timeout_seconds: 0.5,
+        group_repeat_laya_confidence_threshold: 0.05,
+      },
+      quotaUnits: {
+        group_repeat_interrupt_timeout_seconds: "秒",
+        group_repeat_interrupt_cancel_after_other_msgs: "条",
+        group_repeat_interrupt_cooldown_minutes: "分钟",
+      },
+      catalogs: {
+        group_repeat_interrupt_provider_id: status => {
+          const entries = {"": "跟随默认（快聊/主聊）"};
+          for (const item of status?.chat_providers || []) {
+            if (item && typeof item.id === "string" && item.id) {
+              entries[item.id] = item.label || item.id;
+            }
+          }
+          return entries;
+        },
+      },
       visibility: {
         sleep_mute_group_allow_wake: {sleep_mute_group_enabled: true},
+        group_repeat_laya_confidence_threshold: {group_repeat_decision_engine: ["auto_jev", "laya_only"]},
+        group_repeat_follow_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_probability_step: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_media_strategy: {
+          group_repeat_interrupt_images: "__has_repeat_interrupt_image__",
+        },
+        group_repeat_interrupt_provider_id: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_thinking_effort: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_timeout_seconds: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_speculative_prefetch: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_prewarm_enabled: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_cancel_after_other_msgs: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_quote_on_interleave: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
       },
       searchAliases: {
+        group_repeat_decision_engine: [
+          "触发决策方式", "复读决策方式", "复读 Laya 决策", "固定概率", "自动优先 Laya", "仅 Laya 语义",
+          "group_repeat_decision_engine",
+        ],
+        group_repeat_laya_confidence_threshold: [
+          "Laya 触发置信门槛", "复读置信门槛", "复读 Laya 阈值", "group_repeat_laya_confidence_threshold",
+        ],
+        group_repeat_interrupt_cooldown_minutes: [
+          "打断冷却间隔", "复读打断冷却", "防连刷冷却", "group_repeat_interrupt_cooldown_minutes",
+        ],
+        group_repeat_interrupt_images: [
+          "打断图库", "图形化打断图库", "打断复读图片", "复读表情包挑选", "上传打断图",
+          "group_repeat_interrupt_images",
+        ],
+        group_repeat_interrupt_media_strategy: [
+          "有图时的出招方式", "图文随机混发", "先字后图连击", "仅发打断图",
+          "group_repeat_interrupt_media_strategy",
+        ],
+        group_repeat_interrupt_mode: [
+          "打断复读方式", "智能打断复读", "多句轮换", "人设即兴打断", "混合模式打断",
+          "group_repeat_interrupt_mode",
+        ],
+        group_repeat_interrupt_text: [
+          "打断复读语", "打断语池", "多句打断", "台词气泡池", "禁止复读",
+          "group_repeat_interrupt_text",
+        ],
+        group_repeat_interrupt_provider_id: [
+          "打断专用模型", "复读打断模型", "群复读模型", "group_repeat_interrupt_provider_id",
+        ],
+        group_repeat_interrupt_thinking_effort: [
+          "打断思考强度", "复读打断思考", "思考强度", "group_repeat_interrupt_thinking_effort",
+        ],
+        group_repeat_interrupt_timeout_seconds: [
+          "打断生成超时", "复读打断超时", "生成超时上限", "group_repeat_interrupt_timeout_seconds",
+        ],
+        group_repeat_interrupt_speculative_prefetch: [
+          "提前抢跑", "N-1 预生成", "复读抢跑", "零延迟打断",
+          "group_repeat_interrupt_speculative_prefetch",
+        ],
+        group_repeat_interrupt_prewarm_enabled: [
+          "后台预热打断池", "预热人设打断池", "人设打断池", "group_repeat_interrupt_prewarm_enabled",
+        ],
+        group_repeat_interrupt_cancel_after_other_msgs: [
+          "切话题自动取消", "复读打断取消条数", "防过时打断", "group_repeat_interrupt_cancel_after_other_msgs",
+        ],
+        group_repeat_interrupt_quote_on_interleave: [
+          "中途插话自动引用", "插话引用复读", "打断自动引用", "group_repeat_interrupt_quote_on_interleave",
+        ],
         sleep_mute_group_enabled: [
           "群聊睡眠静默", "睡眠静默群聊", "睡眠一键静默群聊", "睡着屏蔽群聊",
           "睡眠屏蔽群消息", "睡着不回群", "闭麦静听", "sleep_mute_group_enabled",
@@ -1557,9 +1705,18 @@ window.CompanionConfigEditors = (() => {
               "group_interject_max_daily", "enable_group_interjection_feedback",
               "group_interject_feedback_window_seconds",
               "enable_group_repeat_follow", "group_repeat_count_distinct_users_only",
-              "group_repeat_trigger_threshold", "group_repeat_follow_probability",
+              "group_repeat_trigger_threshold", "group_repeat_decision_engine",
+              "group_repeat_laya_confidence_threshold", "group_repeat_interrupt_cooldown_minutes",
+              "group_repeat_follow_probability",
               "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
-              "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds",
+              "group_repeat_window_seconds", "group_repeat_interrupt_mode",
+              "group_repeat_interrupt_text", "group_repeat_interrupt_provider_id",
+              "group_repeat_interrupt_thinking_effort", "group_repeat_interrupt_timeout_seconds",
+              "group_repeat_interrupt_cancel_after_other_msgs",
+              "group_repeat_interrupt_speculative_prefetch", "group_repeat_interrupt_prewarm_enabled",
+              "group_repeat_interrupt_quote_on_interleave",
+              "group_repeat_interrupt_images", "group_repeat_interrupt_media_strategy",
+              "group_repeat_interrupt_image_path",
               "group_context_max_age_hours", "enable_group_behavior_learning", "enable_group_behavior_imitation",
               "enable_group_behavior_feedback", "group_behavior_guidance",
               "sleep_mute_group_enabled", "sleep_mute_group_allow_wake"],
@@ -1584,11 +1741,20 @@ window.CompanionConfigEditors = (() => {
          fields: ["enable_group_interjection", "group_interject_min_interval_minutes",
                   "group_interject_max_daily", "enable_group_interjection_feedback",
                   "group_interject_feedback_window_seconds"]},
-        {id: "repeat", title: "复读（跟读／打断）", help: "仅复读原句或按概率打断，与主动插话共用每日自主额度。",
+        {id: "repeat", title: "复读（跟读／打断）", help: "跟读原句或按多句轮换／人设即兴／混合模式俏皮打断，支持 Laya 语义决策、图形化打断图库与图文混发策略。",
          fields: ["enable_group_repeat_follow", "group_repeat_count_distinct_users_only",
-                  "group_repeat_trigger_threshold", "group_repeat_follow_probability",
+                  "group_repeat_trigger_threshold", "group_repeat_decision_engine",
+                  "group_repeat_laya_confidence_threshold", "group_repeat_interrupt_cooldown_minutes",
+                  "group_repeat_follow_probability",
                   "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
-                  "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds"]},
+                  "group_repeat_window_seconds", "group_repeat_interrupt_mode",
+                  "group_repeat_interrupt_text", "group_repeat_interrupt_provider_id",
+                  "group_repeat_interrupt_thinking_effort", "group_repeat_interrupt_timeout_seconds",
+                  "group_repeat_interrupt_cancel_after_other_msgs",
+                  "group_repeat_interrupt_speculative_prefetch", "group_repeat_interrupt_prewarm_enabled",
+                  "group_repeat_interrupt_quote_on_interleave",
+                  "group_repeat_interrupt_images", "group_repeat_interrupt_media_strategy",
+                  "group_repeat_interrupt_image_path"]},
         {id: "history", title: "群聊上下文", help: "按消息到达或回复送达时间过滤历史；不改变当前消息准入。",
          fields: ["group_context_max_age_hours"]},
         {id: "sleep_mute", title: "群聊睡眠静默", help: "入睡后暂停群聊互动，醒来后自动恢复。可为单个群聊单独设置。",
@@ -1798,7 +1964,7 @@ window.CompanionConfigEditors = (() => {
         ...Object.fromEntries(CONTACT_PURPOSES.flatMap(([, name, label]) => [
           [name + ".enabled", `控制「${label}」这一类契机是否参与主动联系候选生成与调度；关闭后不再主动发起此类联系，个人偏好仍可在私聊用户页单独调整。`],
           [name + ".pause_until", "留空取消该契机的全局暂停；个人暂停仍生效。时间需带时区。"],
-          [name + ".guidance_mode", `控制「${label}」在主动联系 round_guidance 中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
+          [name + ".guidance_mode", `控制「${label}」在主动联系本轮表达指导中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
           [name + ".guidance_prompt", `当「${label}」本轮指导模式设为自定义时生效（最多 2000 字）；仅用于引导该契机的表达方向，不覆盖事实与安全边界。`],
         ])),
         enable_daily_greetings: "关闭时三个问候窗口都不再开口。",
@@ -2407,7 +2573,7 @@ window.CompanionConfigEditors = (() => {
         for (const key of ["title", "note", "scopeNote", "scopeBadge", "restrictionAction", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "placeholders", "softMaxChars", "inputs", "catalogs", "listFields", "visibility", "pausedWhen", "fieldNotes"]) {
+        for (const key of ["labels", "helps", "rows", "placeholders", "softMaxChars", "inputs", "catalogs", "listFields", "steps", "visibility", "pausedWhen", "fieldNotes"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
@@ -2461,6 +2627,7 @@ window.CompanionConfigEditors = (() => {
       /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],
       listFields: current.listFields || {},
+      steps: current.steps || {},
       chipOptions: current.chipOptions || {},
       audit: current.audit || null,
       allowPartial: Boolean(current.allowPartial),

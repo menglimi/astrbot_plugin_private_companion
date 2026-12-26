@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import math
 from copy import deepcopy
@@ -10,6 +11,8 @@ from typing import Any
 from .contract import DECISION_FIELDS
 from .schemas import (
     FOLLOWUP_RELATION_CHOICES,
+    GROUP_REPEAT_BURST_KIND_CHOICES,
+    GROUP_REPEAT_MEDIA_CHOICE_CHOICES,
     GROUP_REPEAT_WORTHY_CHOICES,
     HARASSMENT_TRIAGE_CHOICES,
     IMAGE_REVIEW_RUBRIC_CHOICES,
@@ -398,16 +401,35 @@ def passive_posture_question(_facts=None):
     return deepcopy(PASSIVE_POSTURE_QUESTION)
 
 
-def render_passive_posture_state(facts):
+def _ctx_limit_int(context_limits: Mapping[str, Any] | None, key: str, default: int) -> int:
+    if not isinstance(context_limits, Mapping):
+        return default
+    raw = context_limits.get(key)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return default
+
+
+def render_passive_posture_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a minimal bounded state for passive chat posture classification."""
     scope_kind = "group" if facts.get("scope_kind") == "group" else "private"
     user_text = str(facts.get("user_text", "")).strip()[:1200]
+    msg_limit = _ctx_limit_int(
+        context_limits,
+        "group_messages" if scope_kind == "group" else "private_messages",
+        4,
+    )
+    msg_chars = _ctx_limit_int(
+        context_limits,
+        "group_msg_chars" if scope_kind == "group" else "private_msg_chars",
+        240,
+    )
     recent = []
-    for item in (facts.get("recent_dialogue") or ())[-4:]:
+    for item in (facts.get("recent_dialogue") or ())[-msg_limit:]:
         if not isinstance(item, dict):
             continue
         role = item.get("role") or item.get("speaker")
-        text = str(item.get("text", "")).strip()[:240]
+        text = str(item.get("text", "")).strip()[:msg_chars]
         if role in {"user", "assistant"} and text:
             recent.append({"speaker": role, "text": text})
     model_facts = {
@@ -426,8 +448,10 @@ def state_delta_question(_facts=None):
     return deepcopy(STATE_DELTA_QUESTION)
 
 
-def render_state_delta_state(facts):
+def render_state_delta_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a compact bounded dialogue slice for background state-delta pre-gating."""
+    bg_limit = _ctx_limit_int(context_limits, "background_messages", 12)
+    bg_chars = _ctx_limit_int(context_limits, "background_msg_chars", 400)
     dialogue = []
     for item in facts.get("dialogue") or ():
         if not isinstance(item, dict):
@@ -441,9 +465,9 @@ def render_state_delta_state(facts):
         dialogue.append({
             "speaker": speaker,
             "at": str(item.get("at", ""))[:64],
-            "text": text[:400],
+            "text": text[:bg_chars],
         })
-    dialogue = dialogue[-12:]
+    dialogue = dialogue[-bg_limit:]
     model_facts = {
         "message_kind": "text",
         "scope_kind": "private",
@@ -456,8 +480,10 @@ def render_state_delta_state(facts):
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def render_turn_completeness_state(facts):
+def render_turn_completeness_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a minimal bounded state for single-head private turn-completeness judgment."""
+    deb_limit = _ctx_limit_int(context_limits, "debounce_messages", 2)
+    deb_chars = _ctx_limit_int(context_limits, "debounce_msg_chars", 150)
     user_text = str(facts.get("user_text", ""))[:2000]
     parts = [str(item).strip()[:600] for item in (facts.get("input_parts") or ())
              if str(item).strip()][-8:]
@@ -475,12 +501,12 @@ def render_turn_completeness_state(facts):
     if len(parts) > 1:
         model_facts["input_parts"] = parts
     recent = []
-    for item in (facts.get("recent_dialogue") or ())[-2:]:
+    for item in (facts.get("recent_dialogue") or ())[-deb_limit:]:
         if not isinstance(item, dict):
             continue
         speaker = item.get("speaker") or item.get("role")
         raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
-        text = str(raw_body).strip()[:150]
+        text = str(raw_body).strip()[:deb_chars]
         if speaker in {"user", "assistant"} and text:
             recent.append({"speaker": speaker, "text": text})
     if recent:
@@ -709,7 +735,7 @@ def build_state(facts: dict[str, Any], enabled_fields=None) -> str:
     return json.dumps(document, ensure_ascii=False, separators=(",", ":"))
 
 
-def render_model_state(state: str) -> str:
+def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None = None) -> str:
     """Keep the trained facts envelope, with current text before bounded context."""
     try:
         document = json.loads(state)
@@ -721,6 +747,7 @@ def render_model_state(state: str) -> str:
     text = str(document.get("current_message", facts.get("user_text", "")))
     model = {"message_kind": facts.get("message_kind", "text"),
              "scope_kind": facts.get("scope_kind", "private"), "user_text": text}
+    bg_conv_limit = _ctx_limit_int(context_limits, "background_messages", 16)
     conversation = facts.get("conversation")
     if isinstance(conversation, list):
         model["conversation"] = [
@@ -729,7 +756,7 @@ def render_model_state(state: str) -> str:
             for item in conversation
             if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
             and str(item.get("text", "")).strip()
-        ][-16:]
+        ][-bg_conv_limit:]
         model["conversation_basis"] = facts.get("conversation_basis", "validated_private_native_dialogue")
         model["assistant_reply_returned"] = facts.get("assistant_reply_returned") is True
     if facts.get("scope_kind") == "group":
@@ -793,14 +820,18 @@ def render_model_state(state: str) -> str:
                 history.append((str(item.get("returned_at", "")), "机器人", str(item.get("text", ""))))
         if history:
             history.sort(key=lambda item: item[0])
+            group_limit = _ctx_limit_int(context_limits, "group_messages", 18)
+            group_chars = _ctx_limit_int(context_limits, "group_msg_chars", 280)
             model["past_group_context"] = [
-                {"speaker": speaker, "message": text[:280]}
-                for _, speaker, text in history[-18:] if text.strip()]
+                {"speaker": speaker, "message": text[:group_chars]}
+                for _, speaker, text in history[-group_limit:] if text.strip()]
     elif facts.get("recent_private_messages"):
+        private_limit = _ctx_limit_int(context_limits, "private_messages", 4)
+        private_chars = _ctx_limit_int(context_limits, "private_msg_chars", 360)
         model["past_private_context"] = [
             {"speaker": "用户" if item.get("role") == "user" else "机器人",
-             "message": str(item.get("text", ""))[:360]}
-            for item in facts["recent_private_messages"][-4:]
+             "message": str(item.get("text", ""))[:private_chars]}
+            for item in facts["recent_private_messages"][-private_limit:]
             if isinstance(item, dict) and str(item.get("text", "")).strip()]
     media = [label for name, label in (("has_image", "图片"), ("has_audio", "语音"), ("has_video", "视频"))
              if facts.get(name)]
@@ -832,13 +863,15 @@ def render_model_state(state: str) -> str:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:
+            deb_limit = _ctx_limit_int(context_limits, "debounce_messages", 2)
+            deb_chars = _ctx_limit_int(context_limits, "debounce_msg_chars", 150)
             bounded_recent = []
-            for item in recent[-2:]:
+            for item in recent[-deb_limit:]:
                 if not isinstance(item, dict):
                     continue
                 speaker = item.get("speaker") or item.get("role")
                 raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
-                body = str(raw_body).strip()[:150]
+                body = str(raw_body).strip()[:deb_chars]
                 if speaker in {"user", "assistant"} and body:
                     bounded_recent.append({"speaker": speaker, "text": body})
             if bounded_recent:
@@ -863,8 +896,10 @@ def render_model_state(state: str) -> str:
     ):
         raw_dialogue = facts.get("dialogue")
         if isinstance(raw_dialogue, list) and raw_dialogue:
+            bg_delta_limit = _ctx_limit_int(context_limits, "background_messages", 12)
+            bg_delta_chars = _ctx_limit_int(context_limits, "background_msg_chars", 400)
             cleaned_dialogue = []
-            for item in raw_dialogue[-12:]:
+            for item in raw_dialogue[-bg_delta_limit:]:
                 if not isinstance(item, dict):
                     continue
                 item_text = str(item.get("text", "")).strip()
@@ -876,7 +911,7 @@ def render_model_state(state: str) -> str:
                 cleaned_dialogue.append({
                     "speaker": speaker,
                     "at": str(item.get("at", ""))[:64],
-                    "text": item_text[:400],
+                    "text": item_text[:bg_delta_chars],
                 })
             if cleaned_dialogue:
                 model["dialogue"] = cleaned_dialogue
@@ -890,9 +925,20 @@ def render_model_state(state: str) -> str:
     if document.get("decision_fields") == ["turn_posture"]:
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:
+            posture_scope = "group" if facts.get("scope_kind") == "group" else "private"
+            posture_limit = _ctx_limit_int(
+                context_limits,
+                "group_messages" if posture_scope == "group" else "private_messages",
+                4,
+            )
+            posture_chars = _ctx_limit_int(
+                context_limits,
+                "group_msg_chars" if posture_scope == "group" else "private_msg_chars",
+                240,
+            )
             model["recent_dialogue"] = [
-                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:240]}
-                for item in recent[-4:]
+                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:posture_chars]}
+                for item in recent[-posture_limit:]
                 if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
                 and str(item.get("text", "")).strip()
             ]
@@ -1011,19 +1057,66 @@ PROACTIVE_JUDGE_PRESCREEN_QUESTION = {
 }
 
 
+PROACTIVE_JUDGE_QUALITY_LEVELS = (
+    "很差：生硬套话、明显突兀、自说自话或违背语境",
+    "偏弱：略显刻意机械或与对话脱节，需重写",
+    "一般：方向尚可但措辞略平淡，可由复核模型微调",
+    "不错：表达自然合时宜，符合角色口吻",
+    "极佳：真诚自然、恰逢其时且富有鲜活个性",
+)
+
+PROACTIVE_JUDGE_MULTIHEAD_QUESTIONS = {
+    **PROACTIVE_JUDGE_PRESCREEN_QUESTION,
+    "proactive_draft_quality": {
+        "type": "score",
+        "instructions": "综合自然度、角色口吻贴合度与语境衔接，对这条主动私聊草稿给出 5 档质量评分。",
+        "criteria": list(PROACTIVE_JUDGE_QUALITY_LEVELS),
+    },
+    "proactive_is_duplicate": {
+        "type": "noul",
+        "instructions": "判断这条主动草稿是否在重复近期私聊内容或已发过的主动消息（换措辞重提同一件事也算重复）。",
+        "criteria": {
+            "true": "与近期私聊或近期主动历史高度重复、反复打扰。",
+            "false": "提供了新进展、新关切或自然不重复的互动。",
+        },
+    },
+    "proactive_timing_ok": {
+        "type": "noul",
+        "instructions": "结合当前时段、角色作息状态与连续未回复次数，判断此刻发出这条主动消息在时机与节奏上是否合适。",
+        "criteria": {
+            "true": "当前时段、作息状态与互动节奏合适，发出不会显得突兀或过度打扰。",
+            "false": "当前时段冲突（如深夜作息矛盾）或连续未回复打扰过度，不适合此刻发送。",
+        },
+    },
+}
+
+
 def proactive_judge_prescreen_question() -> dict:
     return deepcopy(PROACTIVE_JUDGE_PRESCREEN_QUESTION)
 
 
-def render_proactive_judge_prescreen_state(entry: dict) -> str:
+def proactive_judge_prescreen_questions(*, multi_head: bool = True) -> dict:
+    """Return single-pass multi-head prescreen questions (triage + 5-level score + duplicate/timing noul)."""
+    if multi_head:
+        return deepcopy(PROACTIVE_JUDGE_MULTIHEAD_QUESTIONS)
+    return deepcopy(PROACTIVE_JUDGE_PRESCREEN_QUESTION)
+
+
+def render_proactive_judge_prescreen_state(
+    entry: dict,
+    *,
+    context_limits: Mapping[str, Any] | None = None,
+) -> str:
     draft_body = str(entry.get("body") or "")[:1200]
     local_info = entry.get("local") if isinstance(entry.get("local"), dict) else {}
+    proactive_limit = _ctx_limit_int(context_limits, "proactive_messages", 6)
+    proactive_chars = _ctx_limit_int(context_limits, "proactive_msg_chars", 240)
     recent_dialogue = []
-    for item in (entry.get("dialogue") or ())[-6:]:
+    for item in (entry.get("dialogue") or ())[-proactive_limit:]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
             recent_dialogue.append({
                 "role": str(item.get("role") or item.get("speaker") or ""),
-                "text": str(item.get("text") or "")[:240],
+                "text": str(item.get("text") or "")[:proactive_chars],
             })
     recent_history = []
     for item in (entry.get("history") or ())[-4:]:
@@ -1122,13 +1215,16 @@ def render_private_closing_state(
     *,
     recent_dialogue=(),
     last_assistant_closing: bool = False,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> str:
+    priv_limit = _ctx_limit_int(context_limits, "private_messages", 4)
+    priv_chars = _ctx_limit_int(context_limits, "private_msg_chars", 240)
     recent = []
-    for item in (recent_dialogue or ())[-4:]:
+    for item in (recent_dialogue or ())[-priv_limit:]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
             recent.append({
                 "speaker": str(item.get("speaker") or item.get("role") or ""),
-                "text": str(item.get("text") or "")[:240],
+                "text": str(item.get("text") or "")[:priv_chars],
             })
     facts = {
         "scope_kind": "private",
@@ -1174,11 +1270,42 @@ GROUP_REPEAT_WORTHY_QUESTION = {
         "instructions": (
             "群里多人连续刷了同一句话，判断这句复读内容是否适合机器人跟风复读或玩梗打断。"
             "若是悼念/坏消息/严肃通知/签到打卡/刷屏报错日志/敏感争议，必须选 skip_serious 避免不合时宜。"
+            "若是生日快乐/新年快乐/恭喜祝贺等祝福队形，绝不要选 interrupt_playful（只可 join_meme 温暖跟读或 skip_serious）。"
+            "若 facts 显示刚刚不久前已经打断过复读（recent_interrupt_minutes_ago 很小），请更克制，避免连着打断刷屏。"
         ),
         "criteria": {
-            "join_meme": "轻松玩梗、刷屏吐槽或有趣口号，适合自然跟风复读一句。",
-            "interrupt_playful": "轻松队形且适合俏皮打断复读，不会破坏气氛。",
-            "skip_serious": "严肃通知、悲伤哀悼、紧急故障、正式打卡签到或敏感争吵，不适合参与复读。",
+            "join_meme": "轻松玩梗、有趣口号或温暖祝福队形，适合自然跟风复读一句。",
+            "interrupt_playful": "轻松调侃/刷屏队形且非祝福/严肃场景，适合俏皮打断复读、不破坏气氛。",
+            "skip_serious": "严肃通知、悲伤哀悼、紧急故障、正式打卡签到、敏感争吵或刚打断不久不宜再出手，保持安静。",
+        },
+    }
+}
+
+GROUP_REPEAT_BURST_KIND_QUESTION = {
+    "group_repeat_burst_kind": {
+        "type": "choice",
+        "instructions": (
+            "判断本轮群聊连续复读的社交性质（无需关键词匹配，按语境语义判断）："
+            "生日/节日/升学/结婚/中奖/恭喜等祝福队形必须判 celebration_blessing；"
+            "悼念/坏消息/公告通知/打卡签到/报错刷屏/严肃争论必须判 serious_or_notice。"
+        ),
+        "criteria": {
+            "playful_meme": "日常玩梗、吐槽起哄、搞笑接龙或轻松复读队形。",
+            "celebration_blessing": "生日快乐、新年/节日祝福、恭喜祝贺、欢迎新人等正向祝福队形（严禁打断破坏气氛）。",
+            "serious_or_notice": "哀悼坏消息、严肃通知公告、正式签到打卡、故障报错或敏感争吵（应保持安静）。",
+        },
+    }
+}
+
+GROUP_REPEAT_MEDIA_CHOICE_QUESTION = {
+    "group_repeat_media_choice": {
+        "type": "choice",
+        "instructions": (
+            "如果本轮决定俏皮打断复读，判断直接发一句短打断语（text）还是发一张打断梗图（image）更自然搞笑。"
+        ),
+        "criteria": {
+            "text": "用一句俏皮短句文字打断更贴合当前梗或语气。",
+            "image": "直接扔一张打断梗图/表情包更有喜剧效果。",
         },
     }
 }
@@ -1188,15 +1315,107 @@ def group_repeat_worthy_question() -> dict:
     return deepcopy(GROUP_REPEAT_WORTHY_QUESTION)
 
 
-def render_group_repeat_worthy_state(text: str, *, planned_action: str = "follow", recent_lines=()) -> str:
+def build_group_repeat_questions(
+    *,
+    include_burst_kind: bool = True,
+    candidate_lines: Sequence[str] = (),
+    candidate_images: Sequence[Mapping[str, Any]] = (),
+    multimodal_images: bool = False,
+    include_media_choice: bool = False,
+) -> tuple[dict, dict[str, str], dict[str, dict[str, Any]]]:
+    """Compose ONE single batched Laya/GD2 question dict for repeat evaluation + selection.
+
+    Returns ``(questions, line_choice_map, image_choice_map)`` so the caller incurs
+    strictly 1 Laya/GD2 request (0 extra per-request fee) for worthiness + burst_kind +
+    optional semantic best-line / best-image / text-vs-image choice.
+    """
+    questions: dict[str, Any] = deepcopy(GROUP_REPEAT_WORTHY_QUESTION)
+    if include_burst_kind:
+        questions.update(deepcopy(GROUP_REPEAT_BURST_KIND_QUESTION))
+
+    line_choice_map: dict[str, str] = {}
+    cleaned_lines = [str(line).strip()[:80] for line in (candidate_lines or ()) if str(line).strip()]
+    if len(cleaned_lines) >= 2:
+        criteria: dict[str, str] = {}
+        for idx, line in enumerate(cleaned_lines[:12]):
+            key = f"line_{idx}"
+            line_choice_map[key] = line
+            criteria[key] = f"发送打断语：「{line[:60]}」"
+        questions["group_repeat_best_line"] = {
+            "type": "choice",
+            "instructions": "若本轮决定文字打断，从下列未近期使用过的备选打断语中挑最贴合当下群梗、最自然俏皮的一句。",
+            "criteria": criteria,
+        }
+
+    image_choice_map: dict[str, dict[str, Any]] = {}
+    valid_images = [
+        dict(item) for item in (candidate_images or ())
+        if isinstance(item, Mapping) and str(item.get("path") or "").strip()
+    ]
+    if len(valid_images) >= 2:
+        labeled_count = sum(1 for item in valid_images if str(item.get("label") or "").strip())
+        if multimodal_images:
+            # GD2 multimodal low-res path: up to 4 candidate images attached in the SAME call.
+            selected_pool = valid_images[:4]
+            img_criteria: dict[str, str] = {}
+            for idx, item in enumerate(selected_pool):
+                key = f"img_{idx}"
+                image_choice_map[key] = item
+                lbl = str(item.get("label") or "").strip()[:40]
+                img_criteria[key] = f"附图第 {idx + 1} 张（备注：{lbl}）" if lbl else f"附图第 {idx + 1} 张"
+            questions["group_repeat_best_image"] = {
+                "type": "choice",
+                "instructions": "结合附带的多张候选打断图内容与备注，挑出最贴合当下群聊复读语境、最有趣的一张。",
+                "criteria": img_criteria,
+            }
+        elif labeled_count >= 1:
+            # Text-only Laya path: select across up to 10 candidates using their labels.
+            selected_pool = valid_images[:10]
+            img_criteria = {}
+            for idx, item in enumerate(selected_pool):
+                key = f"img_{idx}"
+                image_choice_map[key] = item
+                lbl = str(item.get("label") or "").strip()[:50]
+                src_hint = "表情包库" if item.get("source") == "sticker" else "自定义图"
+                img_criteria[key] = f"{src_hint}：{lbl}" if lbl else f"{src_hint} #{idx + 1}（无备注）"
+            questions["group_repeat_best_image"] = {
+                "type": "choice",
+                "instructions": "若本轮决定发打断图，根据各候选图的适用备注/梗标签，挑最贴合当前刷屏语境的一张。",
+                "criteria": img_criteria,
+            }
+
+    if include_media_choice:
+        questions.update(deepcopy(GROUP_REPEAT_MEDIA_CHOICE_QUESTION))
+
+    return questions, line_choice_map, image_choice_map
+
+
+def render_group_repeat_worthy_state(
+    text: str,
+    *,
+    planned_action: str = "follow",
+    recent_lines=(),
+    recent_interrupt_minutes_ago: float | None = None,
+    interrupt_cooldown_minutes: int | None = None,
+    recent_interrupts=(),
+    decision_fields=None,
+) -> str:
     recent = [str(line).strip()[:200] for line in (recent_lines or ()) if str(line).strip()][-6:]
-    facts = {
+    facts: dict[str, Any] = {
         "scope_kind": "group",
         "repeat_text": str(text or "")[:600],
         "planned_action": str(planned_action or "follow"),
         "recent_lines": recent,
     }
-    return json.dumps({"facts": facts, "decision_fields": ["group_repeat_worthy"]},
+    if recent_interrupt_minutes_ago is not None:
+        facts["recent_interrupt_minutes_ago"] = round(max(0.0, float(recent_interrupt_minutes_ago)), 1)
+    if interrupt_cooldown_minutes is not None:
+        facts["interrupt_cooldown_minutes"] = max(0, int(interrupt_cooldown_minutes))
+    used_lines = [str(line).strip()[:60] for line in (recent_interrupts or ()) if str(line).strip()][-3:]
+    if used_lines:
+        facts["recent_interrupts"] = used_lines
+    fields = list(decision_fields) if decision_fields else ["group_repeat_worthy"]
+    return json.dumps({"facts": facts, "decision_fields": fields},
                       ensure_ascii=False, separators=(",", ":"))
 
 
@@ -1226,16 +1445,19 @@ def render_post_gen_still_fits_state(
     new_group_messages=(),
     trigger_text: str = "",
     generation_elapsed_seconds: float = 0.0,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> str:
+    msg_limit = _ctx_limit_int(context_limits, "post_gen_group_messages", 8)
+    msg_chars = _ctx_limit_int(context_limits, "group_msg_chars", 240)
     recent = []
-    for item in (new_group_messages or ())[-8:]:
+    for item in (new_group_messages or ())[-msg_limit:]:
         if isinstance(item, dict):
             speaker = str(item.get("display_name") or item.get("speaker") or item.get("speaker_id") or "")[:32]
-            text = str(item.get("text") or "")[:240]
+            text = str(item.get("text") or "")[:msg_chars]
             if text:
                 recent.append(f"{speaker}: {text}" if speaker else text)
         elif isinstance(item, str) and item.strip():
-            recent.append(item.strip()[:240])
+            recent.append(item.strip()[:msg_chars])
     facts: dict[str, Any] = {
         "scope_kind": "group",
         "generation_elapsed_seconds": round(max(0.0, float(generation_elapsed_seconds or 0.0)), 1),
