@@ -5,7 +5,7 @@
   <style>
     /* 夜间主题首帧防滚动条闪白：在 home-bundle.css 就绪前即锁定暗色 color-scheme 与底色。 */
     html[data-theme="night"], html[data-theme="dark"], html[data-theme="walnut"] { color-scheme: dark; }
-    html[data-theme="night"] { background: #15171f; }
+    html[data-theme="night"], html[data-theme="dark"] { background: #15171f; }
     html[data-theme="walnut"] { background: #1d1a16; }
     /* 品牌图标首帧防闪：在 home-bundle.css 与 brand-icon/meta 就绪前隐藏默认图标，绝不先闪默认屋标。 */
     html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > svg,
@@ -42,8 +42,9 @@
         var DARK={night:1,walnut:1};
         var CANVAS={courtyard:"#eef3ec",dawn:"#f4f1ea",dusk:"#faf1e8",night:"#15171f",walnut:"#1d1a16",contrast:"#ffffff"};
         var root=document.documentElement;
+        var storageBlocked=false;
         var storageGet=function(key){
-          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){return null;}
+          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){storageBlocked=true;return null;}
         };
         var read=function(key,allowed,fallback){
           var value=storageGet(key);
@@ -51,7 +52,8 @@
         };
         var theme=storageGet("companion-v2-theme")||"";
         theme=LEGACY[theme]||theme;
-        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        var prefersDark=storageBlocked&&typeof window!=="undefined"&&typeof window.matchMedia==="function"&&window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:(prefersDark?"night":FALLBACK);
         root.dataset.theme=resolvedTheme;
         var scheme=DARK[resolvedTheme]?"dark":"light";
         if(root.style)root.style.colorScheme=scheme;
@@ -136,10 +138,10 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="home-bundle.css?v=3965472e3d5ade3b" data-home-style>
+  <link rel="stylesheet" href="home-bundle.css?v=981977a1643c3c2f" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=a4f4be9068a96306"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=a19accca322ab663"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
@@ -150,17 +152,17 @@
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=d562b01a7214"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=cb2aa827e3ba"></script>
+    <script defer src="product-page.js?v=f83151150ee0"></script>
     <script defer src="confirmation-dialog.js?v=9f7f4d0d1fd0"></script>
     <script defer src="home-environment.js?v=70ab4d9c7275"></script>
     <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
-    <script defer src="brand-icon.js?v=4d3a55d66a80"></script>
+    <script defer src="brand-icon.js?v=8151f44a7a0a"></script>
     <script defer src="config-tiers.js?v=cb5bec44582f"></script>
     <!-- 惰性路由分包：静态 src 留在 inert template 中供宿主改写 asset_token，按路由依赖 DAG 按需加载。 -->
     <template data-route-bundle="search"><script src="search-catalog.generated.js?v=ce9bf5c3dc42"></script><script src="search-engine.js?v=e2f0f5391d78"></script><script src="experience-presets.js?v=cbd2241366dc"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
     <!-- 外壳先挂载，独立管理模块按路由惰性加载并在就绪后补绘。 -->
-    <script defer src="app.js?v=db4563764534"></script>
-    <script defer src="role-card.js?v=ce7c50d7b458"></script>
+    <script defer src="app.js?v=0f78a935c1a1"></script>
+    <script defer src="role-card.js?v=a981db2a8cea"></script>
     <script defer src="optional-modules.js?v=10a4989dcce2"></script>
     <script defer src="room-animation.js?v=2547bfe9dff5"></script>
     <template data-route-bundle="room-editor"><script src="room-editor.js?v=674d98907b16"></script></template>
@@ -215,12 +217,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=bcffa3e573c7"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=4b2311f74bf0"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=cbe894a111dd"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=d856fc10069e"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=523ca5cb9691"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=a069f74c9fb6"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=4c00229c290c"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=a8d8877827c1"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=747120656d31"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=bd60ed90c6e0"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=f6ff92338241"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=084eedffe4e5"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

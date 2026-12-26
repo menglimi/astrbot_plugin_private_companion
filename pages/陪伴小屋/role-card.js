@@ -80,6 +80,9 @@ window.CompanionRoleCard = (() => {
     const status = root.querySelector("[data-role-card-status]");
     const reset = root.querySelector("[data-role-card-reset]");
     if (!region || !scene || !toggle || !product) return null;
+    if (menu && homeShell && menu.parentNode === region && typeof homeShell.appendChild === "function") {
+      homeShell.appendChild(menu);
+    }
     let position = null;
     let anchoredPosition = null;
     let docked = false;

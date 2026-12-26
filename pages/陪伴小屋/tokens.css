@@ -18,10 +18,8 @@
    色卡预览元素带上 data-theme 就能取到那套主题的真实色值，
    于是「色卡里画出来的」就是「选中后真实的」，不需要另抄一份色值。
    两条选择器必须成对出现，audit_theme_tokens.py 会核对两边的令牌集合一致。 */
-:root,
 :root[data-theme="dawn"],
-[data-theme="dawn"],
-:root[data-theme="light"]{
+[data-theme="dawn"]{
   color-scheme:light;
   /* 晨雾 · 清晨的浅暖米白，木色点缀 */
   --t-canvas:#f4f1ea;
@@ -74,8 +72,11 @@
   --skin-canvas-size:40px 100%,auto;
 }
 
+:root,
 :root[data-theme="courtyard"],
-[data-theme="courtyard"]{
+[data-theme="courtyard"],
+:root[data-theme="light"]{
+  color-scheme:light;
   /* 庭院 · 日间的清爽草绿与天光，是默认主题 */
   --t-canvas:#eef3ec;
   --t-surface:#fdfefb;
@@ -118,7 +119,7 @@
   --t-tab-active-shadow:inset 0 1px 0 color-mix(in srgb,var(--t-surface-raised) 72%,transparent),0 1px 2px color-mix(in srgb,var(--t-accent) 10%,transparent);
   --t-scene-light:day;
   --skin-heading-font:"MiSans","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
-  --skin-canvas-pattern:linear-gradient(90deg,transparent 0 63px,color-mix(in srgb,var(--t-accent) 5%,transparent) 63px 64px);
+  --skin-canvas-pattern:none;
   --skin-canvas-size:auto;
 }
 
@@ -443,7 +444,7 @@
   --focus-ring:0 0 0 3px var(--t-focus);
   /* 模态遮罩。由正文色派生而不是写死：写死的深灰在暗色主题里会显得比背景还亮，
      模态一开反而像页面被"点亮"了一块。派生值随主题自动变深或变浅。 */
-  --scrim:color-mix(in srgb, var(--t-text) 24%, transparent);
+  --scrim:color-mix(in srgb, var(--t-text) 36%, transparent);
   /* 数字一律用等宽字形：额度、权重、时长、上限在本界面出现极频繁，
      对齐后能整列扫读，而不是逐行读。 */
   --numeric-font:"MiSans","SF Mono","Cascadia Mono",Consolas,monospace;
