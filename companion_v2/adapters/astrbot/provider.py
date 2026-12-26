@@ -7,7 +7,7 @@ The V2 gateway alone owns tool execution, fallback and durable accounting.
 
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
-from inspect import isawaitable
+from inspect import isawaitable, signature
 from logging import DEBUG, getLogger
 import json
 import re
@@ -130,6 +130,43 @@ def _gemini_content(content):
         changed = changed or part is not item
         converted.append(part)
     return converted if changed else content
+
+
+async def _anthropic_background_payload(native, messages, model, max_tokens):
+    # Older AstrBot versions keep only the last system message. Present a
+    # single prompt to both versions without changing the gateway transcript.
+    contexts = deepcopy(messages)
+    parts = [m['content'] for m in contexts if m['role'] == 'system' and m.get('content')]
+    contexts = [m for m in contexts if m['role'] != 'system']
+    if all(isinstance(part, str) for part in parts):
+        system = "\n\n".join(parts)
+    else:
+        system = []
+        for part in parts:
+            if isinstance(part, str):
+                system.append({"type": "text", "text": part})
+            elif isinstance(part, list):
+                system.extend(part)
+            else:
+                raise ValueError("unsupported Anthropic system content")
+    prepare = getattr(native, "_prepare_payload", None)
+    if callable(prepare):
+        if system:
+            contexts.insert(0, {"role": "system", "content": system})
+        kwargs = {}
+        if "replay_origin" in signature(prepare).parameters:
+            kwargs["replay_origin"] = native.get_replay_origin(model=model)
+        result = prepare(contexts, **kwargs)
+        system, contexts = await result if isawaitable(result) else result
+    elif any(m['role'] not in ('user', 'assistant') or m.get('tool_calls')
+             or not isinstance(m.get('content'), str) for m in contexts):
+        raise ValueError("Anthropic rich messages require native conversion")
+    if any(m['role'] == 'system' for m in contexts):
+        raise ValueError("Anthropic conversion left system in messages")
+    payload = {"model": model, "messages": contexts, "max_tokens": max_tokens}
+    if system:
+        payload["system"] = [{"type": "text", "text": system}] if isinstance(system, str) else system
+    return payload
 
 
 def _gemini_messages(messages):
@@ -1204,6 +1241,8 @@ class AstrBotTextProvider:
         diagnostics = ResponseDiagnostics()
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
+            anthropic_background = (self.kind == "native" and self.is_anthropic
+                                     and wire.output_format != "conversation")
             if logger.isEnabledFor(DEBUG):
                 if self.kind == "compat":
                     logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
@@ -1453,9 +1492,13 @@ class AstrBotTextProvider:
                 )
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
-                payload = {"model": target_model,
-                           "messages": deepcopy(_gemini_messages(wire.messages)),
-                           "max_tokens": effective_output_tokens}
+                if anthropic_background:
+                    payload = await _anthropic_background_payload(
+                        native, wire.messages, target_model, effective_output_tokens)
+                else:
+                    payload = {"model": target_model,
+                               "messages": deepcopy(_gemini_messages(wire.messages)),
+                               "max_tokens": effective_output_tokens}
                 # 同上：后台结构化任务锁 0，对话不写这个键时沿用 provider 默认。
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
@@ -1590,7 +1633,7 @@ class AstrBotTextProvider:
             nonlocal transcript, native_stream
             # Pass a shallow copy of top-level keys because stock AstrBot _query/_query_stream
             # pops non-default keys out of ``payloads`` into ``extra_body`` in place.
-            request_payload = dict(payload)
+            request_payload = deepcopy(payload) if anthropic_background else dict(payload)
             if transcript is not None:
                 try:
                     return await transcript.query(native, request_payload, tools)
@@ -1615,7 +1658,8 @@ class AstrBotTextProvider:
                     logger.info("[CompanionV2] 模型不支持流式接口，自动回退非流式 provider=%s kind=%s",
                                 self.provider_id, self.kind)
                     native_stream = None
-                    return await native._query(dict(payload), tools, request_max_retries=1)
+                    retry_payload = deepcopy(payload) if anthropic_background else dict(payload)
+                    return await native._query(retry_payload, tools, request_max_retries=1)
             return await native._query(request_payload, tools, request_max_retries=1)
         try:
             reasoning_downgraded = False

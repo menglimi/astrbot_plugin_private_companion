@@ -1,0 +1,69 @@
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, _anthropic_background_payload
+from companion_v2.execution.models import ProviderBinding
+from companion_v2.model_gateway.models import ModelEnvelope
+from companion_v2.model_gateway.pricing import UsageTariff
+from tests.test_astrbot_gemini_provider import StubAnthropicProvider, StubContext, _Bridge
+from tests.test_model_gateway import ModelFixture
+
+
+class Native(StubAnthropicProvider):
+    def get_replay_origin(self, *, model):
+        return model
+
+    def _prepare_payload(self, messages, *, replay_origin):
+        if replay_origin != self.get_model():
+            raise ValueError('wrong replay origin')
+        system = messages.pop(0)
+        if system['role'] != 'system':
+            raise ValueError('missing system')
+        return system['content'], messages
+
+    async def _query_stream(self, payload, tools, **kwargs):
+        self.calls.append((payload.copy(), tools, kwargs))
+        payload['messages'] = []
+        payload['system'].clear()
+        raise NotImplementedError
+        yield
+
+
+class BackgroundTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_dispatch_and_stream_fallback(self):
+        for streaming in (False, True):
+            native = Native()
+            provider = AstrBotTextProvider(
+                StubContext(native), bridge=_Bridge(),
+                binding=ProviderBinding('model.text', 'anthropic-native', '4.29.1', 'generation-1'),
+                provider_id='anthropic-native', version='4.29.1', provider_type=Native,
+                function_tool_type=NS, tool_set_type=NS, tariff=UsageTariff(3, 1, 9))
+            request = replace(self.request(), output_format='memory_reflection')
+            envelope = ModelEnvelope(request, 'task prompt', 256, 'configuration', before_dispatch=lambda: None,
+                                     keepalive_streaming=streaming)
+            response = await provider.generate(envelope)
+            self.assertEqual(response.status, 'generated')
+            self.assertEqual(len(native.calls), 2 if streaming else 1)
+            payload = native.calls[-1][0]
+            self.assertTrue(payload['system'][0]['text'])
+            self.assertTrue(payload['messages'])
+            self.assertNotIn('system', [m['role'] for m in payload['messages']])
+
+    async def test_legacy_multi_system_and_tool_conversion(self):
+        def prepare(messages):
+            self.assertEqual([m['role'] for m in messages], ['system', 'user', 'tool'])
+            return messages[0]['content'], [messages[1], converted]
+
+        converted = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'id'}]}
+        messages = [{'role': 'system', 'content': 'first'}, {'role': 'user', 'content': 'input'},
+                    {'role': 'system', 'content': 'second'}, {'role': 'tool', 'content': 'result'}]
+        payload = await _anthropic_background_payload(NS(_prepare_payload=prepare), messages, 'model', 512)
+        self.assertEqual(payload['system'], [{'type': 'text', 'text': 'first\n\nsecond'}])
+        self.assertEqual(payload['messages'][-1], converted)
+        self.assertEqual(len(messages), 4)
+
+    async def test_no_system(self):
+        messages = [{'role': 'user', 'content': 'input'}]
+        payload = await _anthropic_background_payload(NS(), messages, 'model', 512)
+        self.assertNotIn('system', payload)
