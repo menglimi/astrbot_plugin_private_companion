@@ -148,6 +148,72 @@ def _service_key(service_type, provider_id):
     return _SERVICE_PREFIX + digest([service_type, provider_id])
 
 
+_MAX_PLUGIN_DISPLAY_NAME_CHARS = 64
+_MAX_PLUGIN_DESCRIPTION_CHARS = 80
+_ACTIVITY_LEASE_CAPABILITY = "activity_lease.manage"
+
+
+def _clean_plugin_text(raw, max_chars: int, *, first_line_only: bool = False) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw
+    if first_line_only:
+        line = ""
+        for part in text.splitlines():
+            stripped = part.strip()
+            if stripped:
+                line = stripped
+                break
+        text = line
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _resolve_plugin_metadata(controller, plugin_id: str) -> dict[str, str]:
+    """Dynamically read display_name and concise 1-line description from AstrBot StarMetadata."""
+    empty = {"display_name": "", "description": ""}
+    if controller is None or not isinstance(plugin_id, str):
+        return empty
+    clean_id = plugin_id.strip()
+    if not clean_id:
+        return empty
+    context = getattr(controller, "context", None)
+    lookup = getattr(context, "get_registered_star", None)
+    if not callable(lookup):
+        lookup = getattr(controller, "get_registered_star", None)
+    if not callable(lookup):
+        return empty
+    try:
+        meta = lookup(clean_id)
+    except Exception:
+        return empty
+    if meta is None:
+        return empty
+    meta_name = getattr(meta, "name", None)
+    if meta_name is not None and meta_name != clean_id:
+        return empty
+    display_name = _clean_plugin_text(
+        getattr(meta, "display_name", None),
+        _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+        first_line_only=True,
+    )
+    description = _clean_plugin_text(
+        getattr(meta, "short_desc", None),
+        _MAX_PLUGIN_DESCRIPTION_CHARS,
+        first_line_only=True,
+    ) or _clean_plugin_text(
+        getattr(meta, "desc", None),
+        _MAX_PLUGIN_DESCRIPTION_CHARS,
+        first_line_only=True,
+    )
+    return {"display_name": display_name, "description": description}
+
+
 def plugin_active(controller, plugin_id, plugin):
     """Match an actual live Star, never a display name or caller-supplied ID alone."""
     if not plugin_id or plugin is None or getattr(controller, "_terminated", False):
@@ -296,6 +362,193 @@ def private_window(api, selection):
                       "context": context, "scope_key": scope.key, "scope": "private", **identity}
 
 
+def _collect_activity_lease_candidates(api, *, probe_users: tuple[str, ...] = (), role_id: str = "") -> list[dict]:
+    controller = api.controller
+    authority = getattr(controller, "authority", None)
+    candidates: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(item: dict) -> None:
+        key = (str(item.get("window_id") or ""), str(item.get("role_id") or ""), str(item.get("user_id") or ""))
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(item)
+
+    if authority is not None:
+        settings = getattr(controller, "settings", None)
+        raw_targets = getattr(settings, "all_targets", None)
+        if raw_targets is None:
+            raw_targets = getattr(settings, "targets", ()) or ()
+        raw_personas = getattr(settings, "personas", ()) or ()
+        session = getattr(controller, "session", None)
+        projected = getattr(getattr(session, "bridge", None), "personas", {})
+        projected_items = projected.values() if isinstance(projected, dict) else (projected or ())
+
+        for target in raw_targets:
+            if getattr(target, "group_id", None):
+                continue
+            participant_id = getattr(target, "participant_id", None)
+            target_id = getattr(target, "target_id", None)
+            bot_id = getattr(target, "bot_id", None)
+            if participant_id in (None, "", "*") or not _bounded(target_id) or not _bounded(bot_id):
+                continue
+            cand_roles: list[str] = []
+            for p in raw_personas:
+                if getattr(p, "bot_id", None) == bot_id:
+                    rid = getattr(p, "role_id", None)
+                    if _bounded(rid) and rid not in cand_roles:
+                        cand_roles.append(rid)
+            for p in projected_items:
+                if getattr(p, "bot_id", None) == bot_id:
+                    rid = getattr(getattr(p, "role", None), "subject_id", None)
+                    if _bounded(rid) and rid not in cand_roles:
+                        cand_roles.append(rid)
+            if role_id and _bounded(role_id) and role_id not in cand_roles:
+                cand_roles.append(role_id)
+            for cand_role in cand_roles:
+                try:
+                    identity, resolved = private_window(
+                        api,
+                        {"target_id": target_id, "bot_id": bot_id, "role_id": cand_role},
+                    )
+                except TaskError:
+                    continue
+                _add({**resolved, **identity})
+        return candidates
+
+    resolved_session, resolved_app, resolved_runtime, raw_contexts = api._collect_all_private_targets(
+        probe_users=probe_users,
+    )
+    for cand in raw_contexts:
+        uid = api._context_user_id(cand)
+        if not uid:
+            continue
+        _add({
+            "session": resolved_session,
+            "application": resolved_app,
+            "runtime": resolved_runtime,
+            "context": cand,
+            "scope": "private",
+            "user_id": uid,
+            "account_id": api._context_account_id(cand),
+            "role_id": api._context_role_id(cand),
+            "window_id": api._context_window_id(cand),
+            "scope_key": api._context_scope_key(cand),
+            "platform": api._context_platform_id(cand),
+        })
+    return candidates
+
+
+def resolve_activity_lease_target(
+    api,
+    entry,
+    *,
+    user_id="",
+    account_id="",
+    role_id="",
+    window_id="",
+    platform_id="",
+):
+    """Resolve a live private target for low-risk ``activity_lease.manage`` calls.
+
+    Decoupled from private-data ``WINDOW_CAPABILITIES`` so tool plugins declaring only
+    ``activity_lease.manage`` can signal active collaboration without triggering private-data
+    review prompts, while still enforcing live ``plugin_active`` verification and fail-closed
+    target matching (zero private content exposure, zero user enumeration).
+    """
+    _check(entry.plugin is not None and entry.plugin_id == entry.extension_id, "host_account_grant_required")
+    _check(plugin_active(api.controller, entry.plugin_id, entry.plugin), "unregistered_extension")
+    _check(_ACTIVITY_LEASE_CAPABILITY in getattr(entry, "capabilities", ()), "capability_denied")
+
+    req_user = user_id.strip() if isinstance(user_id, str) else ("" if user_id is None else None)
+    req_account = account_id.strip() if isinstance(account_id, str) else ("" if account_id is None else None)
+    req_role = role_id.strip() if isinstance(role_id, str) else ("" if role_id is None else None)
+    req_window = window_id.strip() if isinstance(window_id, str) else ("" if window_id is None else None)
+    req_platform = platform_id.strip() if isinstance(platform_id, str) else ("" if platform_id is None else None)
+    _check(
+        all(v == "" or _bounded(v) for v in (req_user, req_account, req_role, req_window, req_platform)),
+        "invalid_target_id",
+    )
+    if not (req_user or req_account or req_window):
+        raise TaskError(
+            "role_not_found" if req_role else "target_not_found",
+            "activity lease requires an explicit private user, account or window selector",
+        )
+
+    probe_ids = tuple(dict.fromkeys(v for v in (req_user, req_account) if v))
+    candidates = _collect_activity_lease_candidates(api, probe_users=probe_ids, role_id=req_role)
+    if not candidates:
+        raise TaskError("target_not_found", "there is no matching private window")
+
+    filtered = list(candidates)
+    if req_user:
+        filtered = [c for c in filtered if c.get("user_id") == req_user]
+        if not filtered:
+            raise TaskError("target_not_found", "there is no matching private window")
+    if req_account:
+        if req_user:
+            acct_matches = [
+                c for c in filtered
+                if c.get("account_id") == req_account or c.get("user_id") == req_account
+            ]
+        else:
+            acct_matches = [c for c in filtered if c.get("user_id") == req_account]
+            if not acct_matches:
+                acct_matches = [c for c in filtered if c.get("account_id") == req_account]
+        if not acct_matches:
+            raise TaskError("target_not_found", "there is no matching private window")
+        filtered = acct_matches
+    if req_platform:
+        filtered = [c for c in filtered if c.get("platform") == req_platform]
+        if not filtered:
+            raise TaskError("target_not_found", "there is no matching private window")
+    if req_window:
+        filtered = [
+            c for c in filtered
+            if req_window in (c.get("window_id"), c.get("scope_key"))
+        ]
+        if not filtered:
+            raise TaskError("target_not_found", "there is no matching private window")
+    if req_role:
+        filtered = [c for c in filtered if c.get("role_id") == req_role]
+        if not filtered:
+            raise TaskError("role_not_found", "there is no matching role for this private window")
+
+    unique_users = {c.get("user_id") or "" for c in filtered if c.get("user_id")}
+    _check(len(unique_users) == 1, "ambiguous_target")
+    resolved_user = next(iter(unique_users))
+
+    if len(filtered) == 1:
+        chosen = filtered[0]
+        return {
+            **chosen,
+            "entry": entry,
+            "authorization_version": "",
+            "lease_only": True,
+        }
+
+    unique_roles = {c.get("role_id") or "" for c in filtered if c.get("role_id")}
+    resolved_role = next(iter(unique_roles)) if len(unique_roles) == 1 else ""
+    first = filtered[0]
+    return {
+        "session": first.get("session"),
+        "application": first.get("application"),
+        "runtime": first.get("runtime"),
+        "context": None,
+        "scope": "private",
+        "user_id": resolved_user,
+        "account_id": "",
+        "role_id": resolved_role,
+        "window_id": "",
+        "scope_key": "",
+        "platform": first.get("platform") or "",
+        "entry": entry,
+        "authorization_version": "",
+        "lease_only": True,
+    }
+
+
 class WindowGrants:
     """Store only the selection, bound identity digest, capabilities and revision."""
 
@@ -328,19 +581,33 @@ class WindowGrants:
         enabled = saved.get("capabilities", []) if reviewed else []
         requested = sorted(entry.capabilities & WINDOW_CAPABILITIES) if entry else []
         recommended = sorted(DEFAULT_SYNC_CAPABILITIES & set(requested))
-        display_name = (
-            (entry.display_name if entry is not None and getattr(entry, "display_name", "") else "")
-            or (saved.get("display_name") if isinstance(saved.get("display_name"), str) else "")
+        meta = _resolve_plugin_metadata(self.api.controller, plugin_id)
+        explicit_name = (
+            _clean_plugin_text(
+                getattr(entry, "display_name", None),
+                _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                first_line_only=True,
+            )
+            if entry is not None
+            else ""
         )
+        saved_name = _clean_plugin_text(
+            saved.get("display_name"),
+            _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+            first_line_only=True,
+        )
+        display_name = explicit_name or meta["display_name"] or saved_name or plugin_id
+        needs_review = bool(entry is not None and requested and not reviewed)
         return {
             "extension_id": plugin_id,
             "display_name": display_name,
+            "description": meta["description"],
             "connected": entry is not None,
             "requested": requested,
             "granted": enabled,
             "previous_window": bool(saved.get("capabilities") and not same_window),
             "recommended": recommended,
-            "needs_review": entry is not None and not reviewed,
+            "needs_review": needs_review,
             "edit_token": digest([identity_hash, plugin_id, entry.token if entry else None, saved]),
         }
 
@@ -349,10 +616,12 @@ class WindowGrants:
         context_key = digest(identity)
         entries = self._plugins()
         rows = {row["plugin_id"]: row for row in self._rows().values() if row["selection"] == selection}
-        extensions = [
-            self._entry_view(name, context_key, entries.get(name), rows.get(name, {}))
-            for name in sorted(entries.keys() | rows.keys()) if name in entries or rows[name].get("capabilities")
-        ]
+        extensions = []
+        for name in sorted(entries.keys() | rows.keys()):
+            saved = rows.get(name, {})
+            view = self._entry_view(name, context_key, entries.get(name), saved)
+            if view["requested"] or saved.get("capabilities"):
+                extensions.append(view)
         return {
             "context_key": context_key,
             "extensions": extensions,
@@ -379,15 +648,26 @@ class WindowGrants:
                    "capability_denied")
             # Keep the revocation revision. A stale editor opened before an entire grant/revoke
             # cycle must never see the original empty version become current again.
+            meta = _resolve_plugin_metadata(self.api.controller, extension_id)
+            explicit_name = (
+                _clean_plugin_text(
+                    getattr(entry, "display_name", None),
+                    _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                    first_line_only=True,
+                )
+                if entry is not None
+                else ""
+            )
+            saved_name = _clean_plugin_text(
+                saved.get("display_name"),
+                _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                first_line_only=True,
+            )
             updated = {
                 "selection": selection,
                 "identity": context_key,
                 "plugin_id": extension_id,
-                "display_name": (
-                    entry.display_name
-                    if entry is not None and getattr(entry, "display_name", "")
-                    else (saved.get("display_name") if isinstance(saved.get("display_name"), str) else "")
-                ),
+                "display_name": explicit_name or meta["display_name"] or saved_name,
                 "capabilities": sorted_caps,
                 "version": secrets.token_hex(16),
                 "grant_source": "manual",
@@ -538,12 +818,35 @@ class ServiceGrants:
         _check(service_type in ALLOWED_SERVICE_TYPES and _bounded(provider_id) and type(enabled) is bool,
                "invalid_service_request")
         key = _service_key(service_type, provider_id)
+        existing_saved = self._read_saved(service_type, provider_id) or {}
+        live_entry = self.registry.get_entry(service_type, provider_id) if hasattr(self.registry, "get_entry") else None
+        plugin_id = str(getattr(live_entry, "plugin_id", "") or existing_saved.get("plugin_id") or "")
+        meta = _resolve_plugin_metadata(self.controller, plugin_id) if plugin_id else {"display_name": "", "description": ""}
+        explicit_name = (
+            _clean_plugin_text(
+                getattr(live_entry, "explicit_display_name", None),
+                _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                first_line_only=True,
+            )
+            if live_entry is not None
+            else ""
+        )
+        saved_name = _clean_plugin_text(
+            existing_saved.get("display_name"),
+            _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+            first_line_only=True,
+        )
+        persisted_name = explicit_name or meta["display_name"] or saved_name
         doc = {
             "service_type": service_type,
             "provider_id": provider_id,
             "enabled": enabled,
             "version": secrets.token_hex(12),
         }
+        if plugin_id:
+            doc["plugin_id"] = plugin_id
+        if persisted_name:
+            doc["display_name"] = persisted_name
         if self.runtime is not None:
             with self.runtime.transaction() as connection:
                 connection.execute(
@@ -573,8 +876,9 @@ class ServiceGrants:
         return {
             "service_type": service_type,
             "provider_id": provider_id,
-            "plugin_id": "",
-            "display_name": provider_id,
+            "plugin_id": plugin_id,
+            "display_name": persisted_name or plugin_id or provider_id,
+            "description": meta["description"],
             "priority": 0,
             "enabled": enabled,
             "active": False,
@@ -593,11 +897,49 @@ class ServiceGrants:
             key = (item["service_type"], item["provider_id"])
             row = saved.get(key)
             enabled = True if row is None else bool(row.get("enabled", True))
+            plugin_id = str(item.get("plugin_id") or "")
+            live_entry = (
+                self.registry.get_entry(item["service_type"], item["provider_id"])
+                if hasattr(self.registry, "get_entry")
+                else None
+            )
+            explicit_name = (
+                _clean_plugin_text(
+                    getattr(live_entry, "explicit_display_name", None),
+                    _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                    first_line_only=True,
+                )
+                if live_entry is not None
+                else ""
+            )
+            meta = _resolve_plugin_metadata(self.controller, plugin_id)
+            saved_name = (
+                _clean_plugin_text(
+                    row.get("display_name"),
+                    _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+                    first_line_only=True,
+                )
+                if isinstance(row, dict)
+                else ""
+            )
+            display_name = (
+                explicit_name
+                or meta["display_name"]
+                or saved_name
+                or plugin_id
+                or item["provider_id"]
+            )
+            description = meta["description"] or _clean_plugin_text(
+                item.get("description"),
+                _MAX_PLUGIN_DESCRIPTION_CHARS,
+                first_line_only=True,
+            )
             result.append({
                 "service_type": item["service_type"],
                 "provider_id": item["provider_id"],
-                "plugin_id": item["plugin_id"],
-                "display_name": item["display_name"],
+                "plugin_id": plugin_id,
+                "display_name": display_name,
+                "description": description,
                 "priority": item["priority"],
                 "enabled": enabled,
                 "active": bool(item["active"]),
