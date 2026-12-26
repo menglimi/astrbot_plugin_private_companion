@@ -367,7 +367,8 @@ window.CompanionPhoneUsage = (() => {
 
     function draw(key, markup) {
       views[key].innerHTML = markup;
-      window.lucide?.createIcons({nodes: views[key].querySelectorAll("[data-lucide]")});
+      const nodes = [...(views[key].querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+      if (nodes.length) window.lucide?.createIcons({nodes, root: {querySelectorAll: s => (s === "[data-lucide]" ? nodes : [])}, attrs: {"aria-hidden": "true"}});
     }
 
     function paint(key) {

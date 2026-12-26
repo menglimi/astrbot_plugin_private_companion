@@ -1004,7 +1004,7 @@ window.CompanionStatePage = (() => {
       if(focused)root.querySelector("#"+focused)?.focus({preventScroll:true});
     }
     syncSettingsButton();
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function schedule() {
     stopTimer();

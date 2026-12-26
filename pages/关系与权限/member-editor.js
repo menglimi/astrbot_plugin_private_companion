@@ -9,6 +9,7 @@
   const parameters = person => ({subject_id: person.subject_id, ...routeOf(person)});
   const states = new Map();
   let current = null;
+  let activeCardHost = null;
   const fieldLabels = {default_nickname: "对用户的称呼", user_gender: "性别", user_birthday: "生日或纪念日", user_occupation: "职业",
     role_relation: "关系定位", interaction: "相处方式", extra: "其他补充"};
   const replyLabels = {
@@ -587,25 +588,125 @@
       onDone?.();
     }, delay);
   }
+  function hydrateMemberIcons(scope) {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  }
+  function openCardHosts() {
+    const found = [];
+    const add = node => {
+      if (node && node.isConnected !== false && !node.removed && !found.includes(node)) found.push(node);
+    };
+    add(activeCardHost);
+    for (const node of document.body?.querySelectorAll?.(".member-card-host") || []) add(node);
+    for (const node of current?.panel?.querySelectorAll?.(".member-card-host") || []) add(node);
+    return found;
+  }
+  function positionMemberDialog(host, panel) {
+    if (!host || !panel) return;
+    const embedded = document.documentElement?.dataset?.embedded === "true"
+      || (typeof window !== "undefined" && window.parent && window.parent !== window);
+    const vp = window.AstrBotPluginPage?.getHostViewport?.() || null;
+    if (!embedded || !vp || !Number.isFinite(vp.visibleHeight) || vp.visibleHeight <= 0) {
+      host.classList?.remove?.("is-viewport-positioned");
+      host.style?.removeProperty?.("--dialog-top");
+      host.style?.removeProperty?.("--dialog-max-h");
+      return;
+    }
+    const narrow = (typeof window !== "undefined" ? window.innerWidth : 0) <= 620;
+    const pad = narrow ? 0 : 20;
+    const visibleTop = Math.max(0, Math.round(Number.isFinite(vp.visibleTop) ? vp.visibleTop : Math.max(0, -(Number(vp.iframeTop) || 0))));
+    const docH = Math.max(
+      Number(document.documentElement?.scrollHeight) || 0,
+      Number(document.body?.scrollHeight) || 0,
+      Number(window.innerHeight) || 0
+    );
+    const visibleSliceH = docH > visibleTop
+      ? Math.min(Math.round(vp.visibleHeight), docH - visibleTop)
+      : Math.round(vp.visibleHeight);
+    const availH = Math.max(220, visibleSliceH - pad * 2);
+    const measuredH = Math.min(availH, Math.max(200, Math.round(panel.getBoundingClientRect?.().height || panel.offsetHeight || availH)));
+    let topOffset = visibleTop + pad;
+    if (!narrow) {
+      topOffset = visibleTop + Math.max(pad, Math.round((visibleSliceH - measuredH) / 2));
+    }
+    const dialogH = narrow ? availH : measuredH;
+    const maxTop = Math.max(visibleTop, docH - dialogH - pad);
+    const clampedTop = Math.max(visibleTop, Math.min(maxTop, topOffset));
+    host.style?.setProperty?.("--dialog-top", `${clampedTop}px`);
+    host.style?.setProperty?.("--dialog-max-h", `${availH}px`);
+    host.classList?.add?.("is-viewport-positioned");
+  }
   function closeDialog({restoreFocus = true, immediate = false} = {}) {
-    const open = current?.panel.querySelector(".member-dialog-host");
-    if (!open) return;
+    const hosts = openCardHosts();
+    activeCardHost = null;
     if (current) current.card = false;
-    const trigger = current?.panel.querySelector('[data-card-trigger="true"]');
+    const trigger = current?.panel?.querySelector?.('[data-card-trigger="true"]');
     if (trigger) trigger.setAttribute("aria-expanded", "false");
+    if (!hosts.length) return;
+    const [open, ...extras] = hosts;
+    for (const extra of extras) {
+      if (typeof extra._cleanupViewport === "function") {
+        try { extra._cleanupViewport(); } catch {}
+        extra._cleanupViewport = null;
+      }
+      dismissAnimatedOverlay(extra, {immediate: true});
+    }
+    if (typeof open._cleanupViewport === "function") {
+      try { open._cleanupViewport(); } catch {}
+      open._cleanupViewport = null;
+    }
+    const savedScroll = open._savedScroll || null;
     dismissAnimatedOverlay(open, {
       immediate: immediate || !restoreFocus,
-      onDone: () => { if (restoreFocus && !current?.card && trigger?.isConnected) trigger.focus({preventScroll: true}); },
+      onDone: () => {
+        if (restoreFocus && !current?.card && trigger?.isConnected) {
+          trigger.focus({preventScroll: true});
+          if (savedScroll) {
+            if (!savedScroll.embedded && Number.isFinite(savedScroll.winY)) {
+              const curY = Number.isFinite(window.scrollY) ? window.scrollY : 0;
+              if (Math.abs(curY - savedScroll.winY) > 2) window.scrollTo?.(0, savedScroll.winY);
+            } else if (savedScroll.embedded && Number.isFinite(savedScroll.hostScrollTop)) {
+              const nowVp = window.AstrBotPluginPage?.getHostViewport?.();
+              if (nowVp && Number.isFinite(nowVp.scrollTop) && Math.abs(nowVp.scrollTop - savedScroll.hostScrollTop) > 24 && Number.isFinite(savedScroll.triggerTop)) {
+                window.AstrBotPluginPage?.scrollHostToOffset?.(savedScroll.triggerTop, savedScroll.triggerHeight || 44, true);
+              }
+            }
+          }
+        }
+      },
     });
   }
   // 熟人卡只管理自动积累的互动记忆，不承载人工关系设定。
   function openCard(state, person) {
+    const previousSavedScroll = current?.card && activeCardHost?._savedScroll ? activeCardHost._savedScroll : null;
     closeDialog({restoreFocus: false, immediate: true});
     if (!current || !matchesSelection(activeRoute()) || !current.route) return;
     current.card = true;
     const trigger = current.panel.querySelector('[data-card-trigger="true"]');
     if (trigger) trigger.setAttribute("aria-expanded", "true");
-    const host = element("div", undefined, "member-dialog-host");
+    const embedded = document.documentElement?.dataset?.embedded === "true"
+      || (typeof window !== "undefined" && window.parent && window.parent !== window);
+    const vpBefore = window.AstrBotPluginPage?.getHostViewport?.() || null;
+    const triggerRect = trigger?.getBoundingClientRect?.();
+    const savedScroll = previousSavedScroll || {
+      embedded,
+      winY: typeof window !== "undefined" && Number.isFinite(window.scrollY) ? window.scrollY : 0,
+      hostScrollTop: Number.isFinite(vpBefore?.scrollTop) ? vpBefore.scrollTop : null,
+      triggerTop: triggerRect && Number.isFinite(triggerRect.top)
+        ? Math.max(0, triggerRect.top + (Number.isFinite(window.scrollY) ? window.scrollY : 0))
+        : null,
+      triggerHeight: triggerRect && Number.isFinite(triggerRect.height) ? triggerRect.height : 44,
+    };
+    const host = element("div", undefined, "member-dialog-host member-card-host");
+    host.dataset.memberCardDialog = "true";
+    host._savedScroll = savedScroll;
     host.setAttribute("role", "dialog");
     host.setAttribute("aria-modal", "true");
     host.setAttribute("aria-label", "熟人卡 · " + nameOf(person));
@@ -621,7 +722,7 @@
     close.setAttribute("aria-label", "关闭熟人卡"); close.title = "关闭";
     close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">'
       + '<path d="M5.5 5.5l9 9M14.5 5.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
-    close.addEventListener("click", closeDialog);
+    close.addEventListener("click", () => closeDialog());
     head.append(copy, close);
     const body = element("div", undefined, "member-dialog-body");
     body.append(...cardContent(state, person));
@@ -643,14 +744,21 @@
       if (!focusable.length) return;
       const first = focusable[0], last = focusable[focusable.length - 1];
       if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault(); last.focus();
+        event.preventDefault(); last.focus({preventScroll: true});
       } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault(); first.focus();
+        event.preventDefault(); first.focus({preventScroll: true});
       }
     });
-    mountAnimatedOverlay(current.panel, host);
-    window.lucide?.createIcons();
-    close.focus?.();
+    const onViewportChange = () => positionMemberDialog(host, panel);
+    document.addEventListener?.("companion-viewport-change", onViewportChange);
+    host._cleanupViewport = () => document.removeEventListener?.("companion-viewport-change", onViewportChange);
+    activeCardHost = host;
+    positionMemberDialog(host, panel);
+    mountAnimatedOverlay(document.body || current.panel, host);
+    window.requestAnimationFrame?.(() => positionMemberDialog(host, panel));
+    window.AstrBotPluginPage?.requestHostViewport?.();
+    hydrateMemberIcons(host);
+    close.focus?.({preventScroll: true});
   }
   function cardContent(state, person) {
     const memory = block("互动记忆", personaLabel(person));
@@ -1651,6 +1759,7 @@
     const {panel, services} = current;
     const person = activePerson();
     const state = stateFor(person);
+    if (!current.card) closeDialog({restoreFocus: false, immediate: true});
     panel.replaceChildren();
     const tier = state.authorization?.identity_tier || person.identity_tier || "standard";
     const hero = element("section", undefined, "member-card");
@@ -1700,6 +1809,8 @@
         const value = event?.target?.value ?? selector.value;
         const next = routes.find(route => JSON.stringify(route) === value) || null;
         if (hasChanges() && !await beforeLeave()) { render(); return; }
+        current.card = false;
+        closeDialog({restoreFocus: false, immediate: true});
         current.route = next;
         render();
         if (next && matchesSelection(next)) void load(activePerson());
@@ -1983,6 +2094,7 @@
     state.busy = false; redraw(state);
   }
   function mount(panel, person, services) {
+    closeDialog({restoreFocus: false, immediate: true});
     const previousPane = current ? stateFor(activePerson()).pane : null;
     const routes = routeEntries(person);
     const previousRoute = current && keyOf(current.person) === keyOf(person) ? current.route : null;
@@ -2052,7 +2164,10 @@
       const panel = element("article", undefined, "member-dialog member-leave-dialog");
       panel.append(element("h3", "有未保存的修改"), element("p", `${personaLabel(person)} · ${nameOf(person)}`));
       const actions = element("footer", undefined, "member-card-actions");
+      const onViewportChange = () => positionMemberDialog(host, panel);
+      document.addEventListener?.("companion-viewport-change", onViewportChange);
       const finish = value => {
+        document.removeEventListener?.("companion-viewport-change", onViewportChange);
         dismissAnimatedOverlay(host, {
           onDone: () => { leavePromise = null; resolve(value); },
         });
@@ -2075,9 +2190,14 @@
           else if (!event.shiftKey && document.activeElement === save) { event.preventDefault(); cancel.focus(); }
         }
       });
-      actions.append(cancel, discard, save); panel.append(actions); host.append(panel); mountAnimatedOverlay(document.body, host); cancel.focus();
+      actions.append(cancel, discard, save); panel.append(actions); host.append(panel);
+      positionMemberDialog(host, panel);
+      mountAnimatedOverlay(document.body, host);
+      window.requestAnimationFrame?.(() => positionMemberDialog(host, panel));
+      window.AstrBotPluginPage?.requestHostViewport?.();
+      cancel.focus({preventScroll: true});
     });
     return leavePromise;
   }
-  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
+  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, closeDialog, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
 })();

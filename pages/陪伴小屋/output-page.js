@@ -51,6 +51,12 @@ window.CompanionOutputPage=(()=>{
   let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,noticeTone="info",hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
   let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0,promptPreviewScenario="text2img";
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
+  const hydrateOutputIcons=scope=>{
+    if(typeof window.lucide?.createIcons!=="function")return;
+    const host=scope&&typeof scope.querySelectorAll==="function"?scope:(root&&typeof root.querySelectorAll==="function"?root:(typeof document!=="undefined"?document:null));
+    const nodes=[...(host?.querySelectorAll?.("[data-lucide]:not(svg)")||[])];
+    window.lucide.createIcons({nodes,root:{querySelectorAll:s=>(s==="[data-lucide]"?nodes:[])},attrs:{"aria-hidden":"true"}});
+  };
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
   let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[],albumSwipe=null,albumSwipeSuppressClickUntil=0;
   const fullImageCache=new Map(),fullImagePending=new Map(),albumFullError=new Map();
@@ -574,7 +580,7 @@ window.CompanionOutputPage=(()=>{
     host.innerHTML=body;
     syncAlbumAutoLoader();
     renderAlbumLightbox();
-    window.lucide?.createIcons?.({attrs:{'aria-hidden':'true'}});
+    hydrateOutputIcons(host);
   }
   async function loadAlbum(append=false){
     if(albumLoading||(append&&!albumCursor))return;
@@ -914,7 +920,7 @@ window.CompanionOutputPage=(()=>{
         if(zoomBtn&&zoomBtn.getAttribute?.("aria-pressed")!==String(albumZoomed)){
           zoomBtn.setAttribute?.("aria-pressed",String(albumZoomed));
           zoomBtn.innerHTML=`${icon(albumZoomed?"minimize-2":"maximize-2")}<span>${albumZoomed?"适应画面":"1:1 细节"}</span>`;
-          window.lucide?.createIcons?.({root:zoomBtn,attrs:{"aria-hidden":"true"}});
+          hydrateOutputIcons(zoomBtn);
         }
         if(viewportEl.dataset?.badgeKey!==badgeKey){
           if(viewportEl.dataset)viewportEl.dataset.badgeKey=badgeKey;
@@ -936,7 +942,7 @@ window.CompanionOutputPage=(()=>{
           if(copyBtn.dataset?.copyState!==copyState){
             if(copyBtn.dataset)copyBtn.dataset.copyState=copyState;
             copyBtn.innerHTML=`${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span>`;
-            window.lucide?.createIcons?.({root:copyBtn,attrs:{"aria-hidden":"true"}});
+            hydrateOutputIcons(copyBtn);
           }
         }
         const specsEl=host.querySelector(".output-album-specs");
@@ -959,7 +965,7 @@ window.CompanionOutputPage=(()=>{
           if(footActionsEl.dataset?.footHtml!==nextFoot){
             if(footActionsEl.dataset)footActionsEl.dataset.footHtml=nextFoot;
             footActionsEl.innerHTML=nextFoot;
-            window.lucide?.createIcons?.({root:footActionsEl,attrs:{"aria-hidden":"true"}});
+            hydrateOutputIcons(footActionsEl);
           }
         }
         return;
@@ -1026,7 +1032,7 @@ window.CompanionOutputPage=(()=>{
     }else{
       host.classList?.add?.("is-open");
     }
-    window.lucide?.createIcons?.({attrs:{"aria-hidden":"true"}});
+    hydrateOutputIcons(host);
   }
   function openAlbum(index){
     const visible=filteredAlbumItems();
@@ -1298,7 +1304,7 @@ window.CompanionOutputPage=(()=>{
     if(!Array.isArray(sceneDraft))sceneDraft=Array.isArray(presets)?clone(presets):[];
     const editorHTML=`<div class="output-scene-editor-list">${sceneDraft.map((item,index)=>`<article class="output-scene-editor-row"><label><span>场景名称</span><input type="text" maxlength="24" data-output-scene-index="${index}" data-output-scene-field="name" value="${esc(item.name||"")}"${sceneSaving?" disabled":""}></label><label><span>画面提示词</span><textarea rows="2" maxlength="800" data-output-scene-index="${index}" data-output-scene-field="prompt"${sceneSaving?" disabled":""}>${esc(item.prompt||"")}</textarea></label><button type="button" class="output-icon-button" data-output-native-action="remove-scene" data-output-scene-index="${index}" aria-label="移除${esc(item.name||"场景")}" title="移除场景"${sceneSaving?" disabled":""}>${icon("x")}</button></article>`).join("")}</div><div class="output-scene-editor-actions"><span role="status">${esc(sceneError||`${sceneDraft.length} / 12 个场景`)}</span><button type="button" class="button small" data-output-native-action="refresh-preferences"${sceneSaving||configuration?.pending?" disabled":""}>${icon("refresh-cw")}重新读取</button><button type="button" class="button small" data-output-native-action="add-scene"${sceneSaving||sceneDraft.length>=12?" disabled":""}>${icon("plus")}添加场景</button><button type="button" class="button small primary" data-output-native-action="save-scenes"${sceneSaving?" disabled":""}>${sceneSaving?"正在保存…":"保存场景预设"}</button></div>`;
     updateMarkup(editor,editorHTML);
-    window.lucide?.createIcons?.({attrs:{"aria-hidden":"true"}});
+    hydrateOutputIcons(editor);
   }
   async function saveScenePresets(){
     if(sceneSaving)return;
@@ -1581,7 +1587,7 @@ window.CompanionOutputPage=(()=>{
       worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature="";
       host.innerHTML=`${statusBanner}<div class="output-works-empty-state"><span class="output-works-empty-glyph" aria-hidden="true">${icon("book-open")}</span><strong>书架上还没有留存的手稿</strong><p>开启上方「启用原生创作」后，她会在平时独处或与你聊起写作时，把写下的随笔、故事与诗慢慢收录到这里。</p></div>`;
       syncWorksAutoLoader();
-      window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
+      hydrateOutputIcons(host);
       return;
     }
     const query=worksSearch.trim().toLowerCase();
@@ -1605,7 +1611,7 @@ window.CompanionOutputPage=(()=>{
       worksNavOrder=[];worksArchiveShown=0;worksArchiveTotal=0;worksFilterSignature=`${worksStatusFilter}|${worksGenreFilter}|${worksSort}|${query}`;
       host.innerHTML=`${statusBanner}<div class="output-works-empty-state is-filtered"><span class="output-works-empty-glyph" aria-hidden="true">${icon("search")}</span><strong>没有找到符合筛选条件的作品</strong><p>换个关键词，或切回「全部」看看书架上的其他篇章吧。</p><button type="button" class="button small" data-output-native-action="works-reset-filters">重置筛选</button></div>`;
       syncWorksAutoLoader();
-      window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
+      hydrateOutputIcons(host);
       return;
     }
     const isSpotlightItem=({item})=>item.state==="writing"||Boolean(item.candidate_version);
@@ -1641,7 +1647,7 @@ window.CompanionOutputPage=(()=>{
     if(filterChanged)worksAutoLoader?.reset?.();
     syncWorksAutoLoader();
     bindWorkCoverImages(host);
-    window.lucide?.createIcons?.({nodes:host.querySelectorAll?.("[data-lucide]")||[]});
+    hydrateOutputIcons(host);
   }
   async function loadWorks(){
     const host=root?.querySelector("[data-output-works-list]");
@@ -1755,7 +1761,7 @@ window.CompanionOutputPage=(()=>{
     coverHost.hidden=false;
     coverHost.innerHTML=`<button type="button" class="output-work-cover-trigger" data-output-native-action="work-cover-zoom" title="点击查看高清书封原图" aria-label="点击查看高清书封原图"><figure class="output-work-cover-frame" data-cover-state="loading"><img data-output-work-cover-img src="${esc(src)}" alt="${esc(title)} 作品封面" decoding="async"><span class="output-work-cover-zoom-hint">${icon("maximize-2")}<span>查看大图</span></span></figure></button><div class="output-work-cover-caption"><div class="output-work-cover-headline"><span class="output-work-cover-badge">${candidate?"续写候选稿封面":"当前版本封面"}</span>${type}</div>${thumbsMarkup}${specsDetails}</div>`;
     bindWorkCoverImages(coverHost);
-    window.lucide?.createIcons?.({nodes:coverHost.querySelectorAll?.("[data-lucide]")||[]});
+    hydrateOutputIcons(coverHost);
     if(active?.asset_id&&active.available!==false)void upgradeWorkDialogCover(dialog,active,item,versionId,id,serial);
   }
   function openWorkCoverLightbox(){
@@ -2419,7 +2425,7 @@ window.CompanionOutputPage=(()=>{
     renderScenePresets();
     renderAlbum();
     renderObservation();
-    window.lucide?.createIcons?.({attrs:{"aria-hidden":"true"}});
+    hydrateOutputIcons(root);
   }
   async function refreshObservability(manual=false){
     if(observationBusy)return;
@@ -2436,7 +2442,7 @@ window.CompanionOutputPage=(()=>{
       observation=null;observationError=ERRORS[error.code]||ERRORS[error.message]||"观测记录暂不可读";
       updateContentSummary(null);
     }finally{
-      if(live(id)&&seq===observationSeq){observationBusy=false;renderObservation();window.lucide?.createIcons?.({attrs:{"aria-hidden":"true"}});}
+      if(live(id)&&seq===observationSeq){observationBusy=false;renderObservation();hydrateOutputIcons(root);}
     }
   }
   async function refresh(){

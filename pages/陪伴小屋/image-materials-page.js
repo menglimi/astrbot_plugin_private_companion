@@ -633,7 +633,7 @@ window.CompanionImageMaterialsPage = (() => {
     const root = state.root?.querySelector("[data-im-outfit-photo]");
     if (root) {
       root.innerHTML = renderOutfitPhoto();
-      window.lucide?.createIcons?.({nodes: root.querySelectorAll("[data-lucide]")});
+      { const _n = [...(root.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons?.({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     }
   }
 
@@ -973,7 +973,7 @@ window.CompanionImageMaterialsPage = (() => {
     const grid = root.querySelector?.(".image-materials-album-grid");
     if (grid && albumScroll) grid.scrollTop = albumScroll;
     syncAlbumAutoLoader();
-    window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons?.({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
 
   async function loadInventory(ticket, syncEdit = false) {

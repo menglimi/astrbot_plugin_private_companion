@@ -803,7 +803,7 @@ window.CompanionExpressionSignalsPage = (() => {
       ${notice ? `<div class="lh-inline-status ${error ? "is-error" : ""}" role="status"><span>${e(notice)}</span>${issueList}</div>` : ""}
       ${rows || `<div class="lh-signal-empty">${busy ? "正在读取…" : kindFilter!=="all"||sourceFilter!=="all"?"当前筛选下没有表达规则":stateFilter === "pending" ? "还没有待审候选" : stateFilter === "retired" ? "还没有停用的表达规则" : stateFilter==="rejected"?"还没有拒绝的表达规则":"还没有已启用表达规则"}</div>`}${more}</section>`;
     syncAutoLoader(visible.length, activeTotal, remainingCount);
-    window.lucide?.createIcons({attrs: {"aria-hidden": "true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   /* 动作成功后就地把这条从它所在的状态页里摘掉：动作本身已经把它移出这个状态桶了。
      随后的 refresh 会原地更新其余已加载的页，不会把列表打回第一页。 */

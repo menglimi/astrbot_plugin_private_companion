@@ -4721,6 +4721,11 @@ window.CompanionMaintenancePage = (() => {
     }
   }
 
+  function hydrateMaintIcons() {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const nodes = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+    window.lucide.createIcons({ nodes, root: { querySelectorAll: s => (s === "[data-lucide]" ? nodes : []) }, attrs: { "aria-hidden": "true" } });
+  }
   function render() {
     if (!root || !state) return;
     const samples = root.querySelectorAll?.("details[data-reply-sample]");
@@ -4730,7 +4735,7 @@ window.CompanionMaintenancePage = (() => {
       root.innerHTML = '<div class="maint-loading" data-maint-waiting role="status"><span class="maint-loading-mark"><i data-lucide="activity"></i></span><div class="maint-source-copy"><strong>' +
         escapeHtml(state.readiness.title || "正在连接角色与会话目录") + '</strong><small>' +
         escapeHtml(state.readiness.detail || "等待宿主完成角色目录读取后自动加载维护面板…") + '</small></div><span class="maint-loading-line"></span></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.readiness?.kind === "group_only") {
@@ -4742,7 +4747,7 @@ window.CompanionMaintenancePage = (() => {
         '<div class="maint-source-boundary"><span><i data-lucide="shield-check"></i>群聊窗口运行不受影响</span><span><i data-lucide="layers-3"></i>群聊模型与任务配置可在「模型与连接」查看</span></div>' +
         '<button type="button" class="maint-source-return" data-go="manage" data-manage="host"><i data-lucide="settings-2"></i><span>前往账号与会话</span></button> ' +
         '<button type="button" class="maint-source-return" data-refresh><i data-lucide="refresh-cw"></i><span>重新检查</span></button></div></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.readiness?.kind === "waiting_hint") {
@@ -4751,17 +4756,17 @@ window.CompanionMaintenancePage = (() => {
         escapeHtml(state.readiness.detail || "请先完成账号与会话连接后再读取维护面板。") + '</p>' +
         '<button type="button" class="maint-source-return" data-workspace-retry data-refresh><i data-lucide="refresh-cw"></i><span>重新读取</span></button> ' +
         '<button type="button" class="maint-source-return" data-go="manage" data-manage="host"><i data-lucide="settings-2"></i><span>前往账号与会话</span></button></div></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.loading) {
       root.innerHTML = '<div class="maint-loading"><span class="maint-loading-mark"><i data-lucide="activity"></i></span><strong>正在读取角色账本与运行快照</strong><span class="maint-loading-line"></span></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.error) {
       root.innerHTML = '<div class="maint-error" role="alert"><i data-lucide="cloud-off"></i><div><strong>维护面板暂时离线</strong><p>' + escapeHtml(state.error) + '</p></div><button class="maint-probe-button" type="button" data-refresh>重新读取</button></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     const roleData = state.data || {};
@@ -4854,7 +4859,7 @@ window.CompanionMaintenancePage = (() => {
     if (!state.provider && data.providers?.[0]) state.provider = data.providers[0].id;
     if (!state.voiceProvider && state.integrations?.voice?.providers?.[0]) state.voiceProvider = state.integrations.voice.providers[0].id;
     if (!state.imageAction && state.integrations?.image?.actions?.[0]) state.imageAction = state.integrations.image.actions[0].action;
-    window.lucide?.createIcons?.();
+    hydrateMaintIcons();
   }
 
   function usageBucketFingerprint(bucket) {

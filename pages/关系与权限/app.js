@@ -1308,6 +1308,7 @@
   function renderDetail() {
     const panel = $("person-detail");
     if (!selected) {
+      window.CompanionPrivateMembers?.closeDialog?.({restoreFocus: false, immediate: true});
       panel.replaceChildren(node("div", "选择一位成员", "placeholder"));
       return;
     }
@@ -1363,6 +1364,7 @@
       void window.CompanionPrivateMembers.beforeLeave().then(ok => { if (ok) switchTab(next, true); });
       return;
     }
+    if (next !== "people") window.CompanionPrivateMembers?.closeDialog?.({restoreFocus: false, immediate: true});
     activeView = next;
     document.querySelector(".relationship-app").dataset.view = next;
     const pageMeta = {

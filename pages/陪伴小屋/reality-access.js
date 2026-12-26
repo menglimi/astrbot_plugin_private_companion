@@ -126,7 +126,7 @@ window.CompanionRealityAccess = (() => {
     if (!node?.isConnected) return;
     if (focusKind && labels[focusKind]) {
       node.innerHTML = panel(focusKind);
-      window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+      { const _n = [...(node.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       return;
     }
     const primary = groups[0];
@@ -139,7 +139,7 @@ window.CompanionRealityAccess = (() => {
       <h4>${primary[0]}</h4><div class="reality-consent-grid">${primary[1].map(panel).join("")}</div></section>${advanced}`;
     node.innerHTML = `<div class="reality-consent-head"><div><strong>当前私聊的现实触及授权</strong><small>${esc(identityLine())} · 手机读取一次授权覆盖定位与手机状态，摄像头单独授权</small></div>
       <button class="button small" type="button" data-reality-access-action="refresh" ${busy.size ? "disabled" : ""}>重新读取</button></div>${sections}`;
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(node.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   async function loadOne(kind, ticket) {
     if (!current(ticket)) return;

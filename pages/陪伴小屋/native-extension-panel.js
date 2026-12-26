@@ -570,7 +570,7 @@ window.CompanionNativeExtensionPanel = (() => {
       this.bindPanel(focusAudio);
     }
     bindPanel(focusAudio = false) {
-      window.lucide?.createIcons({nodes:this.root.querySelectorAll("[data-lucide]")});
+      { const _n = [...(this.root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       const managementRoot = this.root.querySelector("[data-native-management]");
       this.management = managementRoot ? window.CompanionNativeExtensionManagement?.mount(managementRoot, {
         extensionId:this.name, record:this.record, instance:this.instance, device:this.device,
@@ -1866,7 +1866,7 @@ window.CompanionNativeExtensionPanel = (() => {
           topBanner.innerHTML = `<span class="mobile-search-top-label">顶部功能卡匹配：</span><div class="mobile-search-jump-list">${topMatchedCards.map(card =>
             `<button type="button" class="mobile-search-jump-pill" data-mobile-search-jump="${escape(card.selector)}"><i data-lucide="arrow-up-right" aria-hidden="true"></i><span>${escape(card.title)}</span><small>${escape(card.summary)}</small></button>`
           ).join("")}</div>`;
-          window.lucide?.createIcons({nodes:topBanner.querySelectorAll?.("[data-lucide]")});
+          { const _n = [...(topBanner.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
         } else {
           topBanner.hidden = true;
           topBanner.innerHTML = "";

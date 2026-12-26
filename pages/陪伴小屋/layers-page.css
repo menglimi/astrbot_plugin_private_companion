@@ -250,6 +250,7 @@
 .layers-diff-table-wrap{overflow-x:auto}
 .layers-diff-table{
   width:100%;
+  min-width:520px;
   border-collapse:collapse;
   font-size:var(--fs-micro);
 }
@@ -259,8 +260,8 @@
   text-align:left;
   vertical-align:top;
 }
-.layers-diff-table th{color:var(--t-text-faint);font-weight:600}
-.layers-diff-table td code{font-family:var(--numeric-font);color:var(--t-text)}
+.layers-diff-table th{color:var(--t-text-faint);font-weight:600;white-space:nowrap}
+.layers-diff-table td code{font-family:var(--numeric-font);color:var(--t-text);overflow-wrap:anywhere}
 .layers-val.is-current{color:var(--t-accent-ink);font-weight:600}
 .layers-val.is-fallback{color:var(--t-text-soft);margin-right:var(--sp-2)}
 .layers-diff-table td small{color:var(--t-text-faint)}
@@ -347,6 +348,50 @@
 @media (max-width:700px){
   .layers-row{grid-template-columns:minmax(0,1fr)}
   .layers-row.is-child{padding-left:var(--sp-4)}
+  .layers-diff-table-wrap{overflow-x:visible}
+  .layers-diff-table{min-width:0;display:block}
+  .layers-diff-table thead{display:none}
+  .layers-diff-table tbody{display:grid;gap:var(--sp-2)}
+  .layers-diff-table tr{
+    display:grid;
+    gap:var(--sp-1);
+    padding:var(--sp-2) var(--sp-3);
+    border:1px solid var(--t-line);
+    border-radius:var(--r-sm);
+    background:var(--t-surface-raised);
+  }
+  .layers-diff-table td{
+    display:flex;
+    flex-wrap:wrap;
+    align-items:baseline;
+    justify-content:space-between;
+    gap:var(--sp-1) var(--sp-2);
+    padding:var(--sp-1) 0;
+    border-bottom:1px dashed var(--t-line);
+    min-width:0;
+  }
+  .layers-diff-table td:last-child{border-bottom:0;padding-bottom:0}
+  .layers-diff-table td::before{
+    content:attr(data-label);
+    flex:0 0 auto;
+    color:var(--t-text-faint);
+    font-size:var(--fs-micro);
+    font-weight:600;
+  }
+  .layers-diff-table td code{overflow-wrap:anywhere;word-break:break-word;max-width:100%}
+}
+
+@media (max-width:760px),(pointer:coarse){
+  .layers-filter-btn,
+  .role-context-layers-link,
+  .layers-row-actions .button,
+  .layers-banner-actions .button,
+  .layers-diff-head .button,
+  .layers-modal-foot .button,
+  .layers-search input{min-height:44px}
+  .layers-filter-btn,
+  .role-context-layers-link{padding:var(--sp-2) var(--sp-3)}
+  .layers-modal-close{min-width:44px;min-height:44px;display:grid;place-items:center}
 }
 
 .role-context-layers-link{

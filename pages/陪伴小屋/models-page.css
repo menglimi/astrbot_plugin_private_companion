@@ -473,11 +473,11 @@
 .model-voice-pin-actions{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
 .model-voice-chain-bar{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-2) var(--sp-3);border:1px dashed color-mix(in srgb,var(--m-line2) 78%,transparent);border-radius:var(--r-sm);background:color-mix(in srgb,var(--m-card2) 72%,transparent);font-size:var(--fs-micro);color:var(--m-ink2)}
 .model-voice-chain-label{color:var(--m-ink3);font-weight:600;white-space:nowrap}
-.model-voice-chain-node{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink);font-weight:500;max-width:100%;overflow-wrap:anywhere}
+.model-voice-chain-node{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink);font-weight:500;max-width:100%;overflow-wrap:anywhere}
 .model-voice-chain-node.is-primary{border-color:color-mix(in srgb,var(--m-green) 36%,var(--m-line));background:var(--m-green-bg);color:var(--m-green);font-weight:600}
 .model-voice-chain-node.is-lang-fb{border-color:color-mix(in srgb,var(--m-accent3) 38%,var(--m-line));background:color-mix(in srgb,var(--m-sel) 55%,var(--m-card));color:var(--m-accent)}
 .model-voice-chain-node.is-miss{border-color:color-mix(in srgb,var(--m-red) 36%,var(--m-line));background:var(--m-red-bg);color:var(--m-red)}
-.model-voice-chain-node em{font-style:normal;opacity:.82;font-weight:500}
+.model-voice-chain-node em{flex:0 0 auto;white-space:nowrap;font-style:normal;opacity:.82;font-weight:500}
 .model-voice-chain-arrow,.model-voice-chain-none{color:var(--m-ink3)}
 .model-voice-fb-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;column-gap:var(--sp-4);row-gap:var(--sp-3);min-width:0}
 .model-voice-fb-box{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0;padding:var(--sp-4);border:1px solid var(--m-line);border-radius:var(--r-md);background:color-mix(in srgb,var(--m-card2) 78%,var(--m-card))}
@@ -548,17 +548,45 @@
 @media(max-width:840px){.model-voice-fb-grid{grid-template-columns:minmax(0,1fr)}.model-voice-fb-lang-box .model-voice-fb-head-meta{width:100%;justify-content:space-between}.model-voice-fb-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}}
 @media(max-width:760px){
   .model-voice-stickybar{position:static;top:auto;backdrop-filter:none}
-  .model-voice-stickybar .model-switches button,.model-voice-stickybar .button.small{min-height:40px}
-  .model-voice-fb-tab{min-height:40px;height:auto;padding:var(--sp-1) var(--sp-1)}
+  .model-voice-stickybar .model-switches button,.model-voice-stickybar .button.small{min-height:44px}
+  .model-voice .model-kpi b{font-size:clamp(var(--fs-lead),4.4vw,var(--fs-title))}
+  .model-voice-fb-tab{min-height:44px;height:auto;padding:var(--sp-1) var(--sp-1)}
   .model-voice-fb-main{grid-template-columns:16px 22px minmax(0,1fr);grid-template-rows:auto auto;row-gap:var(--sp-2)}
   .model-voice-fb-ops{grid-column:1/-1;grid-row:2;justify-content:flex-end;gap:var(--sp-2);padding-top:var(--sp-1);border-top:1px dashed var(--m-line)}
   .model-voice-fb-op{width:44px;height:44px;min-width:44px;min-height:44px;border-color:var(--m-line);background:var(--m-card2);touch-action:manipulation}
-  .model-voice-inline-link{min-height:40px;padding:var(--sp-1) var(--sp-3);display:inline-flex;align-items:center}
+  .model-voice-inline-link{min-height:44px;padding:var(--sp-1) var(--sp-3);display:inline-flex;align-items:center}
   .model-voice-fb-addbar select,.model-voice-fb-manual input,.model-voice-fb-addbar .button.small,.model-voice-fb-manual .button.small{min-height:44px;height:44px}
 }
-@media(pointer:coarse){
-  .model-voice-fb-op{min-width:40px;min-height:40px;width:40px;height:40px;touch-action:manipulation}
-  .model-voice-inline-link{min-height:38px;display:inline-flex;align-items:center}
+@media(max-width:760px),(pointer:coarse){
+  .model-tabs button,
+  .model-unit input,
+  .model-search input,
+  .model-provider-filter select,
+  .model-switches button,
+  .model-seg button,
+  .model-filters button,
+  .model-img-route-name,
+  .model-img-workflow>summary,
+  .model-img-advanced>summary,
+  .model-img-route-details>summary,
+  .model-img-route-details>.model-img-route-toggle,
+  .model-rrow-follow,
+  .model-rrow-edit,
+  .model-lk,
+  .model-pill.m,
+  .model-rgroup-toggle,
+  .model-inh-btn,
+  .model-vmatrix-clear,
+  .model-voice-fb-override-row .button.small,
+  .model-voice-fb-tab,
+  .model-voice-inline-link,
+  .model-voice-stickybar .model-switches button,
+  .model-voice-stickybar .button.small{min-height:44px}
+  .model-img-workflow>summary,.model-img-advanced>summary,.model-img-route-details>summary{display:flex;align-items:center}
+  .model-voice-fb-op,
+  .model-img-route-tools .output-icon-button,
+  .model-insp-step,
+  .model-insp-head .x{width:44px;height:44px;min-width:44px;min-height:44px;touch-action:manipulation}
 }
 @media(max-width:560px){
   .model-voice-fb-addbar select{flex:1 1 100%}
@@ -787,6 +815,7 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 
 /* ---- 生图配置分区 ---- */
 .model-imgconfig{min-width:0;overflow:hidden;border:1px solid var(--m-line);border-radius:var(--r-md);background:var(--m-card);box-shadow:var(--m-shadow)}
+.model-imgconfig.is-just-opened{animation:model-panel-in .22s ease both}
 .model-imgconfig-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-4);border-bottom:1px solid var(--m-line);flex-wrap:wrap}
 .model-imgconfig-head h3{margin:var(--sp-1) 0 0;font-size:var(--fs-title);font-weight:600}
 .model-imgconfig-head p{margin:2px 0 0;color:var(--m-ink3);font-size:var(--fs-tiny)}
@@ -803,6 +832,7 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 .model-img-nav button>i{font-style:normal;font-size:var(--fs-lead);color:var(--m-ink3);transition:transform .16s ease}
 .model-img-nav button.on>i{transform:translateX(2px);color:var(--m-accent)}
 .model-img-main{min-width:0;padding:var(--sp-4)}
+.model-img-main.is-just-opened{animation:model-panel-in .2s ease both}
 .model-img-view{display:grid;gap:var(--sp-3);min-width:0}
 .model-img-sectionhead{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap}
 .model-img-sectionhead>div{display:grid;gap:2px}
@@ -900,7 +930,12 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 .model-imgconfig .model-imgrs{max-height:min(62vh,680px);max-height:min(62dvh,680px);overflow:auto;padding:1px var(--sp-1) 1px 1px}
 .model-imgconfig .model-imgr-item{border-radius:var(--r-xs);transition:border-color .16s ease,background .16s ease}
 .model-imgconfig .model-imgr-item:focus-within{border-color:var(--m-accent3);background:color-mix(in srgb,var(--m-sel) 20%,var(--m-card))}
-.model-imgconfig .model-imgr-ext[open] .model-imgr-body{animation:model-panel-in .18s ease both}
+.model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body{animation:model-panel-in .18s ease both}
+.model-img-route-details[open].is-just-opened>:not(summary),
+.model-img-workflow[open].is-just-opened>:not(summary),
+.model-img-advanced[open].is-just-opened>:not(summary),
+.model-task-policies[open].is-just-opened>:not(summary),
+.model-img-subpanel[open].is-just-opened>:not(summary){animation:model-laya-details-reveal 200ms var(--m-ease-out) both}
 .model-img-module-note{margin:var(--sp-2) var(--sp-4) 0;color:var(--t-risk-ink);font-size:var(--fs-tiny);line-height:1.5;overflow-wrap:anywhere}
 .model-img-endpoint-test{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0;max-width:100%}
 .model-img-endpoint-test>[role=status]{color:var(--m-ink3);font-size:var(--fs-micro);line-height:1.45;overflow-wrap:anywhere;min-width:0}
@@ -924,10 +959,10 @@ body.reduce-motion .model-voice-collapse-chev{transition:none!important;animatio
 :root:is([data-motion="off"],[data-motion="low"]) .model-img-diag-card,body.reduce-motion .model-img-diag-card{animation:none!important}
 .model-image>.model-img-status .model-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
 .model-image .model-pvl{gap:var(--sp-2)}
-@keyframes model-panel-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@keyframes model-panel-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){
   .model-img-nav button,.model-img-nav button>i,.model-laya-deploy-card,.model-laya-deploy-toggle,.model-laya-deploy-state,.model-laya-deploy-chev,.model-laya-deploy-shell{transition:none}
-  .model-imgconfig,.model-img-main,.model-imgconfig .model-imgr-ext[open] .model-imgr-body,.model-img-diag-card{animation:none}
+  .model-imgconfig.is-just-opened,.model-img-main.is-just-opened,.model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body,.model-img-route-details[open].is-just-opened>:not(summary),.model-img-workflow[open].is-just-opened>:not(summary),.model-img-advanced[open].is-just-opened>:not(summary),.model-task-policies[open].is-just-opened>:not(summary),.model-img-subpanel[open].is-just-opened>:not(summary),.model-img-diag-card{animation:none}
 }
 
 /* 生图服务字段速查：只读说明，沿用模型页既有卡片视觉。 */
@@ -1726,11 +1761,19 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
 .model-laya-fold-chev{flex:none;color:var(--m-ink3);font-size:var(--fs-body);line-height:1;transition:transform 200ms var(--m-ease-out),color 150ms ease}
 .model-laya-advanced-fold[open] .model-laya-fold-chev{transform:rotate(180deg);color:var(--m-accent)}
 .model-laya-advanced-grid{padding:var(--sp-3) var(--sp-4) var(--sp-4);border-top:1px solid var(--m-line)}
-@keyframes model-laya-details-reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
-.model-laya-advanced-fold[open]>:not(summary){animation:model-laya-details-reveal 200ms var(--m-ease-out) both}
-:root:is([data-motion="off"],[data-motion="low"]) .model-laya-advanced-fold[open]>:not(summary),
-body.reduce-motion .model-laya-advanced-fold[open]>:not(summary){animation:none!important}
-@media(prefers-reduced-motion:reduce){.model-laya-fold-chev{transition:none}.model-laya-advanced-fold[open]>:not(summary){animation:none}}
+@keyframes model-laya-details-reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.model-laya-advanced-fold[open].is-just-opened>:not(summary){animation:model-laya-details-reveal 200ms var(--m-ease-out) both}
+:root:is([data-motion="off"],[data-motion="low"]) .model-laya-advanced-fold[open].is-just-opened>:not(summary),
+:root:is([data-motion="off"],[data-motion="low"]) .model-img-route-details[open].is-just-opened>:not(summary),
+:root:is([data-motion="off"],[data-motion="low"]) .model-img-workflow[open].is-just-opened>:not(summary),
+:root:is([data-motion="off"],[data-motion="low"]) .model-img-advanced[open].is-just-opened>:not(summary),
+:root:is([data-motion="off"],[data-motion="low"]) .model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body,
+body.reduce-motion .model-laya-advanced-fold[open].is-just-opened>:not(summary),
+body.reduce-motion .model-img-route-details[open].is-just-opened>:not(summary),
+body.reduce-motion .model-img-workflow[open].is-just-opened>:not(summary),
+body.reduce-motion .model-img-advanced[open].is-just-opened>:not(summary),
+body.reduce-motion .model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body{animation:none!important}
+@media(prefers-reduced-motion:reduce){.model-laya-fold-chev{transition:none}.model-laya-advanced-fold[open].is-just-opened>:not(summary){animation:none}}
 .model-laya-fallback-slot{display:contents}
 .model-laya-textarea{box-sizing:border-box;width:100%;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card);color:var(--m-ink);font-family:var(--numeric-font);font-size:var(--fs-micro);resize:vertical}
 @media (max-width:760px){.model-laya-resilience-bar{grid-template-columns:minmax(0,1fr)}.model-laya-advanced-fold summary{padding:var(--sp-2) var(--sp-3)}.model-laya-advanced-grid{padding:var(--sp-2) var(--sp-3) var(--sp-3)}}
