@@ -132,6 +132,72 @@ SWITCH_FAILURE_STATUSES = frozenset({400, 403, 404, 405, 413, 422})
 RATE_LIMIT_STATUSES = frozenset({429})
 DEFINITIVE_FAILURE_STATUSES = STOP_FAILURE_STATUSES | SWITCH_FAILURE_STATUSES | RATE_LIMIT_STATUSES
 RATE_LIMIT_ATTEMPTS = 2
+GATEWAY_HTML_STATUSES = frozenset({502, 503, 521, 522, 523, 525, 526, 530})
+UPSTREAM_OVERLOAD_STATUSES = frozenset({503})
+GATEWAY_COOLDOWN_REASONS = frozenset({"gateway_unavailable", "connect_error"})
+GATEWAY_COOLDOWN_DEFAULT_SECONDS = 60.0
+GATEWAY_COOLDOWN_MIN_SECONDS = 30.0
+GATEWAY_COOLDOWN_MAX_SECONDS = 180.0
+_UPSTREAM_OVERLOAD_MARKERS = (
+    "upstream_overloaded",
+    "model_overloaded",
+    "server_overloaded",
+    "overloaded_error",
+    "engine_overloaded",
+    "service_unavailable",
+    "capacity_exhausted",
+    "resource_exhausted",
+    "no_available_channel",
+    "no available channel",
+    "no available upstream",
+    "no healthy upstream",
+    "upstream unavailable",
+    "model is overloaded",
+    "currently overloaded",
+    "temporarily overloaded",
+    "too many concurrent",
+    "上游拥挤",
+    "上游负载过高",
+    "无可用渠道",
+    "渠道不可用",
+    "模型负载过高",
+    "服务过载",
+    "切换其他模型",
+)
+_GATEWAY_HTML_TAG_MARKERS = (
+    "<!doctype html",
+    "<html",
+    "<head",
+    "<title",
+    "<body",
+    "<center",
+    "<h1",
+)
+_GATEWAY_HTML_PROXY_MARKERS = (
+    "bad gateway",
+    "service unavailable",
+    "service temporarily unavailable",
+    "cloudflare",
+    "cf-error",
+    "cf-wrapper",
+    "nginx",
+    "openresty",
+    "haproxy",
+    "envoy",
+    "web server is down",
+    "origin is unreachable",
+    "connection timed out",
+    "ssl handshake failed",
+    "invalid ssl certificate",
+    "502",
+    "503",
+    "521",
+    "522",
+    "523",
+    "525",
+    "526",
+    "530",
+)
 
 # Scopes of a definitive refusal; carried in every diagnostic so an operator can
 # see why a 403 stopped or switched without re-deriving it from the status.
@@ -541,11 +607,67 @@ async def _error_body(response) -> bytes:
     return bytes(raw[:MAX_ERROR_BODY_BYTES])
 
 
-def _retry_after(response) -> str:
+def _header_value(response, name: str) -> str:
     headers = getattr(response, "headers", None)
-    value = headers.get("Retry-After", "") if headers is not None else ""
-    value = str(value).strip()
+    if headers is None:
+        return ""
+    value = headers.get(name)
+    if value is not None:
+        return str(value).strip()
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, item in headers.items():
+            if str(key).lower() == target:
+                return str(item).strip()
+    return ""
+
+
+def _retry_after(response) -> str:
+    value = _header_value(response, "Retry-After")
     return value if _RETRY_AFTER.fullmatch(value) else ""
+
+
+def _gateway_cooldown_seconds(retry_after: str = "") -> float:
+    raw = str(retry_after or "").strip()
+    seconds = float(int(raw)) if _RETRY_AFTER.fullmatch(raw) else GATEWAY_COOLDOWN_DEFAULT_SECONDS
+    return max(GATEWAY_COOLDOWN_MIN_SECONDS, min(seconds, GATEWAY_COOLDOWN_MAX_SECONDS))
+
+
+def _is_gateway_html_error(status: int, content_type: str, raw: bytes) -> bool:
+    """Return True when a 502/503/52x response is a reverse-proxy/CDN HTML gateway error."""
+    if status not in GATEWAY_HTML_STATUSES:
+        return False
+    media_type = str(content_type or "").split(";", 1)[0].strip().lower()
+    if media_type in {"application/json", "text/json"} or media_type.endswith("+json"):
+        return False
+    text = raw.decode("utf-8", "replace") if raw else ""
+    stripped = text.lstrip("\ufeff \t\r\n")
+    lowered = stripped.lower()
+    if lowered.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return False
+    if media_type in {"text/html", "application/xhtml+xml"}:
+        return True
+    if lowered.startswith(("<!doctype html", "<html")):
+        return True
+    return (
+        any(tag in lowered for tag in _GATEWAY_HTML_TAG_MARKERS)
+        and any(marker in lowered for marker in _GATEWAY_HTML_PROXY_MARKERS)
+    )
+
+
+def _is_upstream_overload_error(status: int, detail: str) -> bool:
+    """Return True when an HTTP 503 explicitly signals upstream overload / no-channel refusal."""
+    if status not in UPSTREAM_OVERLOAD_STATUSES:
+        return False
+    lowered = str(detail or "").lower()
+    if not lowered:
+        return False
+    return any(marker in lowered for marker in _UPSTREAM_OVERLOAD_MARKERS)
 
 
 def _diagnostic(config, status: int, reason: str, detail: str, retry_after: str = "",
@@ -614,7 +736,9 @@ class Rejected(NativeImageError):
 
     def __init__(self, code: str = "backend_rejected", *, endpoint_id: str = "", status: int = 0,
                  reason: str = "", detail: str = "", retry_after: str = "", switchable: bool = True,
-                 kind: str = REJECTED_UNAVAILABLE, scope: str = SCOPE_ENDPOINT):
+                 kind: str = REJECTED_UNAVAILABLE, scope: str = SCOPE_ENDPOINT,
+                 submitted: bool | None = None, may_be_billed: bool | None = None,
+                 failure_stage: str = "", retryable: bool | None = None):
         self.endpoint_id = endpoint_id
         self.status = status
         self.reason = reason
@@ -625,6 +749,14 @@ class Rejected(NativeImageError):
         self.scope = scope
         diagnostic = {"endpoint_id": endpoint_id, "status": status, "reason": reason,
                       "detail": detail, "retry_after": retry_after, "scope": scope}
+        if isinstance(submitted, bool):
+            diagnostic["submitted"] = submitted
+        if isinstance(may_be_billed, bool):
+            diagnostic["may_be_billed"] = may_be_billed
+        if failure_stage:
+            diagnostic["failure_stage"] = failure_stage
+        if isinstance(retryable, bool):
+            diagnostic["retryable"] = retryable
         super().__init__(code, diagnostics=(diagnostic,), unconfirmed=False)
 
 
@@ -1286,10 +1418,15 @@ class OnlineImageBackend:
                     or len(references) > max_reference_images):
                 # Per-endpoint configuration, rejected before any I/O: nothing was
                 # sent, but another endpoint may accept this many references.
+                ext_meta = (
+                    {"submitted": False, "may_be_billed": False,
+                     "failure_stage": "prepare", "retryable": False}
+                    if invocation.envelope.get("extension_request") else {}
+                )
                 raise Rejected("backend_request_invalid", endpoint_id=str(config.get("id", "")),
                                reason="reference_limit",
                                detail=f"max={max_reference_images} provided={len(references)}",
-                               switchable=True, kind=REJECTED_REQUEST, scope=SCOPE_ENDPOINT)
+                               switchable=True, kind=REJECTED_REQUEST, scope=SCOPE_ENDPOINT, **ext_meta)
             kwargs = _build_openai_request_kwargs(invocation.operation, platform, body, references)
         else:
             kwargs = {"json":body}
@@ -1307,12 +1444,16 @@ class OnlineImageBackend:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             uploaded = ()
             request_started = False
+            response_received = False
+            extension_request = bool(invocation.envelope.get("extension_request"))
             try:
                 if platform == XAI_PLATFORM and invocation.operation == "edit":
                     # Upload every reference to xAI's Files API first; the edit
                     # request itself carries only the returned ids.
                     await checked(getattr(before_dispatch, "read", before_dispatch))
-                    uploaded = await self._xai_upload(session, references, headers, secrets)
+                    uploaded = await self._xai_upload(
+                        session, references, headers, secrets, extension_request=extension_request,
+                    )
                     if len(uploaded) == 1:
                         body["image"] = {"file_id": uploaded[0]}
                     else:
@@ -1339,10 +1480,12 @@ class OnlineImageBackend:
                 )
                 retried_without_response_format = False
                 while True:
+                    response_received = False
                     async with session.post(url, headers=submit_headers, allow_redirects=False,
                                             **self._api_request_options(url), **kwargs) as response:
+                        response_received = True
                         if response.status >= 300:
-                            failure = await self._failure(response, secrets)
+                            failure = await self._failure(response, secrets, extension_request=extension_request)
                             if (can_strip_response_format and not retried_without_response_format
                                     and isinstance(failure, Rejected)
                                     and _is_response_format_rejection(failure)):
@@ -1366,12 +1509,39 @@ class OnlineImageBackend:
                         break
             except NativeImageError:
                 raise
+            except (aiohttp.ClientConnectorError, aiohttp.ClientProxyConnectionError,
+                    aiohttp.ClientConnectorSSLError) as exc:
+                if response_received:
+                    raise NativeImageError(
+                        "backend_result_unconfirmed", unconfirmed=True,
+                        diagnostics=(_diagnostic(config, 0, "transport_error", type(exc).__name__),)) from exc
+                reason = ("upload_transport_error"
+                          if platform == XAI_PLATFORM and invocation.operation == "edit" and not request_started
+                          else "connect_error")
+                raise Rejected(
+                    "native_endpoint_rejected",
+                    endpoint_id=str(config.get("id", "")),
+                    reason=reason,
+                    detail=type(exc).__name__,
+                    switchable=True,
+                    kind=REJECTED_UNAVAILABLE,
+                    scope=SCOPE_ENDPOINT,
+                    submitted=False,
+                    may_be_billed=False,
+                    failure_stage="connect",
+                    retryable=True,
+                ) from exc
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if platform == XAI_PLATFORM and invocation.operation == "edit" and not request_started:
+                    ext_meta = (
+                        {"submitted": False, "may_be_billed": False,
+                         "failure_stage": "submit", "retryable": True}
+                        if extension_request else {}
+                    )
                     raise Rejected("native_endpoint_rejected", endpoint_id=str(config.get("id", "")),
                                    reason="upload_transport_error", detail=type(exc).__name__,
                                    switchable=True, kind=REJECTED_UNAVAILABLE,
-                                   scope=SCOPE_ENDPOINT) from exc
+                                   scope=SCOPE_ENDPOINT, **ext_meta) from exc
                 # The fence is already crossed: the provider may have accepted the
                 # request even though no response reached us.  Never retried.
                 raise NativeImageError(
@@ -1635,26 +1805,50 @@ class OnlineImageBackend:
                     await asyncio.sleep(delay)
         raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,) if last_diag else ())
 
-    async def _failure(self, response, secrets):
+    async def _failure(self, response, secrets, *, extension_request: bool = False):
         """Classify one response into a definitive refusal or an unconfirmed one."""
         config = self.config
         status = int(response.status)
         reason = FAILURE_REASONS.get(status, "server_error" if status >= 500 else "unexpected_status")
-        detail = _error_detail(await _error_body(response), secrets)
+        raw = await _error_body(response)
+        detail = _error_detail(raw, secrets)
         retry_after = _retry_after(response)
         endpoint_id = str(config.get("id", ""))
+        content_type = _header_value(response, "Content-Type")
+        if _is_gateway_html_error(status, content_type, raw) or _is_upstream_overload_error(status, detail):
+            return Rejected(
+                "native_endpoint_rejected",
+                endpoint_id=endpoint_id,
+                status=status,
+                reason="gateway_unavailable",
+                detail=detail,
+                retry_after=retry_after,
+                switchable=True,
+                kind=REJECTED_UNAVAILABLE,
+                scope=SCOPE_ENDPOINT,
+                submitted=False,
+                may_be_billed=False,
+                failure_stage="response",
+                retryable=True,
+            )
         scope = failure_scope(status, detail)
+        ext_meta = (
+            {"submitted": False, "may_be_billed": False, "failure_stage": "response"}
+            if extension_request else {}
+        )
         if scope == SCOPE_RATE:
             return Rejected("backend_rate_limited", endpoint_id=endpoint_id, status=status,
                             reason=reason, detail=detail, retry_after=retry_after,
-                            switchable=True, kind=REJECTED_RATE, scope=SCOPE_RATE)
+                            switchable=True, kind=REJECTED_RATE, scope=SCOPE_RATE,
+                            **({**ext_meta, "retryable": True} if extension_request else {}))
         if scope in {SCOPE_ACCOUNT, SCOPE_CONTENT}:
             # A credential/account/content refusal is global to this deployment
             # even when a provider reported it as 400/403/422; repeating the same
             # body or the same key against every endpoint cannot help.
             return Rejected("native_endpoint_rejected", endpoint_id=endpoint_id, status=status,
                             reason=reason, detail=detail, retry_after=retry_after,
-                            switchable=False, kind=REJECTED_STOP, scope=scope)
+                            switchable=False, kind=REJECTED_STOP, scope=scope,
+                            **({**ext_meta, "retryable": False} if extension_request else {}))
         if scope == SCOPE_ENDPOINT:
             # Endpoint-scoped refusal: another endpoint owns a different key,
             # model entitlement, payload limit and request schema.  No request
@@ -1662,7 +1856,8 @@ class OnlineImageBackend:
             kind = REJECTED_UNAVAILABLE if status in {404, 405} else REJECTED_ENDPOINT
             return Rejected("native_endpoint_rejected", endpoint_id=endpoint_id, status=status,
                             reason=reason, detail=detail, retry_after=retry_after,
-                            switchable=True, kind=kind, scope=SCOPE_ENDPOINT)
+                            switchable=True, kind=kind, scope=SCOPE_ENDPOINT,
+                            **({**ext_meta, "retryable": False} if extension_request else {}))
         # 408/409/5xx and anything unexpected may already have been executed.
         return NativeImageError(
             "backend_result_unconfirmed", unconfirmed=True,
@@ -1680,7 +1875,7 @@ class OnlineImageBackend:
     def _xai_files_url(self, file_id=""):
         return xai_files_url(str(self.config.get("base_url", "")).rstrip("/"), file_id)
 
-    async def _xai_upload(self, session, references, headers, secrets):
+    async def _xai_upload(self, session, references, headers, secrets, *, extension_request: bool = False):
         """Upload edit references to xAI's Files API and return their file ids.
 
         Grok Imagine edits reference images either by URL or by Files API id and
@@ -1697,16 +1892,21 @@ class OnlineImageBackend:
                 async with session.post(url, headers=headers, data=form, allow_redirects=False,
                                         **self._api_request_options(url)) as response:
                     if response.status >= 300:
-                        failure = await self._failure(response, secrets)
+                        failure = await self._failure(response, secrets, extension_request=extension_request)
                         if isinstance(failure, Rejected):
                             raise failure
                         # A Files API failure cannot have generated an image,
                         # even when the upload response itself is uncertain.
                         diagnostic = failure.diagnostics[0]
+                        ext_meta = (
+                            {"submitted": False, "may_be_billed": False,
+                             "failure_stage": "submit", "retryable": True}
+                            if extension_request else {}
+                        )
                         raise Rejected("native_endpoint_rejected", endpoint_id=str(self.config.get("id", "")),
                                        status=response.status, reason="upload_unavailable",
                                        detail=diagnostic.get("detail", ""), switchable=True,
-                                       kind=REJECTED_UNAVAILABLE, scope=SCOPE_ENDPOINT)
+                                       kind=REJECTED_UNAVAILABLE, scope=SCOPE_ENDPOINT, **ext_meta)
                     raw = await self._read(response)
                 try:
                     payload = json.loads(raw)
@@ -1780,6 +1980,46 @@ class OutputRoutingBackend:
         self._comfyui_unloaders: dict[str, ComfyUIIdleUnloader] = {}
         self._comfyui_object_info_caches: dict[str, ObjectInfoCache] = {}
         self._comfyui_ws_results: dict[str, dict] = {}
+        self._gateway_cooldowns: dict[str, float] = {}
+
+    @staticmethod
+    def _endpoint_cooldown_key(route_id: str, backend) -> str:
+        endpoint_id = str(_backend_config(backend).get("id") or "").strip()
+        if endpoint_id:
+            return endpoint_id
+        if isinstance(route_id, str) and route_id.startswith("online:"):
+            return route_id[7:].strip()
+        return ""
+
+    def _is_gateway_cooled_down(self, endpoint_id: str, *, now: float | None = None) -> bool:
+        if not endpoint_id:
+            return False
+        expiry = self._gateway_cooldowns.get(endpoint_id)
+        if expiry is None:
+            return False
+        current = time.monotonic() if now is None else now
+        if current >= expiry:
+            self._gateway_cooldowns.pop(endpoint_id, None)
+            return False
+        return True
+
+    def _record_gateway_cooldown(self, endpoint_id: str, retry_after: str = "") -> float | None:
+        key = str(endpoint_id or "").strip()
+        if not key:
+            return None
+        duration = _gateway_cooldown_seconds(retry_after)
+        self._gateway_cooldowns[key] = time.monotonic() + duration
+        logger.warning(
+            "[CompanionV2][image] endpoint gateway cooldown active endpoint_id=%s seconds=%d",
+            key,
+            int(duration),
+        )
+        return duration
+
+    def _clear_gateway_cooldown(self, endpoint_id: str) -> None:
+        key = str(endpoint_id or "").strip()
+        if key:
+            self._gateway_cooldowns.pop(key, None)
 
     def _comfyui_object_info_cache(self, comfy_config: dict) -> ObjectInfoCache | None:
         if not isinstance(comfy_config, dict):
@@ -1888,7 +2128,20 @@ class OutputRoutingBackend:
 
     def _ordered_route_entries(self, operation=None, *, selected_route=None, preferred_route=None):
         entries = list(self._route_entries(operation, selected_route=selected_route))
-        if selected_route is not None or not preferred_route:
+        if selected_route is not None:
+            return entries, None
+        if self._gateway_cooldowns and len(entries) > 1:
+            now = time.monotonic()
+            healthy = []
+            demoted = []
+            for entry in entries:
+                ep_id = self._endpoint_cooldown_key(entry[0], entry[1])
+                if self._is_gateway_cooled_down(ep_id, now=now):
+                    demoted.append(entry)
+                else:
+                    healthy.append(entry)
+            entries = healthy + demoted
+        if not preferred_route:
             return entries, None
         candidate_ids = [route_id for route_id, _ in entries]
         matched = resolve_preferred_route(preferred_route, candidate_ids)
@@ -1936,6 +2189,7 @@ class OutputRoutingBackend:
             invocation = replace(invocation, prompt=prompt["positive"], negative_prompt=prompt["negative"])
         routed = rejected = request_invalid = rate_limited = unsupported_characters = False
         account_rejected = False
+        extension_request = bool(invocation.envelope.get("extension_request"))
         content_policy_fallback = self.config.get("content_policy_fallback") is True
         blocked_accounts: set[tuple[str, ...]] = set()
         blocked_content_families: set[str] = set()
@@ -1972,8 +2226,12 @@ class OutputRoutingBackend:
                 # A route that cannot serve this operation is a configuration gap
                 # for this endpoint only; it must not be reported as "no route".
                 if isinstance(backend, NAIImageBackend) and not operations:
-                    diagnostics.append(_diagnostic({"id": "nai"}, 0, "nai_plugin_unavailable",
-                                                   "", scope=SCOPE_ENDPOINT))
+                    diag = _diagnostic({"id": "nai"}, 0, "nai_plugin_unavailable",
+                                       "", scope=SCOPE_ENDPOINT)
+                    if extension_request:
+                        diag.update(submitted=False, may_be_billed=False,
+                                    failure_stage="prepare", retryable=False)
+                    diagnostics.append(diag)
                     rejected = True
                 continue
             route_account = account_fingerprint(backend)
@@ -1981,8 +2239,12 @@ class OutputRoutingBackend:
                 continue
             route_family = content_route_family(backend) if blocked_content_families else ""
             if route_family and route_family in blocked_content_families:
-                diagnostics.append(_diagnostic(_backend_config(backend), 0, "skipped_same_content_family",
-                                               f"family={route_family}", scope=SCOPE_CONTENT))
+                diag = _diagnostic(_backend_config(backend), 0, "skipped_same_content_family",
+                                   f"family={route_family}", scope=SCOPE_CONTENT)
+                if extension_request:
+                    diag.update(submitted=False, may_be_billed=False,
+                                failure_stage="prepare", retryable=False)
+                diagnostics.append(diag)
                 continue
             attempted_accounts.add(route_account)
             dispatched = False
@@ -2008,6 +2270,7 @@ class OutputRoutingBackend:
                 )
             try:
                 result = await backend.execute(effective_invocation, references, dispatch)
+                self._clear_gateway_cooldown(self._endpoint_cooldown_key(route_id, backend))
                 if isinstance(result, BackendResult):
                     enriched_receipt = dict(result.receipt)
                     enriched_receipt.setdefault("route_id", route_id)
@@ -2016,14 +2279,19 @@ class OutputRoutingBackend:
                         enriched_receipt["preferred_route_requested"] = preferred_route
                         enriched_receipt["preferred_route_matched"] = matched_route or ""
                         enriched_receipt["preferred_route_hit"] = preferred_hit
+                    failover_trace = [
+                        f"{d.get('endpoint_id')}:{d.get('status')}:{d.get('reason')}"
+                        for d in diagnostics
+                    ]
                     logger.info(
-                        "[CompanionV2][image] routed op=%s route=%s backend=%s model=%s preferred_route=%s preferred_hit=%s",
+                        "[CompanionV2][image] routed op=%s route=%s backend=%s model=%s preferred_route=%s preferred_hit=%s failover_from=%s",
                         invocation.operation,
                         route_id,
                         enriched_receipt.get("backend", ""),
                         enriched_receipt.get("model", ""),
                         preferred_route,
                         preferred_hit,
+                        ",".join(failover_trace) if failover_trace else "none",
                     )
                     return replace(result, receipt=enriched_receipt)
                 return result
@@ -2031,11 +2299,25 @@ class OutputRoutingBackend:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
                 diagnostic = dict(failure.diagnostics[0])
+                if extension_request:
+                    if (failure.unconfirmed
+                            or diagnostic.get("submitted") is True
+                            or diagnostic.get("may_be_billed") is True):
+                        raise NativeImageError(failure.code, diagnostics=failure.diagnostics) from None
+                    diagnostic.setdefault("submitted", False)
+                    diagnostic.setdefault("may_be_billed", False)
                 if effective_invocation is not base_invocation:
                     diagnostic["detail"] = _redact(
                         diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),
                     )
                 diagnostics.append(diagnostic)
+                reason = str(diagnostic.get("reason") or getattr(failure, "reason", "") or "")
+                if reason in GATEWAY_COOLDOWN_REASONS:
+                    ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
+                    self._record_gateway_cooldown(
+                        ep_id,
+                        str(diagnostic.get("retry_after") or getattr(failure, "retry_after", "") or ""),
+                    )
                 scope = diagnostic.get("scope") or getattr(failure, "scope", "")
                 if failure.kind == REJECTED_STOP:
                     if scope == SCOPE_CONTENT:
@@ -2068,7 +2350,11 @@ class OutputRoutingBackend:
             except Exception as exc:
                 if (isinstance(exc, NativeImageError) and not dispatched and not exc.unconfirmed
                         and exc.code == "unsupported_image_characters"):
-                    diagnostics.append(_diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT))
+                    diag = _diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT)
+                    if extension_request:
+                        diag.update(submitted=False, may_be_billed=False,
+                                    failure_stage="prepare", retryable=False)
+                    diagnostics.append(diag)
                     unsupported_characters = True
                     rejected = True
                     continue
@@ -2077,12 +2363,25 @@ class OutputRoutingBackend:
                         _diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT),)) from None
                 if (isinstance(exc, NativeImageError) and not exc.unconfirmed
                         and exc.code == "nai_plugin_unavailable"):
-                    diagnostics.extend(exc.diagnostics)
+                    if extension_request and not dispatched:
+                        for item in exc.diagnostics:
+                            diag = dict(item)
+                            diag.setdefault("submitted", False)
+                            diag.setdefault("may_be_billed", False)
+                            diagnostics.append(diag)
+                    else:
+                        diagnostics.extend(exc.diagnostics)
                     rejected = True
                     continue
                 if dispatched:
                     # A transport failure after the fence is never retried: the
                     # provider may already have executed and billed the request.
+                    if diagnostics and isinstance(exc, NativeImageError):
+                        raise NativeImageError(
+                            exc.code,
+                            diagnostics=tuple(diagnostics) + tuple(exc.diagnostics),
+                            unconfirmed=exc.unconfirmed,
+                        ) from None
                     raise
                 if isinstance(exc, NativeImageError) and exc.code in ABORTING_CODES:
                     raise
@@ -2095,13 +2394,24 @@ class OutputRoutingBackend:
                 if isinstance(exc, NativeImageError) and isinstance(backend, NativeTransportBackend) and exc.code:
                     pre_fence_local_codes.append(exc.code)
                     if exc.diagnostics:
-                        diagnostics.extend(exc.diagnostics)
+                        if extension_request:
+                            for item in exc.diagnostics:
+                                diag = dict(item)
+                                diag.setdefault("submitted", False)
+                                diag.setdefault("may_be_billed", False)
+                                diagnostics.append(diag)
+                        else:
+                            diagnostics.extend(exc.diagnostics)
                         rejected = True
                         continue
                     if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
                         reason = exc.code
                         detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation))
-                diagnostics.append(_diagnostic(config, 0, reason, _flatten(detail)[:280]))
+                diag = _diagnostic(config, 0, reason, _flatten(detail)[:280])
+                if extension_request:
+                    diag.update(submitted=False, may_be_billed=False,
+                                failure_stage="prepare", retryable=False)
+                diagnostics.append(diag)
                 rejected = True
         if request_invalid:
             raise NativeImageError("backend_request_invalid", diagnostics=diagnostics,
@@ -2161,6 +2471,7 @@ class OutputRoutingBackend:
 
     async def close(self):
         self._closed = True
+        self._gateway_cooldowns.clear()
         unloaders = tuple(self._comfyui_unloaders.values())
         self._comfyui_unloaders.clear()
         for unloader in unloaders:
