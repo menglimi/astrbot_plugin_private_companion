@@ -900,7 +900,8 @@
   .action-qzone-inline-link,
   .action-qzone-field select,
   .action-qzone-field input,
-  .action-qzone-field .ep-trigger{min-height:44px}
+  .action-qzone-field .ep-trigger,
+  .action-qzone #qzoneConfigWorkspace .wb-control select{min-height:44px}
 }
 @media(max-width:380px){
   .action-qzone-head-main{grid-template-columns:34px minmax(0,1fr);gap:var(--sp-2)}

@@ -532,6 +532,56 @@ def detect_cross_backend_nai_weight_warnings(
     return warnings
 
 
+MAX_PREFERRED_ROUTE_CHARS = 64
+_PREFERRED_ROUTE_ALIASES = {
+    "novelai": "nai",
+    "novel-ai": "nai",
+    "novel_ai": "nai",
+    "nai_image": "nai",
+    "comfy-ui": "comfyui",
+    "comfy_ui": "comfyui",
+    "sd-webui": "sd_webui",
+    "sdwebui": "sd_webui",
+}
+
+
+def normalize_preferred_route(value: Any) -> str:
+    """Pure-domain validation for an optional preferred image route token."""
+    if value is None:
+        return ""
+    if (type(value) is not str or len(value) > MAX_PREFERRED_ROUTE_CHARS
+            or any(ch in value for ch in ("\x00", "\r", "\n"))):
+        raise ValueError("invalid preferred_route")
+    return value.strip()
+
+
+def _resolve_preferred_route_token(preferred_route: str | None, candidate_routes) -> str | None:
+    if not isinstance(preferred_route, str):
+        return None
+    raw = preferred_route.strip()
+    if not raw:
+        return None
+    candidates = [route for route in candidate_routes if isinstance(route, str) and route]
+    if not candidates:
+        return None
+    if raw in candidates:
+        return raw
+    lowered = raw.casefold()
+    ci_matches = [route for route in candidates if route.casefold() == lowered]
+    if len(ci_matches) == 1:
+        return ci_matches[0]
+    alias = _PREFERRED_ROUTE_ALIASES.get(lowered)
+    if alias and alias in candidates:
+        return alias
+    exact_short = [route for route in candidates if route.startswith("online:") and route[7:] == raw]
+    if len(exact_short) == 1:
+        return exact_short[0]
+    ci_short = [route for route in candidates if route.startswith("online:") and route[7:].casefold() == lowered]
+    if len(ci_short) == 1:
+        return ci_short[0]
+    return None
+
+
 def _classify_route_name(
     route: str,
     *,
@@ -542,6 +592,7 @@ def _classify_route_name(
     if not isinstance(route, str) or not route:
         return None
     normalized = route.strip().lower()
+    normalized = _PREFERRED_ROUTE_ALIASES.get(normalized, normalized)
     if normalized in ("nai", "nai_image", "novelai"):
         if nai and nai.get("available") is False:
             return None
@@ -584,7 +635,12 @@ def _classify_route_name(
     return None
 
 
-def _profile_from_output_configuration(config: Mapping[str, Any], *, operation: str = "generate") -> ImageBackendProfile | None:
+def _profile_from_output_configuration(
+    config: Mapping[str, Any],
+    *,
+    operation: str = "generate",
+    preferred_route: str | None = None,
+) -> ImageBackendProfile | None:
     if not isinstance(config, Mapping):
         return None
     settings = config.get("settings") if isinstance(config.get("settings"), Mapping) else config
@@ -610,6 +666,15 @@ def _profile_from_output_configuration(config: Mapping[str, Any], *, operation: 
                 for local in ("comfyui", "sd_webui"):
                     if isinstance(settings.get(local), Mapping) and settings[local].get("base_url"):
                         routes.append(local)
+    cleaned_preferred = preferred_route.strip() if isinstance(preferred_route, str) else ""
+    if cleaned_preferred:
+        matched = _resolve_preferred_route_token(cleaned_preferred, routes)
+        if matched is not None:
+            routes = [matched, *(r for r in routes if r != matched)]
+        elif not routes:
+            direct = _classify_route_name(cleaned_preferred, settings=settings, nai=nai, operation=operation)
+            if direct is not None:
+                return direct
     for route in routes:
         profile = _classify_route_name(route, settings=settings, nai=nai, operation=operation)
         if profile is not None:
@@ -617,7 +682,12 @@ def _profile_from_output_configuration(config: Mapping[str, Any], *, operation: 
     return None
 
 
-def _profile_from_backend_object(backend: Any, *, operation: str = "generate") -> ImageBackendProfile | None:
+def _profile_from_backend_object(
+    backend: Any,
+    *,
+    operation: str = "generate",
+    preferred_route: str | None = None,
+) -> ImageBackendProfile | None:
     if backend is None:
         return None
     cls_name = type(backend).__name__.lower()
@@ -644,7 +714,12 @@ def _profile_from_backend_object(backend: Any, *, operation: str = "generate") -
         routes_fn = getattr(backend, "_routes", None)
         if callable(routes_fn):
             try:
-                for sub in routes_fn(operation):
+                cleaned_preferred = preferred_route.strip() if isinstance(preferred_route, str) and preferred_route.strip() else None
+                try:
+                    candidates = routes_fn(operation, preferred_route=cleaned_preferred) if cleaned_preferred else routes_fn(operation)
+                except TypeError:
+                    candidates = routes_fn(operation)
+                for sub in candidates:
                     sub_ops = getattr(sub, "operations", ())
                     if operation in sub_ops or not sub_ops:
                         sub_profile = _profile_from_backend_object(sub, operation=operation)
@@ -654,7 +729,7 @@ def _profile_from_backend_object(backend: Any, *, operation: str = "generate") -
                 pass
         cfg = getattr(backend, "config", None)
         if isinstance(cfg, Mapping):
-            return _profile_from_output_configuration(cfg, operation=operation)
+            return _profile_from_output_configuration(cfg, operation=operation, preferred_route=preferred_route)
     return None
 
 
@@ -664,13 +739,21 @@ def detect_image_prompt_mode(
     port: Any = None,
     context: Any = None,
     operation: str = "generate",
+    preferred_route: str | None = None,
 ) -> ImageBackendProfile:
     """Detect whether the active image route expects English Danbooru tags or natural language."""
+    cleaned_route = preferred_route.strip() if isinstance(preferred_route, str) and preferred_route.strip() else None
     # 1. Explicit helper exposed on the host port (e.g. NativeExtensionRegistry.image_prompt_backend_info)
     info_fn = getattr(port, "image_prompt_backend_info", None)
     if callable(info_fn):
         try:
-            info = info_fn(context, operation=operation)
+            if cleaned_route is not None:
+                try:
+                    info = info_fn(context, operation=operation, preferred_route=cleaned_route)
+                except TypeError:
+                    info = info_fn(context, operation=operation)
+            else:
+                info = info_fn(context, operation=operation)
             if isinstance(info, Mapping):
                 if info.get("mode") in ("tag", "natural"):
                     return ImageBackendProfile(
@@ -694,7 +777,9 @@ def detect_image_prompt_mode(
             api = api_getter()
             cfg_reader = getattr(api, "output_configuration", None)
             if callable(cfg_reader):
-                profile = _profile_from_output_configuration(cfg_reader(), operation=operation)
+                profile = _profile_from_output_configuration(
+                    cfg_reader(), operation=operation, preferred_route=cleaned_route,
+                )
                 if profile is not None:
                     return profile
         except Exception:
@@ -709,11 +794,19 @@ def detect_image_prompt_mode(
                 continue
             owner = getattr(getattr(lease, "port", None), "owner", None)
             backend = getattr(owner, "backend", None)
-            profile = _profile_from_backend_object(backend, operation=operation)
+            profile = _profile_from_backend_object(
+                backend, operation=operation, preferred_route=cleaned_route,
+            )
             if profile is not None:
                 return profile
 
-    # 4. Explicit role preference override (only explicit "nai" forces tag mode when backend is unknown)
+    # 4. Direct classification of an explicit preferred_route when backend details are unavailable
+    if cleaned_route is not None:
+        direct_profile = _classify_route_name(cleaned_route, settings={}, nai={}, operation=operation)
+        if direct_profile is not None:
+            return direct_profile
+
+    # 5. Explicit role preference override (only explicit "nai" forces tag mode when backend is unknown)
     runtime = getattr(app, "runtime", None) or getattr(port, "runtime", None)
     if runtime is not None and context is not None:
         try:
@@ -1437,6 +1530,7 @@ async def author_scene_image_prompt(
     source: str = "background_scene",
     author_llm: Any = None,
     allow_generic_fallback: bool = True,
+    preferred_route: str | None = None,
 ) -> AuthoredPrompt:
     """Author a backend-appropriate prompt for sibling background scene generators.
 
@@ -1451,7 +1545,13 @@ async def author_scene_image_prompt(
     cleaned = " ".join(str(scene_prompt or "").split())[:1500]
     observed_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
     operation = "edit" if identity else "generate"
-    backend_profile = detect_image_prompt_mode(app=app, port=port, context=context, operation=operation)
+    backend_profile = detect_image_prompt_mode(
+        app=app,
+        port=port,
+        context=context,
+        operation=operation,
+        preferred_route=preferred_route,
+    )
     effective_include_char = (
         include_character if type(include_character) is bool
         else infer_scene_includes_character(cleaned)
@@ -1693,6 +1793,7 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
 __all__ = [
     "AuthoredPrompt",
     "ImageBackendProfile",
+    "MAX_PREFERRED_ROUTE_CHARS",
     "NAI_WEIGHT_SYNTAX_RE",
     "PROMPT_AUTHORING_KIND",
     "TAG_BASED_BACKENDS",
@@ -1708,5 +1809,6 @@ __all__ = [
     "infer_scene_includes_character",
     "normalize_and_validate_natural_prompt",
     "normalize_and_validate_tag_prompt",
+    "normalize_preferred_route",
     "sanitize_polluted_nai_prompt",
 ]

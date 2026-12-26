@@ -31,7 +31,12 @@ logger = logging.getLogger(__name__)
 
 from .discovery import discover
 from .image_native.references import EDIT_REFERENCE_ROLES
-from .image_native.types import DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, NativeImageError
+from .image_native.types import (
+    DAILY_OUTFIT_CALL_ID,
+    MAX_REFERENCE_IMAGES,
+    NativeImageError,
+    normalize_preferred_route,
+)
 from .images import IMAGE_ACTIONS, ImageReferenceLease, image_result_handler
 from .image_settings import read_image_settings
 from .content import ACTIONS as CONTENT_ACTIONS, ContentConsumer
@@ -744,17 +749,22 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
-    def image_prompt_backend_info(self, context=None, *, operation="generate"):
+    def image_prompt_backend_info(self, context=None, *, operation="generate", preferred_route=None):
         """Read-only summary of whether the active image route is tag-based or natural-language."""
         from companion_v2.references.prompt_authoring import (
             _profile_from_backend_object,
             _profile_from_output_configuration,
         )
 
+        cleaned_route = preferred_route.strip() if isinstance(preferred_route, str) and preferred_route.strip() else None
         api = self.image_extension_api()
         if api is not None and callable(getattr(api, "output_configuration", None)):
             try:
-                profile = _profile_from_output_configuration(api.output_configuration(), operation=operation)
+                profile = _profile_from_output_configuration(
+                    api.output_configuration(),
+                    operation=operation,
+                    preferred_route=cleaned_route,
+                )
                 if profile is not None:
                     return {
                         "mode": profile.mode,
@@ -768,7 +778,11 @@ class NativeExtensionRegistry(AstrBotToolPort):
             if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             backend = getattr(getattr(lease.port, "owner", None), "backend", None)
-            profile = _profile_from_backend_object(backend, operation=operation)
+            profile = _profile_from_backend_object(
+                backend,
+                operation=operation,
+                preferred_route=cleaned_route,
+            )
             if profile is not None:
                 return {
                     "mode": profile.mode,
@@ -931,7 +945,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
         return None
 
     async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
-                                  on_dispatch=None, subject_mode=None, extra_references=()):
+                                  on_dispatch=None, subject_mode=None, extra_references=(),
+                                  preferred_route=None):
         context = run.task.spec.context
         normalized_extra = self._normalize_extra_references(extra_references, identity=identity)
         route_anchor = identity or (normalized_extra[0][0] if normalized_extra else None)
@@ -940,6 +955,18 @@ class NativeExtensionRegistry(AstrBotToolPort):
             code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
+        if preferred_route is not None and preferred_route != "":
+            try:
+                cleaned_route = normalize_preferred_route(preferred_route)
+            except NativeImageError as exc:
+                logger.debug(
+                    "[CompanionV2] 忽略无效的指定生图路线并回退全局队列 preferred_route=%r reason=%s",
+                    preferred_route,
+                    exc,
+                )
+                cleaned_route = ""
+            if cleaned_route:
+                arguments["preferred_route"] = cleaned_route
         effective_subject_mode = subject_mode
         if (effective_subject_mode is None and not identity and normalized_extra
                 and call_id == DAILY_OUTFIT_CALL_ID):

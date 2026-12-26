@@ -13,6 +13,7 @@ from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarg
 from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
+from companion_v2.references.prompt_authoring import MAX_PREFERRED_ROUTE_CHARS, normalize_preferred_route
 
 from .topics import QzoneTopic, TOPIC_SPECS, allowed_scenes
 
@@ -22,6 +23,7 @@ OWNER = "qzone.settings"
 LIFE_PUBLISH_STYLE_PRESETS = ("natural_feed", "minimal_photo", "classic_diary")
 LIFE_PUBLISH_LENGTH_RHYTHMS = ("varied", "short", "medium", "long")
 LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS = 1200
+LIFE_PUBLISH_IMAGE_ROUTE_MAX_CHARS = MAX_PREFERRED_ROUTE_CHARS
 
 FIELD_METADATA = {
     "life_publish_style_preset": {
@@ -78,6 +80,13 @@ FIELD_METADATA = {
             "在提示词中拥有最高风格优先级，不改主题、授权与事实边界。"
         ),
     },
+    "life_publish_image_route": {
+        "label": "生活说说生图路线",
+        "description": (
+            "为自动生活说说配图单独指定首选生图路线（例如 NovelAI、ComfyUI、SD WebUI 或指定在线模型）；"
+            "留空表示跟随全局生图队列。提示词模式（标签/自然语言）会自动随所选路线切换。"
+        ),
+    },
 }
 GATE_ENGINES = ("auto_jev", "llm", "rules_only")
 GATE_ENGINE_SET = frozenset(GATE_ENGINES)
@@ -127,6 +136,7 @@ DEFAULTS = {
     "life_publish_allow_photo_only": False,
     "life_publish_respect_sleep": True,
     "life_publish_diary_lookback_days": 1,
+    "life_publish_image_route": "",
     # 主人的 QQ 号；scope="owner" 时读取他的空间。
     "owner_uin": "",
 }
@@ -166,7 +176,7 @@ INTEGER_FIELDS = tuple(LIMITS)
 PROBABILITY_FIELDS = ("life_publish_probability",) + tuple(
     f"{item.topic.value}_min_confidence" for item in TOPIC_SPECS)
 TEXT_FIELDS = ("qzone_gate_engine", "topic_prompt_guidance", "life_publish_active_hours", "life_publish_style_prompt",
-               "life_publish_style_preset", "life_publish_length_rhythm", "owner_uin") + tuple(
+               "life_publish_style_preset", "life_publish_length_rhythm", "life_publish_image_route", "owner_uin") + tuple(
     f"{item.topic.value}_scenes" for item in TOPIC_SPECS)
 _ACTIVE_HOURS_PATTERN = re.compile(r"([0-9]{1,2})(?::([0-5][0-9]))?\s*-\s*([0-9]{1,2})(?::([0-5][0-9]))?")
 
@@ -222,6 +232,16 @@ def validate(values):
             "qzone_configuration_invalid",
             "life_publish_length_rhythm must be varied, short, medium or long",
         )
+    raw_image_route = values["life_publish_image_route"]
+    if type(raw_image_route) is not str:
+        raise ConfigurationError("qzone_configuration_invalid", "life_publish_image_route must be a route id or empty")
+    try:
+        normalized_image_route = normalize_preferred_route(raw_image_route)
+    except ValueError:
+        raise ConfigurationError(
+            "qzone_configuration_invalid",
+            "life_publish_image_route must be at most 64 characters without newlines or control bytes",
+        ) from None
     owner_uin = values["owner_uin"]
     if type(owner_uin) is not str or len(owner_uin) > 20 or (owner_uin and not owner_uin.isdigit()):
         raise ConfigurationError("qzone_configuration_invalid", "owner_uin must be a QQ number or empty")
@@ -234,6 +254,8 @@ def validate(values):
         allowed = {scene.value for scene in item.scenes}
         if not configured or not configured.issubset(allowed):
             raise ConfigurationError("qzone_configuration_invalid", f"{name} must use scenes allowed for its topic")
+    if normalized_image_route != raw_image_route:
+        return {**values, "life_publish_image_route": normalized_image_route}
     return values
 
 
@@ -255,6 +277,8 @@ def configuration_fields():
             options["maximum_chars"] = 4000
         elif name == "life_publish_style_prompt":
             options["maximum_chars"] = LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS
+        elif name == "life_publish_image_route":
+            options["maximum_chars"] = LIFE_PUBLISH_IMAGE_ROUTE_MAX_CHARS
         elif name in ("life_publish_style_preset", "life_publish_length_rhythm", "qzone_gate_engine"):
             options["maximum_chars"] = 32
         elif name == "life_publish_active_hours":
@@ -374,7 +398,7 @@ class QzoneSettings:
 
 
 __all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "FIELD_METADATA", "GATE_ENGINES", "GATE_ENGINE_SET", "GROUP", "INTEGER_FIELDS",
-           "LIFE_PUBLISH_LENGTH_RHYTHMS", "LIFE_PUBLISH_STYLE_PRESETS",
+           "LIFE_PUBLISH_IMAGE_ROUTE_MAX_CHARS", "LIFE_PUBLISH_LENGTH_RHYTHMS", "LIFE_PUBLISH_STYLE_PRESETS",
            "LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS", "LIMITS", "OWNER",
            "QzoneConfigurationOwner", "QzoneSettings", "configuration_fields", "role_target_for",
            "target_for", "validate"]
