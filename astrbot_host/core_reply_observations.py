@@ -178,10 +178,14 @@ class CoreReplyObservations:
 
     def _intervention_inputs(self, context, at):
         from companion_v2.conversation.native_history import dialogue
+        from .core_reply_decision import resolve_application_decision_context_limits
 
+        ctx_limits = resolve_application_decision_context_limits(self.session.application, context)
+        bg_limit = max(6, int(ctx_limits.get("background_messages") or 16))
+        bg_max_chars = max(8000, bg_limit * 600)
         messages = dialogue(self.session.application.messages, context, at,
                             start=stamp(at - INTERVENTION_INPUT_WINDOW), end=stamp(at),
-                            limit=16, max_chars=8000)
+                            limit=bg_limit, max_chars=bg_max_chars)
         text = "\n".join(f"{item['speaker']}: {item['text']}" for item in messages)
         return messages, text
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
 from copy import deepcopy
@@ -398,16 +399,35 @@ def passive_posture_question(_facts=None):
     return deepcopy(PASSIVE_POSTURE_QUESTION)
 
 
-def render_passive_posture_state(facts):
+def _ctx_limit_int(context_limits: Mapping[str, Any] | None, key: str, default: int) -> int:
+    if not isinstance(context_limits, Mapping):
+        return default
+    raw = context_limits.get(key)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return default
+
+
+def render_passive_posture_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a minimal bounded state for passive chat posture classification."""
     scope_kind = "group" if facts.get("scope_kind") == "group" else "private"
     user_text = str(facts.get("user_text", "")).strip()[:1200]
+    msg_limit = _ctx_limit_int(
+        context_limits,
+        "group_messages" if scope_kind == "group" else "private_messages",
+        4,
+    )
+    msg_chars = _ctx_limit_int(
+        context_limits,
+        "group_msg_chars" if scope_kind == "group" else "private_msg_chars",
+        240,
+    )
     recent = []
-    for item in (facts.get("recent_dialogue") or ())[-4:]:
+    for item in (facts.get("recent_dialogue") or ())[-msg_limit:]:
         if not isinstance(item, dict):
             continue
         role = item.get("role") or item.get("speaker")
-        text = str(item.get("text", "")).strip()[:240]
+        text = str(item.get("text", "")).strip()[:msg_chars]
         if role in {"user", "assistant"} and text:
             recent.append({"speaker": role, "text": text})
     model_facts = {
@@ -426,8 +446,10 @@ def state_delta_question(_facts=None):
     return deepcopy(STATE_DELTA_QUESTION)
 
 
-def render_state_delta_state(facts):
+def render_state_delta_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a compact bounded dialogue slice for background state-delta pre-gating."""
+    bg_limit = _ctx_limit_int(context_limits, "background_messages", 12)
+    bg_chars = _ctx_limit_int(context_limits, "background_msg_chars", 400)
     dialogue = []
     for item in facts.get("dialogue") or ():
         if not isinstance(item, dict):
@@ -441,9 +463,9 @@ def render_state_delta_state(facts):
         dialogue.append({
             "speaker": speaker,
             "at": str(item.get("at", ""))[:64],
-            "text": text[:400],
+            "text": text[:bg_chars],
         })
-    dialogue = dialogue[-12:]
+    dialogue = dialogue[-bg_limit:]
     model_facts = {
         "message_kind": "text",
         "scope_kind": "private",
@@ -456,8 +478,10 @@ def render_state_delta_state(facts):
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def render_turn_completeness_state(facts):
+def render_turn_completeness_state(facts, *, context_limits: Mapping[str, Any] | None = None):
     """Render a minimal bounded state for single-head private turn-completeness judgment."""
+    deb_limit = _ctx_limit_int(context_limits, "debounce_messages", 2)
+    deb_chars = _ctx_limit_int(context_limits, "debounce_msg_chars", 150)
     user_text = str(facts.get("user_text", ""))[:2000]
     parts = [str(item).strip()[:600] for item in (facts.get("input_parts") or ())
              if str(item).strip()][-8:]
@@ -475,12 +499,12 @@ def render_turn_completeness_state(facts):
     if len(parts) > 1:
         model_facts["input_parts"] = parts
     recent = []
-    for item in (facts.get("recent_dialogue") or ())[-2:]:
+    for item in (facts.get("recent_dialogue") or ())[-deb_limit:]:
         if not isinstance(item, dict):
             continue
         speaker = item.get("speaker") or item.get("role")
         raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
-        text = str(raw_body).strip()[:150]
+        text = str(raw_body).strip()[:deb_chars]
         if speaker in {"user", "assistant"} and text:
             recent.append({"speaker": speaker, "text": text})
     if recent:
@@ -709,7 +733,7 @@ def build_state(facts: dict[str, Any], enabled_fields=None) -> str:
     return json.dumps(document, ensure_ascii=False, separators=(",", ":"))
 
 
-def render_model_state(state: str) -> str:
+def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None = None) -> str:
     """Keep the trained facts envelope, with current text before bounded context."""
     try:
         document = json.loads(state)
@@ -721,6 +745,7 @@ def render_model_state(state: str) -> str:
     text = str(document.get("current_message", facts.get("user_text", "")))
     model = {"message_kind": facts.get("message_kind", "text"),
              "scope_kind": facts.get("scope_kind", "private"), "user_text": text}
+    bg_conv_limit = _ctx_limit_int(context_limits, "background_messages", 16)
     conversation = facts.get("conversation")
     if isinstance(conversation, list):
         model["conversation"] = [
@@ -729,7 +754,7 @@ def render_model_state(state: str) -> str:
             for item in conversation
             if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
             and str(item.get("text", "")).strip()
-        ][-16:]
+        ][-bg_conv_limit:]
         model["conversation_basis"] = facts.get("conversation_basis", "validated_private_native_dialogue")
         model["assistant_reply_returned"] = facts.get("assistant_reply_returned") is True
     if facts.get("scope_kind") == "group":
@@ -793,14 +818,18 @@ def render_model_state(state: str) -> str:
                 history.append((str(item.get("returned_at", "")), "机器人", str(item.get("text", ""))))
         if history:
             history.sort(key=lambda item: item[0])
+            group_limit = _ctx_limit_int(context_limits, "group_messages", 18)
+            group_chars = _ctx_limit_int(context_limits, "group_msg_chars", 280)
             model["past_group_context"] = [
-                {"speaker": speaker, "message": text[:280]}
-                for _, speaker, text in history[-18:] if text.strip()]
+                {"speaker": speaker, "message": text[:group_chars]}
+                for _, speaker, text in history[-group_limit:] if text.strip()]
     elif facts.get("recent_private_messages"):
+        private_limit = _ctx_limit_int(context_limits, "private_messages", 4)
+        private_chars = _ctx_limit_int(context_limits, "private_msg_chars", 360)
         model["past_private_context"] = [
             {"speaker": "用户" if item.get("role") == "user" else "机器人",
-             "message": str(item.get("text", ""))[:360]}
-            for item in facts["recent_private_messages"][-4:]
+             "message": str(item.get("text", ""))[:private_chars]}
+            for item in facts["recent_private_messages"][-private_limit:]
             if isinstance(item, dict) and str(item.get("text", "")).strip()]
     media = [label for name, label in (("has_image", "图片"), ("has_audio", "语音"), ("has_video", "视频"))
              if facts.get(name)]
@@ -832,13 +861,15 @@ def render_model_state(state: str) -> str:
             model["input_parts"] = [str(item)[:600] for item in parts[-8:] if str(item).strip()]
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:
+            deb_limit = _ctx_limit_int(context_limits, "debounce_messages", 2)
+            deb_chars = _ctx_limit_int(context_limits, "debounce_msg_chars", 150)
             bounded_recent = []
-            for item in recent[-2:]:
+            for item in recent[-deb_limit:]:
                 if not isinstance(item, dict):
                     continue
                 speaker = item.get("speaker") or item.get("role")
                 raw_body = item.get("text") if item.get("text") is not None else item.get("message", "")
-                body = str(raw_body).strip()[:150]
+                body = str(raw_body).strip()[:deb_chars]
                 if speaker in {"user", "assistant"} and body:
                     bounded_recent.append({"speaker": speaker, "text": body})
             if bounded_recent:
@@ -863,8 +894,10 @@ def render_model_state(state: str) -> str:
     ):
         raw_dialogue = facts.get("dialogue")
         if isinstance(raw_dialogue, list) and raw_dialogue:
+            bg_delta_limit = _ctx_limit_int(context_limits, "background_messages", 12)
+            bg_delta_chars = _ctx_limit_int(context_limits, "background_msg_chars", 400)
             cleaned_dialogue = []
-            for item in raw_dialogue[-12:]:
+            for item in raw_dialogue[-bg_delta_limit:]:
                 if not isinstance(item, dict):
                     continue
                 item_text = str(item.get("text", "")).strip()
@@ -876,7 +909,7 @@ def render_model_state(state: str) -> str:
                 cleaned_dialogue.append({
                     "speaker": speaker,
                     "at": str(item.get("at", ""))[:64],
-                    "text": item_text[:400],
+                    "text": item_text[:bg_delta_chars],
                 })
             if cleaned_dialogue:
                 model["dialogue"] = cleaned_dialogue
@@ -890,9 +923,20 @@ def render_model_state(state: str) -> str:
     if document.get("decision_fields") == ["turn_posture"]:
         recent = facts.get("recent_dialogue")
         if isinstance(recent, list) and recent:
+            posture_scope = "group" if facts.get("scope_kind") == "group" else "private"
+            posture_limit = _ctx_limit_int(
+                context_limits,
+                "group_messages" if posture_scope == "group" else "private_messages",
+                4,
+            )
+            posture_chars = _ctx_limit_int(
+                context_limits,
+                "group_msg_chars" if posture_scope == "group" else "private_msg_chars",
+                240,
+            )
             model["recent_dialogue"] = [
-                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:240]}
-                for item in recent[-4:]
+                {"speaker": item.get("speaker"), "message": str(item.get("text", ""))[:posture_chars]}
+                for item in recent[-posture_limit:]
                 if isinstance(item, dict) and item.get("speaker") in {"user", "assistant"}
                 and str(item.get("text", "")).strip()
             ]
@@ -1056,15 +1100,21 @@ def proactive_judge_prescreen_questions(*, multi_head: bool = True) -> dict:
     return deepcopy(PROACTIVE_JUDGE_PRESCREEN_QUESTION)
 
 
-def render_proactive_judge_prescreen_state(entry: dict) -> str:
+def render_proactive_judge_prescreen_state(
+    entry: dict,
+    *,
+    context_limits: Mapping[str, Any] | None = None,
+) -> str:
     draft_body = str(entry.get("body") or "")[:1200]
     local_info = entry.get("local") if isinstance(entry.get("local"), dict) else {}
+    proactive_limit = _ctx_limit_int(context_limits, "proactive_messages", 6)
+    proactive_chars = _ctx_limit_int(context_limits, "proactive_msg_chars", 240)
     recent_dialogue = []
-    for item in (entry.get("dialogue") or ())[-6:]:
+    for item in (entry.get("dialogue") or ())[-proactive_limit:]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
             recent_dialogue.append({
                 "role": str(item.get("role") or item.get("speaker") or ""),
-                "text": str(item.get("text") or "")[:240],
+                "text": str(item.get("text") or "")[:proactive_chars],
             })
     recent_history = []
     for item in (entry.get("history") or ())[-4:]:
@@ -1163,13 +1213,16 @@ def render_private_closing_state(
     *,
     recent_dialogue=(),
     last_assistant_closing: bool = False,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> str:
+    priv_limit = _ctx_limit_int(context_limits, "private_messages", 4)
+    priv_chars = _ctx_limit_int(context_limits, "private_msg_chars", 240)
     recent = []
-    for item in (recent_dialogue or ())[-4:]:
+    for item in (recent_dialogue or ())[-priv_limit:]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
             recent.append({
                 "speaker": str(item.get("speaker") or item.get("role") or ""),
-                "text": str(item.get("text") or "")[:240],
+                "text": str(item.get("text") or "")[:priv_chars],
             })
     facts = {
         "scope_kind": "private",
@@ -1267,16 +1320,19 @@ def render_post_gen_still_fits_state(
     new_group_messages=(),
     trigger_text: str = "",
     generation_elapsed_seconds: float = 0.0,
+    context_limits: Mapping[str, Any] | None = None,
 ) -> str:
+    msg_limit = _ctx_limit_int(context_limits, "post_gen_group_messages", 8)
+    msg_chars = _ctx_limit_int(context_limits, "group_msg_chars", 240)
     recent = []
-    for item in (new_group_messages or ())[-8:]:
+    for item in (new_group_messages or ())[-msg_limit:]:
         if isinstance(item, dict):
             speaker = str(item.get("display_name") or item.get("speaker") or item.get("speaker_id") or "")[:32]
-            text = str(item.get("text") or "")[:240]
+            text = str(item.get("text") or "")[:msg_chars]
             if text:
                 recent.append(f"{speaker}: {text}" if speaker else text)
         elif isinstance(item, str) and item.strip():
-            recent.append(item.strip()[:240])
+            recent.append(item.strip()[:msg_chars])
     facts: dict[str, Any] = {
         "scope_kind": "group",
         "generation_elapsed_seconds": round(max(0.0, float(generation_elapsed_seconds or 0.0)), 1),

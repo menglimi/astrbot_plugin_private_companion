@@ -5314,6 +5314,80 @@ window.CompanionModelsPage = (() => {
       return { ok: false, error: "自定义请求头 JSON 格式无效，请检查引号与逗号。" };
     }
   };
+  const LAYA_CONTEXT_KNOB_LIMITS = {
+    decision_private_context_messages: [4, 40],
+    decision_group_context_messages: [8, 60],
+    decision_debounce_context_messages: [2, 12],
+    decision_proactive_context_messages: [4, 24],
+    decision_background_context_messages: [6, 40],
+  };
+  const LAYA_TIER_PROFILES = {
+    gemini_decision: {
+      tier: "gemini_decision", label: "Gemini Decision 2", shortLabel: "Gemini Decision",
+      maxQuestions: 128, maxBatchTokens: 64000,
+      privateMsgs: 16, groupMsgs: 28, debounceMsgs: 4, proactiveMsgs: 12, backgroundMsgs: 20,
+    },
+    official_jev: {
+      tier: "official_jev", label: "官方原研 Jev", shortLabel: "官方原研 Jev",
+      maxQuestions: 64, maxBatchTokens: 32000,
+      privateMsgs: 12, groupMsgs: 24, debounceMsgs: 4, proactiveMsgs: 10, backgroundMsgs: 16,
+    },
+    compact_4b: {
+      tier: "compact_4b", label: "紧凑 4B / 本地", shortLabel: "本地 4B",
+      maxQuestions: 16, maxBatchTokens: 24000,
+      privateMsgs: 6, groupMsgs: 18, debounceMsgs: 2, proactiveMsgs: 6, backgroundMsgs: 12,
+    },
+  };
+  const layaNormalizeContextKnob = (key, raw, { snapMin = true } = {}) => {
+    const [low, high] = LAYA_CONTEXT_KNOB_LIMITS[key] || [0, 60];
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const rounded = Math.round(num);
+    if (rounded > high) return high;
+    if (snapMin && rounded < low) return low;
+    return rounded;
+  };
+  const layaResolveTierProfile = (draft, data) => {
+    const mode = String(draft?.mode || data?.mode || "local").trim().toLowerCase();
+    const fmt = String(draft?.request_format || data?.request_format || "native").trim().toLowerCase();
+    const endpoint = String(draft?.endpoint || data?.endpoint || "").trim().toLowerCase();
+    const pid = String(draft?.astrbot_provider_id || data?.astrbot_provider_id || "").trim();
+    let model = String(draft?.remote_model || "").trim();
+    let prov = null;
+    if (mode === "astrbot") {
+      const providers = Array.isArray(data?.astrbot_decision?.providers) ? data.astrbot_decision.providers : [];
+      const targetId = pid || String(data?.astrbot_decision?.default_provider_id || "").trim();
+      prov = providers.find(p => String(p?.id || "") === targetId) || providers.find(p => p?.is_default) || providers[0] || null;
+      if (prov) model = String(prov.model || prov.model_name || model || "").trim();
+    }
+    const modelLower = model.toLowerCase();
+    const tail = modelLower.split("/").pop() || "";
+    const pType = String(prov?.type || prov?.provider_type || "").toLowerCase();
+    const origin = `${endpoint} ${String(prov?.api_base || prov?.endpoint || "").toLowerCase()} ${pid.toLowerCase()} ${String(prov?.id || "").toLowerCase()}`;
+    if (mode === "local" || mode === "workers_ai" || fmt === "cloudflare") return LAYA_TIER_PROFILES.compact_4b;
+    if (origin.includes("tokenrhythm") || modelLower.includes("tokenrhythm")) return LAYA_TIER_PROFILES.compact_4b;
+    if (modelLower.includes("neohorse") || modelLower.includes("4b")) return LAYA_TIER_PROFILES.compact_4b;
+    if (mode === "gemini_decision" || modelLower.includes("gemini-decision") || modelLower.includes("gemini_decision") || pType.includes("gemini_decision")) {
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    const isOfficialJev = Boolean(tail) && !modelLower.includes("local") && !modelLower.includes("onnx") && tail !== "multilingual"
+      && (tail === "jev" || tail.startsWith("jev-") || tail === "decider" || tail.startsWith("decider-"));
+    if (prov?.supports_multimodal === true || prov?.supports_image_decisions === true) {
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    const provMaxQ = Number(prov?.max_questions || 0);
+    if (Number.isFinite(provMaxQ) && provMaxQ >= 64) {
+      if (isOfficialJev && pType.includes("system_one") && provMaxQ <= 64) return LAYA_TIER_PROFILES.official_jev;
+      return LAYA_TIER_PROFILES.gemini_decision;
+    }
+    if ((mode === "remote" || mode === "jev" || mode === "astrbot") && isOfficialJev) {
+      return LAYA_TIER_PROFILES.official_jev;
+    }
+    if (mode === String(data?.mode || "").toLowerCase() && !draft?.remote_model && data?.capability_tier && LAYA_TIER_PROFILES[data.capability_tier]) {
+      return LAYA_TIER_PROFILES[data.capability_tier];
+    }
+    return LAYA_TIER_PROFILES.compact_4b;
+  };
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
     astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
     request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
@@ -5327,6 +5401,11 @@ window.CompanionModelsPage = (() => {
     background_max_concurrency: Math.max(1, Math.min(8, Number.isFinite(Number(data.background_max_concurrency)) ? Math.round(Number(data.background_max_concurrency)) : 2)),
     max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
     max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
+    decision_private_context_messages: layaNormalizeContextKnob("decision_private_context_messages", data.decision_private_context_messages),
+    decision_group_context_messages: layaNormalizeContextKnob("decision_group_context_messages", data.decision_group_context_messages),
+    decision_debounce_context_messages: layaNormalizeContextKnob("decision_debounce_context_messages", data.decision_debounce_context_messages),
+    decision_proactive_context_messages: layaNormalizeContextKnob("decision_proactive_context_messages", data.decision_proactive_context_messages),
+    decision_background_context_messages: layaNormalizeContextKnob("decision_background_context_messages", data.decision_background_context_messages),
     multimodal_image_enabled: data.multimodal_image_enabled !== false,
     breaker_failure_threshold: Math.max(2, Math.min(10, Number.isFinite(Number(data.breaker_failure_threshold)) ? Math.round(Number(data.breaker_failure_threshold)) : 3)),
     breaker_cooldown_seconds: Math.max(5, Math.min(120, Number.isFinite(Number(data.breaker_cooldown_seconds)) ? Math.round(Number(data.breaker_cooldown_seconds)) : 15)),
@@ -5347,11 +5426,17 @@ window.CompanionModelsPage = (() => {
       "timeout_seconds", "local_model_path", "followup_confidence_threshold",
       "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency",
       "background_max_concurrency", "max_questions_per_request", "max_batch_tokens",
+      "decision_private_context_messages", "decision_group_context_messages",
+      "decision_debounce_context_messages", "decision_proactive_context_messages",
+      "decision_background_context_messages",
       "multimodal_image_enabled", "breaker_failure_threshold", "breaker_cooldown_seconds",
       "max_retries", "fallback_mode", "fallback_astrbot_provider_id",
       "fallback_endpoint", "fallback_remote_model",
     ].forEach(key => {
-      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key];
+      const nextVal = Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
+        ? layaNormalizeContextKnob(key, l.draft[key], { snapMin: true })
+        : l.draft[key];
+      if (nextVal !== saved[key]) changes[key] = nextVal;
     });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
@@ -6071,10 +6156,29 @@ window.CompanionModelsPage = (() => {
           </div>
         </section>
         <section class="model-laya-section" aria-label="运行与阈值调优">
-          <header class="model-laya-section-head">
-            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离与连续接话门槛（零输出 Token 分类批处理，不涉及生成温度）</span></div>
+          ${(() => {
+            const tierProfile = layaResolveTierProfile(l.draft, l.data);
+            const tierTone = tierProfile.tier === "gemini_decision" ? "g" : tierProfile.tier === "official_jev" ? "a" : "n";
+            const tierSummary = `${tierProfile.label} · 自动 ${tierProfile.maxQuestions} 题 / ${Math.round(tierProfile.maxBatchTokens / 1000)}K`;
+            const privAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：私聊 ${tierProfile.privateMsgs} 条 / 群聊 ${tierProfile.groupMsgs} 条；Gemini Decision：16 / 28；官方原研 Jev：12 / 24；本地 4B：6 / 18；手动范围 4–40 条）`;
+            const grpAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：群聊 ${tierProfile.groupMsgs} 条 / 私聊 ${tierProfile.privateMsgs} 条；Gemini Decision：28；官方原研 Jev：24；本地 4B：18；手动范围 8–60 条）`;
+            const debHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.debounceMsgs} 条；GD2 4 条 / 官方原研 Jev 4 条 / 本地 4B 2 条；手动范围 2–12 条，独立覆盖不随私聊主旋钮联动）`;
+            const proHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.proactiveMsgs} 条；GD2 12 条 / 官方原研 Jev 10 条 / 本地 4B 6 条；手动范围 4–24 条，独立覆盖不随私聊主旋钮联动）`;
+            const bgHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.backgroundMsgs} 条；GD2 20 条 / 官方原研 Jev 16 条 / 本地 4B 12 条；手动范围 6–40 条，独立覆盖角色干预与后台状态预筛）`;
+            return `<header class="model-laya-section-head">
+            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离、批处理容量与决策上下文条数（零输出 Token 分类批处理，不涉及生成温度）</span></div>
+            <span class="model-tag ${tierTone}" data-laya-tier-badge="${esc(tierProfile.tier)}">${esc(tierSummary)}</span>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 按三档模型自动适配（Gemini Decision 128 题 / 官方原研 Jev 64 题 / 本地与 4B 16 题）；超限时自动并行拆批不丢问题，可手动自定义 0–256", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 按三档模型自动适配（Gemini Decision 64K / 官方原研 Jev 32K 共享前缀 / 本地与 4B 24K 防 422）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}${layaField(l, "decision_private_context_messages", "私聊决策历史条数上限", privAutoHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}${layaField(l, "decision_group_context_messages", "群聊决策历史条数上限", grpAutoHelp, "number", "", "", {min: 0, max: 60, step: 1, inputmode: "numeric"})}</div>
+          <details class="model-laya-advanced-fold" data-collapsible-id="laya-subscene-context"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-subscene-context", false) : ""}>
+            <summary class="model-laya-advanced-summary"><span>细分场景上下文覆盖（默认按模型自动）</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
+            <div class="model-laya-fields model-laya-advanced-grid">
+              ${layaField(l, "decision_debounce_context_messages", "私聊防抖补话上下文条数", debHelp, "number", "", "", {min: 0, max: 12, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "decision_proactive_context_messages", "主动消息预筛上下文条数", proHelp, "number", "", "", {min: 0, max: 24, step: 1, inputmode: "numeric"})}
+              ${layaField(l, "decision_background_context_messages", "后台状态与干预上下文条数", bgHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}
+            </div>
+          </details>`;
+          })()}
           <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-advanced-resilience", false) : ""}>
             <summary class="model-laya-advanced-summary"><span>进阶传输、熔断阈值、并发与备用 Laya 容错通道</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
             <div class="model-laya-fields model-laya-advanced-grid">
@@ -6168,7 +6272,13 @@ window.CompanionModelsPage = (() => {
         ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "max_batch_tokens"
         ? Math.max(0, Math.min(1000000, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
+      : Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
+        ? layaNormalizeContextKnob(key, value, { snapMin: event.type === "change" })
         : value;
+    if (Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key) && event.type === "change") {
+      const snapped = l.draft[key];
+      if (String(t.value) !== String(snapped)) t.value = String(snapped);
+    }
     if (key === "followup_confidence_threshold") {
       const clamped = l.draft[key];
       const rangeEl = root?.querySelector?.(`[data-laya-range="${key}"]`);
@@ -6206,9 +6316,26 @@ window.CompanionModelsPage = (() => {
       const alertSlot = root?.querySelector?.("[data-laya-protocol-alert-slot]");
       if (alertSlot) {
         alertSlot.innerHTML = layaProtocolAlert(l, l.draft.mode || l.data?.mode || "local");
-        return;
       }
+      const tierBadge = root?.querySelector?.("[data-laya-tier-badge]");
+      if (tierBadge) {
+        const tp = layaResolveTierProfile(l.draft, l.data);
+        tierBadge.dataset.layaTierBadge = tp.tier;
+        tierBadge.className = `model-tag ${tp.tier === "gemini_decision" ? "g" : tp.tier === "official_jev" ? "a" : "n"}`;
+        tierBadge.textContent = `${tp.label} · 自动 ${tp.maxQuestions} 题 / ${Math.round(tp.maxBatchTokens / 1000)}K`;
+      }
+      if (alertSlot) return;
       renderAfterChange();
+      return;
+    }
+    if (key === "remote_model" || key === "astrbot_provider_id") {
+      const tierBadge = root?.querySelector?.("[data-laya-tier-badge]");
+      if (tierBadge) {
+        const tp = layaResolveTierProfile(l.draft, l.data);
+        tierBadge.dataset.layaTierBadge = tp.tier;
+        tierBadge.className = `model-tag ${tp.tier === "gemini_decision" ? "g" : tp.tier === "official_jev" ? "a" : "n"}`;
+        tierBadge.textContent = `${tp.label} · 自动 ${tp.maxQuestions} 题 / ${Math.round(tp.maxBatchTokens / 1000)}K`;
+      }
       return;
     }
     if (key === "enabled" || key === "mode" || key === "request_format") {
@@ -9278,7 +9405,10 @@ window.CompanionModelsPage = (() => {
         remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
         followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
         lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限',
-        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算'};
+        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算',
+        decision_private_context_messages:'私聊决策历史条数上限', decision_group_context_messages:'群聊决策历史条数上限',
+        decision_debounce_context_messages:'私聊防抖补话上下文条数', decision_proactive_context_messages:'主动消息预筛上下文条数',
+        decision_background_context_messages:'后台状态与干预上下文条数'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));

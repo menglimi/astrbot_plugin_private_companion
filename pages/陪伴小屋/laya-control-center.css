@@ -230,6 +230,8 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-bundle-chip{display:grid;gap:2px;min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft)}
 .laya-hub-bundle-chip b{color:var(--t-text-strong);font-size:var(--fs-micro);font-weight:600;overflow-wrap:anywhere}
 .laya-hub-bundle-chip small{color:var(--t-text-faint);font-size:var(--fs-micro);overflow-wrap:anywhere}
+.laya-hub-subctx-fold{margin-top:var(--sp-1)}
+.laya-hub-subctx-body{padding:var(--sp-3);border-top:1px solid var(--t-line)}
 
 /* Layer 3：可折叠「进阶阈值与分类维度」抽屉 */
 .laya-hub-advanced{border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface-raised);box-shadow:var(--t-shadow);scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)))}

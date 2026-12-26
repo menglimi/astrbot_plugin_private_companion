@@ -45,9 +45,30 @@ from companion_v2.decision.prompt import (
     render_turn_completeness_state, state_delta_question, turn_completeness_question,
 )
 from companion_v2.decision.store import (
-    CHAT_COMPLETIONS_ENDPOINT_REQUIRED, GEMINI_DECISION_ENDPOINT_REQUIRED,
-    MODE_MODELS, SYSTEMONE_ENDPOINT_REQUIRED,
-    WORKERS_AI_ENDPOINT_REQUIRED, _clean_windows_path, cached_multilingual_model, checkpoint_ready)
+    AUTO_DEFAULT_MAX_BATCH_TOKENS,
+    AUTO_DEFAULT_MAX_QUESTIONS,
+    AUTO_GD2_MAX_BATCH_TOKENS,
+    AUTO_OFFICIAL_JEV_MAX_BATCH_TOKENS,
+    CHAT_COMPLETIONS_ENDPOINT_REQUIRED,
+    DECISION_CONTEXT_KNOB_LIMITS,
+    DECISION_TIER_COMPACT_4B,
+    DECISION_TIER_GEMINI,
+    DECISION_TIER_OFFICIAL_JEV,
+    GEMINI_DECISION_AUTO_MAX_QUESTIONS,
+    GEMINI_DECISION_ENDPOINT_REQUIRED,
+    GEMINI_DECISION_SAFE_STATE_TOKENS,
+    MODE_MODELS,
+    OFFICIAL_JEV_AUTO_MAX_QUESTIONS,
+    OFFICIAL_JEV_SAFE_STATE_TOKENS,
+    SINGLE_QUESTION_SAFE_STATE_TOKENS,
+    SYSTEMONE_ENDPOINT_REQUIRED,
+    WORKERS_AI_ENDPOINT_REQUIRED,
+    _clean_windows_path,
+    cached_multilingual_model,
+    checkpoint_ready,
+    resolve_decision_capability_tier,
+    resolve_decision_context_limits,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -488,14 +509,10 @@ def _is_image_unsupported_error(error: object, *, question_count: int = 1) -> bo
     return bool(has_image_word and has_reject_word)
 
 
-AUTO_DEFAULT_MAX_QUESTIONS = 16
-GEMINI_DECISION_AUTO_MAX_QUESTIONS = 128
-AUTO_DEFAULT_MAX_BATCH_TOKENS = 24_000
 QUESTION_TEMPLATE_OVERHEAD_TOKENS = 120
-SINGLE_QUESTION_SAFE_STATE_TOKENS = 6_500
-GEMINI_DECISION_SAFE_STATE_TOKENS = 120_000
 GEMINI_DECISION_MAX_STATE_CHARS = 240_000
 GEMINI_DECISION_CLASSIFY_CHOICE_CHARS = 64_000
+OFFICIAL_JEV_CLASSIFY_CHOICE_CHARS = 24_000
 DECISION_SCORE_MAX_LEVELS = 255
 DECISION_MEDIA_RESOLUTIONS = frozenset({"low", "medium", "high", "ultra_high"})
 ADAPTIVE_CAP_TTL_SECONDS = 1800.0
@@ -602,35 +619,57 @@ def resolve_chunking_limits(
     provider_max_questions: int | None = None,
     learned_cap: tuple[int | None, int | None] | None = None,
     mode: str = "",
+    model: str = "",
+    endpoint: str = "",
     supports_multimodal: bool = False,
+    capability_tier: str = "",
 ) -> tuple[int, int | None]:
     """Resolve ``(effective_max_questions, effective_max_batch_tokens)`` honoring ``0 = auto``.
 
-    For ``gemini_decision`` (or providers advertising multimodal / ``max_questions >= 64``),
-    auto defaults to 128 questions per request with no artificial 24K Jev-4B batch ceiling
-    so multi-head bundles always fire in one shared-prefix HTTP request.
+    3-tier auto defaults:
+    - ``gemini_decision``: 128 questions, ``AUTO_GD2_MAX_BATCH_TOKENS = 64_000`` (shared-prefix).
+    - ``official_jev``: 64 questions, ``AUTO_OFFICIAL_JEV_MAX_BATCH_TOKENS = 32_000`` (shared-prefix).
+    - ``compact_4b`` (NeoHorse-Jev-4B / local / tokenrhythm / unknown): 16 questions, ``24_000`` tokens.
     """
     cfg_q = int(configured_max_questions) if isinstance(configured_max_questions, int) and not isinstance(configured_max_questions, bool) else 0
     cfg_bt = int(configured_max_batch_tokens) if isinstance(configured_max_batch_tokens, int) and not isinstance(configured_max_batch_tokens, bool) else 0
     prov_q = provider_max_questions if isinstance(provider_max_questions, int) and not isinstance(provider_max_questions, bool) and provider_max_questions > 0 else None
-    high_cap_backend = (
-        str(mode or "").strip().lower() == "gemini_decision"
-        or bool(supports_multimodal)
-        or (prov_q is not None and prov_q >= 64)
-    )
+
+    if capability_tier in {DECISION_TIER_GEMINI, DECISION_TIER_OFFICIAL_JEV, DECISION_TIER_COMPACT_4B}:
+        tier = capability_tier
+    else:
+        probe_settings: dict[str, Any] = {
+            "mode": str(mode or "").strip().lower(),
+            "remote_model": str(model or "").strip(),
+            "endpoint": str(endpoint or "").strip(),
+        }
+        probe_provider: dict[str, Any] | None = None
+        if supports_multimodal or prov_q is not None:
+            probe_provider = {
+                "supports_multimodal": bool(supports_multimodal),
+                **({"max_questions": prov_q} if prov_q is not None else {}),
+                **({"model": str(model or "").strip()} if model else {}),
+            }
+        tier = resolve_decision_capability_tier(probe_settings, provider=probe_provider)
 
     if cfg_q > 0:
         eff_q = cfg_q
     elif prov_q is not None:
         eff_q = prov_q
-    elif high_cap_backend:
+    elif tier == DECISION_TIER_GEMINI:
         eff_q = GEMINI_DECISION_AUTO_MAX_QUESTIONS
+    elif tier == DECISION_TIER_OFFICIAL_JEV:
+        eff_q = OFFICIAL_JEV_AUTO_MAX_QUESTIONS
     else:
         eff_q = AUTO_DEFAULT_MAX_QUESTIONS
 
     if cfg_bt > 0:
         eff_bt: int | None = cfg_bt
-    elif eff_q > AUTO_DEFAULT_MAX_QUESTIONS:
+    elif tier == DECISION_TIER_GEMINI:
+        eff_bt = AUTO_GD2_MAX_BATCH_TOKENS
+    elif tier == DECISION_TIER_OFFICIAL_JEV:
+        eff_bt = AUTO_OFFICIAL_JEV_MAX_BATCH_TOKENS
+    elif cfg_q > AUTO_DEFAULT_MAX_QUESTIONS:
         eff_bt = None
     else:
         eff_bt = AUTO_DEFAULT_MAX_BATCH_TOKENS
@@ -728,8 +767,8 @@ def trim_oversized_state_for_single_question(
     return state_text
 
 
-def is_retryable_payload_limit_error(error: BaseException) -> bool:
-    """Return True when a decision error indicates HTTP 422 / batch-size / question-count rejection."""
+def is_retryable_payload_limit_error(error: BaseException, *, question_count: int = 1) -> bool:
+    """Return True when a decision error indicates HTTP 422/413 (or 400 on >16q batch) rejection."""
     if not isinstance(error, LayaClientError):
         return False
     code = str(getattr(error, "code", "") or "")
@@ -741,15 +780,22 @@ def is_retryable_payload_limit_error(error: BaseException) -> bool:
         "laya_transport_failed",
         "laya_contract_invalid",
         "laya_facts_invalid",
+        "laya_multimodal_unsupported",
     }:
         return False
     http_status = getattr(error, "http_status", None)
     if http_status is not None:
-        return http_status in (413, 422)
+        if http_status in (413, 422):
+            return True
+        if http_status == 400 and question_count > AUTO_DEFAULT_MAX_QUESTIONS:
+            return not _is_image_unsupported_error(error, question_count=question_count)
+        return False
     reason = str(getattr(error, "reason", "") or "")
     lowered = reason.lower()
     if re.search(r"\b(?:413|422)\b", lowered):
         return True
+    if question_count > AUTO_DEFAULT_MAX_QUESTIONS and re.search(r"\b400\b", lowered):
+        return not _is_image_unsupported_error(error, question_count=question_count)
     return any(
         marker in lowered or marker in reason
         for marker in (
@@ -758,6 +804,7 @@ def is_retryable_payload_limit_error(error: BaseException) -> bool:
             "上游拒绝请求内容或输入长度",
             "请求参数不符合协议",
             "too many questions",
+            "max_questions",
             "payload too large",
             "max_num_batched_tokens",
             "context length",
@@ -765,12 +812,14 @@ def is_retryable_payload_limit_error(error: BaseException) -> bool:
     )
 
 
-def _is_question_count_limit_error(error: BaseException) -> bool:
+def _is_question_count_limit_error(error: BaseException, *, question_count: int = 1) -> bool:
+    if question_count > AUTO_DEFAULT_MAX_QUESTIONS and error_http_status(error) == 400:
+        return True
     reason = str(getattr(error, "reason", "") or "")
     lowered = reason.lower()
     return any(
         marker in lowered or marker in reason
-        for marker in ("jev_invalid_request", "请求参数不符合协议", "too many questions")
+        for marker in ("jev_invalid_request", "请求参数不符合协议", "too many questions", "max_questions")
     )
 
 
@@ -2332,6 +2381,11 @@ class LayaDecisionClient:
                  background_max_concurrency: int = 2,
                  max_questions_per_request: int = 0,
                  max_batch_tokens: int = 0,
+                 decision_private_context_messages: int = 0,
+                 decision_group_context_messages: int = 0,
+                 decision_debounce_context_messages: int = 0,
+                 decision_proactive_context_messages: int = 0,
+                 decision_background_context_messages: int = 0,
                  multimodal_image_enabled: bool = True,
                  breaker_failure_threshold: int = _BREAKER_FAILURE_THRESHOLD,
                  breaker_cooldown_seconds: int = int(_BREAKER_BACKOFF_STEPS[0]),
@@ -2351,9 +2405,12 @@ class LayaDecisionClient:
         self.mode = mode
         self.request_format = request_format
         self.local_model_path = local_model_path
+        # Preserve whether the operator explicitly named a model so unknown custom
+        # endpoints with blank model fields stay in the conservative compact_4b tier.
+        self._explicit_model = str(model or "").strip()
         # Every backend keeps its own pinned default; an empty field means
         # "use it", never "use the local checkpoint's name".
-        self.model = str(model or "").strip() or MODE_MODELS[mode]
+        self.model = self._explicit_model or MODE_MODELS[mode]
         self.astrbot_context = astrbot_context
         self.astrbot_provider_id = astrbot_provider_id.strip()
         self.endpoint, self.transport = "", None
@@ -2390,6 +2447,18 @@ class LayaDecisionClient:
         if isinstance(max_batch_tokens, int) and not isinstance(max_batch_tokens, bool):
             max_bt = max(0, min(1_000_000, max_batch_tokens))
         self.max_batch_tokens = max_bt
+        for knob_name, raw_knob in (
+            ("decision_private_context_messages", decision_private_context_messages),
+            ("decision_group_context_messages", decision_group_context_messages),
+            ("decision_debounce_context_messages", decision_debounce_context_messages),
+            ("decision_proactive_context_messages", decision_proactive_context_messages),
+            ("decision_background_context_messages", decision_background_context_messages),
+        ):
+            low, high = DECISION_CONTEXT_KNOB_LIMITS[knob_name]
+            coerced = 0
+            if isinstance(raw_knob, int) and not isinstance(raw_knob, bool) and raw_knob > 0:
+                coerced = max(low, min(high, raw_knob))
+            setattr(self, knob_name, coerced)
         self.multimodal_image_enabled = bool(multimodal_image_enabled)
         self.breaker_failure_threshold = (
             max(2, min(10, breaker_failure_threshold))
@@ -2416,24 +2485,67 @@ class LayaDecisionClient:
 
     @staticmethod
     def question_limit(values: dict, context=None) -> int | None:
-        """Respect advertised limits. The 16-head default is specific to NeoHorse Jev."""
+        """Respect advertised limits and 3-tier exact model capability profiles."""
+        cfg_q = values.get("max_questions_per_request")
+        if type(cfg_q) is int and not isinstance(cfg_q, bool) and cfg_q > 0:
+            return cfg_q
         mode = str(values.get("mode") or "").strip().lower()
-        if mode == "gemini_decision":
-            cfg_q = values.get("max_questions_per_request")
-            if type(cfg_q) is int and cfg_q > 0:
-                return cfg_q
+        provider = (
+            resolve_astrbot_decision_provider(context, values.get("astrbot_provider_id") or None)
+            if mode == "astrbot"
+            else None
+        )
+        tier = resolve_decision_capability_tier(values, provider=provider, astrbot_context=context)
+        if tier == DECISION_TIER_GEMINI:
+            if provider is not None:
+                config = getattr(provider, "provider_config", None)
+                config = config if isinstance(config, Mapping) else {}
+                capacity = getattr(provider, "max_questions", None) or config.get("max_questions")
+                if type(capacity) is int and not isinstance(capacity, bool) and capacity > 0:
+                    return capacity
             return GEMINI_DECISION_AUTO_MAX_QUESTIONS
+        if tier == DECISION_TIER_OFFICIAL_JEV:
+            if provider is not None:
+                config = getattr(provider, "provider_config", None)
+                config = config if isinstance(config, Mapping) else {}
+                capacity = getattr(provider, "max_questions", None) or config.get("max_questions")
+                if type(capacity) is int and not isinstance(capacity, bool) and capacity > 0:
+                    return capacity
+            return OFFICIAL_JEV_AUTO_MAX_QUESTIONS
         model = values.get("remote_model") or ""
-        if mode == "astrbot":
-            provider = resolve_astrbot_decision_provider(context, values.get("astrbot_provider_id") or None)
+        if provider is not None:
             config = getattr(provider, "provider_config", None)
             config = config if isinstance(config, Mapping) else {}
             capacity = getattr(provider, "max_questions", None) or config.get("max_questions")
-            if type(capacity) is int and capacity > 0:
-                return capacity
+            if type(capacity) is int and not isinstance(capacity, bool) and capacity > 0:
+                return min(capacity, AUTO_DEFAULT_MAX_QUESTIONS)
             model = config.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "")
         name = str(model).rsplit("/", 1)[-1].casefold()
-        return 16 if name == "neohorse-jev-4b" else None
+        endpoint = str(values.get("endpoint") or "").casefold()
+        pid = str(values.get("astrbot_provider_id") or "").casefold()
+        if "neohorse" in name or "4b" in name or "tokenrhythm" in endpoint or "tokenrhythm" in pid:
+            return AUTO_DEFAULT_MAX_QUESTIONS
+        return None
+
+    @property
+    def capability_tier(self) -> str:
+        """Return exact 3-tier capability classification for this client."""
+        provider = (
+            resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+            if self.mode == "astrbot"
+            else None
+        )
+        return resolve_decision_capability_tier(self, provider=provider, astrbot_context=self.astrbot_context)
+
+    @property
+    def context_limits(self) -> dict[str, Any]:
+        """Return effective 3-tier + manual override decision context limits for this client."""
+        provider = (
+            resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+            if self.mode == "astrbot"
+            else None
+        )
+        return resolve_decision_context_limits(self, provider=provider, astrbot_context=self.astrbot_context)
     @property
     def multimodal_image_capabilities(self) -> dict[str, Any]:
         """Return structured image-decision capabilities for the active backend."""
@@ -2875,34 +2987,15 @@ class LayaDecisionClient:
         return (self.mode, origin, self.model, scope)
 
     def _is_high_capacity_decision_backend(self) -> bool:
-        """Return True for Gemini Decision / shared-prefix high-capacity decision backends."""
-        if self.mode == "gemini_decision":
-            return True
-        if self.mode == "astrbot":
-            provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
-            if provider is None:
-                return False
-            cfg = getattr(provider, "provider_config", None)
-            cfg = cfg if isinstance(cfg, Mapping) else {}
-            cap = getattr(provider, "max_questions", None) or cfg.get("max_questions")
-            if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 64:
-                return True
-            if bool(
-                getattr(provider, "supports_multimodal", False)
-                or getattr(provider, "supports_image_decisions", False)
-            ):
-                return True
-            p_type = str(cfg.get("type") or getattr(provider, "provider_type", "") or "").strip().lower()
-            model = str(cfg.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "") or "").strip().lower()
-            if "gemini_decision" in p_type or "gemini-decision" in model:
-                return True
-        return False
+        """Return True for Gemini Decision (128q / multimodal) backends."""
+        return self.capability_tier == DECISION_TIER_GEMINI
 
     def _provider_advertised_max_questions(self) -> int | None:
+        tier = self.capability_tier
         if self.mode == "gemini_decision":
             return GEMINI_DECISION_AUTO_MAX_QUESTIONS
         if self.mode != "astrbot":
-            return None
+            return OFFICIAL_JEV_AUTO_MAX_QUESTIONS if tier == DECISION_TIER_OFFICIAL_JEV else None
         provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
         if provider is None:
             return None
@@ -2910,9 +3003,13 @@ class LayaDecisionClient:
         cfg = cfg if isinstance(cfg, Mapping) else {}
         cap = getattr(provider, "max_questions", None) or cfg.get("max_questions")
         if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            if tier == DECISION_TIER_COMPACT_4B:
+                return min(cap, AUTO_DEFAULT_MAX_QUESTIONS)
             return cap
-        if self._is_high_capacity_decision_backend():
+        if tier == DECISION_TIER_GEMINI:
             return GEMINI_DECISION_AUTO_MAX_QUESTIONS
+        if tier == DECISION_TIER_OFFICIAL_JEV:
+            return OFFICIAL_JEV_AUTO_MAX_QUESTIONS
         return None
 
     def _lane_semaphore(self, lane: str) -> asyncio.Semaphore | None:
@@ -2941,14 +3038,17 @@ class LayaDecisionClient:
         """Unified dispatch across all 6 modes with adaptive parallel chunking, 422 bisection, lane isolation, and circuit breaker."""
         resolved_lane = normalize_laya_lane(lane) or self.lane
         effective_timeout = self._effective_timeout(timeout_seconds, lane=resolved_lane)
-        high_cap_backend = self._is_high_capacity_decision_backend()
-        rendered_state = model_state if raw_state else render_model_state(model_state)
+        ctx_limits = self.context_limits
+        tier = str(ctx_limits["tier"])
+        high_cap_backend = tier == DECISION_TIER_GEMINI
+        shared_prefix_backend = bool(ctx_limits["shared_prefix"])
+        rendered_state = (
+            model_state
+            if raw_state
+            else render_model_state(model_state, context_limits=ctx_limits)
+        )
         if self.mode != "local":
-            safe_state_tokens = (
-                GEMINI_DECISION_SAFE_STATE_TOKENS
-                if high_cap_backend
-                else SINGLE_QUESTION_SAFE_STATE_TOKENS
-            )
+            safe_state_tokens = int(ctx_limits["safe_state_tokens"])
             rendered_state = trim_oversized_state_for_single_question(
                 rendered_state,
                 max_state_tokens=safe_state_tokens,
@@ -3033,14 +3133,17 @@ class LayaDecisionClient:
             provider_max_questions=self._provider_advertised_max_questions(),
             learned_cap=get_laya_adaptive_cap(cap_key),
             mode=self.mode,
+            model=self._explicit_model,
+            endpoint=self.endpoint,
             supports_multimodal=high_cap_backend,
+            capability_tier=tier,
         )
         planned_chunks = pack_question_chunks(
             rendered_state,
             questions,
             max_questions=eff_max_q,
             max_batch_tokens=eff_max_bt,
-            shared_prefix=high_cap_backend,
+            shared_prefix=shared_prefix_backend,
         )
         chunk_stats = {
             "chunks_planned": len(planned_chunks),
@@ -3121,36 +3224,38 @@ class LayaDecisionClient:
                 if (
                     len(chunk_questions) >= 2
                     and depth < MAX_ADAPTIVE_BISECTION_DEPTH
-                    and is_retryable_payload_limit_error(error)
+                    and is_retryable_payload_limit_error(error, question_count=len(chunk_questions))
                 ):
                     items = list(chunk_questions.items())
-                    mid = len(items) // 2
-                    left = dict(items[:mid])
-                    right = dict(items[mid:])
+                    half = max(1, len(items) // 2)
+                    if len(items) > AUTO_DEFAULT_MAX_QUESTIONS:
+                        step = min(half, AUTO_DEFAULT_MAX_QUESTIONS)
+                    else:
+                        step = half
+                    sub_chunks = [dict(items[idx : idx + step]) for idx in range(0, len(items), step)]
                     chunk_stats["bisected"] = True
                     chunk_est = estimate_chunk_batch_tokens(
                         rendered_state,
                         chunk_questions,
-                        shared_prefix=high_cap_backend,
+                        shared_prefix=shared_prefix_backend,
                     )
-                    if _is_question_count_limit_error(error):
-                        record_laya_adaptive_cap(cap_key, max_questions=max(1, mid))
+                    if _is_question_count_limit_error(error, question_count=len(chunk_questions)) or len(items) > AUTO_DEFAULT_MAX_QUESTIONS:
+                        record_laya_adaptive_cap(cap_key, max_questions=max(1, step))
                     else:
                         record_laya_adaptive_cap(
                             cap_key,
-                            max_questions=max(1, mid) if eff_max_bt is None else None,
+                            max_questions=max(1, step) if eff_max_bt is None else None,
                             max_batch_tokens=max(4000, int(chunk_est * 0.70)),
                         )
                     logger.info(
-                        "[CompanionV2] Laya 检测到端点负载/题数受限（422），自动并行二分拆批重试 "
-                        "mode=%s orig=%d split=%d+%d depth=%d",
+                        "[CompanionV2] Laya 检测到端点负载/题数受限（400/422），自动并行拆批重试 "
+                        "mode=%s orig=%d split=%s depth=%d",
                         self.mode,
                         len(chunk_questions),
-                        len(left),
-                        len(right),
+                        "+".join(str(len(part)) for part in sub_chunks),
                         depth + 1,
                     )
-                    return await _merge_chunks([left, right], depth + 1)
+                    return await _merge_chunks(sub_chunks, depth + 1)
                 raise
 
         async def _merge_chunks(chunks, depth):
@@ -3311,7 +3416,7 @@ class LayaDecisionClient:
         if not str(facts.get("user_text", "")).strip():
             raise LayaClientError("laya_facts_invalid", "turn completeness classification requires text")
         questions = turn_completeness_question(facts)
-        state = render_turn_completeness_state(facts)
+        state = render_turn_completeness_state(facts, context_limits=self.context_limits)
         raw_result, local_runtime = await self._invoke(
             state,
             questions,
@@ -3383,7 +3488,7 @@ class LayaDecisionClient:
         if not str(facts.get("user_text", "")).strip():
             raise LayaClientError("laya_facts_invalid", "passive posture classification requires user_text")
         questions = passive_posture_question(facts)
-        state = render_passive_posture_state(facts)
+        state = render_passive_posture_state(facts, context_limits=self.context_limits)
         raw_result, local_runtime = await self._invoke(
             state,
             questions,
@@ -3548,10 +3653,11 @@ class LayaDecisionClient:
         if not allowed:
             raise LayaClientError("laya_facts_invalid", "choice classification requires allowed choices")
         questions = {head: question}
+        tier = self.capability_tier
         choice_char_cap = (
             GEMINI_DECISION_CLASSIFY_CHOICE_CHARS
-            if self._is_high_capacity_decision_backend()
-            else 8000
+            if tier == DECISION_TIER_GEMINI
+            else (OFFICIAL_JEV_CLASSIFY_CHOICE_CHARS if tier == DECISION_TIER_OFFICIAL_JEV else 8000)
         )
         model_state = str(state or "")[:choice_char_cap]
         raw_result, local_runtime = await self._invoke(
@@ -3587,7 +3693,7 @@ class LayaDecisionClient:
         if not isinstance(dialogue, (list, tuple)) or not dialogue:
             raise LayaClientError("laya_facts_invalid", "state delta classification requires a non-empty dialogue slice")
         questions = state_delta_question(facts)
-        state = render_state_delta_state(facts)
+        state = render_state_delta_state(facts, context_limits=self.context_limits)
         raw_result, local_runtime = await self._invoke(
             state,
             questions,
