@@ -113,6 +113,14 @@ DECISION_TIER_PROFILES: dict[str, dict[str, Any]] = {
 
 
 DEFAULT_DECISION_FIELDS = {name: True for name in CONFIGURABLE_DECISION_FIELDS}
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+
+
+def _normalize_api_key(value: str) -> str:
+    cleaned = value.lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
 
 
 # The model each backend pins when the operator leaves `remote_model` empty.
@@ -788,6 +796,11 @@ class LayaSettingsStore:
             } else 4096
             if type(values[key]) is not str or len(values[key]) > limit:
                 raise LayaSettingsError("laya_config_invalid", f"{key} 配置无效")
+        values["endpoint"] = values["endpoint"].strip()
+        values["fallback_endpoint"] = values["fallback_endpoint"].strip()
+        values["remote_model"] = values["remote_model"].strip()
+        values["api_key"] = _normalize_api_key(values["api_key"])
+        values["fallback_api_key"] = _normalize_api_key(values["fallback_api_key"])
         values["astrbot_provider_id"] = values["astrbot_provider_id"].strip()
         values["fallback_astrbot_provider_id"] = values["fallback_astrbot_provider_id"].strip()
         values["fallback_remote_model"] = values["fallback_remote_model"].strip()
@@ -981,10 +994,12 @@ class LayaSettingsStore:
             if type(changes["decision_fields"]) is not dict:
                 raise LayaSettingsError("laya_config_invalid", "decision_fields 配置无效")
             next_values["decision_fields"] = {**current["decision_fields"], **changes["decision_fields"]}
-        if "api_key" in changes and changes["api_key"] == "":
-            next_values["api_key"] = current["api_key"]
-        if "fallback_api_key" in changes and changes["fallback_api_key"] == "":
-            next_values["fallback_api_key"] = current["fallback_api_key"]
+        for secret_key in ("api_key", "fallback_api_key"):
+            if secret_key in changes and type(changes[secret_key]) is str:
+                if len(changes[secret_key]) > 4096:
+                    raise LayaSettingsError("laya_config_invalid", f"{secret_key} 配置无效")
+                normalized_secret = _normalize_api_key(changes[secret_key])
+                next_values[secret_key] = current[secret_key] if normalized_secret == "" else normalized_secret
         # `proxy` follows the opposite rule. The page echoes the saved address, so
         # a key that is present but empty is the operator's "direct connection"
         # choice and must be stored as such; only a missing key keeps the current

@@ -7,7 +7,9 @@ from copy import deepcopy
 from dataclasses import asdict, fields as dataclass_fields
 import hmac
 import json
+import logging
 from math import isfinite
+import re
 
 from astrbot.api.web import request
 
@@ -50,6 +52,34 @@ from .service_balance_provider import balance_provider_choices
 
 
 PREFIX = "/astrbot_plugin_private_companion/host-options"
+logger = logging.getLogger(__name__)
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+_BALANCE_SECRET_FIELDS = ("api_key", "advanced_api_key", "advanced_access_token", "advanced_proxy_url")
+
+
+def _normalize_bearer_secret(value: str) -> str:
+    cleaned = value.lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _redact_balance_error(error: object, config: object = None) -> str:
+    text = f"{type(error).__name__}: {error}"
+    if isinstance(config, dict):
+        group = config.get("service_balance")
+        if isinstance(group, dict):
+            secrets = [
+                str(group.get(name)) for name in _BALANCE_SECRET_FIELDS
+                if isinstance(group.get(name), str) and group.get(name)
+            ]
+            for secret in sorted(set(secrets), key=len, reverse=True):
+                text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"https?://[^\s]+", "[URL]", text, flags=re.I)
+    text = re.sub(r"(?i)\b(?:api[_-]?key|token|secret|password|authorization)\b\s*[:=]\s*\S+", "[REDACTED]", text)
+    text = re.sub(r"\bBearer\s+\S+", "Bearer [REDACTED]", text, flags=re.I)
+    text = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}", "[REDACTED]", text)
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:320]
 VOICE_SWITCHES = ("enabled", "singsing_enabled")
 VOICE_FIELDS = frozenset((*VOICE_SWITCHES, "probability", "private_probability", "group_probability"))
 POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_probability", "back_times",
@@ -1088,13 +1118,23 @@ class HostOptionsWebAPI:
         if type(enabled) is not bool:
             raise TaskError("host_options_invalid", "advanced balance mode must be boolean")
         settings["advanced_enabled"] = enabled
-        def secret(name, limit):
+        def secret(name, limit, *, strip_bearer=True):
             value = changes.get(name, "")
             clear = changes.get("clear_" + name, False)
             if (type(clear) is not bool or type(value) is not str or len(value) > limit
-                    or any(ord(char) < 32 for char in value) or clear and value):
+                    or any(ord(char) < 32 for char in value)):
                 raise TaskError("host_options_invalid", "check the balance credential fields")
-            return "" if clear else value or settings.get(name, "")
+            cleaned = _normalize_bearer_secret(value) if strip_bearer else value.strip()
+            if clear and cleaned:
+                raise TaskError("host_options_invalid", "check the balance credential fields")
+            if clear:
+                return ""
+            if cleaned:
+                return cleaned
+            existing = settings.get(name, "")
+            if isinstance(existing, str) and existing:
+                return _normalize_bearer_secret(existing) if strip_bearer else existing.strip()
+            return ""
         if enabled:
             binding = changes.get("advanced_from_astrbot", settings.get("advanced_from_astrbot", False))
             identifier = changes.get("advanced_provider_id", settings.get("advanced_provider_id", ""))
@@ -1119,7 +1159,7 @@ class HostOptionsWebAPI:
             settings["advanced_access_token"] = secret("advanced_access_token", 4096)
             if not binding:
                 settings["advanced_api_key"] = secret("advanced_api_key", 4096)
-                settings["advanced_proxy_url"] = secret("advanced_proxy_url", 2048)
+                settings["advanced_proxy_url"] = secret("advanced_proxy_url", 2048, strip_bearer=False)
         else:
             url = changes.get("url", settings.get("url", ""))
             user_id = changes.get("user_id", settings.get("user_id", ""))
@@ -1155,9 +1195,19 @@ class HostOptionsWebAPI:
             try:
                 observation = await asyncio.wait_for(port.fetch(), timeout=12)
             except asyncio.TimeoutError as error:
+                logger.warning(
+                    "[CompanionV2] 余额查询测试超时 provider=%s timeout=12s",
+                    getattr(port, "provider", "unknown"),
+                )
                 raise TaskError("balance_test_timeout", "余额查询超时，请核对地址、服务状态或代理。") from error
             except Exception as error:
                 failure = balance_failure_data(error)
+                logger.warning(
+                    "[CompanionV2] 余额查询测试失败 provider=%s state=%s error=%s",
+                    getattr(port, "provider", "unknown"),
+                    failure.get("state", "unavailable"),
+                    _redact_balance_error(error, getattr(self.controller, "config", None)),
+                )
                 if port.provider == "script":
                     return outcome_response(Outcome.success({"tested": True, "available": False,
                         "provider": port.provider, "provider_label": port.provider_label,
@@ -1172,7 +1222,11 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             return outcome_response(Outcome.failed("host_options_request_invalid", "check the balance test request"))
-        except OSError:
+        except OSError as error:
+            logger.warning(
+                "[CompanionV2] 余额查询测试网络异常 error=%s",
+                _redact_balance_error(error, getattr(self.controller, "config", None)),
+            )
             return outcome_response(Outcome.failed("balance_test_failed", "NewAPI could not be reached."))
 
     @staticmethod

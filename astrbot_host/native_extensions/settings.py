@@ -7,7 +7,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from uuid import uuid4
+
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
 
 
 def merged(defaults, saved):
@@ -58,6 +61,21 @@ class ExtensionSettings(dict):
         key = name.casefold()
         return any(part in key for part in ("token", "secret", "password", "cookie", "api_key", "access_key",
                                            "sessdata", "auth_code", "authorization"))
+
+    @staticmethod
+    def _strip_bearer_secret(name):
+        key = name.casefold()
+        if any(part in key for part in ("password", "cookie", "sessdata")):
+            return False
+        return any(part in key for part in ("api_key", "access_token", "token", "authorization"))
+
+    @staticmethod
+    def _strip_url_or_model_field(name):
+        key = name.casefold()
+        return (
+            key in {"base_url", "api_base", "url", "endpoint", "proxy", "model"}
+            or key.endswith(("_url", "_base", "_endpoint", "_proxy", "_model"))
+        )
 
     def public(self):
         def redact(value):
@@ -118,7 +136,19 @@ class ExtensionSettings(dict):
                                 values["__template_key"] = template
                             rows.append(values)
                         value = rows
-                    if self.secret(key) and value == "":
+                    if type(value) is str:
+                        if self.secret(key):
+                            cleaned = value.lstrip()
+                            if cleaned and self._strip_bearer_secret(key):
+                                cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+                            else:
+                                cleaned = cleaned.strip()
+                            if cleaned == "":
+                                continue
+                            value = cleaned
+                        elif self._strip_url_or_model_field(key):
+                            value = value.strip()
+                    elif self.secret(key) and value == "":
                         continue
                     result[key] = value
             return result

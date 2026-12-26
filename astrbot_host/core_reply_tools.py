@@ -1034,6 +1034,25 @@ class CoreReplyToolSession:
         from .core_reply_background_research import is_background_research_enabled
         return is_background_research_enabled(self.application, self.prepared)
 
+    def _semantic_manifest_token(self):
+        """Return semantic.db settings revision and closed state for manifest cache keys."""
+        tools = getattr(self.application, "tools", None)
+        semantic = getattr(tools, "semantic", None)
+        if semantic is None:
+            return None
+        closed = bool(getattr(semantic, "closed", False))
+        sem_store = getattr(semantic, "store", None)
+        sem_settings_fn = getattr(sem_store, "settings", None)
+        sem_revision = None
+        if callable(sem_settings_fn):
+            try:
+                sem_cfg = sem_settings_fn()
+                if isinstance(sem_cfg, Mapping):
+                    sem_revision = sem_cfg.get("revision")
+            except Exception:
+                sem_revision = None
+        return (sem_revision, closed)
+
     def _manifest_cache_key(self, revision, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
         if revision is None:
@@ -1147,15 +1166,18 @@ class CoreReplyToolSession:
             grp_people_external,
             self._background_research_enabled(),
             _field(self.prepared, "native_input") is not None,
+            self._semantic_manifest_token(),
         )
 
     def catalog(self, *, include_folded_capabilities: bool = False):
         app = self.application
         # A private grant can change while a tool is awaiting a model response.
         revision = capability_config_epoch_token(getattr(app, "runtime", None))
+        semantic_token = self._semantic_manifest_token()
+        turn_token = (revision, semantic_token) if revision is not None else None
         cache_slot = bool(include_folded_capabilities)
         cached_turn = self._catalog_cache.get(cache_slot)
-        if revision is not None and cached_turn is not None and cached_turn[0] == revision:
+        if turn_token is not None and cached_turn is not None and cached_turn[0] == turn_token:
             return cached_turn[1]
         app.require_running()
         cache_key = self._manifest_cache_key(
@@ -1166,7 +1188,7 @@ class CoreReplyToolSession:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                self._catalog_cache[cache_slot] = (revision, cached)
+                self._catalog_cache[cache_slot] = (turn_token, cached)
                 return cached
         result = self._build_catalog(
             include_folded_capabilities=include_folded_capabilities,
@@ -1179,7 +1201,7 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-            self._catalog_cache[cache_slot] = (revision, result)
+            self._catalog_cache[cache_slot] = (turn_token, result)
         return result
 
     def _build_catalog(self, *, include_folded_capabilities: bool = False):

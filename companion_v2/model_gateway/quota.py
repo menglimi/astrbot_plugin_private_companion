@@ -162,12 +162,22 @@ def _validate_proxy(proxy_url: object) -> str:
     return text
 
 
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+
+
+def _normalize_bearer_secret(value: str) -> str:
+    cleaned = value.lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def _validate_secret(value: object, *, field: str, limit: int = MAX_SECRET_CHARS) -> str:
     if value is None or value == "":
         return ""
     if type(value) is not str or len(value) > limit or any(ord(ch) < 32 for ch in value):
         raise QuotaSettingsError("quota_config_invalid", f"{field}格式无效")
-    return value.strip()
+    return _normalize_bearer_secret(value)
 
 
 def slugify_station_id(name: str, existing_ids: Iterable[str] = ()) -> str:
@@ -1715,7 +1725,10 @@ class QuotaStationStore:
                 existing = existing_map.get(station_id)
 
             if existing is not None:
-                incoming_token = str(raw.get("auth_token") or "").strip()
+                raw_token = raw.get("auth_token")
+                if raw_token is not None and type(raw_token) is not str:
+                    raise QuotaSettingsError("quota_config_invalid", "访问令牌/API Key格式无效")
+                incoming_token = _normalize_bearer_secret(raw_token or "")
                 incoming_proxy = str(raw.get("proxy_url") or "").strip()
                 if clear_token and incoming_token:
                     raise QuotaSettingsError("quota_config_invalid", "请不要同时填写新令牌并勾选清除令牌")

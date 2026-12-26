@@ -962,6 +962,8 @@ class SemanticWebAPI:
             )
             if action == "configure":
                 result = await service.configure(data["changes"], data["revision"])
+                from .core_reply_tools import clear_core_reply_tool_caches
+                clear_core_reply_tool_caches()
                 await asyncio.to_thread(self.recheck, selection, service, context, username=username)
                 invalidate_perception_cache(self.controller, "semantic")
                 return self.response({"settings": result})
