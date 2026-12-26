@@ -1,4 +1,8 @@
-"""Project confirmed Game terminal receipts into private, sourced experiences."""
+"""Deprecated legacy Game receipt ingestion shim (retired with built-in ``game.native``).
+
+Kept non-breakingly for import and SQLite cursor compatibility; external game
+integrations now communicate through CEP v2 instead of built-in ``game.*`` actions.
+"""
 
 import json
 
