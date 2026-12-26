@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -453,6 +454,16 @@ def _legacy_options(value, previous):
     return encoded
 
 
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+
+
+def _normalize_api_key(value: str) -> str:
+    cleaned = value.lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def _connection(value, previous, *, allow_idle_unload: bool = False):
     from companion_v2.references.prompt_adapter import MODEL_FAMILY_SET, normalize_model_family
 
@@ -477,10 +488,16 @@ def _connection(value, previous, *, allow_idle_unload: bool = False):
     key = result.get("api_key", "")
     if not isinstance(key, str) or type(clear) is not bool:
         raise NativeImageError("invalid_configuration")
-    result["api_key"] = "" if clear else key or previous.get("api_key", "")
+    cleaned_key = _normalize_api_key(key)
+    previous_key = previous.get("api_key", "")
+    fallback_key = _normalize_api_key(previous_key) if isinstance(previous_key, str) else ""
+    result["api_key"] = "" if clear else cleaned_key or fallback_key
     raw = result.get("base_url", "")
     if not isinstance(raw, str):
         raise NativeImageError("invalid_configuration")
+    raw = raw.strip()
+    if "base_url" in result:
+        result["base_url"] = raw
     if raw:
         try:
             url = urlsplit(raw)
@@ -591,7 +608,11 @@ def save_configuration(plugin, revision, changes):
         # An old page can still post the 7.0.7 default ``standard`` for a GPT
         # Image endpoint.  It is not a protocol value there, so it is migrated to
         # "server default" instead of rejecting the save; dall-e keeps it.
-        quality, response_format = project_endpoint_fields(item)
+        cleaned_model = item["model"].strip()
+        cleaned_base_url = item["base_url"].strip() if isinstance(item.get("base_url"), str) else item.get("base_url", "")
+        quality, response_format = project_endpoint_fields(
+            {**item, "model": cleaned_model, "base_url": cleaned_base_url}
+        )
         headers = {} if clear_headers else item.get("custom_headers", previous.get(identifier, {}).get("custom_headers", {}))
         if headers in (None, ""):
             headers = {}
@@ -610,7 +631,7 @@ def save_configuration(plugin, revision, changes):
             raise NativeImageError("invalid_configuration")
         connection = _connection({key:value for key,value in item.items() if key in
             {"base_url", "api_key", "api_key_set", "api_key_hint", "clear_api_key", "timeout_seconds"}}, previous.get(identifier, {}))
-        normalized.append({**item, "name": item["name"].strip(),
+        normalized.append({**item, "name": item["name"].strip(), "model": cleaned_model,
                            "size_label": item.get("size_label", f"{item.get('width')}x{item.get('height')}"),
                            **connection, "custom_headers": headers, "ratio": ratio, "quality": quality,
                            "response_format": response_format,
@@ -695,4 +716,14 @@ def save_configuration(plugin, revision, changes):
         if provider is None:
             raise NativeImageError("image_provider_unavailable")
     plugin._native_v2_mode = candidate["enabled"]
+    try:
+        from ...model_route_material import clear_image_configuration_cache
+        clear_image_configuration_cache()
+    except Exception:
+        pass
+    try:
+        from ...image_access import clear_image_access_cache
+        clear_image_access_cache()
+    except Exception:
+        pass
     return public_configuration(plugin)

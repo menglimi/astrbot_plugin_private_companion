@@ -41,6 +41,14 @@ async function testChineseLocalizationNoRawJargon() {
     items: [
       {timestamp: "2026-12-06T12:00:00Z", kind: "proactive", status: "sent", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "delivered", latency_ms: 250, owner: "proactive.contact"},
       {timestamp: "2026-12-06T11:59:00Z", kind: "inbound", status: "skipped", scope_kind: "group", scope_key: "qq:group:g1", reason_code: "group_llm_blocked", latency_ms: 0, owner: "inbound.intake"},
+      {timestamp: "2026-12-06T11:58:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "native_endpoint_rejected", latency_ms: 120, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:57:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "native_endpoints_rejected", latency_ms: 150, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:56:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "backend_request_invalid", latency_ms: 90, owner: "image.edit"},
+      {timestamp: "2026-12-06T11:55:00Z", kind: "background", status: "unknown", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "backend_result_unconfirmed", latency_ms: 6000, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:54:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "comfyui_rejected", latency_ms: 80, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:53:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "sd_webui_rejected", latency_ms: 80, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:52:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "backend_rate_limited", latency_ms: 60, owner: "image.generate"},
+      {timestamp: "2026-12-06T11:51:00Z", kind: "background", status: "failed", scope_kind: "private", scope_key: "qq:private:u1", reason_code: "custom_upstream_rejected", latency_ms: 60, owner: "image.generate"},
     ],
   });
 
@@ -51,10 +59,19 @@ async function testChineseLocalizationNoRawJargon() {
   assert.match(html, /待核实/);
   assert.match(html, /已成功投递/);
   assert.match(html, /本群陪伴回复已暂停/);
+  assert.match(html, /生图端点拒绝了本次请求/);
+  assert.match(html, /所有已配置生图端点均拒绝了请求/);
+  assert.match(html, /生图请求参数或参考图不被该后端接受/);
+  assert.match(html, /生图结果尚未收到上游确认回执/);
+  assert.match(html, /ComfyUI 拒绝了本次工作流请求/);
+  assert.match(html, /SD WebUI 拒绝了本次生图请求/);
+  assert.match(html, /生图服务触发限流/);
+  assert.match(html, /上游服务拒绝了本次请求/);
   assert.match(html, /主动联系/);
   assert.match(html, /入站准入过滤/);
-  // Must NOT show raw English status parentheses or developer table names!
+  // Must NOT show raw English status parentheses, raw image error codes in visible text, or developer table names!
   assert.doesNotMatch(html, /\(sent\)|\(skipped\)|\(failed\)|\(queued\)/);
+  assert.doesNotMatch(html, /<span class="audit-reason">(?:native_endpoint_rejected|native_endpoints_rejected|backend_request_invalid|backend_result_unconfirmed|comfyui_rejected|sd_webui_rejected)<\/span>/);
   assert.doesNotMatch(html, /Delivery Audit/);
   assert.doesNotMatch(html, /conversation_native_turns/);
 }

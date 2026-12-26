@@ -641,6 +641,26 @@ class ContentPolicyErrorFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(op4["error"], "native_endpoints_rejected")
         self.assertIsNone(adapter4.operation_error_detail({"context": self.ctx}, op4["id"]))
 
+        # 4. Non-auth 400 parameter rejection exposes sanitized detail (no secrets/URLs)
+        param_400 = json.dumps({
+            "error": {
+                "message": "Unsupported size 832x1216 on https://api.syuan.org/v1 Bearer sk-secret1234567890",
+                "param": "size",
+                "code": "invalid_value",
+            }
+        }).encode("utf-8")
+        self.http.reply(_gen_url("a.example.test"), _FakeResponse(param_400, status=400))
+        adapter5, op5 = await self._run_owner(cfg_single, "ep-400-size")
+        self.assertEqual(op5["error"], "native_endpoints_rejected")
+        detail5 = adapter5.operation_error_detail({"context": self.ctx}, op5["id"])
+        self.assertIsNotNone(detail5)
+        self.assertIn("Unsupported size 832x1216", detail5)
+        self.assertNotIn("sk-secret1234567890", detail5)
+        self.assertNotIn("https://api.syuan.org", detail5)
+        guided5 = failure_guidance(op5["error"], "failed", action="image.generate", upstream_detail=detail5)
+        self.assertIn("接口返回：", guided5["reason"])
+        self.assertIn("Unsupported size 832x1216", guided5["reason"])
+
     def test_failure_guidance_distinguishes_content_policy_refusal_from_backend_outage(self):
         for code in ("native_endpoint_rejected", "native_endpoints_rejected"):
             self.assertEqual(retry_disposition_for(code, "failed"), "stop")

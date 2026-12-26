@@ -3165,6 +3165,25 @@ class ModelWebAPI:
             return self._response(Outcome.failed(
                 "model_storage_unavailable", "model storage is temporarily unavailable"))
 
+    def _invalidate_image_runtime_caches(self):
+        """Clear in-memory image config, chat-image readiness, and tool manifest caches."""
+        try:
+            from .core_reply_tools import clear_core_reply_tool_caches
+            clear_core_reply_tool_caches()
+            return
+        except Exception:
+            pass
+        try:
+            from .model_route_material import clear_image_configuration_cache
+            clear_image_configuration_cache()
+        except Exception:
+            pass
+        try:
+            from .image_access import clear_image_access_cache
+            clear_image_access_cache()
+        except Exception:
+            pass
+
     async def image_save(self):
         try:
             data = _document(await request.body(), {"enabled"}, limit=1024)
@@ -3172,13 +3191,30 @@ class ModelWebAPI:
             if type(enabled) is not dict or set(enabled) != IMAGE_ACTIONS or any(
                     type(value) is not bool for value in enabled.values()):
                 raise ValueError("invalid native image switches")
+            should_auto_reconnect = False
             async with self.controller._control_lock:
                 self._authorized()
                 registry = self.controller.native_extensions
                 write_image_settings(Path(self.controller.data_root) / IMAGE_SETTINGS, enabled)
                 if registry is not None:
                     registry.set_image_enabled(enabled)
-                invalidate_perception_cache(self.controller, "model")
+                should_auto_reconnect = (
+                    any(enabled.values())
+                    and not self._image_host_registered()
+                    and callable(getattr(self.controller, "reconnect_native", None))
+                )
+            if should_auto_reconnect:
+                try:
+                    await self.controller.reconnect_native()
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 保存生图开关后自动重连执行器失败 error_type=%s",
+                        type(exc).__name__,
+                    )
+            self._invalidate_image_runtime_caches()
+            invalidate_perception_cache(self.controller, "model")
+            async with self.controller._control_lock:
+                self._authorized()
                 return self._response(Outcome.success(self._image_projection()))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3632,8 +3668,9 @@ class ModelWebAPI:
         return api
 
     def _image_host_registered(self):
-        registry = self.controller.native_extensions
-        session = self.controller.session or self.controller.last_session
+        registry = getattr(self.controller, "native_extensions", None)
+        base = getattr(self.controller, "controller", self.controller)
+        session = getattr(base, "session", None) or getattr(base, "last_session", None)
         if registry is None or session is None:
             return False
         declarations = [item for item in registry.declarations()
@@ -3987,6 +4024,7 @@ class ModelWebAPI:
                 )
                 data["status"] = status
                 data["message"] = message
+            self._invalidate_image_runtime_caches()
             invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(data))
         except TaskError as error:
@@ -4100,6 +4138,7 @@ class ModelWebAPI:
                 async with self.controller._control_lock:
                     result["host_registered"] = bool(self._image_host_registered())
                     result["auto_reconnected"] = reconnected
+            self._invalidate_image_runtime_caches()
             invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:

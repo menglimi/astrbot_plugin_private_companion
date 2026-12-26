@@ -108,6 +108,11 @@ async def _set_group_image(controller, session, target, route, enable, at):
                 native._ensure_installation(lease)
             if hasattr(native, "reconcile_service"):
                 await native.reconcile_service("image")
+        try:
+            from .core_reply_tools import clear_core_reply_tool_caches
+            clear_core_reply_tool_caches()
+        except Exception:
+            pass
     return enable
 
 

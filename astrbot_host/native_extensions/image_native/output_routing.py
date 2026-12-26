@@ -24,7 +24,7 @@ from .comfyui_service import ComfyUIIdleUnloader
 from .image_native_client import ObjectInfoCache
 from .nai_backend import NAIImageBackend
 from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoint_timeout_seconds,
-                                   image_model_family, is_xai_image_host,
+                                   image_model_family, is_official_openai_image_host, is_xai_image_host,
                                    normalize_comfyui_idle_unload_seconds, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
@@ -165,6 +165,17 @@ _PARAMETER_ERROR_MARKERS = (
     "unsupported parameter",
     "unknown field",
     "additional properties are not allowed",
+)
+_RESPONSE_FORMAT_REJECT_MARKERS = (
+    "unknown",
+    "unrecognized",
+    "unsupported",
+    "not supported",
+    "invalid",
+    "unexpected",
+    "not permitted",
+    "not allowed",
+    "extra",
 )
 CREDENTIAL_REFUSAL_MARKERS = (
     "invalid_api_key", "invalid api key", "incorrect api key",
@@ -615,6 +626,46 @@ class Rejected(NativeImageError):
         diagnostic = {"endpoint_id": endpoint_id, "status": status, "reason": reason,
                       "detail": detail, "retry_after": retry_after, "scope": scope}
         super().__init__(code, diagnostics=(diagnostic,), unconfirmed=False)
+
+
+def _is_response_format_rejection(failure: Rejected) -> bool:
+    """Whether a definitive 400/422 refusal specifically rejects ``response_format``."""
+    if failure.status not in {400, 422} or failure.scope != SCOPE_ENDPOINT:
+        return False
+    detail = str(failure.detail or "").lower()
+    if "response_format" not in detail:
+        return False
+    return "param=response_format" in detail or any(
+        marker in detail for marker in _RESPONSE_FORMAT_REJECT_MARKERS
+    )
+
+
+def _build_openai_request_kwargs(operation: str, platform: str, body: dict, references, *,
+                                 mask_payload: tuple[bytes, bytes] | None = None) -> dict:
+    if operation == "mask_edit":
+        assert mask_payload is not None
+        source_png, mask_rgba_png = mask_payload
+        form = aiohttp.FormData()
+        for key, value in body.items():
+            form.add_field(key, str(value))
+        form.add_field("image", source_png, filename="image.png", content_type="image/png")
+        form.add_field("mask", mask_rgba_png, filename="mask.png", content_type="image/png")
+        return {"data": form}
+    if operation == "edit":
+        if platform == XAI_PLATFORM:
+            return {"json": body}
+        if platform == DOUBAO_PLATFORM:
+            body["image"] = [_reference_data_url(reference.data) for reference in references]
+            return {"json": body}
+        form = aiohttp.FormData()
+        for key, value in body.items():
+            form.add_field(key, str(value))
+        field_name = "image" if len(references) == 1 else "image[]"
+        for index, reference in enumerate(references, start=1):
+            form.add_field(field_name, reference.data, filename=f"reference-{index}.png",
+                           content_type="image/png")
+        return {"data": form}
+    return {"json": body}
 
 
 def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool = False) -> str:
@@ -1155,13 +1206,24 @@ class OnlineImageBackend:
             )
             kwargs = {"json": body}
         else:
-            size_label = str(config.get("size_label") or "").strip().upper()
-            if platform == "agnes" and config.get("size_label") in {"1K", "2K", "3K", "4K"}:
-                size = config["size_label"]
+            raw_size_label = str(config.get("size_label") or "").strip()
+            size_label = raw_size_label.upper()
+            model_family = image_model_family(config.get("model", ""))
+            if platform == "agnes" and size_label in {"1K", "2K", "3K", "4K"}:
+                size = size_label
             elif requested_ratio:
                 size = openai_aspect_size(config, requested_ratio)
             elif platform == DOUBAO_PLATFORM and size_label in DOUBAO_SIZE_LABELS:
                 size = size_label
+            elif (platform in {"openai", "openrouter"}
+                  and model_family != "dall-e"
+                  and size_label == "AUTO"):
+                size = "auto"
+            elif (platform in {"openai", "openrouter"}
+                  and model_family != "dall-e"
+                  and not is_official_openai_image_host(base)
+                  and size_label in {"1K", "2K", "3K", "4K"}):
+                size = raw_size_label
             else:
                 size = f"{config['width']}x{config['height']}"
             # The optional request fields follow the model's protocol.  The official
@@ -1207,18 +1269,16 @@ class OnlineImageBackend:
             elif accepted["quality"]:
                 body["quality"] = accepted["quality"]
             kwargs = None
+        mask_payload = None
         if invocation.operation == "mask_edit":
             sources = [ref for ref in references if getattr(ref, "role", "") == "edit_source"]
             masks = [ref for ref in references if getattr(ref, "role", "") == "edit_mask"]
             if len(sources) != 1 or len(masks) != 1:
                 raise NativeImageError("mask_references_unavailable", unconfirmed=False)
-            source_png, mask_rgba_png = _openai_mask_png_bytes(sources[0].data, masks[0].data)
-            form = aiohttp.FormData()
-            for key, value in body.items():
-                form.add_field(key, str(value))
-            form.add_field("image", source_png, filename="image.png", content_type="image/png")
-            form.add_field("mask", mask_rgba_png, filename="mask.png", content_type="image/png")
-            kwargs = {"data": form}
+            mask_payload = _openai_mask_png_bytes(sources[0].data, masks[0].data)
+            kwargs = _build_openai_request_kwargs(
+                invocation.operation, platform, body, references, mask_payload=mask_payload,
+            )
         elif invocation.operation == "edit":
             max_reference_images = (xai_reference_limit(config) if platform == XAI_PLATFORM
                                     else config.get("max_reference_images", MAX_REFERENCE_IMAGES))
@@ -1230,24 +1290,7 @@ class OnlineImageBackend:
                                reason="reference_limit",
                                detail=f"max={max_reference_images} provided={len(references)}",
                                switchable=True, kind=REJECTED_REQUEST, scope=SCOPE_ENDPOINT)
-            if platform == XAI_PLATFORM:
-                # xAI edits take JSON ``image``/``images`` objects (Files API
-                # ids); they are filled in after the references are uploaded.
-                kwargs = {"json": body}
-            elif platform == DOUBAO_PLATFORM:
-                # Volcengine Ark Seedream 4.0+ accepts reference images inline as
-                # JSON ``image: [data_url, ...]`` on /images/generations.
-                body["image"] = [_reference_data_url(reference.data) for reference in references]
-                kwargs = {"json": body}
-            else:
-                form = aiohttp.FormData()
-                for key, value in body.items():
-                    form.add_field(key, str(value))
-                field_name = "image" if len(references) == 1 else "image[]"
-                for index, reference in enumerate(references, start=1):
-                    form.add_field(field_name, reference.data, filename=f"reference-{index}.png",
-                                   content_type="image/png")
-                kwargs = {"data":form}
+            kwargs = _build_openai_request_kwargs(invocation.operation, platform, body, references)
         else:
             kwargs = {"json":body}
         headers = ({"Authorization": "Bearer " + config["api_key"]}
@@ -1288,15 +1331,39 @@ class OnlineImageBackend:
                                  parameters=parameters, reference_roles=[ref.role for ref in references],
                                  boundary="http_request_body")
                 request_started = True
-                async with session.post(url, headers=submit_headers, allow_redirects=False,
-                                        **self._api_request_options(url), **kwargs) as response:
-                    if response.status >= 300:
-                        failure = await self._failure(response, secrets)
-                        if minimax_h3 and isinstance(failure, Rejected):
-                            # Never automatically resubmit an H3 generation.
-                            failure.switchable = False
-                        raise failure
-                    raw = await self._read(response)
+                can_strip_response_format = (
+                    platform in {"openai", "openrouter"}
+                    and image_model_family(config.get("model", "")) == "gpt-image"
+                    and isinstance(body, dict)
+                    and bool(body.get("response_format"))
+                )
+                retried_without_response_format = False
+                while True:
+                    async with session.post(url, headers=submit_headers, allow_redirects=False,
+                                            **self._api_request_options(url), **kwargs) as response:
+                        if response.status >= 300:
+                            failure = await self._failure(response, secrets)
+                            if (can_strip_response_format and not retried_without_response_format
+                                    and isinstance(failure, Rejected)
+                                    and _is_response_format_rejection(failure)):
+                                # OpenAI-strict relays reject ``response_format`` on
+                                # ``gpt-image-*`` with 400/422 (definitive, unbilled).
+                                # Retry once without ``response_format`` while preserving
+                                # explicit opt-in for compatible gateways that accept it.
+                                retried_without_response_format = True
+                                body.pop("response_format", None)
+                                kwargs = _build_openai_request_kwargs(
+                                    invocation.operation, platform, body, references,
+                                    mask_payload=mask_payload,
+                                )
+                                await checked(before_dispatch)
+                                continue
+                            if minimax_h3 and isinstance(failure, Rejected):
+                                # Never automatically resubmit an H3 generation.
+                                failure.switchable = False
+                            raise failure
+                        raw = await self._read(response)
+                        break
             except NativeImageError:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:

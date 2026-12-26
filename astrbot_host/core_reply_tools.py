@@ -1087,6 +1087,40 @@ class CoreReplyToolSession:
             getattr(app, "relay_settings", None) is not None,
             phone_configured,
         )
+        native_port = getattr(app, "native_tool_port", None)
+        image_state_key = ()
+        if native_port is not None:
+            img_enabled = getattr(native_port, "image_enabled", None)
+            img_enabled_key = (
+                tuple(sorted((str(k), bool(v)) for k, v in img_enabled.items()))
+                if isinstance(img_enabled, Mapping)
+                else None
+            )
+            img_ops = None
+            api_getter = getattr(native_port, "image_extension_api", None)
+            if callable(api_getter):
+                try:
+                    img_api = api_getter()
+                    img_provider = (
+                        img_api.companion_v2_native()
+                        if img_api is not None and callable(getattr(img_api, "companion_v2_native", None))
+                        else None
+                    )
+                    img_backend = getattr(getattr(img_provider, "owner", None), "backend", None)
+                    if img_backend is not None:
+                        img_ops = (
+                            getattr(img_backend, "revision", None),
+                            tuple(getattr(img_backend, "operations", ()) or ()),
+                        )
+                except Exception:
+                    img_ops = None
+            image_cfg_fp = None
+            try:
+                from .model_route_material import image_configuration_fingerprint
+                image_cfg_fp = image_configuration_fingerprint(native_port)
+            except Exception:
+                image_cfg_fp = None
+            image_state_key = (img_enabled_key, img_ops, image_cfg_fp)
         return (
             revision,
             id(app),
@@ -1105,6 +1139,7 @@ class CoreReplyToolSession:
             group_sensitive_tools_allowed(runtime, context) if scope.kind is ScopeKind.GROUP else False,
             platform_name,
             ext_key,
+            image_state_key,
             tools_catalog_actions,
             component_flags,
             mem_external,

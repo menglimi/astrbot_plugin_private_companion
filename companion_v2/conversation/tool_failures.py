@@ -210,8 +210,9 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
                         "可建议稍微调整画面描述，或明确指定换用其他已启用的画风/生图路线后再试；不要误报为生图后端故障。"
                     ),
                 }
+            detail_clause = f"（接口返回：{clean_detail}）" if clean_detail else ""
             return {
-                "reason": "生图后端拒绝了本次请求，未生成图片。",
+                "reason": f"生图后端拒绝了本次请求{detail_clause}，未生成图片。",
                 "next_step": "本轮请停止自动重试，如实告知对方生图后端退回了本次请求；如需排查可在陪伴小屋查看生图端点与回执诊断。",
             }
         if disposition == "input_invalid":

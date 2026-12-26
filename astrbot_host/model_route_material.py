@@ -59,6 +59,18 @@ def _image_config_file_fingerprint(api):
     return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
 
 
+def _image_backend_revision(api):
+    getter = getattr(api, "companion_v2_native", None)
+    if not callable(getter):
+        return None
+    try:
+        provider = getter()
+        backend = getattr(getattr(provider, "owner", None), "backend", None)
+        return getattr(backend, "revision", None)
+    except Exception:
+        return None
+
+
 def image_configuration_fingerprint(native_tool_port):
     """Return a lightweight fingerprint for the active image extension config file, or None."""
     api = _resolve_image_extension_api(native_tool_port)
@@ -67,7 +79,7 @@ def image_configuration_fingerprint(native_tool_port):
     fp = _image_config_file_fingerprint(api)
     if fp is None:
         return None
-    return (id(api), getattr(api, "enabled", True), fp)
+    return (id(api), getattr(api, "enabled", True), fp, _image_backend_revision(api))
 
 KEYWORDS = ("模型", "视觉", "生图", "画图", "语音", "tts", "provider")
 INSTRUCTION = (
@@ -106,7 +118,7 @@ def _image_configuration(native_tool_port):
         return None
     fp = _image_config_file_fingerprint(api)
     if fp is not None:
-        cache_key = (getattr(api, "enabled", True), fp)
+        cache_key = (getattr(api, "enabled", True), fp, _image_backend_revision(api))
         now_mono = time.monotonic()
         with _IMAGE_CONFIG_CACHE_LOCK:
             cached = _IMAGE_CONFIG_CACHE.get(api)

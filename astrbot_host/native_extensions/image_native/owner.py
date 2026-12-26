@@ -114,6 +114,19 @@ class NativeImageOwner:
             # Only a failure carrying positive proof that nothing executed may be
             # turned into a retryable ``failed``; everything else stays ``unknown``.
             if isinstance(exc, NativeImageError):
+                if exc.diagnostics:
+                    safe_diags = [
+                        {key: item[key] for key in ("endpoint_id", "status", "reason", "scope", "detail", "retry_after")
+                         if isinstance(item, dict) and item.get(key) not in (None, "")}
+                        for item in tuple(exc.diagnostics)[:4]
+                    ]
+                    logger.warning(
+                        "[CompanionV2][image] operation rejected op=%s code=%s unconfirmed=%s diagnostics=%s",
+                        operation["id"],
+                        exc.code,
+                        exc.unconfirmed,
+                        safe_diags,
+                    )
                 return self._interrupted(invocation.scope_key, operation["id"], exc.code,
                                          unconfirmed=exc.unconfirmed, diagnostics=exc.diagnostics)
             stage = "persist" if accepting else "execute"
