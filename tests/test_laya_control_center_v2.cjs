@@ -62,7 +62,7 @@ function createV2Harness({
           "active_extension_control", "reply_intent", "reply_style", "temporal_recall_scope",
           "group_image_reference",
         ],
-        head_count: 17,
+        head_count: 21,
       },
       memory_companion_laya: mcDetected
         ? {
@@ -439,13 +439,13 @@ function createV2Harness({
   };
 }
 
-test("Single-Source Contract: 17 intent heads parity, zero stale '4–16'/'16 个语义头'/models-page copy, all group cadence/sticker + 13 pre-existing keys exposed", () => {
+test("Single-Source Contract: 21 intent heads parity, zero stale '4–16'/'16 个语义头'/models-page copy, all group cadence/sticker + 13 pre-existing keys exposed", () => {
   const bundlePy = fs.readFileSync(path.join(ROOT, "companion_v2/decision/turn_intent_bundle.py"), "utf8");
   const coreBlock = bundlePy.match(/CORE_HEADS\s*=\s*\(([\s\S]*?)\)/);
   const condBlock = bundlePy.match(/CONDITIONAL_HEADS\s*=\s*\(([\s\S]*?)\)/);
   assert.ok(coreBlock && condBlock, "turn_intent_bundle.py must declare CORE_HEADS and CONDITIONAL_HEADS");
   const backendHeads = [...coreBlock[1].matchAll(/"([a-z_]+)"/g), ...condBlock[1].matchAll(/"([a-z_]+)"/g)].map(m => m[1]);
-  assert.equal(backendHeads.length, 17, "Expected 17 semantic heads in turn_intent_bundle.py");
+  assert.equal(backendHeads.length, 21, "Expected 21 semantic heads in turn_intent_bundle.py");
 
   const layaJs = readPage("laya-control-center.js");
   assert.doesNotMatch(layaJs, /4–16/);

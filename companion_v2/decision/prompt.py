@@ -1011,7 +1011,48 @@ PROACTIVE_JUDGE_PRESCREEN_QUESTION = {
 }
 
 
+PROACTIVE_JUDGE_QUALITY_LEVELS = (
+    "很差：生硬套话、明显突兀、自说自话或违背语境",
+    "偏弱：略显刻意机械或与对话脱节，需重写",
+    "一般：方向尚可但措辞略平淡，可由复核模型微调",
+    "不错：表达自然合时宜，符合角色口吻",
+    "极佳：真诚自然、恰逢其时且富有鲜活个性",
+)
+
+PROACTIVE_JUDGE_MULTIHEAD_QUESTIONS = {
+    **PROACTIVE_JUDGE_PRESCREEN_QUESTION,
+    "proactive_draft_quality": {
+        "type": "score",
+        "instructions": "综合自然度、角色口吻贴合度与语境衔接，对这条主动私聊草稿给出 5 档质量评分。",
+        "criteria": list(PROACTIVE_JUDGE_QUALITY_LEVELS),
+    },
+    "proactive_is_duplicate": {
+        "type": "noul",
+        "instructions": "判断这条主动草稿是否在重复近期私聊内容或已发过的主动消息（换措辞重提同一件事也算重复）。",
+        "criteria": {
+            "true": "与近期私聊或近期主动历史高度重复、反复打扰。",
+            "false": "提供了新进展、新关切或自然不重复的互动。",
+        },
+    },
+    "proactive_timing_ok": {
+        "type": "noul",
+        "instructions": "结合当前时段、角色作息状态与连续未回复次数，判断此刻发出这条主动消息在时机与节奏上是否合适。",
+        "criteria": {
+            "true": "当前时段、作息状态与互动节奏合适，发出不会显得突兀或过度打扰。",
+            "false": "当前时段冲突（如深夜作息矛盾）或连续未回复打扰过度，不适合此刻发送。",
+        },
+    },
+}
+
+
 def proactive_judge_prescreen_question() -> dict:
+    return deepcopy(PROACTIVE_JUDGE_PRESCREEN_QUESTION)
+
+
+def proactive_judge_prescreen_questions(*, multi_head: bool = True) -> dict:
+    """Return single-pass multi-head prescreen questions (triage + 5-level score + duplicate/timing noul)."""
+    if multi_head:
+        return deepcopy(PROACTIVE_JUDGE_MULTIHEAD_QUESTIONS)
     return deepcopy(PROACTIVE_JUDGE_PRESCREEN_QUESTION)
 
 
