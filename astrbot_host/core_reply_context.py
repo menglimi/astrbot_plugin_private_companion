@@ -730,6 +730,7 @@ class _MaterialSection:
     instruction: str
     materials: tuple[dict, ...]
     instruction_only_render: bool = False
+    pin_member_ids: frozenset[str] | None = None
 
     def render(self):
         if self.instruction_only_render:
@@ -1253,6 +1254,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 local_day=pin_day,
                 section=section_name,
                 loader=lambda: live_text,
+                active_ids=live.pin_member_ids if isinstance(live, _MaterialSection) else None,
             )
             if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
                 deferred_delta.append(live)
@@ -1727,11 +1729,16 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 ready_material = _ready(material)
                 if not ready_material:
                     return ""
-                return _material_section(
+                section = _material_section(
                     title, instruction, ready_material,
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                     transform=normalize_pinned_timestamps,
                 )
+                if section_name == "self_review":
+                    # The owner already rechecks expiry, withdrawal and evidence on every turn.
+                    # Keep identifiers out of the prompt and compare them before reusing a pin.
+                    return replace(section, pin_member_ids=frozenset(item.contribution_id for item in ready_material))
+                return section
 
             _pin_static_section(
                 section_name,
