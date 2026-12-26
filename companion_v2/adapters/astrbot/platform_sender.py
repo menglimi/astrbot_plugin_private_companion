@@ -84,7 +84,7 @@ class AstrBotPlatformSender:
 
     def _session(self, scope, *, platform_name=""):
         kind = MessageType.GROUP_MESSAGE if scope.kind is ScopeKind.GROUP else MessageType.FRIEND_MESSAGE
-        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name in {"wechat_native", "discord"}
+        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name in {"wechat_native", "discord", "webchat"}
                       else scope.native_scope_id)
         return MessageSession(scope.platform, kind, session_id)
 
@@ -111,7 +111,7 @@ class AstrBotPlatformSender:
                 chain.append(At(qq=str(component.value)))
             elif component.kind == "face":
                 chain.append(Plain(text=f"[QQ表情 {component.value}]")
-                             if platform_name in ("wechat_native", "telegram", "douyin")
+                             if platform_name in ("wechat_native", "telegram", "douyin", "webchat")
                              else Face(id=int(component.value)))
             else:
                 raise ValueError("component kind is unsupported by the AstrBot session transport")

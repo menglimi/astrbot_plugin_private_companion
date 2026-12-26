@@ -165,13 +165,16 @@ PROACTIVE_TEST_SUGGESTIONS = {
     "model_budget_soft_deferred": "本次 proactive.compose 被本地每日软限额暂缓；检查软限额设置，额度恢复后再测。",
     "persona_review_denied": "检查 proactive.judge 的 Provider、角色设定和拒绝理由；调整后重新验收，不能绕过人格复核。",
     "delivery_result_unknown": "投递结果未知；核对核心管理员私聊与平台消息记录。确认是否收到前不要重试本次测试。",
-    "delivery_failed": "检查 OneBot 私聊连接、机器人在线状态和平台返回错误；确认没有收到后，再用新的验收尝试重测。",
+    "delivery_failed": "检查当前消息平台的私聊连接、机器人在线状态和平台返回错误；确认没有收到后，再用新的验收尝试重测。",
     "setup_core_window_ambiguous": "检查已配置私聊目标的核心用户身份；主动测试只会发送到唯一且当前有效的核心管理员私聊窗口。",
     "host_persona_binding_changed": "绑定已按当前窗口自动修复；若反复出现，请在「开始使用」重新确认管理员私聊窗口。",
-    "host_account_unavailable": "在 AstrBot 的账号设置里确认该 Bot 已登录并在线，然后重新测试；错误详情里带着具体的平台与账号。",
-    "host_account_offline": "当前账号尚未在线连接 AstrBot。请先确认微信/QQ 适配器已登录在线，再重试需要私聊上下文的操作。",
-    "host_context_unavailable": "当前角色尚未解析到私聊会话上下文。请先确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。",
+    "host_account_unavailable": "在 AstrBot 的平台设置里确认该 Bot 已启用并在线，然后重新测试；错误详情里带着具体的平台与账号。",
+    "host_account_offline": "当前账号尚未在线连接 AstrBot。请先确认对应消息平台适配器已启动并在线，再重试需要私聊上下文的操作。",
+    "host_context_unavailable": "当前角色尚未解析到私聊会话上下文。请先确认对应消息平台已在线，并给机器人发送任意一条私聊消息以建立会话。",
     "host_platform_unavailable": "确认 AstrBot 里仍存在这条平台实例；改名或重建平台后，回「账号与会话」重新核对映射。",
+    "host_platform_changed": "绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致；请在「账号与会话」核对平台绑定后重试。",
+    "host_account_changed": "绑定的 Bot 账号身份发生变化；请回「账号与会话」重新核对平台与 Bot 账号后重试。",
+    "host_account_identity_unavailable": "当前平台尚未提供可核验的 Bot 账号身份；请确认适配器已就绪并重载后重试。",
     "host_persona_window_unbound": "打开「账号与会话」，在角色映射里给这个私聊窗口补上它现在使用的人格；或在 AstrBot 里把该会话的人格改回已映射的那个，保存后重新测试。",
     "host_persona_unmapped": "这台 Bot 还没有任何人格映射；先在「账号与会话」把角色人格绑定到当前 Bot，再重新测试。",
     "task_lane_full": "本次测试没有抢到后台任务通道，还没开始生成。稍等几十秒再测；同一通道也被自动主动消息、人格复核、记忆反思共用，bot 较忙时可把「运行环境 → 后台任务槽」调到 2 以上。",
@@ -194,6 +197,9 @@ PROACTIVE_TEST_FAILURE_LABELS = {
     "authorization_expired": ("authorization", "当前 Dashboard 身份的管理授权已过期"),
     "authorization_not_active": ("authorization", "当前 Dashboard 身份的管理授权尚未生效"),
     "host_persona_binding_changed": ("binding", "管理员私聊绑定已变化"),
+    "host_platform_changed": ("binding", "绑定的平台类型或实例标识不一致"),
+    "host_account_changed": ("binding", "绑定的 Bot 账号身份发生变化"),
+    "host_account_identity_unavailable": ("binding", "Bot 账号身份暂不可核验"),
     "contact_attempt_budget": ("attempt_budget", "主动模型调用次数上限已触发"),
     "contact_delivery_budget": ("delivery_budget", "本私聊今日实际联系额度已用完"),
     "contact_permission_required": ("authorization", "主动联系授权未通过"),
@@ -2403,19 +2409,31 @@ class SetupWebAPI:
             if platform is not None:
                 client, has_client_getter = safe_platform_client(platform)
                 connected = native_client_connected(platform, target.account_id, client)
+        platform_name = ""
+        if platform is not None:
+            try:
+                platform_name = str(getattr(platform.meta(), "name", "") or "")
+            except Exception:
+                platform_name = ""
+        is_webchat = platform_name == "webchat" or getattr(target, "platform_id", "") == "webchat"
         adapter_missing_client = platform is not None and not has_client_getter
         if error.code in ("host_account_offline", "host_platform_unavailable") or not connected:
             sub_reason = "account_offline"
-            if adapter_missing_client:
+            if is_webchat:
+                hint = "请先确认 AstrBot 内置 WebChat（ChatUI）已就绪，并在 ChatUI 中发送任意一条消息以建立会话。"
+            elif adapter_missing_client:
                 hint = (
                     "当前平台适配器未提供标准 get_client() 连接接口或尚未就绪；"
-                    "请确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。"
+                    "请确认对应消息平台适配器已启动并在线，再给机器人发送任意一条私聊消息以建立会话。"
                 )
             else:
-                hint = "请先确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。"
+                hint = "请先确认对应消息平台适配器已启动并在线，并给机器人发送任意一条私聊消息以建立会话。"
         else:
             sub_reason = "no_message_yet"
-            hint = "账号已在线，但尚未建立私聊会话上下文；请先给机器人发送任意一条私聊消息以建立会话。"
+            if is_webchat:
+                hint = "内置 WebChat 已在线，但尚未建立对话上下文；请先在 ChatUI 中发送任意一条消息以建立会话。"
+            else:
+                hint = "账号已在线，但尚未建立私聊会话上下文；请先给机器人发送任意一条私聊消息以建立会话。"
         return {
             "sub_reason": sub_reason,
             "adapter_missing_client": adapter_missing_client,

@@ -40,6 +40,8 @@ def _identity(platform, account, name, client):
     """Use public account identifiers, never credentials, to permit rebinding."""
     if name == "aiocqhttp":
         return name, account.self_id
+    if name == "webchat":
+        return name, account.self_id
     if name == "wechat_native":
         value = getattr(getattr(platform, "native_config", None), "account_id", None)
     elif name == "discord":

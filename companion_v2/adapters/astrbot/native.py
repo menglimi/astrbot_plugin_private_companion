@@ -34,7 +34,7 @@ SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4"
 VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29", "4.30"))
 # Only adapters with a native account and participant projection can use these routes.
 SUPPORTED_PLATFORM_NAMES = frozenset((
-    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord",
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord", "webchat",
 ))
 OFFICIAL_PLATFORM_NAMES = frozenset(("qq_official", "qq_official_webhook"))
 _REPORTED_UNVERIFIED = set()
@@ -193,7 +193,7 @@ def event_account_id(event):
     """
     message = getattr(event, "message_obj", None)
     name = event_platform_name(event)
-    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord"}:
+    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord", "webchat"}:
         return route_id(event_platform_id(event))
     if name == "aiocqhttp":
         return account_number(getattr(message, "self_id", None))
@@ -227,6 +227,8 @@ def native_user_subject_id(platform_name, sender_id):
         return "discord-user:" + account_number(sender_id)
     if platform_name == "douyin":
         return "douyin-user:" + sender_id
+    if platform_name == "webchat":
+        return "webchat-user:" + sender_id
     raise ValueError("unsupported native user platform")
 
 
@@ -264,6 +266,9 @@ def event_session_id(event):
     if event_platform_name(event) == "discord":
         from .discord_private import event_session
         return event_session(event)
+    if event_platform_name(event) == "webchat":
+        from .webchat import event_session
+        return event_session(event)
     return event_peer_id(event)
 
 
@@ -271,6 +276,20 @@ def event_native_client(platform, event):
     name = event_platform_name(event)
     if name in {"telegram", "discord"}:
         return getattr(event, "client", None)
+    if name == "webchat":
+        if platform is None:
+            return None
+        try:
+            meta = platform.meta()
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if getattr(meta, "name", None) != "webchat" or getattr(meta, "id", None) != event_platform_id(event):
+            return None
+        try:
+            event_session_id(event)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return safe_platform_client(platform)[0]
     if name == "weixin_oc" and hasattr(event, "platform"):
         # WeixinOCMessageEvent carries the originating adapter, not a bot.
         if platform is None or event.platform is not platform:
@@ -295,11 +314,15 @@ def safe_platform_client(platform):
     if platform is None:
         return None, False
     # AstrBot 4.29's Discord adapter exposes .client and inherits a stub getter.
-    # Even before login, never infer Discord readiness from platform flags.
+    # Built-in WebChatAdapter runs in-process without an external client, so the
+    # adapter instance itself acts as its per-instance transport sentinel.
     try:
         meta = getattr(platform, "meta", None)
-        if callable(meta) and getattr(meta(), "name", None) == "discord":
+        meta_name = getattr(meta(), "name", None) if callable(meta) else None
+        if meta_name == "discord":
             return getattr(platform, "client", None), True
+        if meta_name == "webchat":
+            return platform, True
     except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
         # Other adapters can expose a working getter before metadata is ready.
         pass
@@ -352,6 +375,9 @@ def native_client_connected(platform, account_id, client=None):
         if getattr(meta, "id", None) != account_id:
             return False
         return _platform_alive_without_client(platform)
+    if meta_name == "webchat":
+        from .webchat import webchat_adapter_alive
+        return meta.id == account_id and client is platform and webchat_adapter_alive(platform)
     if meta_name == "discord":
         from .discord_private import bot_id
         try:
@@ -668,6 +694,11 @@ class NativePrivateBridge:
         if meta.name == "discord" and (scope.kind is not ScopeKind.PRIVATE
                 or scope.session_id != self.private_session_id(account, scope.native_scope_id)):
             raise TaskError("host_route_changed", "Discord requires the authenticated private session")
+        if meta.name == "webchat":
+            from .webchat import is_webchat_session_for
+            if (scope.kind is not ScopeKind.PRIVATE
+                    or not is_webchat_session_for(scope.session_id, scope.native_scope_id)):
+                raise TaskError("host_route_changed", "WebChat requires an authenticated private session")
         if meta.name == "wechat_native":
             from .wechat_native import session_target
             try:
@@ -732,6 +763,17 @@ class NativePrivateBridge:
             if session_id is None:
                 raise TaskError("host_native_session_unavailable", "receive a Discord DM before delivery")
             return account_number(session_id)
+        if platform == "webchat":
+            from .webchat import is_webchat_session_for
+            key = account.platform_id, account.self_id, sender_id
+            session_id = self._private_sessions.get(key)
+            if session_id is None and self.private_session_lookup is not None:
+                session_id = self.private_session_lookup(*key)
+            if not session_id:
+                raise TaskError("host_native_session_unavailable", "receive a WebChat message before delivery")
+            if not is_webchat_session_for(session_id, sender_id):
+                raise TaskError("host_route_changed", "the saved WebChat session belongs to another user")
+            return native_id(session_id)
         if platform != "wechat_native":
             return sender_id
         key = account.platform_id, account.self_id, sender_id
@@ -749,7 +791,7 @@ class NativePrivateBridge:
 
     def remember_private_session(self, event):
         session_id = event_session_id(event)
-        if event_platform_name(event) == "wechat_native":
+        if event_platform_name(event) in {"wechat_native", "webchat"}:
             platform = self.context.get_platform_inst(event_platform_id(event))
             if event_native_client(platform, event) is None:
                 raise TaskError("host_client_mismatch", "the native adapter was replaced")
@@ -989,13 +1031,23 @@ class NativePrivateBridge:
                 "name": name if isinstance(name, str) else "",
                 "text": persona_instruction(persona), "resolved": persona is not None}
 
+    def _private_session_matches(self, account, sender_id, session_id):
+        if self.platform_name(account) == "webchat":
+            from .webchat import is_webchat_session_for
+            return is_webchat_session_for(session_id, sender_id)
+        return session_id == self.private_session_id(account, sender_id)
+
     async def verify_role(self, scope, binding, instruction=None):
         self.client(scope)
         lease = self.connections.acquire(self.account(scope))
         sender = route_id(scope.native_scope_id)
-        if scope.session_id != self.private_session_id(self.accounts[(scope.platform, scope.account_id)], sender) or binding.scope != scope:
+        account = self.accounts[(scope.platform, scope.account_id)]
+        if not self._private_session_matches(account, sender, scope.session_id) or binding.scope != scope:
             raise TaskError("host_route_changed", "original private session is inconsistent")
-        cid, role, prompt = await self._role(self.accounts[(scope.platform, scope.account_id)], sender)
+        if self.platform_name(account) == "webchat":
+            cid, role, prompt = await self._role_for_umo(account, self._umo(account.platform_id, scope.session_id))
+        else:
+            cid, role, prompt = await self._role(account, sender)
         self.connections.assert_current(lease)
         if role != binding.role:
             raise TaskError("host_persona_changed", "host role differs from the original turn")
@@ -1003,7 +1055,7 @@ class NativePrivateBridge:
 
     def _verified_persona_umo(self, scope, binding, account):
         sender = route_id(scope.native_scope_id)
-        if scope.session_id != self.private_session_id(self.accounts[(scope.platform, scope.account_id)], sender) or binding.scope != scope:
+        if not self._private_session_matches(account, sender, scope.session_id) or binding.scope != scope:
             raise TaskError("host_route_changed", "original private session is inconsistent")
         return self._umo(account.platform_id, scope.session_id)
 

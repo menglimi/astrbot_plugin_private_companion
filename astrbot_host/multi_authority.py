@@ -334,12 +334,19 @@ class MultiAuthority:
             raise TaskError("host_target_unavailable", "the native conversation route is unavailable")
 
     def _scope(self, target, scope, role):
-        session_id = target.participant_id
-        if callable(self.platform_name) and self.platform_name(target.platform_id) in {"wechat_native", "discord"}:
+        platform_name = self.platform_name(target.platform_id) if callable(self.platform_name) else ""
+        if platform_name == "webchat":
+            from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+            if not is_webchat_session_for(scope.session_id, target.participant_id):
+                raise TaskError("host_target_mismatch", "scope and role must come from this configured private target")
+            session_id = scope.session_id
+        elif platform_name in {"wechat_native", "discord"}:
             session_id = (self.private_session_lookup(target.platform_id, target.account_id, target.participant_id)
                           if callable(self.private_session_lookup) else None)
             if not session_id:
                 raise TaskError("host_native_session_unavailable", "no authenticated private session is available")
+        else:
+            session_id = target.participant_id
         local_role = any(p.bot_id == target.bot_id and p.role_id == role.subject_id
                          for p in self.settings.personas)
         if not local_role:
