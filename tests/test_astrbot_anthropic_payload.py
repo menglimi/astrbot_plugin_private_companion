@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
-from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, _anthropic_background_payload
+from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, _anthropic_payload
 from companion_v2.execution.models import ProviderBinding
 from companion_v2.model_gateway.models import ModelEnvelope
 from companion_v2.model_gateway.pricing import UsageTariff
@@ -58,12 +58,12 @@ class BackgroundTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
         converted = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'id'}]}
         messages = [{'role': 'system', 'content': 'first'}, {'role': 'user', 'content': 'input'},
                     {'role': 'system', 'content': 'second'}, {'role': 'tool', 'content': 'result'}]
-        payload = await _anthropic_background_payload(NS(_prepare_payload=prepare), messages, 'model', 512)
+        payload = await _anthropic_payload(NS(_prepare_payload=prepare), messages, 'model', 512)
         self.assertEqual(payload['system'], [{'type': 'text', 'text': 'first\n\nsecond'}])
         self.assertEqual(payload['messages'][-1], converted)
         self.assertEqual(len(messages), 4)
 
     async def test_no_system(self):
         messages = [{'role': 'user', 'content': 'input'}]
-        payload = await _anthropic_background_payload(NS(), messages, 'model', 512)
+        payload = await _anthropic_payload(NS(), messages, 'model', 512)
         self.assertNotIn('system', payload)

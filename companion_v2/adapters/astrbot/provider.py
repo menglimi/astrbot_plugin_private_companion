@@ -132,7 +132,35 @@ def _gemini_content(content):
     return converted if changed else content
 
 
-async def _anthropic_background_payload(native, messages, model, max_tokens):
+def _anthropic_tools(wire):
+    """Adapt only the outbound copy; aliases, argument checks and nested schemas stay intact."""
+    tools = deepcopy(wire.tools)
+    for index, tool in enumerate(tools):
+        schema = tool["parameters"]
+        clauses = {key: schema.pop(key) for key in ("allOf", "anyOf", "oneOf") if key in schema}
+        if not clauses:
+            continue
+        logger.debug("Anthropic tools.%d name=%s action=%s root=%s", index, tool["name"],
+                     wire.aliases.get(tool["name"]), sorted(clauses))
+        # calendar.command: a single conditional can be lifted without losing
+        # the create/revise requirements or making them mandatory for cancel.
+        branches = clauses.get("allOf")
+        conditional = {"if", "then", "else"}
+        if (len(clauses) == 1 and isinstance(branches, list) and len(branches) == 1
+                and isinstance(branches[0], dict) and "if" in branches[0]
+                and branches[0].keys() <= conditional and conditional.isdisjoint(schema)):
+            schema.update(branches[0])
+        else:
+            # An empty schema always matches. Apply the original constraints
+            # inside then, preserving any existing conditional as a unit.
+            for key in conditional:
+                if key in schema:
+                    clauses[key] = schema.pop(key)
+            schema.update({"if": {}, "then": clauses})
+    return tools
+
+
+async def _anthropic_payload(native, messages, model, max_tokens):
     # Older AstrBot versions keep only the last system message. Present a
     # single prompt to both versions without changing the gateway transcript.
     contexts = deepcopy(messages)
@@ -1241,8 +1269,7 @@ class AstrBotTextProvider:
         diagnostics = ResponseDiagnostics()
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
-            anthropic_background = (self.kind == "native" and self.is_anthropic
-                                     and wire.output_format != "conversation")
+            anthropic_native = self.kind == "native" and self.is_anthropic
             if logger.isEnabledFor(DEBUG):
                 if self.kind == "compat":
                     logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
@@ -1383,7 +1410,8 @@ class AstrBotTextProvider:
                 if (callable(getattr(native, "_query_stream", None))
                         or callable(getattr(native, "text_chat_stream", None))):
                     native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
-            tool_specs = [self.function_tool_type(**t, handler=None) for t in wire.tools]
+            outbound_tools = _anthropic_tools(wire) if anthropic_native else wire.tools
+            tool_specs = [self.function_tool_type(**t, handler=None) for t in outbound_tools]
             structured_tool = None
             if (self.is_anthropic and wire.output_format not in ("conversation", "memory_reflection")
                     and not wire.tools):
@@ -1492,8 +1520,8 @@ class AstrBotTextProvider:
                 )
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
-                if anthropic_background:
-                    payload = await _anthropic_background_payload(
+                if anthropic_native:
+                    payload = await _anthropic_payload(
                         native, wire.messages, target_model, effective_output_tokens)
                 else:
                     payload = {"model": target_model,
@@ -1610,9 +1638,11 @@ class AstrBotTextProvider:
                 try:
                     signature_messages = (payload.get("input", ()) if self.kind == "openai_responses"
                                           else payload.get("messages", ()))
+                    if anthropic_native and payload.get("system"):
+                        signature_messages = [{"role": "system", "content": payload["system"]}, *signature_messages]
                     envelope.record_cache_signature(signature_for_payload(
                         payload.get("model", envelope.model_override or self.model),
-                        signature_messages, wire.tools))
+                        signature_messages, outbound_tools))
                 except Exception:
                     logger.debug("cache signature collection failed", exc_info=True)
         except Exception as error:
@@ -1633,7 +1663,7 @@ class AstrBotTextProvider:
             nonlocal transcript, native_stream
             # Pass a shallow copy of top-level keys because stock AstrBot _query/_query_stream
             # pops non-default keys out of ``payloads`` into ``extra_body`` in place.
-            request_payload = deepcopy(payload) if anthropic_background else dict(payload)
+            request_payload = deepcopy(payload) if anthropic_native else dict(payload)
             if transcript is not None:
                 try:
                     return await transcript.query(native, request_payload, tools)
@@ -1658,7 +1688,7 @@ class AstrBotTextProvider:
                     logger.info("[CompanionV2] 模型不支持流式接口，自动回退非流式 provider=%s kind=%s",
                                 self.provider_id, self.kind)
                     native_stream = None
-                    retry_payload = deepcopy(payload) if anthropic_background else dict(payload)
+                    retry_payload = deepcopy(payload) if anthropic_native else dict(payload)
                     return await native._query(retry_payload, tools, request_max_retries=1)
             return await native._query(request_payload, tools, request_max_retries=1)
         try:
