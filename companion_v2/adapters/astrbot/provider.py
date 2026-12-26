@@ -133,30 +133,12 @@ def _gemini_content(content):
 
 
 def _anthropic_tools(wire):
-    """Adapt only the outbound copy; aliases, argument checks and nested schemas stay intact."""
+    from .anthropic_compat import anthropic_parameters
+
     tools = deepcopy(wire.tools)
     for index, tool in enumerate(tools):
-        schema = tool["parameters"]
-        clauses = {key: schema.pop(key) for key in ("allOf", "anyOf", "oneOf") if key in schema}
-        if not clauses:
-            continue
-        logger.debug("Anthropic tools.%d name=%s action=%s root=%s", index, tool["name"],
-                     wire.aliases.get(tool["name"]), sorted(clauses))
-        # calendar.command: a single conditional can be lifted without losing
-        # the create/revise requirements or making them mandatory for cancel.
-        branches = clauses.get("allOf")
-        conditional = {"if", "then", "else"}
-        if (len(clauses) == 1 and isinstance(branches, list) and len(branches) == 1
-                and isinstance(branches[0], dict) and "if" in branches[0]
-                and branches[0].keys() <= conditional and conditional.isdisjoint(schema)):
-            schema.update(branches[0])
-        else:
-            # An empty schema always matches. Apply the original constraints
-            # inside then, preserving any existing conditional as a unit.
-            for key in conditional:
-                if key in schema:
-                    clauses[key] = schema.pop(key)
-            schema.update({"if": {}, "then": clauses})
+        tool["parameters"] = anthropic_parameters(
+            tool["parameters"], index=index, name=tool["name"], action=wire.aliases.get(tool["name"]))
     return tools
 
 
