@@ -24,7 +24,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             git show --check --oneline -m --first-parent HEAD
           else
-            git show --check --oneline HEAD
+            git show --check --oneline -m --first-parent HEAD
           fi
       - uses: actions/setup-python@v5
         with:
