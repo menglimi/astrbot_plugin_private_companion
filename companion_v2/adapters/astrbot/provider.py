@@ -1390,8 +1390,9 @@ class AstrBotTextProvider:
                 tool_specs.append(self.function_tool_type(
                     name=STRUCTURED_TOOL,
                     description="Return the final structured result for the current task.",
-                    parameters={"type": "object", "properties": {},
-                                "additionalProperties": True},
+                    parameters=(json.loads(envelope.original.response_schema_json)
+                                if wire.output_format == "calendar_planning" and envelope.original.response_schema_json
+                                else {"type": "object", "properties": {}, "additionalProperties": True}),
                     handler=None))
                 structured_tool = STRUCTURED_TOOL
             tools = self.tool_set_type(tools=tool_specs) if tool_specs else None

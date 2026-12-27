@@ -977,6 +977,23 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(original[1], moved[1])
         self.assertNotEqual(original[2]["start"], moved[2]["start"])
 
+    async def test_empty_object_retry_keeps_planning_schema(self):
+        app, context, _ = await self.ready()
+        requests = []
+
+        async def respond(envelope):
+            requests.append(envelope.original)
+            return answered('{}')
+
+        self.model_behavior = respond
+        result = await self.plan(app, context)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            self.assertEqual(request.response_format, "json_object")
+            self.assertEqual(json.loads(request.response_schema_json)["required"], ["items"])
+        self.assertEqual(app.calendar.inventory(context)["items"], [])
+
     async def test_invalid_model_output_keeps_original_calendar_and_does_not_replay(self):
         app, context, _ = await self.ready()
         async def malformed(envelope):
