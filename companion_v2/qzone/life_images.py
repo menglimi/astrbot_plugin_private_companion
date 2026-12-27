@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import hashlib
 import logging
 
 from companion_v2.execution.models import (
@@ -237,12 +238,25 @@ class QzoneLifeImageGenerator:
             invocation_id=spec.request_ref,
             call_id=CALL_ID,
         )
-        if result.state != "succeeded" or not result.images:
+        image = None
+        if result.state == "succeeded" and result.images:
+            captured = result.images[0]
+            image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
+        elif (result.state == "succeeded" and result.error_code == "host_image_limit"
+                and result.operation_id and result.receipt_ref):
+            # Chat intake is limited to 5 MiB. Only the native owner may recover the
+            # original, bound to this exact life image task, operation and receipt.
+            original = self.port.read_qzone_life_image(spec, result.operation_id, result.receipt_ref)
+            if original is not None:
+                metadata, raw = original
+                if (metadata["operation_id"] != result.operation_id or metadata["frame_count"] != 1
+                        or metadata["sha256"] != hashlib.sha256(raw).hexdigest()):
+                    raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致")
+                image = PublishImage.read(raw, mime_type=metadata["media_type"])
+        if image is None:
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
-        captured = result.images[0]
-        image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
         with self.runtime.transaction():
             run.validate()
             run.record_operation(result.operation_id)
