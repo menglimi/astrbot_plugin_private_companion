@@ -1772,7 +1772,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                     transform=normalize_pinned_timestamps,
                 )
-                if section_name == "self_review":
+                if section_name in ("self_review", "growth"):
                     # The owner already rechecks expiry, withdrawal and evidence on every turn.
                     # Keep identifiers out of the prompt and compare them before reusing a pin.
                     return replace(section, pin_member_ids=frozenset(item.contribution_id for item in ready_material))
