@@ -168,6 +168,29 @@ class CoreReplyToolExecutor:
 
     async def local_async_operation(self, session, call_id, action, arguments, command, *, effectful=False):
         """Keep the provider call ID for dispatch and a distinct ID for the owner's records."""
+        ephemeral_read_only = (not effectful) and (not getattr(session, "_persist_group_dir", True))
+        if ephemeral_read_only:
+            canonical_args = encode(arguments)
+            mem = session.state.setdefault("_ephemeral_tool_invocations", {})
+            key = (call_id, action, canonical_args)
+            prior = mem.get(key)
+            if prior is not None:
+                if prior["state"] in ("succeeded", "failed"):
+                    return prior, {**prior["result"], "replayed": True}
+                return prior, {"state": "unknown", "effect": prior["effect"], "invocation_id": prior["invocation_id"]}
+            identifier = "native-tool-" + digest([session.turn_id, call_id, len(mem), action, canonical_args])
+            owner_call_id = identifier if _is_generic_tool_call_id(call_id, action) else call_id
+            row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,
+                "call_id": call_id, "owner_call_id": owner_call_id, "action": action,
+                "arguments_json": canonical_args, "state": "running", "effect": "none", "result": None}
+            mem[key] = row
+            try:
+                result = await command(owner_call_id)
+                row.update(state=result["state"], effect=result["effect"], result=result)
+                return row, result
+            except BaseException:
+                row.update(state="unknown")
+                raise
         with self.runtime.transaction():
             identifier, prior = self._existing(session, call_id, action, arguments)
             if prior is not None:

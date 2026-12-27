@@ -88,7 +88,8 @@ class CatalogSearch:
                      relevance_floor_delta=None,
                      minimum_relevance=0.0,
                      shared_clusters=None,
-                     query_terms_fn=None):
+                     query_terms_fn=None,
+                     persist_vectors=True):
         """Rank one owner's catalog for ``text``.
 
         ``embedding_candidate_limit`` caps how many items take part in vector
@@ -194,7 +195,12 @@ class CatalogSearch:
         def _persist_embedded_batch_sync(batch, vectors):
             stored = {}
             for item, vector in zip(batch, vectors):
-                if valid(item, context) and self.store.put_vector(item, model, vector):
+                if not valid(item, context):
+                    continue
+                if persist_vectors:
+                    if self.store.put_vector(item, model, vector):
+                        stored[item["id"]] = vector
+                else:
                     stored[item["id"]] = vector
             return stored
 

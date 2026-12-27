@@ -151,6 +151,7 @@
     busy_gate: "core",
     private_access: "core",
     private_access_installation: "core",
+    group_access: "core",
     memory: "advanced",
     life: "advanced",
     knowledge: "advanced",
@@ -429,6 +430,11 @@
       dialogue_default: "core",
       proactive_default: "core",
       cooldown_seconds: "advanced",
+    }),
+    group_access: Object.freeze({
+      non_whitelisted_policy: "core",
+      non_whitelisted_admin_scope: "core",
+      non_whitelisted_memory_mode: "core",
     }),
     life: Object.freeze({
       sleep_enabled: "advanced",

@@ -29,6 +29,7 @@ from companion_v2.configuration.management import (AcquaintanceManagement, BusyG
                                                    LibraryManagement,
                                                    ModelBudgetManagement, ProactiveContactManagement,
                                                    PrivateAccessManagement, StrangerPrivateAccessManagement,
+                                                   GroupAccessManagement,
                                                    ReactionRetrievalManagement,
                                                    RecallManagement, ReferenceManagement,
                                                    WebUnderstandingManagement,
@@ -92,6 +93,7 @@ SECTIONS = {"quota": ImageQuotaManagement, "image_review": ImageReviewManagement
             # Known users use role defaults; unbound accounts use installation settings.
             "private_access": PrivateAccessManagement,
             "private_access_installation": StrangerPrivateAccessManagement,
+            "group_access": GroupAccessManagement,
             "role.growth.skills": RoleGrowthSkillsManagement,
             "expression.learning": ExpressionLearningManagement,
             "knowledge": KnowledgeManagement, "life": DiaryAndRestManagement,

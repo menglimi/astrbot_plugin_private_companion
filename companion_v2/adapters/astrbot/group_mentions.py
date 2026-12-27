@@ -32,12 +32,15 @@ def component_kind(part):
 
 def bot_mention_ids(event, account_id):
     identifiers = {str(account_id)}
+    self_id = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "").strip()
+    if self_id:
+        identifiers.add(self_id)
     if _get(_get(event, "platform_meta"), "name") in OFFICIAL_PLATFORMS:
         raw = getattr(event.message_obj, "raw_message", None)
         mentions = _get(raw, "mentions") or _get(_get(raw, "raw_data"), "mentions", ())
         identifiers.update(str(_get(item, "id")) for item in mentions
                            if _get(item, "is_you") is True and _get(item, "id") is not None)
-        identifiers.update((str(getattr(event.message_obj, "self_id", "")), "qq_official"))
+        identifiers.add("qq_official")
     return identifiers
 
 

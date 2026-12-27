@@ -1,13 +1,14 @@
 """One application serving private owners and independently authorized groups."""
 
 import asyncio
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
+from uuid import uuid4
 
 from companion_v2.adapters.astrbot.application import AstrBotCompanionHost
 from companion_v2.adapters.astrbot.memory_owner import memory_owner_provider
@@ -697,17 +698,126 @@ class MultiPrivateBridge(NativePrivateBridge):
 
 
 class MultiGroupBridge(NativeGroupBridge):
+    _MAX_EPHEMERAL_TARGETS = 128
+
     def __init__(self, *args, authority, settings, **kwargs):
         self.authority, self.settings = authority, settings
+        self._ephemeral_targets: OrderedDict[tuple[str, str, str], GroupTarget] = OrderedDict()
+        self._ephemeral_turn_tokens: dict[tuple[str, str, str], set[str]] = {}
         super().__init__(*args, **kwargs)
 
     def sync_settings(self, settings):
         """让运行中的桥接看到刚确认的群目标，而不必重载插件。"""
         self.settings = settings
 
+    def register_ephemeral_target(self, target: GroupTarget) -> None:
+        """Keep a bounded in-memory lookup for runtime-only non-whitelisted group targets."""
+        if not isinstance(target, GroupTarget) or not getattr(target, "ephemeral", False):
+            return
+        full_check = (
+            getattr(self.authority, "non_whitelisted_full_companion_enabled", None)
+            or getattr(self.authority, "non_whitelisted_group_bypass_enabled", None)
+        )
+        if callable(full_check) and not full_check():
+            self._ephemeral_targets.clear()
+            self._ephemeral_turn_tokens.clear()
+            return
+        key = target.route_key
+        self._ephemeral_targets[key] = target
+        self._ephemeral_targets.move_to_end(key)
+        while len(self._ephemeral_targets) > self._MAX_EPHEMERAL_TARGETS:
+            inactive_key = next(
+                (k for k in self._ephemeral_targets if not self._ephemeral_turn_tokens.get(k)),
+                None,
+            )
+            if inactive_key is not None:
+                self._ephemeral_targets.pop(inactive_key, None)
+                self._ephemeral_turn_tokens.pop(inactive_key, None)
+            else:
+                evicted_key, _ = self._ephemeral_targets.popitem(last=False)
+                self._ephemeral_turn_tokens.pop(evicted_key, None)
+
+    def acquire_ephemeral_turn(self, target: GroupTarget) -> str:
+        """Issue a unique per-turn lease token for an active ``admin_full_companion`` turn."""
+        if not isinstance(target, GroupTarget) or not getattr(target, "ephemeral", False):
+            return ""
+        self.register_ephemeral_target(target)
+        key = target.route_key
+        if key not in self._ephemeral_targets:
+            return ""
+        token = uuid4().hex
+        self._ephemeral_turn_tokens.setdefault(key, set()).add(token)
+        return token
+
+    def release_ephemeral_turn(self, target_or_route_key, token: str | None = None) -> None:
+        """Release one specific turn lease; evict the route only once no active leases remain."""
+        key = (
+            target_or_route_key.route_key
+            if isinstance(target_or_route_key, GroupTarget)
+            else target_or_route_key
+        )
+        if not isinstance(key, tuple):
+            return
+        tokens = self._ephemeral_turn_tokens.get(key)
+        if not tokens:
+            self._ephemeral_turn_tokens.pop(key, None)
+            self._ephemeral_targets.pop(key, None)
+            return
+        if token:
+            if token not in tokens:
+                return
+            tokens.discard(token)
+        else:
+            return
+        if not tokens:
+            self._ephemeral_turn_tokens.pop(key, None)
+            self._ephemeral_targets.pop(key, None)
+
+    def has_active_ephemeral_turn(self, target_or_route_key, *, token: str | None = None) -> bool:
+        """True only while an active ``admin_full_companion`` turn holds *target_or_route_key*."""
+        key = (
+            target_or_route_key.route_key
+            if isinstance(target_or_route_key, GroupTarget)
+            else target_or_route_key
+        )
+        if not isinstance(key, tuple):
+            return False
+        full_check = (
+            getattr(self.authority, "non_whitelisted_full_companion_enabled", None)
+            or getattr(self.authority, "non_whitelisted_group_bypass_enabled", None)
+        )
+        if callable(full_check) and not full_check():
+            self._ephemeral_targets.clear()
+            self._ephemeral_turn_tokens.clear()
+            return False
+        active_tokens = self._ephemeral_turn_tokens.get(key)
+        if not active_tokens or key not in self._ephemeral_targets:
+            return False
+        if token is not None:
+            return bool(token) and token in active_tokens
+        return True
+
     def target_for_route(self, platform_id, account_id, group_id):
-        return (super().target_for_route(platform_id, account_id, group_id)
-                or self.settings.group_target(platform_id, account_id, group_id))
+        configured = (super().target_for_route(platform_id, account_id, group_id)
+                      or self.settings.group_target(platform_id, account_id, group_id))
+        if configured is not None:
+            return configured
+        if not self._ephemeral_targets:
+            return None
+        full_check = (
+            getattr(self.authority, "non_whitelisted_full_companion_enabled", None)
+            or getattr(self.authority, "non_whitelisted_group_bypass_enabled", None)
+        )
+        if callable(full_check) and not full_check():
+            self._ephemeral_targets.clear()
+            self._ephemeral_turn_tokens.clear()
+            return None
+        key = (platform_id, account_id, group_id)
+        if not self._ephemeral_turn_tokens.get(key):
+            self._ephemeral_targets.pop(key, None)
+            self._ephemeral_turn_tokens.pop(key, None)
+            return None
+        return self._ephemeral_targets.get(key)
 
     @staticmethod
     def _role_conversation_id(conversation_id, role):
@@ -767,7 +877,7 @@ class ReviewFallbackRoutes:
         authority, settings = session.authority, session.settings
         try:
             group_target = session.bridge.target_for_scope(group.scope)
-            if not isinstance(group_target, GroupTarget):
+            if not isinstance(group_target, GroupTarget) or getattr(group_target, "ephemeral", False):
                 return None
             member = group.actor.principal.native_account_id
             for target in settings.targets:
@@ -1303,6 +1413,8 @@ class MultiHostSession:
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
         self.authority.attach_private_access(self.application.private_access_settings)
+        self.authority.attach_group_access(self.application.group_access_settings)
+        self.authority.attach_ephemeral_target_check(self.bridge.groups.has_active_ephemeral_turn)
         if callable(getattr(native_tool_port, "bind_role_guard", None)):
             native_tool_port.bind_role_guard(self.bridge.verify_role, self.bridge.verified_persona)
         self._intake = defaultdict(asyncio.Lock, {target.target_id: asyncio.Lock() for target in settings.all_targets})
@@ -1732,11 +1844,32 @@ class MultiHostSession:
             self.account_recovery.start()
         return result
 
+    def _intake_lock(self, target_id: str) -> asyncio.Lock:
+        lock = self._intake[target_id]
+        max_locks = len(self.settings.all_targets) + MultiGroupBridge._MAX_EPHEMERAL_TARGETS
+        if len(self._intake) > max_locks:
+            active_ephemeral = {
+                item.target_id
+                for item in getattr(getattr(self.bridge, "groups", None), "_ephemeral_targets", {}).values()
+            }
+            for key in list(self._intake.keys()):
+                if (
+                    key != target_id
+                    and key.startswith("ephemeral-group-")
+                    and key not in active_ephemeral
+                    and not self._intake[key].locked()
+                ):
+                    self._intake.pop(key, None)
+        return lock
+
     async def receive(self, event, target, *, group_admission=None):
-        async with self._intake[target.target_id]:
+        async with self._intake_lock(target.target_id):
             captured = None
+            ephem_token = ""
             try:
                 self.application.require_running()
+                if isinstance(target, GroupTarget) and getattr(target, "ephemeral", False):
+                    ephem_token = self.bridge.groups.acquire_ephemeral_turn(target)
                 captured = require(await self.bridge.capture(event))
                 if self.bridge.target_for_scope(captured.route.scope) != target:
                     raise TaskError("host_target_mismatch", "input changed its configured native route")
@@ -1760,8 +1893,11 @@ class MultiHostSession:
                                 current, action="conversation.reply", observed_at=self.now()))
                             # Standing must be on record before this turn's prompt is
                             # composed, otherwise the very message that says "群主"
-                            # is answered with the role still unknown.
-                            self._record_group_standing(event, current, connection=connection)
+                            # is answered with the role still unknown. Ephemeral
+                            # non-whitelisted bypass targets must never persist into
+                            # group_network / acquaintance directory tables.
+                            if not getattr(target, "ephemeral", False):
+                                self._record_group_standing(event, current, connection=connection)
 
                         def admitted(original, batch_id, *, replayed):
                             if original.scope.kind is ScopeKind.GROUP:
@@ -1777,7 +1913,8 @@ class MultiHostSession:
                         return require(self.host.receive(captured, on_admitted=admitted)), current
 
                 result, context = await asyncio.to_thread(admit)
-                await asyncio.to_thread(self._record_platform_names, event, context)
+                if not getattr(target, "ephemeral", False):
+                    await asyncio.to_thread(self._record_platform_names, event, context)
                 if context.scope.kind is ScopeKind.PRIVATE:
                     self.application.life_runtime.bind(context, captured.instruction, guard=self.bridge.verify_role)
                     self.application.state_maintenance.bind(context, captured.instruction, guard=self.bridge.verify_role)
@@ -1803,6 +1940,9 @@ class MultiHostSession:
                                  target.target_id, type(error).__name__)
                     return Outcome.failed("host_group_receive_failed", "group input could not be admitted")
                 raise
+            finally:
+                if ephem_token:
+                    self.bridge.groups.release_ephemeral_turn(target, token=ephem_token)
 
     async def _private_group_context(self, context, captured):
         """Bounded, redacted private-dialogue awareness for the current group speaker only.
@@ -2058,7 +2198,7 @@ class MultiHostSession:
             logger.warning("[CompanionV2] 群玩笑边界记录暂不可用 error_type=%s", type(error).__name__)
 
     async def prepare_group(self, event, target, *, reply_candidate=False, merged_event_ids=(),
-                            latest_native_text=None):
+                            latest_native_text=None, decision=None):
         """Authenticate a group route before the normal inbound pipeline.
 
         AstrBot resolves the selected persona again while the V2 inbound
@@ -2072,9 +2212,20 @@ class MultiHostSession:
         """
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_scene_unsupported", "group preflight requires a configured group target")
-        async with self._intake[target.target_id]:
+        from .group_scope_resolver import get_frozen_group_decision
+        if decision is None:
+            decision = get_frozen_group_decision(event)
+        allow_unsolicited = decision is None or decision.allow_unsolicited_admission
+        allow_passive_lurking = decision is None or decision.allow_passive_lurking_ingest
+        allow_admin_self_ctx = decision is not None and decision.allow_admin_turn_self_hosted_context
+        allow_repeat = decision is None or decision.allow_group_repeat
+        persist_directory = decision is None or decision.persist_in_group_directory
+        async with self._intake_lock(target.target_id):
+            ephem_token = ""
             try:
                 self.application.require_running()
+                if getattr(target, "ephemeral", False):
+                    ephem_token = self.bridge.groups.acquire_ephemeral_turn(target)
                 connection_lease = self.bridge.connections.acquire((target.platform_id, target.account_id))
                 from .core_reply_forwards import (
                     FORWARD_DISABLED_SUMMARY,
@@ -2082,9 +2233,13 @@ class MultiHostSession:
                     format_forwards_for_observation,
                     get_parsed_forwards,
                 )
-                courtesy_turn = self.group_courtesy.observe(event, target)
-                needs_courtesy_settings = self.group_courtesy.needs_wakeup_settings(courtesy_turn)
-                if reply_candidate and hold_reason(event) and not needs_courtesy_settings:
+                courtesy_turn = self.group_courtesy.observe(event, target) if allow_unsolicited else None
+                needs_courtesy_settings = (
+                    self.group_courtesy.needs_wakeup_settings(courtesy_turn)
+                    if courtesy_turn is not None
+                    else False
+                )
+                if allow_unsolicited and reply_candidate and hold_reason(event) and not needs_courtesy_settings:
                     return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                 parsed_forwards = get_parsed_forwards(event)
                 captured = require(await self.bridge.capture_text_only(
@@ -2155,15 +2310,26 @@ class MultiHostSession:
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
                 # message from the next group turn's reference material.
+                # For non-whitelisted admin_full_companion turns, ONLY this
+                # explicitly triggered admin turn enters the buffer (strangers
+                # and untriggered messages never reach prepare_group).
                 observe_early = getattr(participation, "observe_early", None)
-                if callable(observe_early):
-                    observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
-                                                else captured.text),
-                                  speaker_id=captured.principal.native_account_id,
-                                  received_at=captured.at, event_id=captured.event_id,
-                                  turn_intent_bundle=existing_event_bundle)
+                if callable(observe_early) and (allow_passive_lurking or allow_admin_self_ctx):
+                    try:
+                        observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
+                                                    else captured.text),
+                                      speaker_id=captured.principal.native_account_id,
+                                      received_at=captured.at, event_id=captured.event_id,
+                                      turn_intent_bundle=existing_event_bundle,
+                                      persist_records=persist_directory)
+                    except TypeError:
+                        observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
+                                                    else captured.text),
+                                      speaker_id=captured.principal.native_account_id,
+                                      received_at=captured.at, event_id=captured.event_id,
+                                      turn_intent_bundle=existing_event_bundle)
                 rhythm_runtime = getattr(self, "group_rhythm", None)
-                if rhythm_runtime is not None:
+                if rhythm_runtime is not None and allow_unsolicited:
                     rhythm_runtime.preempt_on_message(
                         context,
                         timestamp=captured.at.timestamp(),
@@ -2171,7 +2337,7 @@ class MultiHostSession:
                     )
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 repeat_runtime = getattr(self, "group_repeat_runtime", None)
-                if repeat_runtime is not None:
+                if repeat_runtime is not None and allow_repeat:
                     from companion_v2.memory.group.access import owner_key as _repeat_owner_key
                     repeat_runtime.on_group_message(
                         _repeat_owner_key(context),
@@ -2183,19 +2349,53 @@ class MultiHostSession:
                     )
                 steering_runtime = getattr(self, "reply_steering", None)
                 steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
-                def record_group_observation():
-                    self._record_platform_names(event, context)
-                    self._record_group_standing(event, context)
-                    self._observe_group_joke_boundary(
-                        context,
-                        captured.principal.native_account_id,
-                        speaker_text,
-                        captured.at,
-                        turn_intent_bundle=existing_event_bundle,
-                    )
+                if persist_directory:
+                    def record_group_observation():
+                        self._record_platform_names(event, context)
+                        self._record_group_standing(event, context)
+                        self._observe_group_joke_boundary(
+                            context,
+                            captured.principal.native_account_id,
+                            speaker_text,
+                            captured.at,
+                            turn_intent_bundle=existing_event_bundle,
+                        )
 
-                await asyncio.to_thread(record_group_observation)
+                    await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
+                    if not allow_unsolicited:
+                        from .group_scope_resolver import is_group_event_explicitly_triggered
+                        facts = group_trigger_facts(event, context.scope.account_id)
+                        explicit_trigger = is_group_event_explicitly_triggered(
+                            event, context.scope.account_id
+                        )
+                        if not explicit_trigger:
+                            return Outcome.success({
+                                "admitted": False,
+                                "reason": "non_whitelisted_requires_explicit_trigger",
+                                "trigger_facts": facts,
+                                "mentioned": False,
+                                "context_key": context.key,
+                                "event_id": captured.event_id,
+                            })
+                        quoted_bot = bool(facts["quoted_bot"]) or (
+                            not facts["mentioned"] and not facts["native_wakeup"]
+                        )
+                        if quoted_bot and not facts["quoted_bot"]:
+                            facts = {**facts, "quoted_bot": True, "quoted_other": False}
+                        bypass_reason = (
+                            "mention" if facts["mentioned"]
+                            else ("quoted_reply" if quoted_bot else "native_wakeup")
+                        )
+                        return Outcome.success({
+                            "admitted": True,
+                            "reason": bypass_reason,
+                            "trigger_facts": facts,
+                            "mentioned": bool(facts["mentioned"]),
+                            "context_key": context.key,
+                            "event_id": captured.event_id,
+                            "admin_bypass": True,
+                        })
                     if reason := hold_reason(event):
                         return Outcome.success({"admitted": False, "reason": reason})
                     from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
@@ -2452,6 +2652,9 @@ class MultiHostSession:
                 logger.error("[CompanionV2] 群消息早期预处理异常 target=%s error_type=%s",
                              target.target_id, type(error).__name__)
                 return Outcome.failed("host_group_preflight_failed", "group route preflight failed")
+            finally:
+                if ephem_token:
+                    self.bridge.groups.release_ephemeral_turn(target, token=ephem_token)
 
     def _require_core_reply_target(self, target, captured):
         if self.bridge.target_for_scope(captured.route.scope) != target:
@@ -2714,14 +2917,33 @@ class MultiHostSession:
             )
             return None, None, None, "bundle_failed", type(error).__name__, False
 
+    def release_ephemeral_turn_for_prepared(self, prepared) -> None:
+        """Idempotently release the active ephemeral turn lease attached to *prepared*."""
+        if not isinstance(prepared, dict) or prepared.get("_ephemeral_turn_released"):
+            return
+        route_key = prepared.get("_ephemeral_route_key")
+        if route_key is None:
+            return
+        prepared["_ephemeral_turn_released"] = True
+        token = str(prepared.get("_ephemeral_turn_token") or "")
+        groups_bridge = getattr(getattr(self.bridge, "groups", None), "release_ephemeral_turn", None)
+        if callable(groups_bridge):
+            groups_bridge(route_key, token=token)
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
-        async with self._intake[target.target_id]:
+        async with self._intake_lock(target.target_id):
             presence, typing_context, typing_turn, prepared_ok = None, None, None, False
             inflight_context_key, inflight_turn_id = None, None
             steering_handle = None
+            ephemeral_route_key = None
+            ephemeral_turn_token = ""
             try:
                 await asyncio.to_thread(self.application.require_running)
+                if isinstance(target, GroupTarget) and getattr(target, "ephemeral", False):
+                    ephemeral_turn_token = self.bridge.groups.acquire_ephemeral_turn(target)
+                    if ephemeral_turn_token:
+                        ephemeral_route_key = target.route_key
                 connection_lease = (plan.connection_lease if plan is not None and plan.connection_lease is not None
                                     else self.bridge.connections.acquire((target.platform_id, target.account_id)))
                 self.bridge.connections.assert_current(connection_lease)
@@ -3359,10 +3581,19 @@ class MultiHostSession:
                 if not group_admission or group_admission.get("reason") != "repeat":
                     try:
                         from .core_reply_reaction_delivery import prepare_reaction_turn
+                        is_ephemeral_group = bool(
+                            ephemeral_route_key is not None
+                            or (isinstance(target, GroupTarget) and getattr(target, "ephemeral", False))
+                        )
+                        reaction_kwargs = {}
+                        if laya_turn_bundle is not None:
+                            reaction_kwargs["turn_intent_bundle"] = laya_turn_bundle
+                        if is_ephemeral_group:
+                            reaction_kwargs["read_only"] = True
                         reaction_reply_enabled = await _run_intake_work(
                             prepare_reaction_turn,
                             getattr(self.application.tools, "semantic", None), context, captured, turn_id,
-                            **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}))
+                            **reaction_kwargs)
                     except Exception as error:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
@@ -3506,13 +3737,26 @@ class MultiHostSession:
                     if steering_rerun and steering_merged_text and parsed_forwards is None
                     else captured
                 )
-                if self.core_reply_observations is not None and not internal_report:
+                from .group_scope_resolver import get_frozen_group_decision
+                group_decision = get_frozen_group_decision(event) if context.scope.kind is ScopeKind.GROUP else None
+                ephemeral_group = context.scope.kind is ScopeKind.GROUP and getattr(target, "ephemeral", False)
+                persist_group_dir = (
+                    (not ephemeral_group)
+                    if group_decision is None
+                    else group_decision.persist_in_group_directory
+                )
+                allow_group_rhythm = (
+                    (not ephemeral_group)
+                    if group_decision is None
+                    else group_decision.allow_unsolicited_admission
+                )
+                if self.core_reply_observations is not None and not internal_report and persist_group_dir:
                     try:
                         source_future = self.core_reply_observations.input(context, ledger_captured, turn_id=turn_id,
                             expression_signal_ids=stage_expression_signal_ids)
                     except Exception as error:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
-                if not internal_report:
+                if not internal_report and persist_group_dir:
                     try:
                         maintenance_future = self.core_reply_maintenance.schedule(
                             context, captured.instruction, source_future=source_future,
@@ -3523,6 +3767,7 @@ class MultiHostSession:
                 prepared_ok = True
                 return Outcome.success({
                     "context": context,
+                    **({"group_capability_decision": group_decision} if group_decision is not None else {}),
                     "connection_lease": connection_lease,
                     "instruction": captured.instruction,
                     "prompt_instruction": prompt_instruction,
@@ -3549,7 +3794,8 @@ class MultiHostSession:
                     **({"message_alias_map": dict(message_alias_map)} if isinstance(message_alias_map, Mapping) and message_alias_map else {}),
                     **({"message_alias_meta": dict(message_alias_meta)} if isinstance(message_alias_meta, Mapping) and message_alias_meta else {}),
                     **({"group_talk_value": captured_group_talk_value} if channel == "group" else {}),
-                    **({"group_rhythm_runtime": self.group_rhythm} if channel == "group" and getattr(self, "group_rhythm", None) is not None else {}),
+                    **({"group_rhythm_runtime": self.group_rhythm}
+                       if channel == "group" and allow_group_rhythm and getattr(self, "group_rhythm", None) is not None else {}),
                     "pre_first_token_steering_enabled": steering_enabled,
                     **({"steering_handle": steering_handle} if steering_handle is not None else {}),
                     **({
@@ -3600,6 +3846,10 @@ class MultiHostSession:
                     "voice_provider_is_breeze": voice_provider_is_breeze,
                     "reaction_reply_enabled": reaction_reply_enabled,
                     "laya_turn_bundle": laya_turn_bundle,
+                    **({
+                        "_ephemeral_route_key": ephemeral_route_key,
+                        "_ephemeral_turn_token": ephemeral_turn_token,
+                    } if ephemeral_route_key is not None else {}),
                     **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),
                     **({"_laya_bundle_service": laya_bundle_service} if laya_bundle_service is not None else {}),
                     **({"_laya_bundle_outcome": laya_bundle_outcome} if laya_bundle_outcome else {}),
@@ -3628,6 +3878,8 @@ class MultiHostSession:
                 return CoreReplyOutcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
             finally:
                 if not prepared_ok:
+                    if ephemeral_route_key is not None:
+                        self.bridge.groups.release_ephemeral_turn(ephemeral_route_key, token=ephemeral_turn_token)
                     if steering_handle is not None and getattr(self, "reply_steering", None) is not None:
                         self.reply_steering.finish_turn(steering_handle.session_key, handle=steering_handle)
                     if inflight_context_key and inflight_turn_id:
@@ -3673,6 +3925,215 @@ class MultiHostSession:
         except Exception as error:
             logger.debug("[CompanionV2] 群聊话题卡增量更新降级 error_type=%s", type(error).__name__)
         return cache.get(group_key)
+
+    async def prepare_lightweight_group_presentation(self, event, target, *, decision):
+        """Zero-DB-write role-layer presentation snapshot for ``admin_split_voice`` turns.
+
+        Reads ONLY installation/role configuration inside ``read_snapshot()``,
+        never writing ``identity_bindings``, ``identity_grants``,
+        ``conversation_routes``, ``group_lurking_messages``, or ``vision_cache``.
+        """
+        from dataclasses import fields as dataclass_fields
+        from types import SimpleNamespace
+        from companion_v2.adapters.astrbot.group import group_event_route
+        from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+        from companion_v2.conversation.reply_settings import (
+            GROUP as REPLY_GROUP,
+            OUTBOUND_DEFAULTS,
+            VOICE_FIELDS,
+            outbound_settings as parse_outbound_settings,
+            voice_policy as parse_voice_policy,
+        )
+        from companion_v2.conversation.segmentation import SegmentationPolicy
+        from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
+        from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
+        from .fish_audio import provider_direction, provider_is_breeze
+
+        try:
+            await asyncio.to_thread(self.application.require_running)
+            route = group_event_route(event)
+            is_bypass_route = bool(
+                getattr(target, "ephemeral", False)
+                or (decision is not None and decision.is_admin_bypass)
+            )
+            if is_bypass_route:
+                from .group_scope_resolver import live_admin_bypass_still_valid
+                if decision is None or not live_admin_bypass_still_valid(self, route, decision, event=event):
+                    return Outcome.failed(
+                        "host_group_target_required",
+                        "non-whitelisted group bypass is disabled",
+                    )
+            account = self.bridge.groups.accounts.get((target.platform_id, target.account_id))
+            if account is None or account.bot_id != target.bot_id:
+                return Outcome.failed("host_target_unavailable", "group account is not registered")
+            connection_lease = self.bridge.connections.acquire((target.platform_id, target.account_id))
+            self.bridge.connections.assert_current(connection_lease)
+            _cid, role, _instruction = await self.bridge.groups._role(account, route.session_id)
+            self.bridge.connections.assert_current(connection_lease)
+
+            role_subject = (
+                role
+                if isinstance(role, SubjectRef)
+                else SubjectRef(self.runtime.installation_id, SubjectKind.BOT, str(role))
+            )
+            role_target = ConfigTarget(
+                self.runtime.installation_id,
+                ConfigLayer.ROLE,
+                role_subject,
+                bot_id=target.bot_id,
+            )
+
+            def _read_role_reply_values():
+                with self.application.configuration.store.read_snapshot():
+                    definitions = self.application.configuration.registry.group(REPLY_GROUP)
+                    reply_owner = self.application.configuration._owners[definitions[0].owner_id]
+                    snap = reply_owner.read(role_target, definitions)
+                    return {key: item.value for key, item in snap.fields.items()}
+
+            values = await asyncio.to_thread(_read_role_reply_values)
+
+            presentation_settings = {
+                name: values[REPLY_GROUP + "." + name]
+                for name in OUTPUT_TEXT_FIELDS
+                if (REPLY_GROUP + "." + name) in values
+            }
+
+            segmentation_settings = None
+            if decision.allow_segmentation:
+                seg_names = {field.name for field in dataclass_fields(SegmentationPolicy)} | {
+                    "streaming", "part_gap_mode", "part_gap_ms", "part_gap_min_ms",
+                    "part_gap_max_ms", "part_gap_log_base",
+                }
+                segmentation_settings = {
+                    name: values[REPLY_GROUP + "." + name]
+                    for name in seg_names
+                    if (REPLY_GROUP + "." + name) in values
+                }
+                t2i_mode = values.get(REPLY_GROUP + ".t2i_segmentation_mode", "per_segment")
+                segmentation_settings["t2i_segmentation_mode"] = (
+                    t2i_mode if t2i_mode in ("per_segment", "whole_reply", "off") else "per_segment"
+                )
+
+            outbound_vals = {
+                name: values.get(REPLY_GROUP + "." + name, default)
+                for name, default in OUTBOUND_DEFAULTS.items()
+            }
+            try:
+                captured_outbound = dict(parse_outbound_settings(outbound_vals))
+            except Exception:
+                captured_outbound = dict(OUTBOUND_DEFAULTS)
+            # Lightweight zero-DB presentation mode does not create a
+            # NativeConversationInput capture record; explicitly disable
+            # quote/@-mention here so runtime behavior matches the snapshot
+            # while keeping component_order intact.
+            captured_outbound["reply_quote_enabled"] = False
+            captured_outbound["reply_quote_group_enabled"] = False
+            captured_outbound["reply_mention_speaker_enabled"] = False
+
+            voice_policy = None
+            configured_voice_policy = None
+            voice_direction = ""
+            configured_voice_direction = ""
+            voice_provider_is_breeze = False
+            singsing_enabled = False
+            configured_singsing_enabled = False
+            input_text = str(getattr(event, "message_str", "") or "")
+            turn_id = "lightweight-group:" + digest([target.target_id, route.event_id])
+            if decision.allow_voice:
+                voice_names = ("voice_enabled", *("voice_" + name for name in VOICE_FIELDS))
+                voice_values = {
+                    name: values[REPLY_GROUP + "." + name]
+                    for name in voice_names
+                    if (REPLY_GROUP + "." + name) in values
+                }
+                if voice_values:
+                    configured_voice_policy = parse_voice_policy(voice_values)
+                elif self.settings.common.voice_reply_enabled:
+                    configured_voice_policy = self.settings.common.voice_reply_policy
+                if configured_voice_policy is not None:
+                    candidate = voice_policy_for_turn(configured_voice_policy, input_text)
+                    if eligible(candidate, input_text=input_text, kind="group", batch_id=turn_id):
+                        voice_policy = candidate
+                    voice_direction = await provider_direction(
+                        self.bridge.context, voice_policy, event.unified_msg_origin, "group"
+                    )
+                    voice_provider_is_breeze = await provider_is_breeze(
+                        self.bridge.context, voice_policy, event.unified_msg_origin, "group"
+                    )
+                    configured_voice_direction = (
+                        voice_direction
+                        if voice_policy == configured_voice_policy
+                        else await provider_direction(
+                            self.bridge.context, configured_voice_policy, event.unified_msg_origin, "group"
+                        )
+                    )
+
+            gate_settings = {
+                name: values.get(REPLY_GROUP + "." + name)
+                for name in MULTIMODAL_GATE_DEFAULTS
+            }
+            voice_gate_engine = resolve_gate_engine(
+                prepared=gate_settings, field="voice_gate_engine"
+            )
+            group_trigger = group_trigger_facts(event, route.account_id)
+            voice_session_id = str(route.session_id or route.group_id).strip()
+            voice_conversation_id = str(_cid or voice_session_id).strip()
+            voice_render_context = SimpleNamespace(
+                scope=ScopeRef(
+                    self.runtime.installation_id,
+                    route.platform_id,
+                    ScopeKind.GROUP,
+                    route.group_id,
+                    bot_id=str(target.bot_id).strip(),
+                    account_id=str(route.account_id).strip(),
+                    conversation_id=voice_conversation_id,
+                    session_id=voice_session_id,
+                ),
+                role_binding=SimpleNamespace(role=role_subject),
+            )
+            if is_bypass_route:
+                from .group_scope_resolver import live_admin_bypass_still_valid
+                if decision is None or not live_admin_bypass_still_valid(self, route, decision, event=event):
+                    return Outcome.failed(
+                        "host_group_target_required",
+                        "non-whitelisted group bypass is disabled",
+                    )
+            return Outcome.success({
+                "context": None,
+                "voice_render_context": voice_render_context,
+                "connection_lease": connection_lease,
+                "target_id": target.target_id,
+                "channel": "group",
+                "event_id": route.event_id,
+                "turn_id": turn_id,
+                "text": input_text,
+                "lightweight_presentation_only": True,
+                "group_capability_decision": decision,
+                "group_trigger": group_trigger,
+                "segmentation_settings": segmentation_settings,
+                "presentation_settings": presentation_settings,
+                "outbound_settings": captured_outbound,
+                "voice_reply_policy": voice_policy,
+                "voice_singsing_enabled": singsing_enabled,
+                "configured_voice_reply_policy": configured_voice_policy,
+                "configured_voice_singsing_enabled": configured_singsing_enabled,
+                "configured_voice_provider_instruction": configured_voice_direction,
+                "voice_provider_instruction": voice_direction,
+                "voice_provider_is_breeze": voice_provider_is_breeze,
+                "voice_gate_engine": voice_gate_engine,
+                "reaction_reply_enabled": False,
+                "static_contract_features": {"reaction": False, "send_message_to_user": False},
+            })
+        except TaskError as error:
+            return Outcome.failed(error.code, str(error))
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 轻量非白名单群呈现准备失败 target=%s error_type=%s",
+                getattr(target, "target_id", "unknown"),
+                type(error).__name__,
+            )
+            return Outcome.failed("lightweight_group_presentation_failed", "lightweight presentation failed")
 
     def _raw_runtime_config(self) -> dict:
         reader = getattr(self, "_config_reader", None)
@@ -3988,13 +4449,66 @@ class MultiHostSession:
 
     async def authorize_core_reply(self, event, target, prepared):
         """Re-capture the live route and permission immediately before core send."""
-        async with self._intake[target.target_id]:
+        async with self._intake_lock(target.target_id):
             try:
+                if isinstance(target, GroupTarget) and getattr(target, "ephemeral", False):
+                    groups_bridge = getattr(self.bridge, "groups", None)
+                    ephem_token = (
+                        str(prepared.get("_ephemeral_turn_token") or "")
+                        if isinstance(prepared, Mapping)
+                        else ""
+                    )
+                    has_active_token = (
+                        isinstance(prepared, Mapping)
+                        and not prepared.get("_ephemeral_turn_released")
+                        and prepared.get("_ephemeral_route_key") == target.route_key
+                        and bool(ephem_token)
+                        and groups_bridge is not None
+                        and callable(getattr(groups_bridge, "has_active_ephemeral_turn", None))
+                        and groups_bridge.has_active_ephemeral_turn(target, token=ephem_token)
+                    )
+                    if not has_active_token:
+                        raise TaskError(
+                            "host_group_target_required",
+                            "non-whitelisted group turn is no longer active",
+                        )
+                    from companion_v2.adapters.astrbot.group import group_event_route
+                    from .group_scope_resolver import (
+                        get_frozen_group_decision,
+                        live_admin_bypass_still_valid,
+                    )
+                    ephem_route = group_event_route(event)
+                    ephem_decision = (
+                        prepared.get("group_capability_decision")
+                        if isinstance(prepared, Mapping)
+                        else None
+                    ) or get_frozen_group_decision(event)
+                    if (
+                        ephem_decision is None
+                        or not getattr(ephem_decision, "is_admin_bypass", False)
+                        or getattr(ephem_decision, "lightweight_presentation_only", False)
+                        or not live_admin_bypass_still_valid(self, ephem_route, ephem_decision, event=event)
+                    ):
+                        groups_bridge = getattr(self.bridge, "groups", None)
+                        full_check = getattr(self.authority, "non_whitelisted_full_companion_enabled", None)
+                        if callable(full_check) and not full_check():
+                            ephem_map = getattr(groups_bridge, "_ephemeral_targets", None)
+                            if isinstance(ephem_map, dict):
+                                ephem_map.clear()
+                            turn_tokens = getattr(groups_bridge, "_ephemeral_turn_tokens", None)
+                            if isinstance(turn_tokens, dict):
+                                turn_tokens.clear()
+                            if isinstance(prepared, dict):
+                                prepared["_ephemeral_turn_released"] = True
+                        else:
+                            self.release_ephemeral_turn_for_prepared(prepared)
+                        raise TaskError("host_group_target_required", "non-whitelisted group bypass is disabled")
                 await asyncio.to_thread(self._check_reply_availability, target)
                 if not isinstance(prepared, Mapping):
                     raise TaskError("core_reply_context_invalid", "prepared core reply context is unavailable")
                 self._assert_reply_lease(prepared)
                 if prepared.get("target_id") != target.target_id:
+                    self.release_ephemeral_turn_for_prepared(prepared)
                     raise TaskError("core_reply_target_changed", "core reply target changed after admission")
                 captured = require(await (
                     self.bridge.capture_text_only(event)
@@ -4004,6 +4518,7 @@ class MultiHostSession:
                 self._assert_reply_lease(prepared)
                 current_target = self.bridge.target_for_scope(captured.route.scope)
                 if current_target != target:
+                    self.release_ephemeral_turn_for_prepared(prepared)
                     raise TaskError("host_target_mismatch", "core reply route changed after admission")
                 if prepared.get("event_id") != captured.event_id:
                     raise TaskError("core_reply_event_changed", "core reply event changed after admission")
@@ -4622,6 +5137,54 @@ class MultiHostSession:
         send_message = getattr(host_ctx, "send_message", None) if host_ctx is not None else None
         if not (origin and callable(llm_generate) and callable(send_message)):
             return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
+        # Defense in depth: never push unsolicited background research wakeups
+        # into unconfigured or ephemeral non-whitelisted groups.
+        scope_kind = str(
+            getattr(scope, "scope_kind", "")
+            or getattr(getattr(scope, "kind", None), "value", "")
+            or ""
+        ).strip().lower()
+        if scope_kind == "group" or ":GroupMessage:" in origin:
+            group_platform = str(getattr(scope, "platform", "") or "").strip()
+            group_account = str(getattr(scope, "account_id", "") or "").strip()
+            group_id = str(getattr(scope, "native_scope_id", "") or "").strip()
+            if not (group_platform and group_id) and ":GroupMessage:" in origin:
+                from .session_topology import session_route
+                parsed_route = session_route(origin)
+                if parsed_route is not None and parsed_route[1] == "group":
+                    group_platform = group_platform or parsed_route[0]
+                    group_id = group_id or parsed_route[2]
+                else:
+                    parts = origin.split(":GroupMessage:", 1)
+                    group_platform = group_platform or parts[0].strip()
+                    raw_gid = parts[1].strip()
+                    gid_parts = raw_gid.split("_")
+                    if len(gid_parts) == 2 and gid_parts[0].isdigit() and gid_parts[1].isdigit():
+                        raw_gid = gid_parts[1]
+                    group_id = group_id or raw_gid
+            settings_obj = getattr(self, "settings", None)
+            configured_target = None
+            if settings_obj is not None and group_platform and group_id:
+                if group_account and callable(getattr(settings_obj, "group_target", None)):
+                    configured_target = settings_obj.group_target(group_platform, group_account, group_id)
+                if configured_target is None:
+                    configured_target = next(
+                        (
+                            t
+                            for t in (getattr(settings_obj, "group_targets", ()) or ())
+                            if t.platform_id == group_platform
+                            and t.group_id in (group_id, "*")
+                            and (not group_account or t.account_id == group_account)
+                        ),
+                        None,
+                    )
+            if configured_target is None or getattr(configured_target, "ephemeral", False):
+                from .core_reply_background_research import background_research_manager_for
+                manager = background_research_manager_for(self.application, create=False)
+                if manager is not None:
+                    manager.drain_wakeups(scope)
+                return {"handled": True, "mode": "suppressed_unconfigured_group", "task_id": completion.task_id}
 
         # Re-verify current binding and avoid disturbing an actively sleeping role.
         binding = getattr(getattr(self.application, "state_maintenance", None), "bindings", {}).get(scope.window_key)

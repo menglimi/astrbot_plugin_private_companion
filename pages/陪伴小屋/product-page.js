@@ -2612,6 +2612,7 @@ window.CompanionProduct = (() => {
         models:{tab:"models"},
         perception:{tab:"perception",subtab:"screen",perceptionTab:"config-screen"},
         selfProfile:{tab:"governance",subtab:"profile"},
+        "identity-access":{tab:"identity-access",anchor:"identity-nonwl-groups"},
       };
       const route=routes[target?.tab];
       if(!route) return;
@@ -2623,6 +2624,19 @@ window.CompanionProduct = (() => {
         if(route.perceptionTab){
           Promise.resolve(nav).then(allowed=>{
             if(allowed!==false)requestAnimationFrame(()=>window.CompanionActivatePerceptionTab?.(route.perceptionTab,{focus:true,scroll:true}));
+          });
+        }else if(route.anchor || typeof target?.anchor==="string"){
+          const anchorId=typeof target?.anchor==="string"&&target.anchor?target.anchor:route.anchor;
+          Promise.resolve(nav).then(allowed=>{
+            if(allowed!==false)requestAnimationFrame(()=>{
+              const el=document.getElementById(anchorId);
+              if(!el)return;
+              const reduced=document.documentElement?.getAttribute("data-motion")==="off"
+                || (typeof window.matchMedia==="function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+              el.scrollIntoView({behavior:reduced?"instant":"smooth",block:"start"});
+              if(!el.hasAttribute("tabindex"))el.tabIndex=-1;
+              el.focus({preventScroll:true});
+            });
           });
         }
       }
@@ -2673,7 +2687,8 @@ window.CompanionProduct = (() => {
           || (method==="POST"&&path==="host/start") || path==="accounts"
           || (method==="POST"&&path==="accounts/model-provider")
           || (method==="POST"&&["accounts/window-link","accounts/window-unlink"].includes(path))
-          || (method==="GET"&&path==="acquaintance"&&typeof catalog?.acquaintance_api==="string");
+          || (method==="GET"&&path==="acquaintance"&&typeof catalog?.acquaintance_api==="string")
+          || (method==="GET"&&path==="config"&&message.body?.sections==="group_access");
         if(!allowed)throw fail("invalid_response");
         mapped=path==="acquaintance"?relative(catalog.acquaintance_api):path;
       } else if(context.kind==="designer") {

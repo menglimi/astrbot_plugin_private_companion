@@ -150,6 +150,8 @@ from companion_v2.system_prompts.configuration import (
     RoleSystemPromptConfigurationOwner, configuration_fields as system_prompt_configuration_fields)
 from companion_v2.relationships.private_access import (PrivateAccessSettings,
     configuration_fields as private_access_configuration_fields)
+from companion_v2.relationships.group_access import (GroupAccessConfigurationOwner, GroupAccessSettings,
+    configuration_fields as group_access_configuration_fields)
 from companion_v2.relationships.private_notice import PrivateAccessGate, PrivateRefusalNotice
 from companion_v2.library.service import ReadingArchiveService
 from companion_v2.role_work.journal.triggers import JournalTriggers
@@ -355,6 +357,7 @@ class CompanionApplication:
             *qzone_configuration_fields(),
             *phone_configuration_fields(),
             *private_access_configuration_fields(),
+            *group_access_configuration_fields(),
             *relay_configuration_fields(),
             *system_prompt_configuration_fields(),
             *(field for owner in capability_owners for field in owner.fields),
@@ -380,6 +383,7 @@ class CompanionApplication:
                     ScreenConfigurationOwner(runtime), RecallConfigurationOwner(runtime),
                     WebUnderstandingConfigurationOwner(runtime),
                     RelayConfigurationOwner(runtime),
+                    GroupAccessConfigurationOwner(runtime),
                     LibraryConfigurationOwner(runtime),
                     reference_configuration_owner,
                     WardrobeConfigurationOwner(runtime),
@@ -488,6 +492,7 @@ class CompanionApplication:
         # 私聊用户权限：默认值来自配置；权限本身仍只看 grant。
         # 拒绝的判定在核心，**发送在宿主层**（那里才有平台客户端，也才覆盖得了陌生号）。
         self.private_access_settings = PrivateAccessSettings(self.configuration)
+        self.group_access_settings = GroupAccessSettings(self.configuration)
         self.private_notice = PrivateRefusalNotice(runtime, self.tasks, settings=self.private_access_settings)
         self.private_access_gate = PrivateAccessGate(self.tasks, self.private_notice)
         self.agenda_background = AgendaBackground(self.agenda, self.tasks, self.outbound, policy=agenda_policy, calendar=self.calendar)

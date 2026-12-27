@@ -348,6 +348,7 @@ def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
     trigger = prepared.get("group_trigger") or {}
     policy = admission.get("participation_policy") if isinstance(admission, Mapping) else {}
     policy = policy if isinstance(policy, Mapping) else {}
+    admin_bypass = isinstance(admission, Mapping) and admission.get("admin_bypass") is True
     mentioned = (
         (isinstance(admission, Mapping) and admission.get("mentioned") is True)
         or (isinstance(trigger, Mapping) and trigger.get("mentioned") is True)
@@ -357,7 +358,7 @@ def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
         or (isinstance(trigger, Mapping) and trigger.get("native_wakeup") is True)
         or (isinstance(admission, Mapping) and admission.get("reason") == "direct_word")
     )
-    return bool(mentioned or forced), bool(forced)
+    return bool(mentioned or forced or admin_bypass), bool(forced)
 
 
 def is_reply_to_bot_turn(prepared, facts=None) -> bool:
@@ -785,8 +786,15 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             if forced:
                 prepared["prompt_instruction"] = (prepared.get("prompt_instruction", "") +
                     "\n\n本群已开启被 @ 强制应答。直接回应点名或唤醒词所在的消息，无需调用群聊参与判断。").strip()
-            settled = forced or group_admission_pre_gate_active(application, prepared.get("context"))
-            settled_by = "mention_force_reply" if forced else ("explicit_mention" if settled else "")
+            admin_bypass = (
+                isinstance(prepared.get("group_admission"), Mapping)
+                and prepared["group_admission"].get("admin_bypass") is True
+            )
+            settled = forced or admin_bypass or group_admission_pre_gate_active(application, prepared.get("context"))
+            settled_by = (
+                "mention_force_reply" if forced
+                else ("admin_bypass" if admin_bypass else ("explicit_mention" if settled else ""))
+            )
             result = {
                 "status": "skipped", "reason": "explicit_mention",
                 "applied_decision": {"action": "reply"}, "suppress_reply": False,
@@ -943,9 +951,18 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     wait_watch_info = None
     wait_scheduled = False
     if suppress_reply and is_group_wait:
+        group_decision = prepared.get("group_capability_decision")
+        allow_rhythm = (
+            (group_decision is None or getattr(group_decision, "allow_unsolicited_admission", True))
+            and not (isinstance(admission, Mapping) and admission.get("admin_bypass") is True)
+        )
         rhythm_runtime = (
-            prepared.get("group_rhythm_runtime")
-            or getattr(application, "group_rhythm_runtime", None)
+            (
+                prepared.get("group_rhythm_runtime")
+                or getattr(application, "group_rhythm_runtime", None)
+            )
+            if allow_rhythm
+            else None
         )
         context = prepared.get("context")
         if rhythm_runtime is not None and context is not None and callable(getattr(rhythm_runtime, "schedule_wait", None)):

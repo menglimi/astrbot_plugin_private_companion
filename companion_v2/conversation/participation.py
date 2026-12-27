@@ -773,7 +773,8 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None,
+                      persist_records: bool = True):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -781,7 +782,9 @@ class GroupParticipation:
         this fold until ``_record`` after a generation turn, which meant a
         failed reply made the group invisible to the next turn.  This method is
         intentionally model-free and send-free: it only writes the bounded
-        observation records that are enabled for this group window.
+        observation records that are enabled for this group window.  When
+        ``persist_records`` is ``False`` (temporary non-whitelisted group turns),
+        only the in-memory admission buffer is populated.
         """
         if context.scope.kind is not ScopeKind.GROUP:
             return False
@@ -797,6 +800,8 @@ class GroupParticipation:
         self.admission.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
         if not text:
             return False  # media-only messages break the burst, without becoming expression evidence
+        if not persist_records:
+            return True
         try:
             settings = group_participation_settings(self.runtime, context)
             self.behavior.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)

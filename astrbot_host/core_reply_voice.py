@@ -761,6 +761,27 @@ def voice_prompt_instruction(
     ) if part)
 
 
+def _voice_render_context(prepared):
+    """Return full task context, or synthetic lightweight render context for TTS."""
+    if not isinstance(prepared, Mapping):
+        return None
+    context = prepared.get("context")
+    return context if context is not None else prepared.get("voice_render_context")
+
+
+def _voice_scope_kind(prepared, context=None):
+    """Resolve ``"group"`` / ``"private"`` scope kind for TTS overrides and cooldowns."""
+    target = context if context is not None else _voice_render_context(prepared)
+    kind = getattr(getattr(getattr(target, "scope", None), "kind", None), "value", None)
+    if kind is not None:
+        return kind
+    if isinstance(prepared, Mapping):
+        channel = str(prepared.get("channel") or "").strip().lower()
+        if channel in ("group", "private"):
+            return channel
+    return None
+
+
 def _cleanup_voice_policy(prepared):
     """Return active voice policy, or configured model-tag policy for non-voice turn cleanup."""
     if not isinstance(prepared, Mapping):
@@ -2292,13 +2313,15 @@ async def prepare_deferred_whole_voice_stream(
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
     has_cooldown_claim = (
-        tier is not VoiceIntentTier.EXPLICIT
+        context is not None
+        and tier is not VoiceIntentTier.EXPLICIT
         and (not skip_cooldown_claim)
         and callable(claim_route)
         and bool(cooldown)
@@ -2311,7 +2334,7 @@ async def prepare_deferred_whole_voice_stream(
 
     return DeferredVoiceStreamPlan(
         policy=policy,
-        context=context,
+        context=render_context,
         kind=kind,
         speech=speech,
         chunks=chunks,
@@ -2663,14 +2686,14 @@ def _schedule_whole_reply_prefetch(
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
         return
-    context = prepared.get("context")
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    render_context = _voice_render_context(prepared)
+    kind = _voice_scope_kind(prepared, render_context)
     report = {}
     prefetch["whole_speech"] = speech
     prefetch["whole_report"] = report
     task = asyncio.create_task(
         _synthesize_chunks(
-            event, context, chunks, policy, kind=kind, singing=False, renderer=renderer,
+            event, render_context, chunks, policy, kind=kind, singing=False, renderer=renderer,
             segment_index=len(parts) - 1, segment_count=len(parts), whole=True,
             authorize=authorize, report=report,
         ),
@@ -3052,12 +3075,13 @@ async def prepare_core_reply_voice_message(
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
     context = prepared.get("context")
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
-    has_cooldown_claim = callable(claim_route) and bool(cooldown)
+    has_cooldown_claim = context is not None and callable(claim_route) and bool(cooldown)
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
@@ -3075,7 +3099,7 @@ async def prepare_core_reply_voice_message(
             if not has_cooldown_claim and segment_index + 1 < segment_count:
                 _schedule_remaining_segment_prefetch(
                     prefetch, event, core, policy, prepared=prepared,
-                    singsing=singsing, context=context, kind=kind, renderer=renderer,
+                    singsing=singsing, context=render_context, kind=kind, renderer=renderer,
                     start_index=segment_index + 1, segment_count=segment_count,
                 )
         whole_task = prefetch["tasks"].get(segment_index) if whole and isinstance(prefetch, dict) else None
@@ -3102,7 +3126,7 @@ async def prepare_core_reply_voice_message(
                 whole_task.cancel()
                 await asyncio.gather(whole_task, return_exceptions=True)
             records, language = await _synthesize_chunks(
-                event, context, chunks, policy,
+                event, render_context, chunks, policy,
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 authorize=None, semaphore=semaphore, report=chunk_report,
@@ -3433,12 +3457,13 @@ async def synthesize_deferred_whole_voice(
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
-    has_cooldown_claim = (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
+    has_cooldown_claim = context is not None and (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
@@ -3451,7 +3476,7 @@ async def synthesize_deferred_whole_voice(
     try:
         await authorize()
         records, language = await _synthesize_chunks(
-            event, context, chunks, policy,
+            event, render_context, chunks, policy,
             kind=kind, singing=effective_singing, renderer=renderer,
             segment_index=0, segment_count=1, whole=True,
             authorize=None, semaphore=None, report=chunk_report,

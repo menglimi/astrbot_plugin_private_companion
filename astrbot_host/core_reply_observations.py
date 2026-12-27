@@ -542,7 +542,10 @@ class CoreReplyObservations:
         agenda.complete_promised_open_loops(context, observed_at=at)
 
     def output(self, prepared, text, *, state="output_observed"):
-        context, at = prepared["context"], self.session.now()
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
+        at = self.session.now()
         trailing_meta = prepared.get("trailing_meta")
         state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
         life_lease = trailing_meta.get("life_lease") if isinstance(trailing_meta, dict) else None
@@ -715,7 +718,10 @@ class CoreReplyObservations:
         return pending
 
     def phase(self, prepared, state):
-        context, at = prepared["context"], self.session.now()
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
+        at = self.session.now()
         if state in ("completed", "failed", "absorbed"):
             steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
             if steering_handle is not None:
@@ -796,7 +802,9 @@ class CoreReplyObservations:
         """Capture direct native images after admission; generation never awaits it."""
         if self._closed:
             return None
-        context = prepared["context"]
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
         if collection_only:
             semantic = getattr(self.session.application.tools, "semantic", None)
             if semantic is None or not semantic.reaction_collection_allowed(context, prepared["turn_id"]):

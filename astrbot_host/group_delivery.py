@@ -21,6 +21,25 @@ class GroupDeliveryAuthority:
         return target
 
     def validate_target(self, target):
+        if isinstance(target, GroupTarget) and getattr(target, "ephemeral", False):
+            full_check = (
+                getattr(self.authority, "non_whitelisted_full_companion_enabled", None)
+                or getattr(self.authority, "non_whitelisted_group_bypass_enabled", None)
+            )
+            if callable(full_check) and not full_check():
+                raise TaskError("host_group_target_required", "non-whitelisted group bypass is disabled")
+            active_check = getattr(self.authority, "ephemeral_group_target_active", None)
+            if callable(active_check) and not active_check(target):
+                raise TaskError("host_group_target_required", "non-whitelisted group turn is no longer active")
+            accounts = getattr(self.authority.settings, "accounts", ()) or ()
+            if not any(
+                item.platform_id == target.platform_id
+                and item.self_id == target.account_id
+                and item.bot_id == target.bot_id
+                for item in accounts
+            ):
+                raise TaskError("host_group_target_required", "the ephemeral group does not belong to a registered Bot account")
+            return target
         known = self.authority.target(target.target_id)
         if known != target:
             template = self.authority.settings.template_for(target)

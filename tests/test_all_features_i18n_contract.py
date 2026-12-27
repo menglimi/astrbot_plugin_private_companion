@@ -34,7 +34,7 @@ PAGE_DIR = ROOT / "pages" / "陪伴小屋"
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 MAINTENANCE_ONLY_SECTIONS = frozenset({"system.prompts"})
 INSTALLATION_SECTIONS = frozenset(
-    {"proactive.contact", "reaction", "budget", "private_access_installation"}
+    {"proactive.contact", "reaction", "budget", "private_access_installation", "group_access"}
 )
 
 
@@ -71,6 +71,7 @@ def _field_definitions_by_group():
         mgmt.QZONE_GROUP: mgmt.qzone_fields(),
         mgmt.PERSON_GROUP: mgmt.person_fields(),
         mgmt.PRIVATE_ACCESS_GROUP: mgmt.private_access_fields(),
+        mgmt.GROUP_ACCESS_GROUP: mgmt.group_access_fields(),
         mgmt.SKILLS_GROUP: mgmt.skill_configuration_fields(),
         mgmt.EXPRESSION_GROUP: mgmt.expression_fields(),
         mgmt.KNOWLEDGE_GROUP: mgmt.knowledge_fields(),

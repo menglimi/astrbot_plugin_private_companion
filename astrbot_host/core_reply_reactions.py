@@ -57,6 +57,8 @@ def observe_core_media_send_returned(event, message, *, submit):
             continue
         original = state["cached"].get(getattr(part, "path", None)) or state["cached"].get(getattr(part, "file", None))
         if original is not None and original not in cached:
+            if not getattr(original["session"], "_persist_group_dir", True):
+                continue
             cached.append(original)
     if not cached:
         return False

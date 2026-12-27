@@ -1528,7 +1528,7 @@ def format_sent_text_with_sticker_marker(text: str, message) -> str:
     return f"{clean_text} {marker}".strip() if clean_text else marker
 
 
-def _sticker_image_component(decision, semantic=None, context=None):
+def _sticker_image_component(decision, semantic=None, context=None, *, read_only: bool = False):
     """Build an AstrBot ``Image`` component from a matched sticker decision."""
     import base64
 
@@ -1540,11 +1540,15 @@ def _sticker_image_component(decision, semantic=None, context=None):
         if store is not None and callable(owner_fn):
             try:
                 loaded = store.get(owner_fn(context), "reaction", decision.item_id)
-                if "catalog_revision" in cand and (
-                    loaded.get("revision") != cand["catalog_revision"]
-                    or not semantic.validate_item(loaded, context)
-                ):
-                    return None
+                if "catalog_revision" in cand:
+                    if loaded.get("revision") != cand["catalog_revision"]:
+                        return None
+                    try:
+                        item_valid = semantic.validate_item(loaded, context, read_only=read_only)
+                    except TypeError:
+                        item_valid = semantic.validate_item(loaded, context)
+                    if not item_valid:
+                        return None
                 if isinstance(loaded, Mapping) and isinstance(loaded.get("content"), (bytes, bytearray)):
                     raw_bytes = loaded["content"]
             except Exception:
@@ -1578,6 +1582,14 @@ def attach_post_reply_sticker_to_message(
 ):
     """Live outbound hook attaching a <15ms zero-LLM-round post-reply sticker on group replies."""
     if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return message
+    if prepared.get("lightweight_presentation_only") is True:
+        return message
+    group_decision = prepared.get("group_capability_decision")
+    if group_decision is None and event is not None:
+        from .group_scope_resolver import get_frozen_group_decision
+        group_decision = get_frozen_group_decision(event)
+    if group_decision is not None and not getattr(group_decision, "allow_reactions_and_stickers", True):
         return message
     if segment_index < max(0, int(segment_count) - 1):
         return message
@@ -1661,7 +1673,12 @@ def attach_post_reply_sticker_to_message(
         core["_post_reply_sticker_decision"] = decision
     if not decision.selected:
         return message
-    sticker_img = _sticker_image_component(decision, semantic=semantic, context=context)
+    read_only_sticker = bool(
+        group_decision is not None and not getattr(group_decision, "persist_in_group_directory", True)
+    )
+    sticker_img = _sticker_image_component(
+        decision, semantic=semantic, context=context, read_only=read_only_sticker
+    )
     if sticker_img is None:
         return message
     sticker_marker = _build_post_reply_sticker_marker(decision)

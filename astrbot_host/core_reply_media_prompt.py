@@ -47,16 +47,26 @@ def _resolve_media_presentation_block(event):
     # rather than per-turn voice_reply_policy so consecutive turns keep an
     # identical sys_hash; per-turn eligibility and overrides ride in
     # extra_user_content_parts via _turn_notes["voice"].
-    static_policy = static_voice_reply_policy(prepared)
-    static_provider = static_voice_provider_instruction(prepared)
-    static_singsing = static_voice_singsing_enabled(prepared)
-    voice = voice_prompt_instruction(
-        static_policy, static_provider, prepared.get("voice_rules_instruction", ""),
-        singsing=static_singsing)
+    from .group_scope_resolver import get_frozen_group_decision
+    decision = get_frozen_group_decision(event)
+    allow_voice = decision is None or decision.allow_voice
+    allow_reactions = decision is None or decision.allow_reactions_and_stickers
+    static_policy = static_voice_reply_policy(prepared) if allow_voice else None
+    static_provider = static_voice_provider_instruction(prepared) if allow_voice else ""
+    static_singsing = static_voice_singsing_enabled(prepared) if allow_voice else False
+    voice = (
+        voice_prompt_instruction(
+            static_policy, static_provider, prepared.get("voice_rules_instruction", ""),
+            singsing=static_singsing)
+        if allow_voice
+        else ""
+    )
     reaction_state = core.get("_reaction_reply")
     reaction_enabled = bool(reaction_state.get("enabled", False)) if isinstance(reaction_state, Mapping) else False
     static_features = prepared.get("static_contract_features")
-    if isinstance(static_features, Mapping) and "reaction" in static_features:
+    if not allow_reactions:
+        reaction_capable = False
+    elif isinstance(static_features, Mapping) and "reaction" in static_features:
         # Strictly freeze Layer-1 reaction guidance on static window configuration
         # so per-turn reaction toggles never mutate req.system_prompt.
         reaction_capable = bool(static_features.get("reaction"))

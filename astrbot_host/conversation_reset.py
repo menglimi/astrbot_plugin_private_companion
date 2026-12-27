@@ -80,7 +80,7 @@ async def observe_context_reset(controller, event):
     if getter(OBSERVED_MARKER, False) is True:
         return Outcome.success({"handled": True, "replayed": True})
     target = controller.target_for_event(event)
-    if target is None or controller._terminated:
+    if target is None or getattr(target, "ephemeral", False) or controller._terminated:
         return Outcome.success({"handled": False})
     try:
         # The exact native event, client identity and configured target were
