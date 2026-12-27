@@ -62,9 +62,9 @@ from companion_v2.conversation.history_compaction import (
 )
 from companion_v2.conversation.history_legality import (
     MISSING_TOOL_RESULT_TEXT,
-    repair_tool_call_pairing,
     tool_call_pairing_is_legal,
 )
+from companion_v2.model_gateway.history_legality import sanitize_cross_provider_history
 from companion_v2.conversation.tool_discovery import TOOL_SEARCH_NAME
 from companion_v2.conversation.tool_result_condenser import (
     CondensedToolResult,
@@ -2139,21 +2139,31 @@ def project_wire_messages(
     pairing_filled = 0
     pairing_dropped = 0
     try:
-        # Operate on a shallow copy so repair_tool_call_pairing never mutates caller's list.
-        pairing_copy = list(working)
-        report = repair_tool_call_pairing(
-            pairing_copy,
+        # Pure-domain copy-on-write cross-provider history sanitizer:
+        # relocates interleaved _turn_continuation messages, repairs tool-call
+        # pairing, normalizes empty contents, and collapses consecutive
+        # pure-text assistant messages without mutating persisted history.
+        sanitized_working, legality_report = sanitize_cross_provider_history(
+            list(working),
             placeholder=MISSING_TOOL_RESULT_TEXT,
-            factory=_factory_for(pairing_copy),
+            factory=_factory_for(working),
         )
-        if report.changed:
-            working = pairing_copy
-            pairing_filled = report.filled
-            pairing_dropped = report.dropped_isolated_tool_messages
+        if legality_report.changed:
+            working = sanitized_working
+            pairing_filled = legality_report.filled_tool_results
+            pairing_dropped = legality_report.dropped_isolated_tools
             logger.warning(
-                "[CompanionV2] 出站投影已修复历史工具调用配对 mode=wire_projection where=%s "
-                "filled=%s dropped_isolated=%s event_ref=%s",
-                where, pairing_filled, pairing_dropped, _event_ref(event),
+                "[CompanionV2] 出站投影已修复跨协议历史合规性 mode=wire_projection where=%s "
+                "filled=%s dropped_isolated=%s reordered_cont=%s merged_asst=%s "
+                "empty_fixed=%s bad_calls=%s event_ref=%s",
+                where,
+                pairing_filled,
+                pairing_dropped,
+                legality_report.reordered_continuations,
+                legality_report.merged_consecutive_assistants,
+                legality_report.sanitized_empty_contents,
+                legality_report.stripped_malformed_tool_calls,
+                _event_ref(event),
             )
     except Exception:
         logger.warning(
