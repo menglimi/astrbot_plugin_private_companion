@@ -211,6 +211,13 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 calls.append(("power", alias, is_on, native))
                 return {"alias": alias, "is_on": is_on, "confirmed": True}
 
+            def extension_device_profile(self, alias):
+                return {"alias": alias, "writable_properties": [{"key": "brightness"}]}
+
+            async def extension_device_action(self, alias, key, value):
+                calls.append(("set", alias, key, value))
+                return {"alias": alias, "property": key, "value": value, "confirmed": True}
+
             def extension_snapshot(self):
                 return {"available": True, "auth": {"logged_in": True}, "login": {"status": "success"},
                         "devices": [], "tool_settings": {}, "mappings": [], "snapshot_at": ""}
@@ -224,7 +231,20 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             "action": "mihome_control_power", "payload": {"alias": "desk-lamp", "is_on": True}})
         self.assertEqual(power["status"], "ok", power)
         self.assertTrue(power["data"]["result"]["confirmed"])
-        self.assertEqual(calls, [("status", "desk-lamp"), ("power", "desk-lamp", True, False)])
+        profile = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_device_profile", "payload": {"alias": "desk-lamp"}})
+        self.assertEqual(profile["data"]["result"]["writable_properties"], [{"key": "brightness"}])
+        adjust = {"extension_id": "reality", "action": "mihome_device_action",
+                  "payload": {"alias": "desk-lamp", "property": "brightness", "value": "30"}}
+        applied = await self.call(PREFIX + "/action", body=adjust)
+        self.assertTrue(applied["data"]["result"]["confirmed"])
+        adjust["payload"]["property"] = "toggle"
+        self.assertEqual((await self.call(PREFIX + "/action", body=adjust))["status"], "error")
+        malformed = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_control_power", "payload": {"alias": "desk-lamp", "is_on": "false"}})
+        self.assertEqual(malformed["status"], "error")
+        self.assertEqual(calls, [("status", "desk-lamp"), ("power", "desk-lamp", True, False),
+                                 ("set", "desk-lamp", "brightness", "30")])
 
     async def test_missing_mihome_is_unavailable_and_camera_consent_still_succeeds(self):
         service = await self.enable("reality")

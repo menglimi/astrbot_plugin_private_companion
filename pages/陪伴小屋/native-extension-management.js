@@ -10,6 +10,7 @@ window.CompanionNativeExtensionManagement = (() => {
     update_audio_policy:"保存语音策略", save:"保存早晨照料", disable:"关闭早晨照料", stop_session:"停止本次叫醒", test:"试听一次", cancel_reminder:"取消提醒",
   };
   actionNames.test_camera = "测试摄像头调用";
+  actionNames.mihome_control_power = "切换设备电源";
   const errors = {
     native_extension_inactive:"模块已暂停，请先启用模块再操作。",
     native_management_unavailable:"管理操作尚未就绪，请重新读取状态。",
@@ -44,8 +45,8 @@ window.CompanionNativeExtensionManagement = (() => {
       this.mihomeFeedback = null;
       this.mihomeManage = false;
       this.mihomeOpen = new Set();
-      this.mihomeProfiles = {};
-      this.mihomeStatus = {};
+      this.mihomeProfiles = Object.create(null);
+      this.mihomeStatus = Object.create(null);
       this.click = event => this.onClick(event);
       this.change = event => this.onChange(event);
       root.addEventListener("click", this.click); root.addEventListener("change", this.change);
@@ -214,7 +215,7 @@ window.CompanionNativeExtensionManagement = (() => {
     mihomeCard(device, {allowed, readonly, controlEnabled, manage, room, category, glyph, categoryOptions}) {
       const aliases = (Array.isArray(device.aliases) ? device.aliases : [])
         .filter(alias => typeof alias === "string" && alias.trim());
-      const primary = aliases[0] || "";
+      const primary = aliases.find(alias => allowed.has(alias)) || aliases[0] || "";
       const open = primary && this.mihomeOpen.has(primary);
       const status = primary ? (this.mihomeStatus[primary]?.properties || {}) : {};
       const locked = aliases.length > 0 && !aliases.some(alias => allowed.has(alias));
@@ -230,9 +231,8 @@ window.CompanionNativeExtensionManagement = (() => {
       const meta = metaParts.join(" · ") || (aliases.length
         ? (locked ? "允许后即可控制" : Object.keys(status).length ? "状态可读取" : "状态未读取")
         : "还没有别名");
-      const switchMarkup = controlEnabled && !locked && aliases.length
-        ? `<button class="mihome-switch" type="button" role="switch" aria-checked="${on === true}" data-native-mihome-power-toggle="${escape(primary)}"${offline ? " disabled" : ""}><span class="mihome-switch-track"><span class="mihome-switch-thumb"></span></span><span class="mihome-switch-text">${on === true ? "开" : on === false ? "关" : "开关"}</span></button>`
-        : "";
+      const switchMarkup = controlEnabled && !locked && primary
+        ? this.mihomePowerControl(primary, on, readonly, offline) : "";
       const allowMarkup = locked
         ? `<button class="mihome-allow" type="button" data-native-mihome-allow="${escape(primary)}"><i data-lucide="unlock"></i>允许此设备</button>`
         : "";
@@ -240,7 +240,8 @@ window.CompanionNativeExtensionManagement = (() => {
         ? `<button class="mihome-link" type="button" data-native-mihome-detail="${escape(primary)}">${open ? "收起" : "调节"}</button>`
         : "";
       const editor = manage ? `<div class="mihome-edit"><label><span>别名</span><input type="text" maxlength="64" value="${escape(primary)}" placeholder="如 卧室灯" data-native-mihome-alias-input></label><label><span>类别</span><select data-native-mihome-category>${categoryOptions}</select></label></div>` : "";
-      const sheet = open ? `<div class="mihome-sheet"><div class="mihome-sheet-head"><span>调节</span><button class="mihome-icon-button" type="button" data-native-mihome-status="${escape(primary)}" title="刷新状态" aria-label="刷新状态"><i data-lucide="refresh-cw"></i></button></div>${this.mihomeControls(primary)}</div>` : "";
+      const refresh = readonly ? `<button class="mihome-icon-button" type="button" data-native-mihome-status="${escape(primary)}" title="刷新状态" aria-label="刷新状态"><i data-lucide="refresh-cw"></i></button>` : "";
+      const sheet = open ? `<div class="mihome-sheet"><div class="mihome-sheet-head"><span>调节</span>${refresh}</div>${this.mihomeControls(primary)}</div>` : "";
       const categoryLabel = String(category || "").replace(/类别$/, "") || "设备";
       return `<article class="mihome-card" data-native-mihome-row data-native-mihome-alias="${escape(primary)}" data-did="${escape(device.did || "")}" data-tone="${tone}">
         <header class="mihome-card-head"><span class="mihome-glyph" aria-hidden="true"><i data-lucide="${glyph}"></i></span>
@@ -251,8 +252,24 @@ window.CompanionNativeExtensionManagement = (() => {
         ${editor}${sheet}
       </article>`;
     }
+    mihomePowerControl(alias, on, readonly, offline) {
+      const target = escape(alias);
+      const known = typeof on === "boolean";
+      if (!known && !offline && (!readonly || this.mihomeStatus[alias]?.powerUnavailable)) {
+        return `<div class="mihome-segment">${[true, false].map(value =>
+          this.button("mihome_control_power", value ? "开启" : "关闭",
+            `data-native-mihome-alias="${target}" data-native-mihome-power="${value}" data-native-requires-login`)
+        ).join("")}</div>`;
+      }
+      const role = known ? `role="switch" aria-checked="${on}"` : "";
+      const label = known ? (on ? "开" : "关") : "读取并切换";
+      return `<button class="mihome-switch" type="button" ${role} data-native-mihome-power-toggle="${target}"${offline ? " disabled data-native-disabled" : ""}>
+        ${known ? '<span class="mihome-switch-track"><span class="mihome-switch-thumb"></span></span>' : ""}
+        <span class="mihome-switch-text">${label}</span></button>`;
+    }
     mihomeControls(alias) {
       const profile = this.mihomeProfiles[alias];
+      if (profile === null) return `<p class="mihome-hint">设备能力读取失败，请收起后重试。</p>`;
       if (!profile) return `<p class="mihome-loading">正在读取设备能力…</p>`;
       const status = this.mihomeStatus[alias]?.properties || {};
       const labels = [...(profile.writable_properties || []), ...(profile.readable_properties || [])]
@@ -266,6 +283,11 @@ window.CompanionNativeExtensionManagement = (() => {
         if (item.kind === "select" && (item.options || []).length) {
           return `<div class="mihome-field">${label}<div class="mihome-segment">${item.options.map(option =>
             `<button type="button" class="${String(current) === option ? "is-active" : ""}" data-native-mihome-set="${escape(item.key)}" data-native-mihome-set-alias="${escape(alias)}" data-native-mihome-value="${escape(option)}">${escape(option)}</button>`).join("")}</div></div>`;
+        }
+        if (item.kind === "text") {
+          return `<div class="mihome-field">${label}<div class="mihome-stepper">
+            <input type="text" maxlength="256" data-native-mihome-prop="${escape(item.key)}" value="${escape(current ?? "")}">
+            <button class="mihome-apply" type="button" data-native-mihome-apply="${escape(item.key)}" data-native-mihome-apply-alias="${escape(alias)}">应用</button></div></div>`;
         }
         return `<div class="mihome-field">${label}<div class="mihome-stepper">
           <button type="button" data-native-mihome-step="-1" data-native-mihome-step-alias="${escape(alias)}" data-native-mihome-step-key="${escape(item.key)}" aria-label="减小">−</button>
@@ -296,7 +318,7 @@ window.CompanionNativeExtensionManagement = (() => {
       this.render();
     }
     async toggleMihomeCard(alias) {
-      if (!alias || this.busy) return;
+      if (!alias || this.busy || this.blocked) return;
       if (this.mihomeOpen.has(alias)) {
         this.mihomeOpen.delete(alias);
         this.render();
@@ -305,12 +327,20 @@ window.CompanionNativeExtensionManagement = (() => {
       this.mihomeOpen.add(alias);
       this.render();
       if (!this.mihomeProfiles[alias]) await this.run("mihome_device_profile", {alias});
-      await this.run("mihome_device_status", {alias});
+      const mi = this.record.management?.mihome;
+      if (this.record.settings?.mihome?.enable_readonly_tool ?? mi?.tool_settings?.enable_readonly_tool) {
+        await this.run("mihome_device_status", {alias});
+      }
       if (this.current()) this.render();
     }
     async toggleMihomePower(alias) {
-      if (!alias || this.busy) return;
-      const on = this.mihomeStatus[alias]?.properties?.on === true;
+      if (!alias || this.busy || this.blocked) return;
+      let on = this.mihomeStatus[alias]?.properties?.on;
+      if (typeof on !== "boolean") {
+        const status = await this.run("mihome_device_status", {alias});
+        on = status?.properties?.on;
+        if (!this.current() || typeof on !== "boolean") return;
+      }
       await this.run("mihome_control_power", {alias, is_on: !on});
     }
     async applyMihomeProperty(alias, key, explicitValue) {
@@ -327,8 +357,7 @@ window.CompanionNativeExtensionManagement = (() => {
         this.notice("先填写要设置的值。", true);
         return;
       }
-      await this.run("mihome_device_action", {alias, action: key, value});
-      if (this.current()) await this.run("mihome_device_status", {alias});
+      await this.run("mihome_device_action", {alias, property:key, value});
     }
     adjustMihomeStep(button) {
       const input = button.closest?.(".mihome-stepper")?.querySelector("input");
@@ -495,6 +524,9 @@ window.CompanionNativeExtensionManagement = (() => {
       });
       const refresh = this.root.querySelector("[data-native-management-refresh]");
       if (refresh) refresh.disabled = this.busy || this.blocked;
+      this.root.querySelectorAll("[data-native-mihome-power-toggle], [data-native-mihome-apply], [data-native-mihome-set]").forEach(button => {
+        button.disabled = this.busy || this.blocked || !logged || button.hasAttribute("data-native-disabled");
+      });
       this.root.querySelectorAll("input, select").forEach(node => { node.disabled = this.busy || this.blocked; });
       this.root.setAttribute("aria-busy", String(this.busy));
     }
@@ -622,6 +654,11 @@ window.CompanionNativeExtensionManagement = (() => {
         }
         this.options.onRecord?.(record);
         if (!this.current()) return;
+        if (["mihome_logout", "mihome_sync_devices", "mihome_save_mappings"].includes(action)) {
+          this.mihomeStatus = Object.create(null);
+          this.mihomeProfiles = Object.create(null);
+          this.mihomeOpen.clear();
+        }
         if (action === "mihome_device_profile") {
           const alias = String(payload?.alias || "");
           if (alias && record.result) this.mihomeProfiles[alias] = record.result;
@@ -629,24 +666,40 @@ window.CompanionNativeExtensionManagement = (() => {
         if (action === "mihome_device_status") {
           const alias = String(payload?.alias || "");
           const result = record.result || {};
-          if (alias && result) this.mihomeStatus[alias] = result;
+          const values = result.available ? {...result.properties} : {};
+          // 旧版运行档会把开关状态序列化为 "True" 或 "False"。
+          const power = String(values.on).trim().toLowerCase();
+          if (["true", "1", "false", "0"].includes(power)) values.on = power === "true" || power === "1";
+          const powerUnavailable = typeof values.on !== "boolean";
+          this.mihomeStatus[alias] = {properties:values, powerUnavailable};
           const propertyLabels = {on:"开关", power:"功率", brightness:"亮度", color_temperature:"色温",
             mode:"模式", temperature:"温度", humidity:"湿度", battery:"电量"};
-          const properties = Object.entries(result.properties || {})
+          const properties = Object.entries(values)
             .filter(([key, value]) => typeof key === "string" && ["string", "number", "boolean"].includes(typeof value))
             .map(([key, value]) => `${propertyLabels[key] || key}：${typeof value === "boolean" ? (value ? "开" : "关") : String(value)}`).join(" · ");
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:result.available !== true,
-            message:result.available ? (properties || "已读取，但设备没有返回公开属性。") : "设备没有返回可用状态，请确认设备在线。"};
+          this.mihomeFeedback = {alias, failed:result.available !== true,
+            message:properties || "未读到开关状态，请核对设备是否在线，或直接选择开启、关闭。"};
         }
         if (action === "mihome_control_power") {
+          const {alias, is_on} = payload;
           const confirmed = record.result?.confirmed === true;
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:!confirmed,
-            message:`${payload?.is_on === true ? "开机" : "关机"}${confirmed ? "已确认执行。" : "已发出，但设备未确认；请刷新状态核对。"}`};
+          const properties = {...this.mihomeStatus[alias]?.properties};
+          if (confirmed) properties.on = is_on;
+          else delete properties.on;
+          this.mihomeStatus[alias] = {properties, powerUnavailable:!confirmed};
+          this.mihomeFeedback = {alias, failed:!confirmed, message:confirmed
+            ? (is_on ? "已确认开启。" : "已确认关闭。")
+            : "已下发，暂未确认设备状态。请核对实际开关状态。"};
         }
         if (action === "mihome_device_action") {
+          const {alias, property} = payload;
           const confirmed = record.result?.confirmed === true;
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:!confirmed,
-            message:`${payload?.action || "设置"}：${confirmed ? "已确认执行。" : "已发出，但设备未确认；请刷新状态核对。"}`};
+          const status = this.mihomeStatus[alias] ??= {properties:{}};
+          if (confirmed) status.properties[property] = record.result.value ?? payload.value;
+          else delete status.properties[property];
+          const field = this.mihomeProfiles[alias]?.writable_properties?.find(item => item.key === property);
+          this.mihomeFeedback = {alias, failed:!confirmed,
+            message:`${field?.name || "设置"}${confirmed ? "已确认执行。" : "已下发，请刷新状态核对。"}`};
         }
         this.render();
         if (record.result?.confirmation_required) this.notice(record.result.prompt || "请由本人在私聊中完成音频授权确认。");
@@ -657,11 +710,18 @@ window.CompanionNativeExtensionManagement = (() => {
         else if (action === "mihome_device_status" || action === "mihome_control_power" || action === "mihome_device_action") this.notice(this.mihomeFeedback?.message || "设备操作已完成。", this.mihomeFeedback?.failed === true);
         else if (action === "mihome_device_profile") { /* 卡片展开本身就是反馈 */ }
         else this.notice(`${actionNames[action] || "操作"}已完成。`);
+        if (action === "mihome_device_status") return this.mihomeStatus[payload.alias];
       } catch (error) {
         if (this.current()) {
           const message = errors[error?.code] || window.CompanionProduct.errorLabel?.(error?.code) || "操作结果暂未确认，请刷新状态核对后再试。";
           if (action === "test_camera" && previewEpoch === this.previewEpoch) {
             this.cameraTestResult = {status:"error", message, summary:""}; this.cameraPreview = null; this.publishState();
+          }
+          if (action === "mihome_device_profile") this.mihomeProfiles[payload.alias] = null;
+          if (action === "mihome_device_status" || action === "mihome_control_power") {
+            this.mihomeStatus[payload.alias] = {properties:{}, powerUnavailable:true};
+            this.mihomeFeedback = {alias:payload.alias, failed:true, message};
+            this.render();
           }
           this.notice(message, true);
           await this.read({quiet:true});

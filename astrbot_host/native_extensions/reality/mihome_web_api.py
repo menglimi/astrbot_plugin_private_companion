@@ -596,7 +596,7 @@ class MiHomeWebAPI:
         revision = hashlib.sha256(
             f"{alias}\x1f{did}".encode("utf-8")).hexdigest()[:16]
         return {"alias": alias, "category": category_map.get(alias, CATEGORY_NONE),
-                "cached_online": row.get("isOnline"), "binding_revision": revision}
+                "cached_online": row.get("online"), "binding_revision": revision}
 
     def _device_profile_context(self, alias: str) -> dict[str, Any]:
         """Resolve one exact alias to the model/category its profile comes from."""
@@ -1239,10 +1239,13 @@ class MiHomeWebAPI:
         readable = result.get("readable")
         if not isinstance(readable, dict):
             readable = {}
-        properties = {
-            key: _redact_text(readable[key], limit=120).replace("\n", " ").replace("\r", " ")
-            for key in keys if key in readable and isinstance(readable[key], (str, int, float, bool))
-        }
+        properties = {}
+        for key in keys:
+            value = readable.get(key)
+            if isinstance(value, str):
+                properties[key] = _redact_text(value, limit=120).replace("\n", " ").replace("\r", " ")
+            elif isinstance(value, (bool, int, float)):
+                properties[key] = value
         return {"alias": alias, "available": bool(properties),
                 "reason": "" if properties else "no_readable_properties", "properties": properties}
 

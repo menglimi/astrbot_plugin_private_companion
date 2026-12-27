@@ -4,7 +4,9 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from astrbot_host.native_extensions.reality.mihome_client import MiHomeClient, MiHomeControlError
 from astrbot_host.native_extensions.reality.mihome_web_api import MiHomeWebAPI, WebAPIError
 
 
@@ -47,6 +49,73 @@ def api_for(*, admin_only=False, allowed=("客厅空调",)):
 
 async def _keep_config():
     return None
+
+
+class MiHomePowerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cloud = Mock()
+        self.cloud.get_devices_list.return_value = [
+            {"did": did, "model": "example.switch"} for did in ("123", "123.s11", "123.s12", "123.s15")
+        ]
+        manager = Mock()
+        with patch.object(MiHomeClient, "_initialize_api"):
+            self.client = MiHomeClient(manager)
+        self.client.api = self.cloud
+        self.client._load_or_fetch_device_spec = Mock(return_value={
+            "properties": [
+                {"name": name, "description": "power", "type": "bool", "rw": "rw", "range": None,
+                 "method": {"siid": siid, "piid": 1}}
+                for name, siid in [("on", 10), ("switch-on", 11), ("switch-on-12", 12)]
+            ],
+            "actions": [],
+        })
+        self.target = {"did": "123", "siid": 11, "piid": 1}
+
+    async def test_channel_status_preserves_false_through_web_api(self):
+        plugin = SimpleNamespace(client=self.client, data_manager=self.client.data_manager,
+                                 mihome_config={"device_map": '{"lamp":"123.s11"}',
+                                                "enable_readonly_tool": True})
+        api = MiHomeWebAPI(plugin)
+        api._device_snapshot = self.cloud.get_devices_list()
+        self.cloud.get_devices_prop.return_value = [{**self.target, "code": 0, "value": False}]
+        status = await api.extension_read_device_status("lamp")
+        self.assertTrue(status["available"], status)
+        self.assertIs(status["properties"]["on"], False)
+        self.cloud.get_devices_prop.assert_called_once_with([self.target])
+
+    async def test_pending_write_confirms_only_after_matching_readback(self):
+        self.cloud.set_devices_prop.return_value = {"code": 1}
+        self.cloud.get_devices_prop.side_effect = [
+            [{**self.target, "code": 0, "value": True}],
+            [{**self.target, "code": 0, "value": 0}],
+        ]
+        with patch("asyncio.sleep"):
+            self.assertTrue(await self.client.control_power("123.s11", False))
+        self.cloud.set_devices_prop.assert_called_once_with({**self.target, "value": False})
+        self.assertEqual(self.cloud.get_devices_prop.call_count, 2)
+        for call in self.cloud.get_devices_prop.call_args_list:
+            self.assertEqual(call.args, ([self.target],))
+
+    async def test_another_channel_or_failed_query_cannot_confirm_power(self):
+        self.cloud.set_devices_prop.return_value = {"code": 0, "result": [{"code": 1}]}
+        self.cloud.get_devices_prop.side_effect = [
+            [{**self.target, "code": 0, "value": True}], TimeoutError(),
+        ]
+        with patch("asyncio.sleep"):
+            self.assertFalse(await self.client.control_power("123.s12", True))
+        self.cloud.set_devices_prop.assert_called_once_with({**self.target, "siid": 12, "value": True})
+        with self.assertRaises(MiHomeControlError):
+            await self.client.control_power("123.s15", True)
+        self.assertEqual(self.cloud.set_devices_prop.call_count, 1)
+
+    async def test_plain_device_keeps_its_own_address_and_requires_a_receipt(self):
+        self.cloud.set_devices_prop.side_effect = [{"code": 0}, {}, {"code": -1}]
+        self.assertTrue(await self.client.control_power("123", True))
+        self.cloud.set_devices_prop.assert_called_once_with({**self.target, "siid": 10, "value": True})
+        self.assertFalse(await self.client.control_power("123", False))
+        with self.assertRaises(MiHomeControlError):
+            await self.client.control_power("123", False)
+        self.cloud.get_devices_prop.assert_not_called()
 
 
 class MiHomeControlProfileTests(unittest.IsolatedAsyncioTestCase):

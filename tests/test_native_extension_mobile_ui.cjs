@@ -163,6 +163,73 @@ test("MiHome device rows expose status and power only after control policy permi
   allowed.manager.stop();
 });
 
+function mihomePanel(reply, readonly = true) {
+  const {window} = context(), root = fakeRoot(), record = extensionRecord();
+  const calls = [];
+  record.settings.mihome.enable_readonly_tool = readonly;
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  record.management.mihome.devices = [{name:"灯", online:true, aliases:["alias", "lamp"]}];
+  window.CompanionProduct = {
+    request: async (method, endpoint, body) => {
+      assert.equal(endpoint, "extensions/action");
+      calls.push(structuredClone(body));
+      return {...structuredClone(record), result:reply(body.action, body.payload)};
+    },
+  };
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record,
+  });
+  return {manager, calls, root};
+}
+
+test("MiHome reads unknown power first and updates the next toggle on confirmation", async () => {
+  const {manager, calls, root} = mihomePanel((action, payload) => action === "mihome_device_status"
+    ? {available:true, properties:{on:"True"}}
+    : {confirmed:true, is_on:payload.is_on});
+  assert.match(root.innerHTML, /data-native-mihome-power-toggle="lamp"/);
+  await manager.toggleMihomePower("lamp");
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  await manager.toggleMihomePower("lamp");
+  assert.match(root.innerHTML, /aria-checked="true"/);
+  assert.deepEqual(calls.map(call => call.payload), [
+    {alias:"lamp"}, {alias:"lamp", is_on:false}, {alias:"lamp", is_on:true},
+  ]);
+  manager.stop();
+});
+
+test("MiHome does not guess power when the read fails or the gateway never confirms", async () => {
+  const {manager, calls, root} = mihomePanel(() => ({available:false, properties:{}}));
+  await manager.toggleMihomePower("lamp");
+  assert.deepEqual(calls.map(call => call.action), ["mihome_device_status"]);
+  assert.match(root.innerHTML, /data-native-mihome-power="false"/);
+  assert.match(root.innerHTML, /data-native-mihome-power="true"/);
+  manager.stop();
+
+  const manual = mihomePanel(() => ({confirmed:false}), false);
+  assert.match(manual.root.innerHTML, /data-native-mihome-power="false"/);
+  await manual.manager.run("mihome_control_power", {alias:"lamp", is_on:true});
+  assert.match(manual.root.innerHTML, /暂未确认/);
+  assert.doesNotMatch(manual.root.innerHTML, /aria-checked="true"/);
+  assert.equal(manual.calls.length, 1);
+  manual.manager.stop();
+});
+
+test("MiHome adjustments use the property field and retain the confirmed setting", async () => {
+  const {manager, calls, root} = mihomePanel((action) => {
+    if (action === "mihome_device_profile") return {writable_properties:[{key:"brightness", name:"亮度", kind:"number"}]};
+    if (action === "mihome_device_status") return {available:true, properties:{on:false, brightness:20}};
+    return {confirmed:true, value:35};
+  });
+  await manager.toggleMihomeCard("lamp");
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  await manager.applyMihomeProperty("lamp", "brightness", "35");
+  assert.deepEqual(calls.at(-1), {extension_id:"reality", action:"mihome_device_action",
+    payload:{alias:"lamp", property:"brightness", value:"35"}});
+  assert.match(root.innerHTML, /亮度已确认执行/);
+  assert.match(root.innerHTML, /data-native-mihome-prop="brightness" value="35"/);
+  manager.stop();
+});
+
 test("MiHome allow button persists the alias and enables control through the settings API", async () => {
   const {window} = context(), root = fakeRoot(), record = extensionRecord();
   record.settings.mihome.control_tool.enable = false;
