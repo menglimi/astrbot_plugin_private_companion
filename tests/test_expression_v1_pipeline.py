@@ -426,6 +426,24 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
             await self.reply(host)
         self.assertEqual(app.state, "running")
 
+    async def test_empty_review_keeps_original_and_counts_failure_until_valid_unchanged(self):
+        from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+
+        host = await self.start()
+        review = host.application.expression_draft_review
+        rule = PromptMaterial("role.expression", "expression_style_rule", json.dumps(RULE))
+        request = SimpleNamespace(role_instruction="原角色人格提示", context=SealedForegroundContext((rule,), (), ()))
+        draft = SimpleNamespace(text=ORIGINAL, claims=())
+        spec = SimpleNamespace(context=self.selected_context(), request_ref="review-batch", kind="conversation.reply")
+        for count, raw in [(1, "{}"), (2, '{"decision":"rewrite","text":""}'),
+                           (0, '{"decision":"unchanged","text":""}')]:
+            async def model(envelope):
+                return answered(raw)
+            self.model_behavior = model
+            parent = SimpleNamespace(task=SimpleNamespace(task_id=f"parent-{count}", spec=spec), validate=lambda: None)
+            self.assertEqual(await review.review(parent, request, draft), ORIGINAL)
+            self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), count)
+
     async def test_unsuccessful_review_result_keeps_original(self):
         host = await self.start()
         app = host.application

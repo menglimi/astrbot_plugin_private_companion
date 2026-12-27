@@ -475,6 +475,8 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         self.assertEqual(len(seen_requests), 1)
         req = seen_requests[0]
         self.assertEqual(req.output_format, "role_state")
+        self.assertEqual(req.response_format, "json_object")
+        self.assertIsNone(req.response_schema_json)
         self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.user_instruction)
         purposes = {m.purpose for m in req.context.materials}
         self.assertIn("maintenance_basis", purposes)

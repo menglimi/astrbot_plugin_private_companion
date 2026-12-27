@@ -342,6 +342,7 @@ class SelfReviewService:
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_self_review_evidence", encode(material)),), (), ()),
             PROMPT, context.role_binding, output_format=OUTPUT_FORMAT,
+            response_schema_json=encode(self_review.SCHEMA),
             response_format="json_object", user_instruction=user_instruction)
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
         request = apply_background_zone_prefix(

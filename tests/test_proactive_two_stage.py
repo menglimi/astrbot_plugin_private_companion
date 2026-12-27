@@ -51,6 +51,14 @@ class TwoStageContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
             "SELECT state FROM execution_tasks WHERE task_id = ?", (first_delivery["task_id"],))[0] in TERMINAL)
         self.assertEqual([call.original.output_format for call in self.called],
                          ["proactive_plan", "proactive_contact"])
+        for call in self.called:
+            self.assertEqual(call.original.response_format, "json_object")
+            schema = json.loads(call.original.response_schema_json)
+            self.assertEqual(schema["type"], "object")
+            self.assertNotIn("oneOf", schema)
+            self.assertNotIn("anyOf", schema)
+        self.assertEqual(json.loads(self.called[0].original.response_schema_json)["properties"]["facts"]["type"], "array")
+        self.assertEqual(json.loads(self.called[1].original.response_schema_json)["properties"]["text"]["type"], "string")
         self.assertIn("contact_brief", [item.purpose for item in self.called[1].original.context.materials])
         self.assertEqual(self.called[0].original.instruction, self.called[1].original.instruction)
         self.assertIn("新回合", self.called[1].original.user_instruction)

@@ -437,7 +437,17 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope.original.role_instruction, "原角色人格提示")
         self.assertEqual(envelope.original.output_format, "role_state")
         self.assertEqual(envelope.original.response_format, "json_object")
-        self.assertIn("不可仅凭时间流逝推断完成", envelope.original.user_instruction)
+        schema = json.loads(envelope.original.response_schema_json)
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), set(FIELDS) - {"online_mode"})
+        properties = schema["properties"]
+        self.assertEqual(properties["mood"]["properties"]["joy"]["maximum"], 10)
+        self.assertIn("applicable", properties["cycle"]["properties"]["applicability"]["enum"])
+        self.assertEqual(properties["conditions"]["items"]["required"], ["kind", "text", "expires_at"])
+        self.assertEqual(properties["review_after_minutes"]["maximum"], 10080)
+        self.assertIn("bedroom", properties["room_category"]["enum"])
+        self.assertIn("须有明确确认或执行回执，不可仅凭时间流逝推断", envelope.original.user_instruction)
         replay = await app.state_maintenance.run(context, "原角色人格提示", "manual")
         self.assertTrue(replay["replayed"])
         self.assertEqual(len(self.called), 1)
@@ -644,6 +654,42 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.role_state.read(context)["revision"], 1)
         await app.state_maintenance.run(context, "原角色人格提示", "bad-json")
         self.assertEqual(len(self.called), 1)
+
+    async def test_no_state_fields_cannot_refresh_previous_state_or_schedule_review(self):
+        _, app, context, _ = await self.ready()
+        app.role_state.write(context, data=state_data(energy=70, hunger="不饿"),
+                             expected_revision=0, operation_key="seed")
+        service = app.state_maintenance
+        for index, payload in enumerate(({}, {"unknown": "ignored"}, {"review_after_minutes": 10})):
+            with self.subTest(payload=payload):
+                self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode(payload)))
+                before = len(self.called)
+                result = await service.run(context, "原角色人格提示", f"empty-state-{index}")
+                self.assertEqual(result["state"], "failed", result)
+                self.assertEqual(result["code"], "role_state_contract", result)
+                self.assertEqual(len(self.called) - before, 2)
+                self.assertEqual(app.role_state.read(context)["revision"], 1)
+                self.assertIsNone(service.review_status(context)["due_at"])
+
+    async def test_state_validation_retry_can_backfill_a_partial_response(self):
+        _, app, context, _ = await self.ready()
+        app.role_state.write(context, data=state_data(energy=70, hunger="不饿"),
+                             expected_revision=0, operation_key="seed")
+        responses = iter(({}, {"energy": 55}))
+
+        async def model(_envelope):
+            return answered(encode(next(responses)))
+
+        self.model_behavior = model
+        result = await app.state_maintenance.run(context, "原角色人格提示", "recover-partial-state")
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(len(self.called), 2)
+        self.assertEqual(self.called[1].original.response_schema_json,
+                         self.called[0].original.response_schema_json)
+        state = app.role_state.read(context)
+        self.assertEqual(state["revision"], 2)
+        self.assertEqual(state["values"]["energy"], 55)
+        self.assertEqual(state["values"]["hunger"], "不饿")
 
     async def test_revocation_during_model_call_discards_the_new_state(self):
         _, app, context, manager = await self.ready()

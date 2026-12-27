@@ -94,6 +94,33 @@ class BackgroundTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload['tool_choice'], {'type': 'tool', 'name': 'emit_json'})
             self.assertEqual(offered.tools[0].parameters, schema)
 
+    async def test_schema_json_emit_json_applies_to_non_calendar_formats(self):
+        native = Native()
+        provider = AstrBotTextProvider(
+            StubContext(native), bridge=_Bridge(),
+            binding=ProviderBinding('model.text', 'anthropic-native', '4.29.1', 'generation-1'),
+            provider_id='anthropic-native', version='4.29.1', provider_type=Native,
+            function_tool_type=NS, tool_set_type=NS, tariff=UsageTariff(3, 1, 9))
+        schema = {'type': 'object', 'properties': {'summary': {'type': 'string'}}, 'required': ['summary']}
+        args = {'summary': 'A concise reflection'}
+        request = replace(self.request(), output_format='role_self_review', response_format='json_object',
+                          response_schema_json=json.dumps(schema))
+
+        async def respond(payload, tools, **kwargs):
+            native.calls.append((payload, tools, kwargs))
+            return NS(id='test', completion_text='', tools_call_name=['emit_json'],
+                      tools_call_ids=['call-1'], tools_call_args=[args],
+                      usage=NS(input_other=3, input_cached=0, output=2))
+
+        native._query = respond
+        result = await provider.generate(ModelEnvelope(request, 'task prompt', 256, 'configuration',
+                                                       before_dispatch=lambda: None))
+        self.assertEqual(result.status, 'generated')
+        self.assertEqual(json.loads(result.draft.text), args)
+        payload, offered, _ = native.calls[-1]
+        self.assertEqual(payload['tool_choice'], {'type': 'tool', 'name': 'emit_json'})
+        self.assertEqual(offered.tools[0].parameters, schema)
+
     async def test_legacy_multi_system_and_tool_conversion(self):
         def prepare(messages):
             self.assertEqual([m['role'] for m in messages], ['system', 'user', 'tool'])

@@ -56,11 +56,12 @@ from .service import (
     ONLINE_MODES,
     PERSONA_STATE_FIELDS,
     REQUIRED_FIELDS,
+    STATUS_LEVELS,
 )
 from . import cycle
 from . import cycle_feelings
 from . import maintenance_context
-from .model_wire import sanitize_location_enums
+from .model_wire import LOCATION_ENUMS, sanitize_location_enums
 from . import review_appointment
 from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
@@ -2537,8 +2538,8 @@ class StateMaintenance:
         coerces numeric ``energy`` into ``0..100``, fills missing condition
         ``expires_at`` with ``None`` while dropping single malformed condition
         items, and falls back to previous values only for missing/malformed
-        optional or recoverable slots — still rejecting truly empty payloads
-        missing required core fields with no previous fallback.
+        optional or recoverable slots. A response must supply at least one
+        state field before missing fields can be filled from the previous state.
         """
         if type(data) is not dict:
             return data
@@ -2549,6 +2550,8 @@ class StateMaintenance:
             for key in unknown_keys:
                 data.pop(key, None)
             logger.debug("[CompanionV2] 状态维护忽略未知附加键 keys=%s", unknown_keys)
+        if not data:
+            raise TaskError("role_state_contract", "provide at least one recognized state field")
 
         for field_name in REQUIRED_FIELDS:
             if field_name not in data and prev is not None and field_name in prev:
@@ -2884,6 +2887,60 @@ class StateMaintenance:
         },
     }
 
+    # Ask providers for the full state without tightening the tolerant SAP repair hint.
+    _STATE_RESPONSE_SCHEMA = {
+        "type": "object",
+        "required": sorted(REQUIRED_FIELDS),
+        "additionalProperties": False,
+        "properties": {
+            **_STATE_OUTPUT_SCHEMA_HINT["properties"],
+            **{field: {"type": ["string", "null"], "maxLength": 8 if field == "presence" else 256}
+               for field in ("hunger", "health", "sleep", "busy", "location", "presence")},
+            **{field: {"enum": [*sorted(values), None]}
+               for field, values in {**STATUS_LEVELS, **LOCATION_ENUMS, "online_mode": ONLINE_MODES}.items()},
+            "mood": {
+                "type": ["object", "string", "null"], "maxLength": 256,
+                "required": ["baseline", *mood.AXES, "intensity"], "additionalProperties": False,
+                "properties": {
+                    **{axis: {"type": "integer", "minimum": mood.MINIMUM, "maximum": mood.MAXIMUM}
+                       for axis in ("baseline", *mood.AXES)},
+                    "intensity": {"enum": [*mood.INTENSITIES, None]},
+                    "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
+                },
+            },
+            "cycle": {
+                "type": ["object", "string", "null"], "maxLength": 256,
+                "required": ["applicability"], "additionalProperties": False,
+                "properties": {
+                    "applicability": {"enum": list(cycle.APPLICABILITY)},
+                    "description": {"type": ["string", "null"], "maxLength": 256},
+                    "feeling": {
+                        "type": ["object", "null"], "required": ["episode_id", "trend"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "episode_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+                            "trend": {"enum": list(cycle_feelings.TRENDS)},
+                        },
+                    },
+                },
+            },
+            "conditions": {
+                "type": "array", "maxItems": 16,
+                "items": {
+                    "type": "object", "required": ["kind", "text", "expires_at"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"enum": sorted(_CONDITION_KINDS)},
+                        "text": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "expires_at": {"type": ["string", "null"], "format": "date-time"},
+                    },
+                },
+            },
+            "review_after_minutes": {"type": ["integer", "null"], "minimum": 1,
+                                     "maximum": review_appointment.MAX_MINUTES},
+        },
+    }
+
     @classmethod
     def parse_state_output(cls, raw_text: str) -> dict:
         """Decode role-state model output with strict JSON first, falling back to SAP repair."""
@@ -3113,6 +3170,7 @@ class StateMaintenance:
             stable_role_instruction, SealedForegroundContext(materials, (), ()),
             BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
             context.role_binding, output_format="role_state", response_format="json_object",
+            response_schema_json=encode(self._STATE_RESPONSE_SCHEMA) if combined_cal is None else None,
             user_instruction=full_user_instruction,
             role_guard_instruction=job["instruction"])
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
@@ -3178,10 +3236,11 @@ class StateMaintenance:
                     if isinstance(job.get("record"), Mapping)
                     else None
                 )
-                self._coerce_state_candidate(candidate, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
-                self._sanitize_status_levels(candidate)
-                attempt_mood_error = self._retain_previous_mood(job, candidate)
                 try:
+                    self._coerce_state_candidate(candidate, previous_values=previous_values,
+                                                 at=job["at"], mood_round=job.get("mood_round"))
+                    self._sanitize_status_levels(candidate)
+                    attempt_mood_error = self._retain_previous_mood(job, candidate)
                     validate_state(candidate, job["at"])
                 except (TaskError, ValueError) as error:
                     details = [str(error)]
