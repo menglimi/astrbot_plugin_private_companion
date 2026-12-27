@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.planning_config import configured_annual_calendars
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PROACTIVE_MESSAGE, MemoryPushRecord,
-    push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
+    push_bot_identity_metadata, push_memory, push_memory_id, resolve_push_user_name, sanitize_memory_push_id)
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.conversation.foreground import (
     BackgroundPromptTrigger, ContextContribution, ContributionState, ModelDraft, PromptMaterial, PromptRequest,
@@ -5424,8 +5424,7 @@ class ProactiveContacts:
         )
         is_private = scope.kind is ScopeKind.PRIVATE
         is_group = scope.kind is ScopeKind.GROUP
-        owner_bot_id = sanitize_memory_push_id(scope.account_id or scope.bot_id)
-        bot_id = sanitize_memory_push_id(scope.bot_id)
+        _owner_bot_id, bot_identity_meta = push_bot_identity_metadata(scope)
         role_id = sanitize_memory_push_id(getattr(getattr(context.role_binding, "role", None), "subject_id", None))
         user_id = sanitize_memory_push_id(scope.native_scope_id) if is_private else ""
         group_id = sanitize_memory_push_id(scope.native_scope_id) if is_group else ""
@@ -5443,11 +5442,8 @@ class ProactiveContacts:
             # 牢插件用这段正文写它自己的可见时间线，必须是真正发出去的那句话。
             ("clean_visible_text", body),
             ("query_anchors", ["主动消息", "主动私聊", "刚才主动说了什么", "最近主动联系"]),
+            *bot_identity_meta,
         ]
-        if owner_bot_id:
-            metadata.append(("owner_bot_id", owner_bot_id))
-        if bot_id:
-            metadata.append(("bot_id", bot_id))
         if role_id:
             metadata.append(("role_id", role_id))
         if user_id:

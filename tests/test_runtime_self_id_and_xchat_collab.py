@@ -12,12 +12,14 @@ import unittest
 
 from astrbot_host.core_reply_context import build_core_reply_prompt
 from astrbot_host.core_reply_perception import _cross_window_coverage
+from astrbot_host.identity_derivation import derive_bot_id
 from astrbot_host.multi_session import (
     MultiHostSession,
     MultiPrivateBridge,
     _clean_runtime_self_id,
     _runtime_self_id_storage_key,
 )
+from astrbot_host.native_extensions.together.native_context import private_memory_session_context
 from companion_v2.adapters.astrbot.memory_providers import ExternalMemoryProviderRegistry
 from companion_v2.adapters.astrbot.memory_push import memory_push_provider
 from companion_v2.capabilities.memory_push import (
@@ -25,6 +27,10 @@ from companion_v2.capabilities.memory_push import (
     PUSH_PROACTIVE_MESSAGE,
     PUSH_SHARED_EXPERIENCE,
     MemoryPushRecord,
+    build_daily_outfit_push_record,
+    build_dream_fragment_push_record,
+    build_generated_photo_push_record,
+    build_qzone_life_post_push_record,
     push_memory_id,
 )
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
@@ -56,7 +62,7 @@ def _tg_context(
     account_id="我的电报实例",
     bot_id="bot-0123456789abcdef0123456789abcdef",
     user_id="42001",
-    role_id="role-kazusa",
+    role_id="role-demo",
     kind=ScopeKind.PRIVATE,
 ):
     scope = ScopeRef("inst-307", platform, kind, user_id, bot_id, account_id, "conv-tg-1", user_id)
@@ -102,10 +108,13 @@ def _stub_messages(**overrides):
 
 class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.IsolatedAsyncioTestCase):
     def test_clean_runtime_self_id_rejects_placeholders_and_v2_derived_hashes(self):
-        for bad in ("", "  ", None, False, "unknown", "unknown_selfid", "self", "bot", "qq_official",
+        for bad in ("", "  ", None, False, "unknown", "self", "bot", "bot_self", "none", "null", "astrbot", "n/a",
                     "bot-0123456789abcdef0123456789abcdef"):
             self.assertEqual(_clean_runtime_self_id(bad), "")
-        self.assertEqual(_clean_runtime_self_id("kazusa_tg_bot"), "kazusa_tg_bot")
+        self.assertEqual(_clean_runtime_self_id("unknown_selfid"), "unknown_selfid")
+        self.assertEqual(_clean_runtime_self_id("qq_official"), "qq_official")
+        self.assertEqual(_clean_runtime_self_id("webchat"), "webchat")
+        self.assertEqual(_clean_runtime_self_id("demo_tg_bot"), "demo_tg_bot")
         self.assertEqual(_clean_runtime_self_id(10002), "10002")
 
     def test_runtime_self_id_capture_persists_across_restart_and_probes_live_telegram(self):
@@ -121,20 +130,22 @@ class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.Isolated
 
         tg_event = NS(
             platform_meta=NS(name="telegram", id="我的电报实例"),
-            message_obj=NS(self_id="kazusa_tg_bot"),
-            get_self_id=lambda: "kazusa_tg_bot",
+            message_obj=NS(self_id="demo_tg_bot"),
+            get_self_id=lambda: "demo_tg_bot",
         )
         captured = bridge1.remember_runtime_self_id(tg_event)
-        self.assertEqual(captured, "kazusa_tg_bot")
-        self.assertEqual(bridge1.runtime_self_id("我的电报实例", "我的电报实例"), "kazusa_tg_bot")
-        self.assertEqual(stored[_runtime_self_id_storage_key("我的电报实例", "我的电报实例")], "kazusa_tg_bot")
+        self.assertEqual(captured, "demo_tg_bot")
+        self.assertEqual(bridge1.runtime_self_id("我的电报实例", "我的电报实例"), "demo_tg_bot")
+        self.assertEqual(bridge1.runtime_self_id("我的电报实例", "我的电报实例", scope_kind="private"), "demo_tg_bot")
+        self.assertEqual(stored[_runtime_self_id_storage_key("我的电报实例", "我的电报实例")], "demo_tg_bot")
 
         # Simulated restart: fresh bridge hydrates persisted runtime_self_id from authority.
         bridge2 = object.__new__(MultiPrivateBridge)
         bridge2.authority = authority
         bridge2.context = NS(get_platform_inst=lambda _pid: None)
         bridge2._runtime_self_ids = {}
-        self.assertEqual(bridge2.runtime_self_id("我的电报实例", "我的电报实例"), "kazusa_tg_bot")
+        self.assertEqual(bridge2.runtime_self_id("我的电报实例", "我的电报实例"), "demo_tg_bot")
+        self.assertEqual(bridge2.runtime_self_id("我的电报实例", "我的电报实例", scope_kind="private"), "demo_tg_bot")
 
         # Live Telegram platform fallback when no message has arrived yet.
         live_tg = NS(
@@ -147,13 +158,121 @@ class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.Isolated
         bridge3._runtime_self_ids = {}
         self.assertEqual(bridge3.runtime_self_id("tg-fresh", "tg-fresh"), "fresh_tg_bot")
 
+    def test_scope_aware_runtime_self_id_isolates_qq_official_c2c_and_group_and_persists(self):
+        stored = {}
+        authority = NS(
+            read=lambda key: stored.get(key),
+            write=lambda key, value: stored.__setitem__(key, value),
+        )
+        qq_official_inst = NS(meta=lambda: NS(name="qq_official", id="QQ官方"))
+        bridge1 = object.__new__(MultiPrivateBridge)
+        bridge1.authority = authority
+        bridge1.context = NS(get_platform_inst=lambda pid: qq_official_inst if pid == "QQ官方" else None)
+        bridge1._runtime_self_ids = {}
+
+        # Group arrives FIRST with its own mention/bot self_id.
+        grp_event = NS(
+            platform_meta=NS(name="qq_official", id="QQ官方"),
+            message_obj=NS(type=NS(value="GroupMessage"), self_id="group_bot_openid_99", group_id="grp-1"),
+            get_self_id=lambda: "group_bot_openid_99",
+        )
+        self.assertEqual(bridge1.remember_runtime_self_id(grp_event), "group_bot_openid_99")
+        self.assertEqual(bridge1.runtime_self_id("QQ官方", "QQ官方", scope_kind="group"), "group_bot_openid_99")
+        # Private C2C has not received an inbound event yet, must NOT inherit group's ID -> live probe returns "unknown_selfid".
+        self.assertEqual(bridge1.runtime_self_id("QQ官方", "QQ官方", scope_kind="private"), "unknown_selfid")
+
+        # Inbound C2C event explicitly captures and persists "unknown_selfid" under private scope.
+        c2c_event = NS(
+            platform_meta=NS(name="qq_official", id="QQ官方"),
+            message_obj=NS(type=NS(value="FriendMessage"), self_id="unknown_selfid"),
+            get_self_id=lambda: "unknown_selfid",
+        )
+        self.assertEqual(bridge1.remember_runtime_self_id(c2c_event), "unknown_selfid")
+        self.assertEqual(stored[_runtime_self_id_storage_key("QQ官方", "QQ官方", "private")], "unknown_selfid")
+        self.assertEqual(stored[_runtime_self_id_storage_key("QQ官方", "QQ官方", "group")], "group_bot_openid_99")
+        self.assertNotIn(_runtime_self_id_storage_key("QQ官方", "QQ官方"), stored)
+
+        # Group fallback "qq_official" is also accepted and isolated from private "unknown_selfid".
+        grp_default_event = NS(
+            platform_meta=NS(name="qq_official", id="QQ官方"),
+            message_obj=NS(type=NS(value="GroupMessage"), self_id="qq_official", group_id="grp-2"),
+            get_self_id=lambda: "qq_official",
+        )
+        self.assertEqual(bridge1.remember_runtime_self_id(grp_default_event), "qq_official")
+
+        # Simulated restart preserves both scopes independently.
+        bridge2 = object.__new__(MultiPrivateBridge)
+        bridge2.authority = authority
+        bridge2.context = NS(get_platform_inst=lambda pid: qq_official_inst if pid == "QQ官方" else None)
+        bridge2._runtime_self_ids = {}
+        self.assertEqual(bridge2.runtime_self_id("QQ官方", "QQ官方", scope_kind="private"), "unknown_selfid")
+        self.assertEqual(bridge2.runtime_self_id("QQ官方", "QQ官方", scope_kind="group"), "qq_official")
+
+    def test_live_adapter_probing_covers_all_astrbot_platforms(self):
+        platforms = {
+            "tg-app": NS(meta=lambda: NS(name="telegram", id="tg-app"), application=NS(bot=NS(username="tg_app_bot"))),
+            "tg-cli": NS(meta=lambda: NS(name="telegram", id="tg-cli"), client=NS(username="tg_cli_bot")),
+            "dc-self": NS(meta=lambda: NS(name="discord", id="dc-self"), bot_self_id="1234567890"),
+            "dc-user": NS(meta=lambda: NS(name="discord", id="dc-user"), client=NS(user=NS(id=987654321))),
+            "slack-1": NS(meta=lambda: NS(name="slack", id="slack-1"), bot_self_id="U0SLACKBOT"),
+            "mm-1": NS(meta=lambda: NS(name="mattermost", id="mm-1"), bot_self_id="mm_bot_42"),
+            "lark-open": NS(meta=lambda: NS(name="lark", id="lark-open"), bot_open_id="ou_lark_bot", bot_name="astrbot"),
+            "lark-name": NS(meta=lambda: NS(name="lark", id="lark-name"), bot_open_id="", bot_name="my_feishu_bot"),
+            "lark-default": NS(meta=lambda: NS(name="lark", id="lark-default"), bot_open_id="", bot_name="astrbot"),
+            "kook-1": NS(meta=lambda: NS(name="kook", id="kook-1"), client=NS(bot_id="kook_777")),
+            "wecom-1": NS(meta=lambda: NS(name="wecom", id="wecom-1"), agent_id="1000002"),
+            "wecom-ai": NS(meta=lambda: NS(name="wecom_ai_bot", id="wecom-ai"), bot_name="wecom_ai_helper"),
+            "wx-native": NS(meta=lambda: NS(name="wechat_native", id="wx-native"), bot_self_id="wxid_native_bot"),
+            "wx-oc": NS(meta=lambda: NS(name="weixin_oc", id="wx-oc")),
+            "webridge-1": NS(meta=lambda: NS(name="webridge", id="webridge-1"), bot_self_id="wxid_bridge_bot"),
+            "ding-1": NS(meta=lambda: NS(name="dingtalk", id="ding-1"), client_id="ding_client_01"),
+            "line-1": NS(meta=lambda: NS(name="line", id="line-1"), destination="U_LINE_DEST"),
+            "webchat-1": NS(meta=lambda: NS(name="webchat", id="webchat-1")),
+            "qq-off": NS(meta=lambda: NS(name="qq_official", id="qq-off")),
+            "qq-wh": NS(meta=lambda: NS(name="qq_official_webhook", id="qq-wh")),
+        }
+        bridge = object.__new__(MultiPrivateBridge)
+        bridge.authority = NS(read=lambda _k: None)
+        bridge.context = NS(get_platform_inst=lambda pid: platforms.get(pid))
+        bridge._runtime_self_ids = {}
+
+        expected = [
+            ("tg-app", "private", "tg_app_bot"),
+            ("tg-cli", "private", "tg_cli_bot"),
+            ("dc-self", "private", "1234567890"),
+            ("dc-user", "private", "987654321"),
+            ("slack-1", "private", "U0SLACKBOT"),
+            ("mm-1", "private", "mm_bot_42"),
+            ("lark-open", "private", "ou_lark_bot"),
+            ("lark-name", "private", "my_feishu_bot"),
+            ("lark-default", "private", ""),
+            ("kook-1", "private", "kook_777"),
+            ("wecom-1", "private", "1000002"),
+            ("wecom-ai", "private", "wecom_ai_helper"),
+            ("wx-native", "private", "wxid_native_bot"),
+            ("wx-oc", "private", "wx-oc"),
+            ("webridge-1", "private", "wxid_bridge_bot"),
+            ("ding-1", "private", "ding_client_01"),
+            ("line-1", "private", "U_LINE_DEST"),
+            ("webchat-1", "private", "webchat"),
+            ("qq-off", "private", "unknown_selfid"),
+            ("qq-off", "group", ""),
+            ("qq-wh", "private", "unknown_selfid"),
+            ("qq-wh", "group", ""),
+        ]
+        for pid, scope_kind, want in expected:
+            with self.subTest(platform_id=pid, scope_kind=scope_kind):
+                self.assertEqual(bridge.runtime_self_id(pid, pid, scope_kind=scope_kind), want)
+
     async def test_telegram_chinese_account_uses_runtime_self_id_across_all_three_push_kinds(self):
         ctx = _tg_context()
         derived_bot = ctx.scope.bot_id
 
+        tg_inst = NS(meta=lambda: NS(name="telegram", id="我的电报实例"))
         fake_bridge = NS(
-            runtime_self_id=lambda pid, aid: "kazusa_tg_bot" if (pid, aid) == ("我的电报实例", "我的电报实例") else "",
-            personas={(derived_bot, "和纱"): NS(bot_id=derived_bot, persona_id="和纱", role=NS(subject_id="role-kazusa"))},
+            context=NS(get_platform_inst=lambda pid: tg_inst if pid == "我的电报实例" else None),
+            runtime_self_id=lambda pid, aid: "demo_tg_bot" if (pid, aid) == ("我的电报实例", "我的电报实例") else "",
+            personas={(derived_bot, "星野"): NS(bot_id=derived_bot, persona_id="星野", role=NS(subject_id="role-demo"))},
         )
         fake_session = NS(
             bridge=fake_bridge,
@@ -162,9 +281,11 @@ class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.Isolated
             now=lambda: NOW,
         )
         resolved = MultiHostSession._memory_push_identity(fake_session, ctx)
-        self.assertEqual(resolved["owner_bot_id"], "kazusa_tg_bot")
-        self.assertEqual(resolved["runtime_self_id"], "kazusa_tg_bot")
+        self.assertEqual(resolved["owner_bot_id"], "demo_tg_bot")
+        self.assertEqual(resolved["bot_id"], "demo_tg_bot")
+        self.assertEqual(resolved["runtime_self_id"], "demo_tg_bot")
         self.assertEqual(resolved["v2_derived_bot_id"], derived_bot)
+        self.assertEqual(resolved["adapter_platform_name"], "telegram")
 
         plugin = object()
         native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
@@ -216,11 +337,267 @@ class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.Isolated
             self.assertEqual(await port.push(rec), rec.memory_id)
 
         self.assertEqual(len(writes), 3)
+        self.assertEqual(writes[0]["session_id"], "我的电报实例:FriendMessage:42001")
+        self.assertEqual(writes[1]["session_id"], "private_companion_v2:journal:diary")
+        self.assertEqual(writes[2]["session_id"], "我的电报实例:FriendMessage:42001")
         for written in writes:
-            self.assertEqual(written["metadata"]["owner_bot_id"], "kazusa_tg_bot")
+            self.assertEqual(written["platform"], "telegram")
+            self.assertEqual(written["metadata"]["platform_instance_id"], "我的电报实例")
+            self.assertEqual(written["metadata"]["owner_bot_id"], "demo_tg_bot")
+            self.assertEqual(written["metadata"]["bot_id"], "demo_tg_bot")
             self.assertEqual(written["metadata"]["v2_derived_bot_id"], derived_bot)
-            self.assertEqual(written["subject"]["id"], "kazusa_tg_bot")
+            self.assertEqual(written["subject"]["id"], "demo_tg_bot")
             self.assertNotEqual(written["subject"]["id"], derived_bot)
+
+    async def test_qq_official_c2c_canonical_push_identity_and_platform_alignment(self):
+        derived_bot = derive_bot_id("QQ官方")
+        self.assertRegex(derived_bot, r"^bot-[0-9a-f]{32}$")
+        ctx = _tg_context(
+            platform="QQ官方",
+            account_id="QQ官方",
+            bot_id=derived_bot,
+            user_id="OPENID_C2C_001",
+            role_id="role-c2c",
+        )
+        qq_official_inst = NS(meta=lambda: NS(name="qq_official", id="QQ官方"))
+        bridge = object.__new__(MultiPrivateBridge)
+        bridge.authority = NS(read=lambda _k: None, write=lambda _k, _v: None)
+        bridge.context = NS(get_platform_inst=lambda pid: qq_official_inst if pid == "QQ官方" else None)
+        bridge._runtime_self_ids = {}
+        bridge.personas = {
+            (derived_bot, "星野"): NS(bot_id=derived_bot, persona_id="星野", role=NS(subject_id="role-c2c")),
+        }
+
+        fake_session = NS(
+            bridge=bridge,
+            settings=NS(personas=()),
+            runtime=None,
+            now=lambda: NOW,
+        )
+        fake_session._memory_push_identity = lambda c: MultiHostSession._memory_push_identity(fake_session, c)
+        resolved = MultiHostSession._memory_push_identity(fake_session, ctx)
+        self.assertEqual(resolved["owner_bot_id"], "unknown_selfid")
+        self.assertEqual(resolved["bot_id"], "unknown_selfid")
+        self.assertEqual(resolved["runtime_self_id"], "unknown_selfid")
+        self.assertEqual(resolved["v2_derived_bot_id"], derived_bot)
+        self.assertEqual(resolved["adapter_platform_name"], "qq_official")
+
+        # Together room private memory recall context also aligns platform & bot_id while keeping UMO session_id.
+        room_ctx = private_memory_session_context(
+            NS(session=fake_session, context=ctx),
+            NS(platform="QQ官方", session_id="OPENID_C2C_001", account_id="QQ官方", bot_id=derived_bot, persona_id="星野"),
+            "今天聊了什么",
+        )
+        self.assertEqual(room_ctx["session_id"], "QQ官方:FriendMessage:OPENID_C2C_001")
+        self.assertEqual(room_ctx["platform"], "qq_official")
+        self.assertEqual(room_ctx["platform_instance_id"], "QQ官方")
+        self.assertEqual(room_ctx["bot_id"], "unknown_selfid")
+
+        plugin = object()
+        native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write_cb(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write_cb, handles_model_memory=True)
+        resolver = lambda c: MultiHostSession._memory_push_identity(fake_session, c)
+        port_registered = memory_push_provider(native, identity_resolver=resolver)
+
+        records = (
+            MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", "qqo-1"),
+                content="我主动说过：下午记得喝水。",
+                kind=PUSH_PROACTIVE_MESSAGE,
+                scope="private",
+                session_id="private_companion_v2:proactive:OPENID_C2C_001",
+                platform="QQ官方",
+                context=ctx,
+            ),
+            MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_PERSONA_LIFE, "journal", "qqo-2"),
+                content="今天练了琴。",
+                kind=PUSH_PERSONA_LIFE,
+                scope="unknown",
+                session_id="private_companion_v2:journal:diary",
+                platform="QQ官方",
+                context=ctx,
+            ),
+            build_dream_fragment_push_record(
+                ctx, fragment_id="frag-qqo-1", text="梦见站在海边看星轨。", local_date="2026-12-27"
+            ),
+        )
+        for rec in records:
+            self.assertIsNotNone(rec)
+            self.assertEqual(await port_registered.push(rec), rec.memory_id)
+
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(writes[0]["session_id"], "QQ官方:FriendMessage:OPENID_C2C_001")
+        self.assertEqual(writes[1]["session_id"], "private_companion_v2:journal:diary")
+        self.assertEqual(writes[2]["session_id"], "QQ官方:FriendMessage:OPENID_C2C_001")
+        for written in writes:
+            self.assertEqual(written["platform"], "qq_official")
+            self.assertEqual(written["metadata"]["platform_instance_id"], "QQ官方")
+            self.assertEqual(written["metadata"]["owner_bot_id"], "unknown_selfid")
+            self.assertEqual(written["metadata"]["bot_id"], "unknown_selfid")
+            self.assertEqual(written["metadata"]["v2_derived_bot_id"], derived_bot)
+            self.assertEqual(written["subject"]["id"], "unknown_selfid")
+
+        # Legacy bridge path receives identical non-conflicting canonical identity.
+        legacy_bridge = self.live_plugin()
+        legacy_bridge.record_event = lambda *, content, **kwargs: legacy_bridge._record("record_event", content, kwargs)
+        port_legacy = memory_push_provider(None, identity_resolver=resolver)
+        for rec in records:
+            self.assertIsNotNone(await port_legacy.push(rec))
+        self.assertEqual(len(legacy_bridge.calls), 3)
+        for call in legacy_bridge.calls:
+            kw = call["kwargs"]
+            self.assertEqual(kw["platform"], "qq_official")
+            self.assertEqual(kw["metadata"]["platform_instance_id"], "QQ官方")
+            self.assertEqual(kw["metadata"]["owner_bot_id"], "unknown_selfid")
+            self.assertEqual(kw["metadata"]["bot_id"], "unknown_selfid")
+            self.assertEqual(kw["metadata"]["v2_derived_bot_id"], derived_bot)
+            self.assertEqual(kw["subject"]["id"], "unknown_selfid")
+
+    async def test_onebot_qq_all_push_builders_emit_aligned_bot_id_and_adapter_platform(self):
+        ctx = _tg_context(
+            platform="onebot_qq",
+            account_id="1000012345",
+            bot_id="bot-1000012345",
+            user_id="2000099999",
+            role_id="role-onebot",
+        )
+        onebot_inst = NS(meta=lambda: NS(name="aiocqhttp", id="onebot_qq"))
+        fake_bridge = NS(
+            context=NS(get_platform_inst=lambda pid: onebot_inst if pid == "onebot_qq" else None),
+            runtime_self_id=lambda pid, aid, scope_kind="": "1000012345" if (pid, aid) == ("onebot_qq", "1000012345") else "",
+            personas={("bot-1000012345", "星野"): NS(bot_id="bot-1000012345", persona_id="星野", role=NS(subject_id="role-onebot"))},
+        )
+        fake_session = NS(bridge=fake_bridge, settings=NS(personas=()), runtime=None, now=lambda: NOW)
+
+        plugin = object()
+        native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write_cb(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write_cb, handles_model_memory=True)
+        port = memory_push_provider(
+            native,
+            identity_resolver=lambda c: MultiHostSession._memory_push_identity(fake_session, c),
+        )
+
+        records = (
+            MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", "ob-1"),
+                content="我主动说过：晚安。",
+                kind=PUSH_PROACTIVE_MESSAGE,
+                scope="private",
+                session_id="private_companion_v2:proactive:2000099999",
+                platform="onebot_qq",
+                metadata=(("owner_bot_id", "1000012345"), ("bot_id", "bot-1000012345")),
+                context=ctx,
+            ),
+            MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_PERSONA_LIFE, "journal", "ob-2"),
+                content="今日日记：下雨了。",
+                kind=PUSH_PERSONA_LIFE,
+                scope="unknown",
+                session_id="private_companion_v2:journal:diary",
+                platform="onebot_qq",
+                metadata=(("owner_bot_id", "1000012345"), ("bot_id", "bot-1000012345")),
+                context=ctx,
+            ),
+            build_daily_outfit_push_record(ctx, local_date="2026-12-27", outfit_summary="米白色针织开衫"),
+            build_qzone_life_post_push_record(ctx, operation_id="qz-1", text="傍晚去公园散步"),
+            build_generated_photo_push_record(ctx, artifact_id="ph-1", caption="咖啡馆窗边"),
+            build_dream_fragment_push_record(ctx, fragment_id="df-1", text="梦见在雪地里弹琴", local_date="2026-12-27"),
+            MemoryPushRecord(
+                memory_id=push_memory_id(PUSH_SHARED_EXPERIENCE, "together_room", "room-call-1"),
+                content="一起语音聊了近况。",
+                kind=PUSH_SHARED_EXPERIENCE,
+                scope="private",
+                session_id="onebot_qq:FriendMessage:2000099999",
+                platform="onebot_qq",
+                metadata=(
+                    ("source", "together_room"),
+                    ("memory_type", "shared_call"),
+                    ("owner_bot_id", "1000012345"),
+                    ("bot_id", "bot-1000012345"),
+                ),
+                context=ctx,
+            ),
+        )
+        for rec in records:
+            self.assertIsNotNone(rec)
+            # Even before AstrBotMemoryPush runs, pure-domain builders never emit conflicting owner_bot_id vs bot_id.
+            if rec.memory_id not in {records[0].memory_id, records[1].memory_id, records[-1].memory_id}:
+                rec_meta = dict(rec.metadata)
+                self.assertEqual(rec_meta["owner_bot_id"], "1000012345")
+                self.assertEqual(rec_meta["bot_id"], "1000012345")
+                self.assertEqual(rec_meta["v2_derived_bot_id"], "bot-1000012345")
+            self.assertEqual(await port.push(rec), rec.memory_id)
+
+        self.assertEqual(len(writes), len(records))
+        for written in writes:
+            self.assertEqual(written["platform"], "aiocqhttp")
+            self.assertEqual(written["metadata"]["platform_instance_id"], "onebot_qq")
+            self.assertEqual(written["metadata"]["owner_bot_id"], "1000012345")
+            self.assertEqual(written["metadata"]["bot_id"], "1000012345")
+            self.assertEqual(written["metadata"]["v2_derived_bot_id"], "bot-1000012345")
+            self.assertEqual(written["subject"]["id"], "1000012345")
+
+    async def test_fallback_to_v2_derived_bot_id_is_consistent_when_no_concrete_owner_exists(self):
+        derived_bot = derive_bot_id("我的自研渠道")
+        ctx = _tg_context(
+            platform="我的自研渠道",
+            account_id="我的自研渠道",
+            bot_id=derived_bot,
+            user_id="user-custom-1",
+            role_id="role-custom",
+        )
+        custom_inst = NS(meta=lambda: NS(name="custom_im", id="我的自研渠道"))
+        plugin = object()
+        native = NS(
+            get_all_stars=lambda: [NS(star_cls=plugin, activated=True)],
+            get_platform_inst=lambda pid: custom_inst if pid == "我的自研渠道" else None,
+        )
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write_cb(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write_cb, handles_model_memory=True)
+        # Even without identity_resolver, AstrBotMemoryPush resolves adapter_platform_name via context.get_platform_inst.
+        port = memory_push_provider(native)
+        rec = MemoryPushRecord(
+            memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", "custom-1"),
+            content="我主动说过：你好呀。",
+            kind=PUSH_PROACTIVE_MESSAGE,
+            scope="private",
+            session_id="private_companion_v2:proactive:user-custom-1",
+            platform="我的自研渠道",
+            context=ctx,
+        )
+        self.assertEqual(await port.push(rec), rec.memory_id)
+        written = writes[0]
+        self.assertEqual(written["session_id"], "我的自研渠道:FriendMessage:user-custom-1")
+        self.assertEqual(written["platform"], "custom_im")
+        self.assertEqual(written["metadata"]["platform_instance_id"], "我的自研渠道")
+        self.assertEqual(written["metadata"]["owner_bot_id"], derived_bot)
+        self.assertEqual(written["metadata"]["bot_id"], derived_bot)
+        self.assertEqual(written["metadata"]["v2_derived_bot_id"], derived_bot)
+        self.assertEqual(written["subject"]["id"], derived_bot)
 
 
 class CrossChatCollaborationTests(unittest.TestCase):
@@ -419,6 +796,9 @@ class CrossChatCollaborationTests(unittest.TestCase):
     def test_companion_v2_modified_modules_have_zero_astrbot_imports(self):
         for rel in (
             "companion_v2/adapters/astrbot/memory_push.py",
+            "companion_v2/capabilities/memory_push.py",
+            "companion_v2/proactive/service.py",
+            "companion_v2/role_work/journal/writing.py",
             "companion_v2/role_work/awareness/service.py",
             "companion_v2/conversation/awareness_context.py",
             "companion_v2/memory/person/configuration.py",

@@ -11,7 +11,7 @@ from datetime import timedelta
 import logging
 
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PERSONA_LIFE, MemoryPushRecord,
-    push_memory, push_memory_id, sanitize_memory_push_id)
+    push_bot_identity_metadata, push_memory, push_memory_id, sanitize_memory_push_id)
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition, TaskError,
     TaskRegistration, TaskResult, TaskSpec, digest, require)
 from companion_v2.execution.runner import ExactTaskRunner, RunResult
@@ -637,8 +637,7 @@ class RoleJournalWriter:
         scope = getattr(job.context, "scope", None)
         role = getattr(getattr(job.context, "role_binding", None), "role", None)
         platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
-        owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
-        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        _owner_bot_id, bot_identity_meta = push_bot_identity_metadata(scope)
         role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
         metadata = [
             ("journal_kind", key.kind.value),
@@ -650,11 +649,8 @@ class RoleJournalWriter:
             ("event_type", "dream" if dream else "diary"),
             ("action_label", "做梦" if dream else "写日记"),
             ("query_anchors", list(DREAM_ANCHORS if dream else DIARY_ANCHORS)),
+            *bot_identity_meta,
         ]
-        if owner_bot_id:
-            metadata.append(("owner_bot_id", owner_bot_id))
-        if bot_id:
-            metadata.append(("bot_id", bot_id))
         if role_id:
             metadata.append(("role_id", role_id))
         record = MemoryPushRecord(
