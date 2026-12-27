@@ -3335,7 +3335,7 @@
       "service_balance.advanced_script": ["余额脚本", "高级余额脚本", "余额提取脚本", "高级脚本", "自定义余额脚本"],
       "storage.retention_days": ["备份保留天数", "保留天数", "备份天数"],
       "storage.retention_count": ["备份保留份数", "保留份数", "备份数量"],
-      "weather.api_key": ["和风天气 API Key", "天气 API Key", "天气密钥"],
+      "weather.credential": ["和风天气 API Key", "天气 API Key", "天气密钥"],
       "weather.jwt_private_key": ["和风天气私钥", "和风 JWT 私钥", "天气私钥"],
       "qq_emoji_react.max_per_turn": ["贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react"],
       "qq_emoji_react.max_per_message": ["贴表情", "表情上限", "单条消息表情上限", "单消息表情数", "65001", "20个表情", "qq_emoji_react"],
