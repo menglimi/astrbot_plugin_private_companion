@@ -1576,13 +1576,7 @@ window.CompanionSetup = (() => {
     const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
     const current = profileState?.[target];
     if (!current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) throw new Error("当前草稿或配置版本已变化，请重新读取后生成。");
-    const changes = {};
-    for (const name of profileSelected) {
-      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
-      if (!String(value).trim()) continue;
-      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
-      changes[name] = value;
-    }
+    const changes = buildProfileChanges(target, current);
     if (!Object.keys(changes).length) throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : "所选字段已有内容；打开“覆盖已有字段”后再保存。");
     const post = token => api("POST", "/profile/save", {target, operation_key: operationKey("setup-profile"),
       edit_token: token, changes});
@@ -1601,6 +1595,40 @@ window.CompanionSetup = (() => {
     profileState = await api("GET", "/profile");
     profileSelected = new Set();
     notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
+  }
+
+  /* 「保存所选…」和「已完成这部分 / 重新确认完成」共用的写入清单：勾选且非空、未被「已有内容
+     且未打开覆盖」拦下的字段。 */
+  function buildProfileChanges(target, current) {
+    const changes = {};
+    for (const name of profileSelected) {
+      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
+      if (!String(value).trim()) continue;
+      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
+      changes[name] = value;
+    }
+    return changes;
+  }
+  /* 第 3、4 步点击「已完成这部分 / 重新确认完成」前，核对当前草稿：
+     与 saveProfileDraft() 共用同一份 changes 口径（buildProfileChanges）。
+     - changes 有内容且与已保存档案不同：先写入再记录完成；
+     - 用户亲手改过某个已有内容的字段、却没打开「覆盖已有字段」：像点「保存所选…」一样
+       提示先打开覆盖，不能静默跳过用户的修改；
+     - 没有草稿、草稿未勾选字段、或草稿与已保存内容完全一致：不额外写入，只记录进度。 */
+  function pendingProfileSave() {
+    const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
+    const current = profileState?.[target];
+    if (profileState?.read_only || !current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) return null;
+    const changes = buildProfileChanges(target, current);
+    const changed = Object.entries(changes).some(([name, value]) =>
+      String(current.settings?.[name] ?? "") !== String(value));
+    const blocked = !profileOverwrite && Object.entries(profileFieldDrafts || {}).some(([name, value]) => {
+      if (!profileSelected.has(name) || !String(value ?? "").trim()) return false;
+      const saved = String(current.settings?.[name] ?? "");
+      if (!saved.trim()) return false;
+      return String(value) !== saved && String(value) !== String(profileDraft.fields[name] ?? "");
+    });
+    return {changes, changed, blocked};
   }
 
   async function saveModelTask(kind) {
@@ -1912,6 +1940,15 @@ window.CompanionSetup = (() => {
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
             return;
           }
+        }
+        /* 第 3、4 步没有内嵌工作台：用户在草稿里微调后直接点「已完成这部分」或「重新确认完成」，
+           与第 5-7 步先保存再记录完成一致：先把待写草稿交给 saveProfileDraft() 写入；
+           改过已有内容却未打开「覆盖已有字段」时沿用保存按钮的提示，不静默丢改动；
+           没有草稿、或草稿与已保存档案完全一致时不额外写入，只记录进度。 */
+        if (action === "complete-step" && ["knowledge", "relationships"].includes(step)) {
+          const pending = pendingProfileSave();
+          if (pending?.blocked) throw new Error("所选字段已有内容；打开“覆盖已有字段”后再保存。");
+          if (pending?.changed) await saveProfileDraft();
         }
         if (action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
