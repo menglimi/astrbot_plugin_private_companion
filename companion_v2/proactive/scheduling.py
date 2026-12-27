@@ -23,8 +23,9 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
 from companion_v2.storage.read_cache import cached_read
 
-from .contact_models import ContactIntent, contact_window_input_changed
+from .contact_models import ContactIntent, contact_group_input_changed, contact_window_input_changed
 from .configuration import GROUP, PURPOSES, hour_activity_curve
+from .linked_group import interaction_latest_input_changed
 from .calendar_events import CalendarContactEvents
 from .date_events import DateContactEvents
 from .exploration import ExplorationEvents
@@ -216,16 +217,41 @@ class ContactSchedule:
                 return False
         return True
 
-    def _is_external_activity_busy(self, context) -> bool:
-        """Return True when an active CEP v2 activity lease or hard busy hint guards this window."""
+    def _suppression_contexts(self, context, *, preferences=None, coordinator=None, routing_group=None):
+        coord = coordinator or self._linked_coordinator_instance()
+        known = self._known_linked_contexts()
+        if routing_group is None:
+            routing_group = coord.active_group(context)
+        peers = coord.suppression_peers(
+            context, preferences=preferences, known_contexts=known, routing_group=routing_group,
+        )
+        return coord, routing_group, peers
+
+    def _is_external_activity_busy(self, context, *, peers=None) -> bool:
+        """Return True when an active CEP v2 activity lease or hard busy hint guards this window or a linked peer."""
         if context is None:
             return False
         checker = getattr(self.runtime, "has_external_busy_lease", None)
-        if callable(checker):
+        if not callable(checker):
+            return False
+        if peers is None:
             try:
-                return bool(checker(context))
+                _, _, peers = self._suppression_contexts(context)
             except Exception:
-                return False
+                peers = (context,)
+        targets = tuple(peers)
+        if context not in targets:
+            targets = (context, *targets)
+        for target in targets:
+            try:
+                try:
+                    busy = bool(checker(target, include_peers=False))
+                except TypeError:
+                    busy = bool(checker(target))
+                if busy:
+                    return True
+            except Exception:
+                continue
         return False
 
     def _extension_signal_id(self, signal: dict, *, fallback_role: str = "") -> str:
@@ -399,10 +425,10 @@ class ContactSchedule:
         if sleep is not None and sleep.quiet_until > at:
             return []
         if context is not None:
-            if self._is_external_activity_busy(context):
+            coord, _grp, peers = self._suppression_contexts(context)
+            if self._is_external_activity_busy(context, peers=peers):
                 return []
-            from companion_v2.conversation.native_turns import foreground_busy
-            if await asyncio.to_thread(foreground_busy, self.runtime, context, at=at):
+            if await asyncio.to_thread(coord.group_foreground_busy, peers, at=at, rhythm=self.rhythm):
                 return []
         role_id = str(
             getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
@@ -899,6 +925,22 @@ class ContactSchedule:
                     and set(ext_event) == {"extension_id"}
                     and type(ext_event.get("extension_id")) is str
                     and 1 <= len(ext_event["extension_id"].strip()) <= 64):
+                coord, _rg, peers = self._suppression_contexts(context, preferences=preferences)
+                activity = coord.group_latest_activity(
+                    context, peers, at=at, rhythm=self.rhythm, history=self.contacts.history,
+                )
+                if activity.external_busy_lease:
+                    raise TaskError("external_activity_busy", "an external activity lease is currently active")
+                if activity.foreground_busy:
+                    raise TaskError("contact_conversation_active", "a foreground activity is currently active")
+                group_opening = coord.group_first_opening(
+                    context, peers, preferences, at,
+                    rhythm=self.rhythm,
+                    base_idle_seconds=self._post_reply_idle_seconds(preferences),
+                    activity=activity, history=self.contacts.history,
+                )
+                if group_opening.blocks(at):
+                    raise TaskError("contact_conversation_active", "cross-platform conversation activity is within the quiet period")
                 return origin
             markers = [key for key in ROLE_EVENT_PRODUCERS if key in origin]
             if len(markers) != 1 or set(origin) != {"bound_role", "role_hash", markers[0]}:
@@ -908,6 +950,23 @@ class ContactSchedule:
             if producer is None:
                 raise TaskError("contact_role_event_unavailable", "the original role event producer is unavailable")
             producer.validate(context, origin[marker], at)
+            if marker != "calendar_event":
+                coord, _rg, peers = self._suppression_contexts(context, preferences=preferences)
+                activity = coord.group_latest_activity(
+                    context, peers, at=at, rhythm=self.rhythm, history=self.contacts.history,
+                )
+                if activity.external_busy_lease:
+                    raise TaskError("external_activity_busy", "an external activity lease is currently active")
+                if activity.foreground_busy:
+                    raise TaskError("contact_conversation_active", "a foreground activity is currently active")
+                group_opening = coord.group_first_opening(
+                    context, peers, preferences, at,
+                    rhythm=self.rhythm,
+                    base_idle_seconds=self._post_reply_idle_seconds(preferences),
+                    activity=activity, history=self.contacts.history,
+                )
+                if group_opening.blocks(at):
+                    raise TaskError("contact_conversation_active", "cross-platform conversation activity is within the quiet period")
             return origin
         current, row, event = self._origin(context, origin["batch_id"], at)
         event_markers = {"activity_event", "growth_event", "journal_event", "calendar_event",
@@ -926,11 +985,24 @@ class ContactSchedule:
                          if key not in event_markers | {"reanchored", "previous_batch_id"}}:
             raise TaskError("contact_conversation_changed", "automatic opportunity lost its original conversation")
         is_promised_callback = self._is_promised_callback_origin(origin)
+        coordinator, linked_group, suppression_peers = self._suppression_contexts(
+            context, preferences=preferences,
+        )
+        group_activity = (
+            coordinator.group_latest_activity(
+                context, suppression_peers, at=at, rhythm=self.rhythm, history=self.contacts.history,
+            )
+            if len(suppression_peers) > 1 or linked_group is not None
+            else None
+        )
         first = self._first_opening(context, preferences, event, row, at)
         if is_promised_callback:
-            if first is None:
+            if first is None or (group_activity is not None and group_activity.foreground_busy):
                 raise TaskError("contact_conversation_active", "a foreground reply is currently active")
             activity_at = self._conversation_activity_at(context, event, row, at=at)
+            if (group_activity is not None and group_activity.latest_activity_at is not None
+                    and group_activity.latest_activity_at > activity_at):
+                activity_at = group_activity.latest_activity_at
             if at < activity_at + PROMISED_CALLBACK_MIN_QUIET:
                 raise TaskError(
                     "contact_conversation_active",
@@ -941,24 +1013,32 @@ class ContactSchedule:
             sleep = from_health_source(self.health_source, at)
             if (sleep is not None and sleep.quiet_until > at) or self._sleep_hold(context, origin, at) is not None:
                 raise TaskError("contact_role_sleeping", "the role is currently sleeping")
-        elif first is None or at < first:
-            raise TaskError("contact_conversation_active", "the most recent conversation activity is still within the idle period")
+        else:
+            if first is None or at < first:
+                raise TaskError("contact_conversation_active", "the most recent conversation activity is still within the idle period")
+            if group_activity is not None:
+                if group_activity.external_busy_lease:
+                    raise TaskError("external_activity_busy", "a cross-platform external activity lease is currently active")
+                if group_activity.foreground_busy:
+                    raise TaskError("contact_conversation_active", "linked or cross-platform conversation activity is currently active")
+                group_opening = coordinator.group_first_opening(
+                    context, suppression_peers, preferences, at,
+                    rhythm=self.rhythm,
+                    base_idle_seconds=self._post_reply_idle_seconds(preferences),
+                    activity=group_activity,
+                    history=self.contacts.history,
+                )
+                if group_opening.blocks(at):
+                    raise TaskError("contact_conversation_active", "cross-platform conversation activity is still within the quiet period")
         interaction = None
-        linked_group = None
         if ("greeting_event" in origin or "burst_event" in origin or "followup_event" in origin
                 or "morning_event" in origin or is_promised_callback
                 or not rhythm_event_markers.intersection(origin)):
             if self.contacts.history is None:
                 raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
-            coordinator = self._linked_coordinator_instance()
-            linked_group = coordinator.active_group(context)
-            if linked_group is not None:
-                resolved = coordinator.resolve_member_contexts(
-                    context, linked_group, known_contexts=self._known_linked_contexts(),
-                )
-                group_contexts = tuple(ctx for _, ctx in resolved) or (context,)
+            if linked_group is not None or len(suppression_peers) > 1:
                 interaction = coordinator.group_interaction(
-                    context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
+                    context, suppression_peers, at=at, history=self.contacts.history, action=GROUP,
                     exclude_contact_id=exclude_contact_id,
                 )
             else:
@@ -968,7 +1048,7 @@ class ContactSchedule:
         if is_promised_callback:
             if preferences.unanswered_paused(interaction["contacts_since_last_input"]):
                 raise TaskError("contact_unanswered_paused", "promised callback is paused until the next user input")
-            if linked_group is not None and interaction.get("last_input_at") is not None:
+            if (linked_group is not None or len(suppression_peers) > 1) and interaction.get("last_input_at") is not None:
                 try:
                     group_input_at = datetime.fromisoformat(interaction["last_input_at"])
                 except ValueError:
@@ -1077,26 +1157,32 @@ class ContactSchedule:
         result = self._planning_preferences(context, at, preference_cache)
         if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
+        preferences = require(result)
         coordinator = self._linked_coordinator_instance()
         linked_group = coordinator.active_group(context)
         group_contexts = (context,)
         if linked_group is not None:
             decision = coordinator.elect_leader(
                 context, linked_group, known_contexts=self._known_linked_contexts(),
+                at=at, history=self.contacts.history,
             )
             if not decision.is_leader:
                 return None
             group_contexts = decision.member_contexts or (context,)
-            if coordinator.group_foreground_busy(group_contexts, at=at):
-                return None
-            if coordinator.group_has_inflight_contact(
-                group_contexts, at=at, contacts=self.contacts, active_workers=self._workers,
-            ):
-                return None
-        elif self.contacts.has_inflight_contact(context, at) is not None:
+        suppression_peers = coordinator.suppression_peers(
+            context, preferences=preferences,
+            known_contexts=self._known_linked_contexts(),
+            routing_group=linked_group,
+        )
+        if group_contexts and any(ctx not in suppression_peers for ctx in group_contexts):
+            suppression_peers = tuple(dict.fromkeys((*suppression_peers, *group_contexts)))
+        if coordinator.group_foreground_busy(suppression_peers, at=at, rhythm=self.rhythm):
+            return None
+        if coordinator.group_has_inflight_contact(
+            suppression_peers, at=at, contacts=self.contacts, active_workers=self._workers,
+        ):
             return None
         instruction, _ = self.bound_role(context, at)
-        preferences = require(result)
         if preferences.kill_switch_reason():
             return None
         sleep = from_health_source(self.health_source, at)
@@ -1116,25 +1202,27 @@ class ContactSchedule:
                 return None
         if self._appointment_silence(context, preferences, at):
             return None
+        activity = coordinator.group_latest_activity(
+            context, suppression_peers, at=at, rhythm=self.rhythm, history=self.contacts.history,
+        )
+        if activity.foreground_busy or activity.external_busy_lease:
+            return None
         if self.contacts.history is not None:
-            interaction = (
-                coordinator.group_interaction(
-                    context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
-                )
-                if linked_group is not None
-                else self.contacts.history.interaction(context, at, action=GROUP)
+            group_opening = coordinator.group_first_opening(
+                context, suppression_peers, preferences, at,
+                rhythm=self.rhythm,
+                base_idle_seconds=self._post_reply_idle_seconds(preferences),
+                activity=activity,
+                history=self.contacts.history,
             )
-            if interaction["last_input_at"] is not None:
-                first = self.rhythm.first_opening(context, preferences, at,
-                    input_at=datetime.fromisoformat(interaction["last_input_at"]))
-                if first is None or at < first:
-                    return None
+            if group_opening.blocks(at):
+                return None
         role_cooldown = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
         blocked = (
             coordinator.group_recent_attempt_blocking(
-                group_contexts, at=at, cooldown=role_cooldown, check_fn=self._recent_attempt_blocking,
+                suppression_peers, at=at, cooldown=role_cooldown, check_fn=self._recent_attempt_blocking,
             )
-            if linked_group is not None
+            if len(suppression_peers) > 1 or linked_group is not None
             else self._recent_attempt_blocking(context, at, role_cooldown)
         )
         if blocked:
@@ -1186,16 +1274,36 @@ class ContactSchedule:
         if linked_group is not None:
             decision = coordinator.elect_leader(
                 context, linked_group, known_contexts=self._known_linked_contexts(),
+                at=at, history=self.contacts.history,
             )
             if not decision.is_leader:
                 self._note_window(context, row, at, "linked_group", "skipped", "linked_group_delegated")
                 return None
             group_contexts = decision.member_contexts or (context,)
-            if coordinator.group_foreground_busy(group_contexts, at=at):
+        suppression_peers = coordinator.suppression_peers(
+            context, preferences=preferences,
+            known_contexts=self._known_linked_contexts(),
+            routing_group=linked_group,
+        )
+        if group_contexts and any(ctx not in suppression_peers for ctx in group_contexts):
+            suppression_peers = tuple(dict.fromkeys((*suppression_peers, *group_contexts)))
+        has_xplat_peers = len(suppression_peers) > 1
+        group_activity = (
+            coordinator.group_latest_activity(
+                context, suppression_peers, at=at, rhythm=self.rhythm, history=self.contacts.history,
+            )
+            if (linked_group is not None or has_xplat_peers)
+            else None
+        )
+        if linked_group is not None:
+            if group_activity is not None and group_activity.foreground_busy:
                 self._note_window(context, row, at, "conversation", "skipped", "linked_group_foreground_busy")
                 return None
+            if group_activity is not None and group_activity.external_busy_lease:
+                self._note_window(context, row, at, "busy_gate", "skipped", "external_activity_busy")
+                return None
             if coordinator.group_has_inflight_contact(
-                group_contexts, at=at, contacts=self.contacts, active_workers=self._workers,
+                suppression_peers, at=at, contacts=self.contacts, active_workers=self._workers,
             ):
                 self._note_window(context, row, at, "rhythm", "skipped", "linked_group_contact_in_flight")
                 return None
@@ -1204,9 +1312,21 @@ class ContactSchedule:
             if foreground_busy(self.runtime, context, at=at):
                 self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
                 return None
+            if group_activity is not None and group_activity.sibling_foreground_busy:
+                self._note_window(context, row, at, "rhythm", "skipped", "cross_platform_chat_active")
+                return None
+            if group_activity is not None and group_activity.external_busy_lease:
+                self._note_window(context, row, at, "busy_gate", "skipped", "external_activity_busy")
+                return None
             has_inflight = getattr(self.contacts, "has_inflight_contact", None)
             if callable(has_inflight) and has_inflight(context, at) is not None:
                 self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
+                return None
+            if has_xplat_peers and coordinator.group_has_inflight_contact(
+                suppression_peers, at=at, contacts=self.contacts, active_workers=self._workers,
+                exclude_context_key=context.key,
+            ):
+                self._note_window(context, row, at, "rhythm", "skipped", "cross_platform_contact_in_flight")
                 return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
@@ -1217,7 +1337,7 @@ class ContactSchedule:
             if self._has_active_promised_callback(context, at):
                 promised = self._plan_promised_callback(
                     context, row, event, batch, origin, preferences, at,
-                    coordinator=coordinator, linked_group=linked_group, group_contexts=group_contexts,
+                    coordinator=coordinator, linked_group=linked_group, group_contexts=suppression_peers,
                     note_idle_fallback=first,
                 )
                 if promised is not None:
@@ -1227,31 +1347,47 @@ class ContactSchedule:
             return None
         if self.contacts.history is None:
             raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
+        if linked_group is not None or has_xplat_peers:
+            group_opening = coordinator.group_first_opening(
+                context, suppression_peers, preferences, at,
+                rhythm=self.rhythm,
+                base_idle_seconds=self._post_reply_idle_seconds(preferences),
+                activity=group_activity,
+                history=self.contacts.history,
+            )
+            if group_opening.is_busy:
+                self._note_window(
+                    context, row, at, "rhythm", "skipped",
+                    "cross_platform_chat_active" if group_opening.blocked_by_sibling else "idle_period_not_elapsed",
+                )
+                return None
+            if group_opening.opening_at is not None and group_opening.opening_at > first:
+                first = group_opening.opening_at
+                if at < first:
+                    if self._has_active_promised_callback(context, at):
+                        return self._plan_promised_callback(
+                            context, row, event, batch, origin, preferences, at,
+                            coordinator=coordinator, linked_group=linked_group, group_contexts=suppression_peers,
+                            note_idle_fallback=first,
+                        )
+                    self._note_window(
+                        context, row, at, "rhythm", "skipped",
+                        "cross_platform_chat_active" if group_opening.blocked_by_sibling else "idle_period_not_elapsed",
+                        next_at=first,
+                    )
+                    return None
         if linked_group is not None:
             interaction = coordinator.group_interaction(
-                context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
+                context, suppression_peers, at=at, history=self.contacts.history, action=GROUP,
             )
-            if interaction.get("last_input_at") is not None:
-                try:
-                    group_input_at = datetime.fromisoformat(interaction["last_input_at"])
-                    group_first = self.rhythm.first_opening(context, preferences, at, input_at=group_input_at)
-                except ValueError:
-                    group_first = None
-                if group_first is not None and group_first > first:
-                    first = group_first
-                    if at < first:
-                        if self._has_active_promised_callback(context, at):
-                            return self._plan_promised_callback(
-                                context, row, event, batch, origin, preferences, at,
-                                coordinator=coordinator, linked_group=linked_group, group_contexts=group_contexts,
-                                interaction=interaction, note_idle_fallback=first,
-                            )
-                        self._note_window(
-                            context, row, at, "rhythm", "skipped", "idle_period_not_elapsed", next_at=first,
-                        )
-                        return None
             self.contacts.budget.group_contacts(group_contexts, preferences, at)
             last_contact = coordinator.group_last_contact(group_contexts, rhythm=self.rhythm)
+        elif has_xplat_peers:
+            interaction = coordinator.group_interaction(
+                context, suppression_peers, at=at, history=self.contacts.history, action=GROUP,
+            )
+            self.contacts.budget.contacts(context, preferences, at)
+            last_contact = self.rhythm.last_contact(context)
         else:
             interaction = self.contacts.history.interaction(context, at, action=GROUP)
             self.contacts.budget.contacts(context, preferences, at)
@@ -1259,9 +1395,9 @@ class ContactSchedule:
         unanswered = interaction["contacts_since_last_input"]
 
         def _attempt_blocking(cooldown, *, include_skips=False):
-            if linked_group is not None:
+            if linked_group is not None or has_xplat_peers:
                 return coordinator.group_recent_attempt_blocking(
-                    group_contexts,
+                    suppression_peers,
                     at=at,
                     cooldown=cooldown,
                     check_fn=self._recent_attempt_blocking,
@@ -1340,7 +1476,7 @@ class ContactSchedule:
         if self._has_active_promised_callback(context, at):
             promised = self._plan_promised_callback(
                 context, row, event, batch, origin, preferences, at,
-                coordinator=coordinator, linked_group=linked_group, group_contexts=group_contexts,
+                coordinator=coordinator, linked_group=linked_group, group_contexts=suppression_peers,
                 interaction=interaction, budget_checked=True, note_on_miss=False,
             )
             if promised is not None:
@@ -2154,6 +2290,20 @@ class ContactSchedule:
                 self._note_window(context, row, at, "settings", "skipped", reason_code, purpose="followup")
             return None
         activity_at = self._conversation_activity_at(context, event, batch, at=at)
+        has_group = linked_group is not None or len(group_contexts) > 1
+        if has_group:
+            peer_act = coordinator.group_latest_activity(
+                context, group_contexts, at=at, rhythm=self.rhythm, history=self.contacts.history,
+            )
+            if peer_act.foreground_busy or peer_act.external_busy_lease:
+                if note_on_miss:
+                    self._note_window(
+                        context, row, at, "rhythm", "skipped", "promised_callback_quiet_guard",
+                        purpose="followup",
+                    )
+                return None
+            if peer_act.latest_activity_at is not None and peer_act.latest_activity_at > activity_at:
+                activity_at = peer_act.latest_activity_at
         quiet_until = activity_at + PROMISED_CALLBACK_MIN_QUIET
         if at < quiet_until:
             if note_on_miss:
@@ -2186,13 +2336,13 @@ class ContactSchedule:
         if interaction is None:
             if self.contacts.history is None:
                 raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
-            if linked_group is not None:
+            if has_group:
                 interaction = coordinator.group_interaction(
                     context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
                 )
             else:
                 interaction = self.contacts.history.interaction(context, at, action=GROUP)
-        if linked_group is not None and interaction.get("last_input_at") is not None:
+        if has_group and interaction.get("last_input_at") is not None:
             try:
                 group_input_at = datetime.fromisoformat(interaction["last_input_at"])
             except ValueError:
@@ -2208,7 +2358,7 @@ class ContactSchedule:
             if note_on_miss:
                 self._note_window(context, row, at, "rhythm", "skipped", "unanswered_pause", purpose="followup")
             return None
-        if linked_group is not None:
+        if has_group:
             recent_blocked = coordinator.group_recent_attempt_blocking(
                 group_contexts, at=at, cooldown=PROMISED_CALLBACK_MIN_QUIET,
                 check_fn=self._recent_attempt_blocking,
@@ -2697,7 +2847,18 @@ class ContactSchedule:
     def _draft_superseded_by_input(self, live_ctx, contact_doc, at, contact_id):
         if not isinstance(contact_doc, dict) or live_ctx is None:
             return False
-        if contact_window_input_changed(self.runtime, live_ctx, contact_doc):
+        prefs = None
+        try:
+            pref_res = self.contacts.preferences.read(live_ctx, observed_at=at)
+            if pref_res.is_success:
+                prefs = pref_res.unwrap()
+        except Exception:
+            prefs = None
+        coordinator, linked_group, peers = self._suppression_contexts(live_ctx, preferences=prefs)
+        if (contact_window_input_changed(self.runtime, live_ctx, contact_doc)
+                or contact_group_input_changed(
+                    self.runtime, live_ctx, contact_doc, peers=peers, coordinator=coordinator,
+                )):
             return True
         interaction_doc = contact_doc.get("interaction")
         if (
@@ -2706,12 +2867,18 @@ class ContactSchedule:
             and "latest_input" in interaction_doc
         ):
             try:
-                live_inter = self.contacts.history.interaction(
-                    live_ctx, at, action=GROUP, exclude_contact_id=contact_id or "",
-                )
+                if len(peers) > 1 or linked_group is not None:
+                    live_inter = coordinator.group_interaction(
+                        live_ctx, peers, at=at, history=self.contacts.history, action=GROUP,
+                        exclude_contact_id=contact_id or "",
+                    )
+                else:
+                    live_inter = self.contacts.history.interaction(
+                        live_ctx, at, action=GROUP, exclude_contact_id=contact_id or "",
+                    )
             except TaskError:
                 return False
-            if live_inter.get("latest_input") != interaction_doc.get("latest_input"):
+            if interaction_latest_input_changed(live_inter, interaction_doc):
                 return True
         return False
 

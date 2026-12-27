@@ -226,6 +226,8 @@ window.CompanionContactPage = (() => {
     invalid_response:"服务返回的数据不完整，请刷新核对。",
     material_pool_unavailable:"角色共享素材暂时无法读取，请稍后重试。",
     proactive_quiet_hours:"当前处于免打扰时段。", proactive_paused:"当前已暂停主动联系。",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中，静默期结束后自动恢复。",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理。",
     proactive_disabled:"主动联系总开关已关闭。", contact_automatic_disabled:"后台自动联系未开启。",
     contact_intensity_off:"强度档位已关闭自动联系。",
     model_task_unregistered:"请先登记主动联系模型。", host_not_running:"当前运行实例尚未启动。",
@@ -1291,7 +1293,52 @@ window.CompanionContactPage = (() => {
           ${toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。")}
         </div>`,
       ], "is-ring-greet")}
+      ${crossPlatformQuietBlock()}
     </div>`;
+  }
+  function crossPlatformQuietBlock() {
+    const rawScope = String(value("cross_platform_quiet_scope") || "linked_only").trim().toLowerCase();
+    const scope = ["off", "linked_only", "same_role_private"].includes(rawScope) ? rawScope : "linked_only";
+    const quietRaw = Number(value("cross_platform_quiet_seconds"));
+    const quietSec = Number.isFinite(quietRaw) ? Math.max(0, Math.round(quietRaw)) : 0;
+    const scopeOptions = [
+      ["linked_only", "仅已关联同人账号（推荐 · 多用户安全）"],
+      ["off", "关闭跨平台防打扰"],
+      ["same_role_private", "同角色全部私聊（仅限单人自用 Bot）"],
+    ];
+    const quietHelp = scope === "off"
+      ? "跨平台防打扰已关闭；开启后可避免 QQ、微信、Telegram、Discord 等不同平台同时发起新话题。"
+      : quietSec > 0
+        ? `另一平台聊完至少静默 ${fmtDuration(quietSec)}（与「对话结束后至少等候」取较长者）。`
+        : "设为 0 表示跟随上方「对话结束后至少等候」；例如填 1800 表示跨平台至少静默 30 分钟。";
+    const warning = scope === "same_role_private"
+      ? `<div class="ct-xplat-warning" role="alert" data-xplat-same-role-warning>
+          ${ICON.alert}
+          <div>
+            <strong>仅限单人自用 Bot</strong>
+            <p>开启「同角色全部私聊」后，同角色下任意私聊活跃都会暂缓该角色对其他私聊的主动联系。多用户部署请务必保持「仅已关联同人账号」，避免用户 A 聊天误静默用户 B。</p>
+          </div>
+        </div>`
+      : "";
+    return fieldBlock("跨平台活跃防打扰", [
+      `<div class="ct-xplat-head">
+        <p class="ct-xplat-intro">在 QQ / 微信 / Telegram / Discord 等跨平台聊天活跃时，自动延后另一端的主动新话题；即使关联用户的「主动联系渠道」设为不共享，默认依然生效。</p>
+        <a class="ct-btn ct-xplat-link-btn" href="#manage/identity-people" data-xplat-account-links-shortcut>前往「关系网 → 关联用户」↗</a>
+      </div>`,
+      `<div class="ct-xplat-grid">
+        <label class="ct-field${dirty("cross_platform_quiet_scope") ? " is-dirty" : ""}">
+          <span class="ct-field-label">防打扰范围</span>
+          <select data-field="cross_platform_quiet_scope" aria-label="跨平台活跃防打扰范围">
+            ${scopeOptions.map(([key, label]) =>
+              `<option value="${e(key)}"${scope === key ? " selected" : ""}>${e(label)}</option>`
+            ).join("")}
+          </select>
+          <small class="ct-field-help">推荐使用「仅已关联同人账号」：只在「关联用户」明确关联的同一人之间共享活跃冷却，100% 隔离其他用户。</small>
+        </label>
+        ${numberRow("cross_platform_quiet_seconds", "跨平台静默时长", "秒", 0, 86400, quietHelp, {muted: scope === "off"})}
+      </div>`,
+      warning,
+    ], "is-wide is-cross-platform");
   }
   function morningView() {
     const chainOn = value("morning_chain_enabled") === true;
@@ -1772,6 +1819,8 @@ window.CompanionContactPage = (() => {
   const TEST_SKIP_REASONS = {
     duplicate:"与近期已发送内容重复", low_confidence:"模型把握不足，按沉默阈值暂缓发送",
     continuation_after_silence:"刚回复过且用户未再发言，这次主动只是在接自己的话，已跳过",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理",
     persona_review:"人格复核未放行", framework_guard:"正文含框架标记，发送前检查拦截",
     presentation_empty:"文字清理后正文为空", forbidden_word:"命中当前禁用词规则",
     source_coverage:"来源材料不足以支持当前表述", no_sendable_content:"处理后没有可发送正文",
@@ -2936,6 +2985,8 @@ window.CompanionContactPage = (() => {
     return true;
   }
   const FIELD_VIEW_OVERRIDES = {
+    cross_platform_quiet_scope: "dial",
+    cross_platform_quiet_seconds: "dial",
     note: "gates",
     pause_until: "gates",
     max_contacts_24h: "budgets",

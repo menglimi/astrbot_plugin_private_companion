@@ -42,6 +42,8 @@ DEDUP_POLICIES = frozenset({"semantic", "event_anchor", "event_revision", "conve
                            "daily_slot", "content_fingerprint", "life_event"})
 PURPOSE_GUIDANCE_MODES = frozenset({"default", "custom", "off"})
 MAX_PURPOSE_GUIDANCE_CHARS = 2000
+CROSS_PLATFORM_QUIET_SCOPES = frozenset({"off", "linked_only", "same_role_private"})
+DEFAULT_CROSS_PLATFORM_QUIET_SCOPE = "linked_only"
 # T38: the V1 hourly activity curve, one weight per local hour. A wrong length
 # falls back to this curve, a single unusable value falls back to 1.0 for that
 # hour, and every weight stays inside the same bounds V1 clamped to.
@@ -199,6 +201,11 @@ class ContactField(FieldDefinition):
                 return normalize_expression_style(value)
             if self.field_id.endswith(".proactive_cadence_engine"):
                 return normalize_cadence_engine(value)
+            if self.field_id.endswith(".cross_platform_quiet_scope"):
+                normalized = value.strip().lower()
+                if normalized not in CROSS_PLATFORM_QUIET_SCOPES:
+                    raise ValueError("cross platform quiet scope must be off, linked_only, or same_role_private")
+                return normalized
             if self.field_id.endswith(".proactive_hour_activity_curve"):
                 return curve_text(value)
             if self.field_id.endswith(tuple(".greeting_" + name + "_window" for name in ANCHOR_WINDOW_NAMES)):
@@ -253,6 +260,7 @@ class ContactField(FieldDefinition):
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
                 "generation_mode": "single", "quiet_enabled": False,
+                "cross_platform_quiet_scope": DEFAULT_CROSS_PLATFORM_QUIET_SCOPE,
                 "proactive_expression_style": DEFAULT_EXPRESSION_STYLE,
                 "proactive_cadence_engine": DEFAULT_CADENCE_ENGINE,
                 "quiet_start": "23:00", "quiet_end": "07:00", "quiet_timezone": "Asia/Shanghai",
@@ -333,6 +341,7 @@ def configuration_fields():
             apply_mode=ApplyMode.IMMEDIATE, owner_id=GROUP)
         for name, default, minimum, maximum in (
             ("interval_seconds", 3600, 60, 604800), ("idle_seconds", 900, 0, 86400),
+            ("cross_platform_quiet_seconds", 0, 0, 86400),
             ("unanswered_slowdown_start", 1, 1, 10), ("unanswered_pause_after", 0, 0, 50),
             ("dedup_sent_window_minutes", 240, 0, 1440),
             ("dedup_last_message_window_minutes", 240, 0, 1440),

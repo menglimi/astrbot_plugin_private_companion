@@ -322,3 +322,43 @@ test("retrying an ambiguous confirmed memory save reuses its consent and operati
   assert.equal(f.posts.length, 2); assert.equal(f.confirmations.length, 1);
   assert.deepEqual(f.posts[0], f.posts[1]);
 });
+
+test("proactive routing supports last_active mode with optional fallback and preserves decoupled anti-disturb note", async () => {
+  const f = fixture({features: true}); let pane = await f.render();
+  const modeSelect = all(pane).find(e => e.tag === "select" && e["aria-label"] === "主动联系渠道策略");
+  assert.ok(modeSelect, "proactive mode selector should exist");
+  const options = all(modeSelect).filter(e => e.tag === "option").map(e => e.value);
+  assert.deepEqual(options, ["off", "last_active", "specified", "random"]);
+  assert.ok(all(pane).some(e => typeof e.text === "string" && e.text.includes("即使选择「不共享渠道（各自联系）」")),
+    "decoupled anti-disturb note should be visible even when mode is off");
+
+  // Select both accounts + switch to last_active with no forced preferred fallback
+  candidates.forEach(item => f.state.accountLinks.selected.add(keyFor(item)));
+  modeSelect.value = "last_active"; modeSelect.events.change();
+  pane = await f.render();
+  const fallbackSelect = all(pane).find(e => e.tag === "select" && e["aria-label"] === "无近期活跃记录时的兜底账号");
+  assert.ok(fallbackSelect, "optional fallback selector should appear in last_active mode");
+  button(pane, "保存账号关联与共享开关").events.click(); await settle();
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(f.posts[0].body.proactive, {mode: "last_active", preferred: null});
+
+  // Set explicit fallback preferred account and save (fresh fixture)
+  const f2 = fixture({features: true});
+  await f2.render();
+  candidates.forEach(item => f2.state.accountLinks.selected.add(keyFor(item)));
+  f2.state.accountLinks.proactiveMode = "last_active";
+  const pane2 = await f2.render();
+  const fallbackSelect2 = all(pane2).find(e => e.tag === "select" && e["aria-label"] === "无近期活跃记录时的兜底账号");
+  fallbackSelect2.value = keyFor(candidates[1]); fallbackSelect2.events.change();
+  button(pane2, "保存账号关联与共享开关").events.click(); await settle();
+  assert.equal(f2.posts.length, 1);
+  assert.equal(f2.posts[0].body.proactive.mode, "last_active");
+  assert.equal(f2.posts[0].body.proactive.preferred.subject_id, candidates[1].subject_id);
+
+  // Reopen restores saved last_active mode and fallback account
+  const restored = fixture({features: true, group: {share_context: false, members: candidates.map(member),
+    proactive: {mode: "last_active", preferred: member(candidates[1])}}});
+  await restored.render();
+  assert.equal(restored.state.accountLinks.proactiveMode, "last_active");
+  assert.equal(restored.state.accountLinks.preferredKey, keyFor(candidates[1]));
+});

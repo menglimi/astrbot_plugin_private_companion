@@ -85,7 +85,8 @@ from .cadence import (
     ProactiveCadenceAssistant,
     analyze_recent_cadence,
 )
-from .contact_models import ContactIntent, ContactJob, contact_window_input_changed
+from .contact_models import ContactIntent, ContactJob, contact_group_input_changed, contact_window_input_changed
+from .linked_group import interaction_latest_input_changed
 from .generated_images import DIAGNOSTIC_PROMPT, ProactiveImages
 from .inspirations import ProactiveInspirations
 from .persona_judge import (KIND as JUDGE_KIND, PersonaJudge, JudgeVerdict, exempt_purposes, judge_output,
@@ -563,6 +564,59 @@ class ProactiveContacts:
             return schedule._linked_coordinator_instance()
         from .linked_group import LinkedProactiveCoordinator
         return LinkedProactiveCoordinator(self.runtime)
+
+    def _suppression_contexts(self, context, *, preferences=None, at=None):
+        coordinator = self._linked_coordinator_instance()
+        known = ()
+        schedule = getattr(self, "schedule", None)
+        if schedule is not None and callable(getattr(schedule, "_known_linked_contexts", None)):
+            known = schedule._known_linked_contexts()
+        if preferences is None and context is not None:
+            try:
+                pref_res = self.preferences.read(
+                    context, observed_at=at or (self.tasks.now() if self.tasks is not None else None),
+                )
+                if pref_res.is_success:
+                    preferences = pref_res.unwrap()
+            except Exception:
+                preferences = None
+        routing_group = coordinator.active_group(context)
+        peers = coordinator.suppression_peers(
+            context, preferences=preferences, known_contexts=known, routing_group=routing_group,
+        )
+        return coordinator, routing_group, peers
+
+    @staticmethod
+    def _parse_utc_iso(raw_ts) -> datetime | None:
+        if isinstance(raw_ts, datetime):
+            return normalize_utc(raw_ts, field="proactive timestamp")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            return None
+        text = raw_ts.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            return normalize_utc(datetime.fromisoformat(text), field="proactive timestamp")
+        except ValueError:
+            return None
+
+    def _linked_activity_timing(self, context, at, *, preferences=None):
+        """Return cross-platform latest dialogue timestamps when peer context/presence is active."""
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        coordinator, _rg, peers = self._suppression_contexts(context, preferences=preferences, at=at)
+        if len(peers) <= 1:
+            return None
+        rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
+        snap = coordinator.group_latest_activity(
+            context, peers, at=at, rhythm=rhythm, history=self.history,
+        )
+        out = {}
+        if snap.latest_input_at is not None:
+            out["latest_input_at"] = stamp(snap.latest_input_at)
+        if snap.latest_reply_at is not None:
+            out["latest_reply_at"] = stamp(snap.latest_reply_at)
+        return out or None
 
     def _linked_group_contexts(self, context):
         coordinator = self._linked_coordinator_instance()
@@ -1345,8 +1399,18 @@ class ProactiveContacts:
         marker = reminder_voice_marker(job.automatic_origin)
         if marker is not None and marker["kind"] == "reminder_due":
             return
-        if not job.administrator_test and private_window_input_after(
-                self.runtime, job.context.scope, job.intent.thought.evidence.captured_at):
+        if job.administrator_test:
+            return
+        coordinator, _rg, peers = self._suppression_contexts(job.context)
+        draft_probe = {
+            "input_checked_at": stamp(job.intent.thought.evidence.captured_at),
+            "administrator_test": False,
+        }
+        if (private_window_input_after(
+                self.runtime, job.context.scope, job.intent.thought.evidence.captured_at)
+                or contact_group_input_changed(
+                    self.runtime, job.context, draft_probe, peers=peers, coordinator=coordinator,
+                )):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
 
     def _continuity(self, context, history, interaction, origin, at, *, last_reply=None,
@@ -1366,11 +1430,19 @@ class ProactiveContacts:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original conversation history")
             self.history.conversation.read(dialogue_history, context, at)
-        if (interaction is not None and not initial_reminder
-                and self.history.interaction(
+        if interaction is not None and not initial_reminder:
+            coordinator, linked_group, peers = self._suppression_contexts(context, at=at)
+            if len(peers) > 1 or linked_group is not None:
+                live_interaction = coordinator.group_interaction(
+                    context, peers, at=at, history=self.history, action=GROUP,
+                    exclude_contact_id=exclude_contact_id,
+                )
+            else:
+                live_interaction = self.history.interaction(
                     context, at, action=GROUP, exclude_contact_id=exclude_contact_id,
-                )["latest_input"] != interaction["latest_input"]):
-            raise TaskError("contact_conversation_changed", "a new or withdrawn input superseded the contact decision")
+                )
+            if interaction_latest_input_changed(live_interaction, interaction):
+                raise TaskError("contact_conversation_changed", "a new or withdrawn input superseded the contact decision")
         if diagnostic_origin is not None:
             if self.schedule is None:
                 raise TaskError("contact_schedule_unavailable", "diagnostic contact requires its original scheduler")
@@ -1817,17 +1889,24 @@ class ProactiveContacts:
                             preferences = require(self.preferences.read(context, observed_at=at))
                             if preferences.snapshot.resolution_token != initial_preferences.snapshot.resolution_token:
                                 raise TaskError("contact_preferences_changed", "contact policy changed before task admission")
+                            coordinator, linked_group, suppression_peers = self._suppression_contexts(
+                                context, preferences=preferences, at=at,
+                            )
+                            has_xplat_peers = len(suppression_peers) > 1 or linked_group is not None
                             if not administrator_test and not explicit_reminder:
                                 if automatic_origin is not None:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
                                         raise TaskError(kill_reason, "proactive contact is disabled")
-                                coordinator, linked_group, group_contexts = self._linked_group_contexts(context)
                                 if linked_group is not None:
+                                    _, _, group_contexts = self._linked_group_contexts(context)
                                     self.budget.group_contacts(group_contexts, preferences, at)
-                                    if automatic_origin is not None:
+                                else:
+                                    self.budget.contacts(context, preferences, at)
+                                if automatic_origin is not None:
+                                    if has_xplat_peers:
                                         if coordinator.group_has_inflight_contact(
-                                            group_contexts, at=at, contacts=self, exclude_task_id=task_id,
+                                            suppression_peers, at=at, contacts=self, exclude_task_id=task_id,
                                         ):
                                             raise TaskError(
                                                 "contact_in_flight",
@@ -1836,7 +1915,7 @@ class ProactiveContacts:
                                         if not is_cooldown_exempt_origin(automatic_origin):
                                             cooldown = cross_trigger_cooldown(preferences, automatic_origin)
                                             if coordinator.group_recent_attempt_blocking(
-                                                group_contexts,
+                                                suppression_peers,
                                                 at=at,
                                                 cooldown=cooldown,
                                                 check_fn=self.recent_contact_cooldown_blocking,
@@ -1846,9 +1925,7 @@ class ProactiveContacts:
                                                     "contact_recent_cooldown",
                                                     "another proactive contact ran within the linked group cooldown window",
                                                 )
-                                else:
-                                    self.budget.contacts(context, preferences, at)
-                                    if automatic_origin is not None:
+                                    else:
                                         if self.has_inflight_contact(context, at, exclude_task_id=task_id):
                                             raise TaskError("contact_in_flight",
                                                             "another proactive contact is still in flight for this window")
@@ -1885,8 +1962,15 @@ class ProactiveContacts:
                                     )
                             else:
                                 history = None
-                            interaction = (self.history.interaction(context, at, action=GROUP)
-                                           if self.history is not None and not administrator_test else None)
+                            if self.history is not None and not administrator_test:
+                                if has_xplat_peers:
+                                    interaction = coordinator.group_interaction(
+                                        context, suppression_peers, at=at, history=self.history, action=GROUP,
+                                    )
+                                else:
+                                    interaction = self.history.interaction(context, at, action=GROUP)
+                            else:
+                                interaction = None
                             if diagnostic_origin is not None:
                                 self.schedule.validate_diagnostic_origin(context, diagnostic_origin, at,
                                     purpose=intents[0].purpose, role_instruction=role_instruction)
@@ -2607,8 +2691,14 @@ class ProactiveContacts:
         busy_check = getattr(self.runtime, "has_external_busy_lease", None)
         if callable(busy_check):
             try:
-                if busy_check(job.context):
-                    return {"gate": "external_activity_busy", "skip_reason": "external_activity_busy"}
+                _coord, _rg, peers = self._suppression_contexts(job.context)
+                for peer in peers:
+                    try:
+                        busy = bool(busy_check(peer, include_peers=False))
+                    except TypeError:
+                        busy = bool(busy_check(peer))
+                    if busy:
+                        return {"gate": "external_activity_busy", "skip_reason": "external_activity_busy"}
             except Exception:
                 pass
         driving_check = getattr(self.runtime, "proactive_driving_quiet_check", None)
@@ -2710,15 +2800,26 @@ class ProactiveContacts:
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
         if reminder_marker is None or reminder_marker["kind"] != "reminder_due":
-            coordinator, linked_group, group_contexts = self._linked_group_contexts(job.context)
+            coordinator, _rg, suppression_peers = self._suppression_contexts(
+                job.context, preferences=preferences, at=at,
+            )
+            rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
             busy = (
-                coordinator.group_foreground_busy(group_contexts, at=at)
-                if linked_group is not None
+                coordinator.group_foreground_busy(suppression_peers, at=at, rhythm=rhythm)
+                if len(suppression_peers) > 1
                 else foreground_busy(self.runtime, job.context, at=at)
             )
             if busy:
                 self._note_foreground_busy(job.context, at=at)
                 return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+            draft_probe = {
+                "input_checked_at": stamp(job.intent.thought.evidence.captured_at),
+                "administrator_test": False,
+            }
+            if contact_group_input_changed(
+                self.runtime, job.context, draft_probe, peers=suppression_peers, coordinator=coordinator,
+            ):
+                return {"gate": "cross_platform_input_changed", "skip_reason": "contact_conversation_changed"}
             self._clear_foreground_busy_streak(job.context)
             ext_skip = self._external_gate_skip_reason(job, at)
             if ext_skip is not None:
@@ -2857,9 +2958,13 @@ class ProactiveContacts:
                 r_state = (None if job.administrator_test else role_state_for_prompt(
                     self._role_state_summary(job.context, at), job.intent.purpose,
                     injection_mode=s_mode, intensity=s_intensity))
-                return inv_sched, daily_sched, rec_life, rhythm_snap, r_state, tz_pol
+                linked_act = None if job.administrator_test else self._linked_activity_timing(
+                    job.context, at, preferences=preferences,
+                )
+                return inv_sched, daily_sched, rec_life, rhythm_snap, r_state, tz_pol, linked_act
 
-        invitation_schedule, daily_schedule, recent_life, rhythm_snapshot, role_state, tz_policy = await asyncio.to_thread(_post_memory_plan_sync)
+        (invitation_schedule, daily_schedule, recent_life, rhythm_snapshot,
+         role_state, tz_policy, plan_linked_activity) = await asyncio.to_thread(_post_memory_plan_sync)
         base = request_for(job, records, preferences, history, last_reply=last_reply,
             dialogue=dialogue, memory=memory,
             rhythm_snapshot=rhythm_snapshot,
@@ -2868,7 +2973,8 @@ class ProactiveContacts:
             invitation_schedule=invitation_schedule,
             daily_schedule=daily_schedule,
             annual_calendars=annual_calendars,
-            role_timezone_policy=tz_policy)
+            role_timezone_policy=tz_policy,
+            linked_activity=plan_linked_activity)
         request = plan_request_for(base, job, records, preferences=preferences,
                                    prompt_overrides=prompt_overrides,
                                    history_count=history_count)
@@ -2906,7 +3012,8 @@ class ProactiveContacts:
             base = request_for(job, records, preferences, (), last_reply=None, dialogue=(), memory=(),
                                invitation_schedule=invitation_schedule,
                                annual_calendars=annual_calendars,
-                               role_timezone_policy=tz_policy)
+                               role_timezone_policy=tz_policy,
+                               linked_activity=plan_linked_activity)
             compact_plan = plan_request_for(base, job, records, preferences=preferences,
                                             prompt_overrides=prompt_overrides,
                                             history_count=history_count)
@@ -3200,10 +3307,13 @@ class ProactiveContacts:
                         if job.intent.purpose in self._DAILY_SCHEDULE_PURPOSES and not job.administrator_test
                         else None
                     )
-                    return expr_mats, rhythm_snap, r_state, r_energy, rec_life, inv_sched, daily_sched
+                    linked_act = None if job.administrator_test else self._linked_activity_timing(
+                        job.context, at, preferences=preferences,
+                    )
+                    return expr_mats, rhythm_snap, r_state, r_energy, rec_life, inv_sched, daily_sched, linked_act
 
             (expression_materials, rhythm_snapshot, role_state, role_energy,
-             recent_life, invitation_schedule, daily_schedule) = await asyncio.to_thread(_prepare_post_memory_generate_sync)
+             recent_life, invitation_schedule, daily_schedule, linked_activity) = await asyncio.to_thread(_prepare_post_memory_generate_sync)
             is_official_alert = (
                 source_origin is not None and "official_alert_event" in source_origin
                 or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
@@ -3237,18 +3347,21 @@ class ProactiveContacts:
                 unanswered_count = int(interaction_info.get("contacts_since_last_input") or 0)
                 afterglow_turn = is_unanswered_afterglow(source_origin)
                 idle_mins = None
-                last_input_iso = interaction_info.get("last_input_at")
-                if isinstance(last_input_iso, str) and last_input_iso:
-                    try:
-                        idle_mins = max(0.0, (at - datetime.fromisoformat(last_input_iso)).total_seconds() / 60.0)
-                    except ValueError:
-                        idle_mins = None
+                last_input_dt = self._parse_utc_iso(interaction_info.get("last_input_at"))
+                if isinstance(linked_activity, Mapping):
+                    linked_input_dt = self._parse_utc_iso(linked_activity.get("latest_input_at"))
+                    if linked_input_dt is not None and (last_input_dt is None or linked_input_dt > last_input_dt):
+                        last_input_dt = linked_input_dt
+                if last_input_dt is not None:
+                    idle_mins = max(0.0, (normalize_utc(at, field="cadence clock") - last_input_dt).total_seconds() / 60.0)
                 cadence_timing = _recent_timing(
                     dialogue,
                     history,
                     last_reply,
                     at,
                     timezone_name=preferences.values["quiet_timezone"],
+                    interaction=interaction_info,
+                    linked_activity=linked_activity,
                 )
                 latest_dialogue_mins = (
                     cadence_timing.get("minutes_since_latest_dialogue")
@@ -3302,7 +3415,8 @@ class ProactiveContacts:
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
                 invitation_schedule=invitation_schedule, daily_schedule=daily_schedule,
                 annual_calendars=annual_calendars, cadence=cadence_payload,
-                prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy)
+                prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
+                linked_activity=linked_activity)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
             news_extra = (news_presentation_instruction(segmentation)
@@ -3376,7 +3490,8 @@ class ProactiveContacts:
                     voice_available=voice_available, poke_available=poke_available,
                     memory=(), expression=(), rhythm_snapshot=None,
                     role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
-                    prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy)
+                    prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
+                    linked_activity=linked_activity)
                 if stable_extra or variable_extra:
                     extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                     compact = replace(compact, user_instruction=(
@@ -4203,10 +4318,15 @@ class ProactiveContacts:
                 return False
             router = getattr(self.delivery, "private_account_router", None)
             actual = router.actual_context(delivery_id) if router is not None else None
+            coordinator, _rg, peers = self._suppression_contexts(original.context)
+            burst_peers = tuple(dict.fromkeys((*peers, *( (actual,) if actual is not None else () ))))
             stopped_mid_burst = False
             with self.runtime.transaction() as connection:
                 if (contact_window_input_changed(self.runtime, original.context, data)
-                        or (actual is not None and contact_window_input_changed(self.runtime, actual, data))):
+                        or (actual is not None and contact_window_input_changed(self.runtime, actual, data))
+                        or contact_group_input_changed(
+                            self.runtime, original.context, data, peers=burst_peers, coordinator=coordinator,
+                        )):
                     connection.execute("""UPDATE proactive_contacts
                         SET record_json = json_set(record_json, '$.interrupted_at', ?)
                         WHERE contact_id = ?""", (stamp(self.tasks.now()), original.source_ref))
@@ -4386,7 +4506,11 @@ class ProactiveContacts:
                         and saved.parameter_hash == digest([spec.request_ref, judge["signature"]])):
                     return True
             raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
-        if contact_window_input_changed(self.runtime, spec.context, data):
+        coordinator, _rg, judge_peers = self._suppression_contexts(spec.context, at=at)
+        if (contact_window_input_changed(self.runtime, spec.context, data)
+                or contact_group_input_changed(
+                    self.runtime, spec.context, data, peers=judge_peers, coordinator=coordinator,
+                )):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact draft")
         return True
 
@@ -5206,7 +5330,13 @@ class ProactiveContacts:
             reminder_marker = reminder_voice_marker(origin)
             initial_reminder = reminder_marker is not None and reminder_marker.get("kind") == "reminder_due"
             is_admin_test = document.get("administrator_test") is True
-            if not initial_reminder and contact_window_input_changed(self.runtime, live_context, document):
+            coordinator, linked_group, pass_peers = self._suppression_contexts(live_context, at=at)
+            if not initial_reminder and (
+                contact_window_input_changed(self.runtime, live_context, document)
+                or contact_group_input_changed(
+                    self.runtime, live_context, document, peers=pass_peers, coordinator=coordinator,
+                )
+            ):
                 return False
             interaction_doc = document.get("interaction")
             if (
@@ -5217,12 +5347,18 @@ class ProactiveContacts:
                 and "latest_input" in interaction_doc
             ):
                 try:
-                    live_inter = self.history.interaction(
-                        live_context, at, action=GROUP, exclude_contact_id=contact_id,
-                    )
+                    if len(pass_peers) > 1 or linked_group is not None:
+                        live_inter = coordinator.group_interaction(
+                            live_context, pass_peers, at=at, history=self.history, action=GROUP,
+                            exclude_contact_id=contact_id,
+                        )
+                    else:
+                        live_inter = self.history.interaction(
+                            live_context, at, action=GROUP, exclude_contact_id=contact_id,
+                        )
                 except TaskError:
                     return False
-                if live_inter.get("latest_input") != interaction_doc.get("latest_input"):
+                if interaction_latest_input_changed(live_inter, interaction_doc):
                     return False
             is_official_alert = isinstance(origin, dict) and "official_alert_event" in origin
             if not body_text.strip() or is_official_alert or document.get("purpose") == "repair":
@@ -5511,8 +5647,14 @@ class ProactiveContacts:
         reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
         explicit_reminder = reminder_marker is not None
         initial_reminder = explicit_reminder and reminder_marker["kind"] == "reminder_due"
+        coordinator, _rg, delivery_peers = self._suppression_contexts(request.context, at=at)
         if data.get("interrupted_at") or (
-                not initial_reminder and contact_window_input_changed(self.runtime, request.context, data)):
+                not initial_reminder and (
+                    contact_window_input_changed(self.runtime, request.context, data)
+                    or contact_group_input_changed(
+                        self.runtime, request.context, data, peers=delivery_peers, coordinator=coordinator,
+                    )
+                )):
             raise TaskError("contact_conversation_changed", "new private input superseded the contact delivery")
         opened_at = datetime.fromisoformat(data["opened_at"])
         if (request.deadline_at != datetime.fromisoformat(data["expires_at"])
@@ -5544,7 +5686,13 @@ class ProactiveContacts:
         administrator_test = data.get("administrator_test") is True
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
-            if foreground_busy(self.runtime, request.context, at=at):
+            rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
+            busy = (
+                coordinator.group_foreground_busy(delivery_peers, at=at, rhythm=rhythm)
+                if len(delivery_peers) > 1
+                else foreground_busy(self.runtime, request.context, at=at)
+            )
+            if busy:
                 self._note_foreground_busy(request.context, at=at)
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
             self._clear_foreground_busy_streak(request.context)
@@ -5572,9 +5720,13 @@ class ProactiveContacts:
                 and data.get("automatic_origin") is not None
                 and not is_cooldown_exempt_origin(data.get("automatic_origin"))):
             cooldown = cross_trigger_cooldown(preferences, data.get("automatic_origin"))
-            if self.other_contact_sent_since(
-                request.context, row["created_at"], at, exclude_contact_id=row["contact_id"], cooldown=cooldown
-            ):
+            peer_cooldown_hit = any(
+                self.other_contact_sent_since(
+                    peer, row["created_at"], at, exclude_contact_id=row["contact_id"], cooldown=cooldown,
+                )
+                for peer in delivery_peers
+            )
+            if peer_cooldown_hit:
                 raise TaskError("contact_recent_cooldown",
                                 "another proactive contact was recently delivered within cooldown")
         part_text = parts[request.sequence]["text"]

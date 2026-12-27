@@ -1327,6 +1327,45 @@
 .ct-rest{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--ct-v-block);align-items:stretch}
 .ct-rest > .is-wide{grid-column:1 / -1}
 
+/* ===== 跨平台活跃防打扰卡片 ===== */
+.ct-block.is-cross-platform{gap:var(--sp-3)}
+.ct-xplat-head{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap;
+}
+.ct-xplat-intro{
+  margin:0;flex:1 1 280px;min-width:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.6;
+}
+.ct-xplat-link-btn{
+  flex:none;text-decoration:none;font-size:var(--fs-tiny);font-weight:600;
+  color:var(--t-accent-ink);border-color:color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
+  background:var(--t-accent-quiet);
+}
+.ct-xplat-link-btn:hover{
+  background:var(--t-accent);color:var(--t-on-solid);border-color:var(--t-accent);
+}
+.ct-xplat-grid{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-4);align-items:start;
+}
+.ct-xplat-grid .ct-field.is-dirty{padding-left:var(--sp-3)}
+@media (max-width:420px){
+  .ct-xplat-grid select{font-size:var(--fs-tiny)}
+}
+.ct-xplat-warning{
+  position:relative;display:flex;align-items:flex-start;gap:var(--sp-2);
+  padding:var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 8px);
+  border:1px solid color-mix(in srgb,var(--t-warn) 42%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny);line-height:1.6;
+}
+.ct-xplat-warning::before{
+  content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;
+  border-radius:var(--r-pill);background:var(--t-warn);
+}
+.ct-xplat-warning > svg{width:16px;height:16px;flex:none;margin-top:2px}
+.ct-xplat-warning > div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ct-xplat-warning strong{font-size:var(--fs-body);font-weight:650;color:var(--t-warn-ink)}
+.ct-xplat-warning p{margin:0;color:var(--t-warn-ink);overflow-wrap:anywhere}
+
 /* 钟面本体。四圈同心，半径在 JS 里固定：
    免打扰 132 / 曲线 112 / 问候 94 / 强度 76，中心 150（viewBox 300）。 */
 .ct-dial{width:100%;max-width:340px;height:auto;display:block;overflow:visible}
@@ -2596,7 +2635,7 @@
   .ct-dial-wrap{grid-template-columns:minmax(0,1fr);gap:var(--sp-4)}
   .ct-dial-stage{position:static}
   .ct-dial{max-width:250px;margin:0 auto}
-  .ct-rest,.ct-budgets,.ct-source-policy-grid,.ct-source-redirect-list,.ct-source-guide-links{grid-template-columns:minmax(0,1fr)}
+  .ct-rest,.ct-budgets,.ct-xplat-grid,.ct-source-policy-grid,.ct-source-redirect-list,.ct-source-guide-links{grid-template-columns:minmax(0,1fr)}
   .ct-source-guide-link:last-child:nth-child(odd){grid-column:auto}
   .ct-gate-pause{grid-template-columns:minmax(0,1fr)}
   .ct-purposes-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -2625,6 +2664,8 @@
   .ct-center-title{font-size:var(--fs-body)}
   .ct-center-detail{font-size:var(--fs-micro)}
   .ct-rest{grid-template-columns:minmax(0,1fr)}
+  .ct-xplat-grid{grid-template-columns:minmax(0,1fr)}
+  .ct-xplat-link-btn{width:100%;justify-content:center}
   .ct-purpose{
     grid-template-columns:minmax(0,1fr) minmax(100px,1fr);
     row-gap:var(--sp-1);
@@ -2679,6 +2720,8 @@
   .ct-purpose-search input,
   .ct-src-row select,
   .ct-field select,
+  .ct-xplat-link-btn,
+  .ct-block.is-cross-platform input[type="number"],
   .ct-test-tools select,
   .ct-test-recipient select{min-height:44px}
 }
