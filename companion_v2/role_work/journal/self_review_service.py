@@ -190,6 +190,15 @@ class SelfReviewService:
                 "catalogue": self.evidence.catalogue(window),
                 "window_document": window_document(window)}
 
+    def _invalidate_pin_cache(self, *, context_key=None):
+        pin_cache = getattr(self.app, "_daily_pin_cache", None)
+        if pin_cache is None or not callable(getattr(pin_cache, "invalidate", None)):
+            return
+        try:
+            pin_cache.invalidate(role_key=context_key, section="self_review")
+        except TypeError:
+            pin_cache.invalidate(role_key=context_key)
+
     @outcome
     def validate(self, spec, at):
         self.app.require_running()
@@ -385,6 +394,7 @@ class SelfReviewService:
             await self.guard(context, job["instruction"])
 
             def _commit_review_sync():
+                auto_accepted = False
                 with self.runtime.transaction() as connection:
                     run.validate()
                     run.begin_effect()
@@ -401,6 +411,7 @@ class SelfReviewService:
                         if item.kind == "no_change":
                             continue
                         automatic = item.kind in AUTO_APPLY_KINDS
+                        auto_accepted = auto_accepted or automatic
                         state = "accepted" if automatic else "pending"
                         decided_at = at if automatic else None
                         decided_by = AUTO_ACTOR if automatic else None
@@ -420,6 +431,10 @@ class SelfReviewService:
                         next_state=OperationState.COMPLETED, observed_at=now))
                     self.committed.add(run.task.task_id)
                     run.record_operation(run.task.task_id)
+                if auto_accepted:
+                    # A new guidance item only enlarges the pinned member set, which
+                    # the daily pin reuses as a subset; refresh it for this turn's day.
+                    self._invalidate_pin_cache(context_key=context.key)
                 return run_id
 
             run_id = await asyncio.to_thread(_commit_review_sync)
