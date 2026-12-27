@@ -306,12 +306,14 @@ window.CompanionQuotaWorkbench = (() => {
       allow_http: false,
       auth_token: "",
       has_token: false,
+      token_hint: "",
       clear_auth_token: false,
       user_id: "",
       user_id_header: "New-Api-User",
       custom_script: DEFAULT_SCRIPT_TEMPLATE,
       proxy_url: "",
       has_proxy: false,
+      proxy_hint: "",
       clear_proxy_url: false,
       display_type: "",
       quota_per_unit: "",
@@ -2024,6 +2026,33 @@ window.CompanionQuotaWorkbench = (() => {
     `;
   }
 
+  function qwSecretPillState({ saved = false, hint = "", draft = "", clear = false, kind = "key" } = {}) {
+    if (clear) return { cls: "is-warn", text: kind === "proxy" ? "⚠ 保存后清除代理" : "⚠ 保存后清除" };
+    if (String(draft || "").trim()) return { cls: "is-pending", text: kind === "proxy" ? "● 待保存新配置 · 点击保存生效" : "● 待保存新密钥 · 点击保存生效" };
+    if (saved) return { cls: "is-saved", text: hint ? `✓ 已保存 · ${hint}` : "✓ 已保存" };
+    return { cls: "is-empty", text: "未配置" };
+  }
+  function qwSecretPillMarkup(name, opts) {
+    const st = qwSecretPillState(opts);
+    return `<span class="qw-secret-pill ${st.cls}" data-qw-secret-pill="${esc(name)}">${esc(st.text)}</span>`;
+  }
+  function syncQwSecretPill(ctx, name) {
+    const w = ctx.q.wizard;
+    const dom = getLiveDom(ctx);
+    if (!w || !dom?.content) return;
+    const d = w.draft;
+    const isProxy = name === "proxy_url";
+    const opts = isProxy
+      ? { saved: d.has_proxy, hint: d.proxy_hint || "", draft: d.proxy_url, clear: d.clear_proxy_url, kind: "proxy" }
+      : { saved: d.has_token, hint: d.token_hint || "", draft: d.auth_token, clear: d.clear_auth_token, kind: "key" };
+    const st = qwSecretPillState(opts);
+    for (const pill of dom.content.querySelectorAll(`[data-qw-secret-pill="${name}"]`)) {
+      pill.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+      pill.classList.add(st.cls);
+      pill.textContent = st.text;
+    }
+  }
+
   function renderDynamicField(field, d, w) {
     const val = d[field.name] ?? field.default ?? "";
     const isHighlight = w.highlightField === field.name;
@@ -2036,12 +2065,15 @@ window.CompanionQuotaWorkbench = (() => {
           <span>已绑定 AstrBot 供应商，后端查询时自动读取最新 API Key 与代理，无需重复填写密钥。</span>
         </div>`;
       }
+      const placeholder = d.has_token
+        ? (d.token_hint ? `已保存（${d.token_hint}）· 留空保留` : "已保存密钥；留空保留当前值，输入新值可更换")
+        : field.placeholder;
       return `
         <label class="qw-field ${isHighlight ? "is-highlight" : ""}" data-qw-field-wrap="auth_token">
-          <span>${esc(field.label)}${reqMark}</span>
+          <span class="qw-secret-label-row"><span>${esc(field.label)}${reqMark}</span>${qwSecretPillMarkup("auth_token", { saved: d.has_token, hint: d.token_hint || "", draft: d.auth_token, clear: d.clear_auth_token })}</span>
           <input type="password" data-qw-field="auth_token" autocomplete="new-password"
-            placeholder="${esc(d.has_token ? "已保存密钥；留空保留当前值，输入新值可更换" : field.placeholder)}"
-            value="${esc(d.auth_token)}">
+            placeholder="${esc(placeholder)}"
+            value="${esc(d.auth_token)}"${d.clear_auth_token ? " disabled" : ""}>
           ${field.hint ? `<span class="qw-field-hint">${esc(field.hint)}</span>` : ""}
         </label>
         ${d.has_token ? `<label class="qw-check-row"><input type="checkbox" data-qw-check="clear_auth_token" ${d.clear_auth_token ? "checked" : ""}><span>清除已保存的令牌 / 密钥</span></label>` : ""}
@@ -2632,10 +2664,10 @@ window.CompanionQuotaWorkbench = (() => {
                 <span class="qw-field-hint">建议 180–600 秒，避免触发站点频控。</span>
               </label>
               <label class="qw-field">
-                <span>站点专用代理（可选）</span>
+                <span class="qw-secret-label-row"><span>站点专用代理（可选）</span>${qwSecretPillMarkup("proxy_url", { saved: d.has_proxy, hint: d.proxy_hint || "", draft: d.proxy_url, clear: d.clear_proxy_url, kind: "proxy" })}</span>
                 <input type="password" data-qw-field="proxy_url" autocomplete="new-password"
-                  placeholder="${esc(d.has_proxy ? "已保存代理；留空保留，输入可更换" : "http://host:port 或 socks5://...")}"
-                  value="${esc(d.proxy_url)}">
+                  placeholder="${esc(d.has_proxy ? (d.proxy_hint ? `已保存（${d.proxy_hint}）· 留空保留` : "已保存代理；留空保留，输入可更换") : "http://host:port 或 socks5://...")}"
+                  value="${esc(d.proxy_url)}"${d.clear_proxy_url ? " disabled" : ""}>
                 <span class="qw-field-hint">留空自动沿用 AstrBot 全局代理或直连。</span>
               </label>
             </div>
@@ -2659,10 +2691,10 @@ window.CompanionQuotaWorkbench = (() => {
               </label>
             </div>
             <label class="qw-field">
-              <span>站点专用代理（可选）</span>
+              <span class="qw-secret-label-row"><span>站点专用代理（可选）</span>${qwSecretPillMarkup("proxy_url", { saved: d.has_proxy, hint: d.proxy_hint || "", draft: d.proxy_url, clear: d.clear_proxy_url, kind: "proxy" })}</span>
               <input type="password" data-qw-field="proxy_url" autocomplete="new-password"
-                placeholder="${esc(d.has_proxy ? "已保存代理；留空保留，输入可更换" : "http://host:port 或 socks5://user:pass@host:port")}"
-                value="${esc(d.proxy_url)}">
+                placeholder="${esc(d.has_proxy ? (d.proxy_hint ? `已保存（${d.proxy_hint}）· 留空保留` : "已保存代理；留空保留，输入可更换") : "http://host:port 或 socks5://user:pass@host:port")}"
+                value="${esc(d.proxy_url)}"${d.clear_proxy_url ? " disabled" : ""}>
             </label>
           `}
           ${d.has_proxy ? `<label class="qw-check-row"><input type="checkbox" data-qw-check="clear_proxy_url" ${d.clear_proxy_url ? "checked" : ""}><span>清除已保存代理，改为直连</span></label>` : ""}
@@ -3847,12 +3879,14 @@ window.CompanionQuotaWorkbench = (() => {
           allow_http: station.allow_http === true,
           auth_token: "",
           has_token: station.has_token === true,
+          token_hint: station.token_hint || "",
           clear_auth_token: false,
           user_id: station.user_id || "",
           user_id_header: overrideHeader || station.user_id_header || "New-Api-User",
           custom_script: station.custom_script || DEFAULT_SCRIPT_TEMPLATE,
           proxy_url: "",
           has_proxy: station.has_proxy === true,
+          proxy_hint: station.proxy_hint || "",
           clear_proxy_url: false,
           display_type: station.display_type || "",
           quota_per_unit: station.quota_per_unit ? String(station.quota_per_unit) : "",
@@ -4256,6 +4290,10 @@ window.CompanionQuotaWorkbench = (() => {
     if (t.matches("[data-qw-field]")) {
       const name = t.dataset.qwField;
       w.draft[name] = t.value;
+      if (name === "auth_token" || name === "proxy_url") {
+        if (String(t.value || "").trim()) w.draft["clear_" + name] = false;
+        syncQwSecretPill(ctx, name);
+      }
       if (w.highlightField === name) {
         w.highlightField = "";
         patchFieldHighlights(ctx);
@@ -4270,7 +4308,19 @@ window.CompanionQuotaWorkbench = (() => {
       return;
     }
     if (t.matches("[data-qw-check]")) {
-      w.draft[t.dataset.qwCheck] = t.checked === true;
+      const checkName = t.dataset.qwCheck;
+      w.draft[checkName] = t.checked === true;
+      if (checkName === "clear_auth_token" || checkName === "clear_proxy_url") {
+        const targetField = checkName.slice(6);
+        const dom = getLiveDom(ctx);
+        const targetInput = dom?.content?.querySelector?.(`[data-qw-field="${targetField}"]`);
+        if (w.draft[checkName]) {
+          w.draft[targetField] = "";
+          if (targetInput) targetInput.value = "";
+        }
+        if (targetInput) targetInput.disabled = w.draft[checkName];
+        syncQwSecretPill(ctx, targetField);
+      }
       // Native checkbox already updated visually; only re-render in string-only mock harness!
       if (!getLiveDom(ctx)) ctx.render();
       return;

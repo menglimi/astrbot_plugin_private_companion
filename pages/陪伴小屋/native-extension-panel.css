@@ -603,6 +603,121 @@
   min-width: 0;
 }
 .native-extension-field > label { line-height: 1.6; overflow-wrap: anywhere; }
+.native-secret-label-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.native-secret-label-row label {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.native-secret-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-xs);
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  font-family: var(--numeric-font), monospace;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.native-secret-pill.is-empty {
+  background: var(--t-surface-soft);
+  color: var(--t-text-faint);
+}
+.native-secret-pill.is-saved {
+  border-color: color-mix(in srgb, var(--t-ok) 32%, var(--t-line));
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
+.native-secret-pill.is-pending {
+  border-color: color-mix(in srgb, var(--t-accent) 36%, var(--t-line));
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+}
+.native-secret-pill.is-warn {
+  border-color: color-mix(in srgb, var(--t-warn) 38%, var(--t-line));
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
+.native-secret-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.native-secret-input-wrap input:not([type="checkbox"]) {
+  padding-right: 44px;
+}
+.native-secret-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--t-text-faint);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+.native-secret-eye[hidden] { display: none; }
+.native-secret-eye svg { width: 16px; height: 16px; flex: none; pointer-events: none; }
+.native-secret-eye:hover:not(:disabled) {
+  background: var(--t-surface-soft);
+  color: var(--t-text-strong);
+}
+.native-secret-eye[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--t-accent) 34%, var(--t-line));
+  background: var(--t-accent-quiet);
+  color: var(--t-accent-ink);
+}
+.native-secret-eye:focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 1px;
+}
+.native-secret-clear-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  color: var(--t-text-soft);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  user-select: none;
+}
+.native-secret-clear-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--t-warn);
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .native-secret-input-wrap input:not([type="checkbox"]) { padding-right: 50px; }
+  .native-secret-eye { min-width: 44px; min-height: 44px; right: 2px; }
+  .native-secret-clear-row { min-height: 44px; }
+}
+:root[data-motion="off"] .native-secret-eye,
+body.reduce-motion .native-secret-eye { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .native-secret-eye { transition: none !important; }
+}
 .native-extension-field small {
   color: var(--muted);
   font-size: var(--fs-micro);

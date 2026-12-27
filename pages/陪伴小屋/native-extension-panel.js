@@ -203,6 +203,8 @@ window.CompanionNativeExtensionPanel = (() => {
      只用于一次性定位，不改变面板自己的展开状态。 */
   let audioFocusPending = false;
   let pendingFieldFocus = null;
+  const NATIVE_EYE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>';
+  const NATIVE_EYE_OFF_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>';
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const secret = name => /token|secret|password|cookie|api_key|access_key|sessdata|auth_code/i.test(name);
@@ -338,6 +340,8 @@ window.CompanionNativeExtensionPanel = (() => {
       this.mobileDeviceNotice = "";
       this.mobileQuickPinNotice = "";
       this.mobileOpen = new Set(["gateway", "pairing"]);
+      this.clearSecrets = new Set();
+      this.revealedSecrets = new Set();
       this.group = ""; this.query = ""; this.record = null; this.fields = [];
       this.composing = false; this.searchTimer = null; this.preparedSearch = null;
       /* 只挂一组时（手机连接页复用现实触及的 mobile 分组），不显示分组栏，
@@ -404,6 +408,7 @@ window.CompanionNativeExtensionPanel = (() => {
         const record = result?.extensions?.[this.name];
         if (!validRecord(record)) throw {code:"native_settings_unavailable"};
         this.record = {...record}; this.draft = clone(record.settings); this.dirty = false;
+        this.clearSecrets.clear(); this.revealedSecrets.clear();
         this.render();
       } catch (error) {
         if (!this.current(ticket)) return;
@@ -431,20 +436,97 @@ window.CompanionNativeExtensionPanel = (() => {
       const isSecret = secret(key), resolved = value ?? clone(field.default);
       this.fields.push({path, field, key, parent, secret:isSecret, id, original:resolved});
       const attrs = `id="${id}" data-native-field="${index}" aria-describedby="${id}-hint"`;
+      if (isSecret) {
+        const draftVal = typeof resolved === "string" ? resolved : "";
+        const pathKey = keyOf(path);
+        const backendSaved = this.isBackendConfigured(path);
+        const hintStr = this.secretHint(path);
+        const isCleared = backendSaved && this.clearSecrets.has(pathKey);
+        const hasDraft = draftVal.length > 0;
+        const revealed = this.revealedSecrets.has(pathKey) && hasDraft && !isCleared;
+        const st = this.secretPillState(path, draftVal);
+        const placeholder = backendSaved
+          ? (hintStr ? `已保存（${hintStr}）· 留空保留` : "已配置，留空保持不变")
+          : "尚未配置";
+        const notes = [hint, backendSaved ? "留空保留已有密钥，填写新值才会替换。" : "填写后点击下方「保存并应用」生效。"].filter(Boolean).join(" ");
+        const eyeBtn = `<button type="button" class="native-secret-eye" data-native-secret-eye="${index}" aria-label="${revealed ? "隐藏刚输入的密钥" : "显示刚输入的密钥"}" aria-pressed="${revealed ? "true" : "false"}" title="${revealed ? "隐藏草稿" : "核对刚输入的密钥"}"${!hasDraft || isCleared ? " hidden" : ""}>${revealed ? NATIVE_EYE_OFF_ICON : NATIVE_EYE_ICON}</button>`;
+        const clearRow = backendSaved
+          ? `<label class="native-secret-clear-row"><input type="checkbox" data-native-secret-clear="${index}"${isCleared ? " checked" : ""}><span>保存后清除已保存密钥</span></label>`
+          : "";
+        return `<div class="native-extension-field is-secret" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><span class="native-secret-label-row"><label for="${id}">${escape(title)}</label><span class="native-secret-pill ${st.cls}" data-native-secret-pill="${index}">${escape(st.text)}</span></span><div class="native-secret-input-wrap"><input type="${revealed ? "text" : "password"}" ${attrs} value="${escape(draftVal)}" autocomplete="new-password" placeholder="${escape(placeholder)}" spellcheck="false"${isCleared ? " disabled" : ""}>${eyeBtn}</div>${clearRow}<small id="${id}-hint">${escape(notes)}</small></div>`;
+      }
       let control;
       if (kind === "bool") control = `<input type="checkbox" ${attrs} ${resolved === true ? "checked" : ""}><span class="native-extension-switch-track" aria-hidden="true"></span>`;
       else if (Array.isArray(field.options)) control = `<select ${attrs}>${field.options.map((option, i) => `<option value="${i}" ${option === resolved ? "selected" : ""}>${escape(field.labels?.[i] || option)}</option>`).join("")}</select>`;
       else if (kind === "list") control = `<textarea ${attrs} rows="3" spellcheck="false">${escape(Array.isArray(resolved) ? resolved.join("\n") : "")}</textarea>`;
-      else if (kind === "text" && !isSecret) control = `<textarea ${attrs} rows="${String(resolved || "").length > 200 ? 5 : 3}">${escape(resolved || "")}</textarea>`;
+      else if (kind === "text") control = `<textarea ${attrs} rows="${String(resolved || "").length > 200 ? 5 : 3}">${escape(resolved || "")}</textarea>`;
       else if (["int", "float"].includes(kind)) {
         const bounds = field.slider || field;
         control = `<input type="number" ${attrs} value="${escape(resolved ?? "")}" step="${escape(bounds.step ?? (kind === "int" ? 1 : "any"))}"${Number.isFinite(bounds.min) ? ` min="${bounds.min}"` : ""}${Number.isFinite(bounds.max) ? ` max="${bounds.max}"` : ""}>`;
-      } else control = `<input type="${isSecret ? "password" : "text"}" ${attrs} value="${isSecret ? "" : escape(resolved || "")}" ${isSecret ? `autocomplete="new-password" placeholder="${this.isConfigured(path, resolved) ? "已配置，留空保持不变" : "尚未配置"}"` : (field.placeholder ? `placeholder="${escape(field.placeholder)}"` : "")} spellcheck="false">`;
-      const notes = [hint, kind === "list" ? "每行一项；清空可移除所有条目。" : "", isSecret ? "留空保留已有密钥，填写新值才会替换。" : ""].filter(Boolean).join(" ");
+      } else control = `<input type="text" ${attrs} value="${escape(resolved || "")}" ${field.placeholder ? `placeholder="${escape(field.placeholder)}"` : ""} spellcheck="false">`;
+      const notes = [hint, kind === "list" ? "每行一项；清空可移除所有条目。" : ""].filter(Boolean).join(" ");
       return `<div class="native-extension-field ${kind === "bool" ? "is-switch" : ""}" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><label for="${id}">${escape(title)}</label>${kind === "bool" ? `<label class="native-extension-switch" for="${id}" aria-label="${escape(title)}">${control}</label>` : control}<small id="${id}-hint">${escape(notes)}</small></div>`;
     }
-    isConfigured(path, value) {
-      return at(this.record.settings, [...path.slice(0, -1), path.at(-1) + "_configured"]) === true || Boolean(value);
+    isBackendConfigured(path) {
+      return at(this.record?.settings, [...path.slice(0, -1), path.at(-1) + "_configured"]) === true;
+    }
+    secretHint(path) {
+      const hint = at(this.record?.settings, [...path.slice(0, -1), path.at(-1) + "_hint"]);
+      return typeof hint === "string" ? hint.trim() : "";
+    }
+    secretPillState(path, draftVal) {
+      const pathKey = keyOf(path);
+      const saved = this.isBackendConfigured(path);
+      const hint = this.secretHint(path);
+      if (saved && this.clearSecrets.has(pathKey)) {
+        return { cls: "is-warn", text: "⚠ 保存后清除" };
+      }
+      if (String(draftVal || "").trim()) {
+        return { cls: "is-pending", text: "● 待保存新密钥 · 点击保存生效" };
+      }
+      if (saved) {
+        return { cls: "is-saved", text: hint ? `✓ 已保存 · ${hint}` : "✓ 已保存" };
+      }
+      return { cls: "is-empty", text: "未配置" };
+    }
+    syncSecretFieldUi(index, inputNode = null) {
+      const item = this.fields[index];
+      if (!item?.secret) return;
+      const inputEl = inputNode || this.root.querySelector(`#${item.id}`);
+      const pathKey = keyOf(item.path);
+      const backendSaved = this.isBackendConfigured(item.path);
+      const isCleared = backendSaved && this.clearSecrets.has(pathKey);
+      const draftVal = isCleared ? "" : String(inputEl?.value ?? "");
+      const hasDraft = draftVal.length > 0;
+      if (!hasDraft && this.revealedSecrets.has(pathKey)) {
+        this.revealedSecrets.delete(pathKey);
+        if (inputEl && inputEl.type !== "password") inputEl.type = "password";
+      }
+      if (inputEl) inputEl.disabled = Boolean(this.busy || this.actionBusy || isCleared);
+      const st = this.secretPillState(item.path, draftVal);
+      const pill = this.root.querySelector(`[data-native-secret-pill="${index}"]`);
+      if (pill) {
+        pill.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+        pill.classList.add(st.cls);
+        pill.textContent = st.text;
+      }
+      const eye = this.root.querySelector(`[data-native-secret-eye="${index}"]`);
+      if (eye) {
+        const shown = Boolean(this.revealedSecrets.has(pathKey) && hasDraft && !isCleared && !this.busy && !this.actionBusy);
+        eye.hidden = !hasDraft || isCleared;
+        eye.disabled = Boolean(this.busy || this.actionBusy || isCleared);
+        const nextFlag = String(shown);
+        if (eye.dataset.eyeShown !== nextFlag) {
+          eye.dataset.eyeShown = nextFlag;
+          eye.setAttribute("aria-pressed", nextFlag);
+          eye.setAttribute("aria-label", shown ? "隐藏刚输入的密钥" : "显示刚输入的密钥");
+          eye.title = shown ? "隐藏草稿" : "核对刚输入的密钥";
+          eye.innerHTML = shown ? NATIVE_EYE_OFF_ICON : NATIVE_EYE_ICON;
+        }
+      }
+    }
+    isConfigured(path) {
+      return this.isBackendConfigured(path);
     }
     deviceMarkup() {
       const mobile = ["location", "phone", "health"].includes(this.device);
@@ -1139,7 +1221,12 @@ window.CompanionNativeExtensionPanel = (() => {
         const node = this.root.querySelector(`#${item.id}`);
         if (!node) continue;
         let result;
-        if (item.secret && !node.value) continue;
+        if (item.secret) {
+          const pathKey = keyOf(item.path);
+          result = this.clearSecrets.has(pathKey) ? "" : node.value;
+          put(value, item.path, result);
+          continue;
+        }
         if (item.field.type === "bool") result = node.checked;
         else if (Array.isArray(item.field.options)) result = item.field.options[Number(node.value)];
         else if (["int", "float"].includes(item.field.type)) {
@@ -1161,14 +1248,20 @@ window.CompanionNativeExtensionPanel = (() => {
       return value;
     }
     changes(value) {
-      const diff = (schema, current, original) => {
+      const diff = (schema, current, original, prefix = []) => {
         const result = {};
         for (const [key, field] of Object.entries(schema)) {
+          const path = [...prefix, key];
           if (field.type === "object") {
-            const nested = diff(field.items || {}, current?.[key], original?.[key]);
+            const nested = diff(field.items || {}, current?.[key], original?.[key], path);
             if (Object.keys(nested).length) result[key] = nested;
-          } else if (secret(key) && !current?.[key]) continue;
-          else {
+          } else if (secret(key)) {
+            const currentVal = typeof current?.[key] === "string" ? current[key] : "";
+            if (currentVal.trim()) result[key] = currentVal;
+            else if (this.clearSecrets.has(keyOf(path)) && this.isBackendConfigured(path)) {
+              result["clear_" + key] = true;
+            }
+          } else {
             const fallback = field.default ?? ({bool:false, int:0, float:0, list:[], template_list:[]}[field.type] ?? "");
             const originalValue = original?.[key] ?? clone(fallback), currentValue = current?.[key] ?? clone(fallback);
             if (JSON.stringify(currentValue) !== JSON.stringify(originalValue)) result[key] = currentValue;
@@ -1198,7 +1291,12 @@ window.CompanionNativeExtensionPanel = (() => {
     setBusy(value) {
       this.busy = value;
       const blocked = value || Boolean(this.actionBusy);
-      this.root.querySelectorAll("[data-native-field], [data-native-add], [data-native-remove], [data-scan-camera]").forEach(node => { node.disabled = blocked; });
+      this.root.querySelectorAll("[data-native-field], [data-native-secret-clear], [data-native-secret-eye], [data-native-add], [data-native-remove], [data-scan-camera]").forEach(node => { node.disabled = blocked; });
+      if (!blocked) {
+        for (let idx = 0; idx < this.fields.length; idx++) {
+          if (this.fields[idx]?.secret) this.syncSecretFieldUi(idx);
+        }
+      }
       this.root.setAttribute("aria-busy", String(blocked));
       this.management?.setBlocked(value);
       this.updateStatus(); this.updateDirty();
@@ -1228,6 +1326,7 @@ window.CompanionNativeExtensionPanel = (() => {
         if (!this.current(ticket)) return;
         this.shareRealityRecord(record);
         this.record = {...record}; this.draft = clone(record.settings); this.dirty = false;
+        this.clearSecrets.clear(); this.revealedSecrets.clear();
         this.render();
         this.notice(record.runtime?.state === "failed" ? "设置已保存，模块启动失败，请检查连接设置。" : "设置已保存并应用。", record.runtime?.state === "failed");
         this.options.onApplied?.(this.name);
@@ -1277,6 +1376,21 @@ window.CompanionNativeExtensionPanel = (() => {
     onClick(event) {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
+      if (button.hasAttribute("data-native-secret-eye")) {
+        const index = Number(button.dataset.nativeSecretEye);
+        const item = this.fields[index];
+        if (!item?.secret) return;
+        const inputEl = this.root.querySelector(`#${item.id}`);
+        if (!inputEl || !inputEl.value || inputEl.disabled) return;
+        const pathKey = keyOf(item.path);
+        const nextShown = !this.revealedSecrets.has(pathKey);
+        if (nextShown) this.revealedSecrets.add(pathKey);
+        else this.revealedSecrets.delete(pathKey);
+        inputEl.type = nextShown ? "text" : "password";
+        this.syncSecretFieldUi(index, inputEl);
+        inputEl.focus?.({preventScroll:true});
+        return;
+      }
       if (button.hasAttribute("data-scan-camera")) {
         this.management?.run("scan_camera", {});
         return;
@@ -1737,8 +1851,41 @@ window.CompanionNativeExtensionPanel = (() => {
         this.scheduleSearchFilter();
         return;
       }
+      if (event.target.hasAttribute?.("data-native-secret-clear")) {
+        const index = Number(event.target.dataset.nativeSecretClear);
+        const item = this.fields[index];
+        if (!item?.secret) return;
+        const pathKey = keyOf(item.path);
+        const inputEl = this.root.querySelector(`#${item.id}`);
+        if (event.target.checked) {
+          this.clearSecrets.add(pathKey);
+          this.revealedSecrets.delete(pathKey);
+          put(this.draft, item.path, "");
+          if (inputEl) { inputEl.value = ""; inputEl.type = "password"; }
+        } else {
+          this.clearSecrets.delete(pathKey);
+        }
+        this.syncSecretFieldUi(index, inputEl);
+        this.updateDirty();
+        this.notice(this.dirty ? "修改尚未保存。" : "");
+        return;
+      }
       if (event.target.hasAttribute?.("data-native-field")) {
-        const item = this.fields[Number(event.target.dataset.nativeField)];
+        const index = Number(event.target.dataset.nativeField);
+        const item = this.fields[index];
+        if (item?.secret) {
+          const pathKey = keyOf(item.path);
+          if (String(event.target.value || "").trim()) {
+            this.clearSecrets.delete(pathKey);
+            const clearBox = this.root.querySelector(`[data-native-secret-clear="${index}"]`);
+            if (clearBox) clearBox.checked = false;
+          }
+          put(this.draft, item.path, event.target.value);
+          this.syncSecretFieldUi(index, event.target);
+          this.updateDirty();
+          this.notice(this.dirty ? "修改尚未保存。" : "");
+          return;
+        }
         const siblings = item?.path.length === 2 ? this.record.schema[item.path[0]]?.items : null;
         const controlsFields = siblings && Object.values(siblings).some(field => Object.hasOwn(field.condition || {}, item.key));
         if (item?.field?.type === "bool" && (this.onlyGroup === "mobile" || controlsFields)) {

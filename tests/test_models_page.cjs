@@ -969,7 +969,7 @@ test('TTS provider credentials remain visible as a masked draft through redraw a
   post.resolve({templates: [], items: [{id: 'tts-live', type: 'openai', label: 'OpenAI', enable: false,
     loaded: false, fields: [{key: 'api_key', type: 'string', label: 'API Key', secret: true, set: true, options: []}]}]});
   await flush();
-  assert.match(node.innerHTML, /已配置 · 留空表示保留/);
+  assert.match(node.innerHTML, /已保存 · 留空保留/);
   assert.match(node.innerHTML, /type="password" data-tts-field="api_key" value=""/,
     'saved credentials must still be redacted after the response');
 });
