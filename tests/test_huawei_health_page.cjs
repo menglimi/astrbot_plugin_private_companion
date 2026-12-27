@@ -104,6 +104,24 @@ test("Huawei binding card renders both cookie and account-password paths", async
   assert.match(root.innerHTML, /允许健康事件参与主动联系/);
 });
 
+test("expired Huawei access and historical snapshots are not live readings", async () => {
+  const {root, page} = harness(async (_method, route, query) => {
+    if (route === "huawei-health/status") {
+      assert.equal(query.refresh, "1");
+      return {...status(), bound: true, token: {cached: true, valid: false, left: 0},
+        latest: {observed_at: "2026-10-01T00:00:00Z", summary: "历史记录"}, summary_available: false,
+        mobile_snapshots: {available: true, fresh: false, sources: [{source: "healthkit", days: 1}]}};
+    }
+    return {model: {settings: {health_enabled: false}}};
+  });
+  await flush();
+  assert.match(root.innerHTML, /华为待验证/);
+  assert.match(root.innerHTML, /历史摘要 · 已过期/);
+  assert.match(root.innerHTML, /快照已过期/);
+  assert.doesNotMatch(root.innerHTML, /有效 · 剩余|已连接|手机端已同步/);
+  page.unmount();
+});
+
 test("mobile health snapshots render without a Huawei account", async () => {
   const {root} = harness(async (_method, route) => {
     if (route === "huawei-health/status") {
@@ -216,6 +234,8 @@ test("multi-host switches read and write only the selected private role", async 
   await flush();
   const write = requests.find(item => item.method === "POST");
   assert.equal(write?.route, scoped + "/configure");
+  assert.ok(requests.filter(item => item.route === scoped).every(item => item.body.layer === "window"));
+  assert.equal(write.body.layer, "window");
   assert.equal(write.body.command.edit_token, "role-token");
   assert.equal(write.body.command.changes.health_enabled, true);
   assert.ok(!requests.some(item => item.route.startsWith("perception-native")));

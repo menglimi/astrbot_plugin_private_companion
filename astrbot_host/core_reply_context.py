@@ -439,7 +439,8 @@ def _window_static_contract_features(application, context, settings, at) -> dict
             features["life"] = True
 
         mobile_capable = reality_mobile_window_capable(application, context)
-        features["health"] = bool(settings.get("health_enabled") is True and mobile_capable)
+        # The private health contract also covers Huawei cloud without a mobile gateway.
+        features["health"] = settings.get("health_enabled") is True
         features["phone"] = mobile_capable
         features["location"] = mobile_capable
         features["device"] = mobile_capable
@@ -1411,11 +1412,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             perception_data["current_local_time"] = compact_time
             time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
             instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
-        # Health material is private by construction: mobile telemetry is keyed
-        # to the current recipient and the Reality consent is checked again in
-        # the host adapter before any reading reaches this prompt.  This is the
-        # single health on/off switch; saving it also prepares the source and
-        # the current private-window consent.
+        # Cloud and mobile adapters each verify their own source permissions.
         if context.scope.kind is ScopeKind.PRIVATE and settings.get("health_enabled") is True:
             health = health_material
             if health is None:

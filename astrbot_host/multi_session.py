@@ -2237,10 +2237,7 @@ class MultiHostSession:
             if not service.allowed_for(context.actor.subject.subject_id,
                                        context.role_binding.role.subject_id):
                 return None
-            cached = service.cached_context(max_age_seconds=3600)
-            if cached is None:
-                service.schedule_refresh()
-            return cached
+            return await service.reply_context()
         except Exception as error:
             logger.warning("[CompanionV2] 华为健康感知读取降级 error_type=%s", type(error).__name__)
             return None

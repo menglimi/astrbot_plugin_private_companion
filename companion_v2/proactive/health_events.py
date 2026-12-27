@@ -47,7 +47,7 @@ class HealthContactEvents:
         self.source = None
 
     def _values(self, context, at):
-        if self.source is None or context.scope.kind is not ScopeKind.PRIVATE:
+        if self.source is None or context is None or context.scope.kind is not ScopeKind.PRIVATE:
             return None
         try:
             values = self.settings_provider(context, at) if callable(self.settings_provider) else None
@@ -62,6 +62,10 @@ class HealthContactEvents:
                 or not self.source.allowed_for(subject.subject_id, getattr(role, "subject_id", "")):
             return None
         return values
+
+    def source_for(self, context, at):
+        """Sleep hints and wake delays require the same consent as health contacts."""
+        return self.source if self._values(context, at) is not None else None
 
     @staticmethod
     def _window(kind, occurred):

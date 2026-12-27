@@ -80,15 +80,17 @@ def _local_wall_to_utc(day, wall_time, zone, *, bound="start"):
 class GreetingContactEvents:
     """Morning/noon/evening anchors plus the bounded insomnia night slot."""
 
-    def __init__(self, contacts, role_state=None, health_source=None):
+    def __init__(self, contacts, role_state=None, health_source=None, *, health_source_for=None):
         if role_state is not None and contacts.runtime is not role_state.runtime:
             raise ValueError("greeting contacts must share the original role runtime")
         self.contacts, self.role_state, self.runtime = contacts, role_state, contacts.runtime
         self.health_source = health_source
+        self.health_source_for = health_source_for
 
     def _user_sleep_hint(self, context, at):
         from .sleep_context import from_health_source
-        sleep = from_health_source(self.health_source, at)
+        source = self.health_source_for(context, at) if self.health_source_for else self.health_source
+        sleep = from_health_source(source, at)
         return sleep.morning_hint() if sleep is not None else ""
 
     # ---- shared helpers --------------------------------------------------
