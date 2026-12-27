@@ -663,7 +663,7 @@ const CONTACT_FIELDS = {
     "balance_critical_percent_threshold", "balance_critical_threshold",
     "balance_currency_label", "balance_include_amount_in_message",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
-    "cache_sharing_history_turns", "cache_sharing_proactive",
+    "cache_sharing_history_turns", "cache_sharing_proactive", "compose_protocol",
     "date_checkin_enabled", "date_checkin_time", "date_event_window_minutes", "dedup_weather_window_minutes",
     "enable_llm_proactive_persona_judge", "external_event_self_link_enabled",
     "generation_history_limit", "generation_mode", "history_max_chars", "important_date_lookahead_days",
@@ -706,7 +706,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 164, '设置视图合起来必须是 164 个 data-field 绑定');
+  assert.equal(seen.size, 165, '设置视图合起来必须是 165 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});
@@ -2214,4 +2214,25 @@ test('跨平台活跃防打扰卡片默认安全且仅在选择同角色全私�
 
   // Diagnostic reason code renders clear Chinese text for cross_platform_chat_active
   assert.match(source, /cross_platform_chat_active:\s*"同一人在另一平台刚聊过，跨平台防打扰中/);
+});
+
+test('主动消息起草协议（多轮热续写 / 经典结构化 JSON）渲染清晰并可独立编辑', async () => {
+  const h = harness();
+  await boot(h, {...baseSettings(), compose_protocol: 'reactive_continuation_v2'});
+  h.element.dispatch('click', {target:{closest:sel => sel === '[data-view]' ? {dataset:{view:'sources'}} : null}});
+  const html = h.element.innerHTML;
+  assert.match(html, /data-field="compose_protocol"/);
+  assert.match(html, /主动消息起草协议/);
+  assert.match(html, /多轮热续写（推荐·复用前台缓存与语感）/);
+  assert.match(html, /经典结构化 JSON/);
+  assert.equal(h.page.viewForField('compose_protocol', 'context'), 'sources');
+
+  h.element.dispatch('change', {
+    target: {
+      value: 'legacy_json',
+      dataset: {field: 'compose_protocol', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'compose_protocol', kind: 'select'}, value: 'legacy_json'} : null,
+    },
+  });
+  assert.equal(h.page.state.data.draft.compose_protocol, 'legacy_json');
 });

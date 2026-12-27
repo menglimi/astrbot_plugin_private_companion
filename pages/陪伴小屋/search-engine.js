@@ -348,6 +348,7 @@
     ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
     ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
     ["缓存共享主动", "复用前台缓存", "纯净角色前缀", "主动前缀缓存", "cache_sharing_proactive", "cache_sharing_history_turns"],
+    ["主动消息起草协议", "多轮热续写", "主动热续写", "热续写", "纯文本主动", "复用前台语感", "经典结构化", "compose_protocol", "reactive_continuation_v2", "legacy_json"],
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
     ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "jev", "决策模型", "多模态预审"],
     ["laya", "jev", "laya jev", "决策模型", "外置决策", "决策分类模型", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],

@@ -5574,8 +5574,61 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._kv_prefix_drift_guard = guard
         return guard
 
+    async def _capture_reactive_proactive_prefix(self, event: AstrMessageEvent, req):
+        """Read-only post-stabilization reactive prefix capture for private turns."""
+        getter = getattr(event, "get_extra", None)
+        core_state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        if not isinstance(core_state, dict) or core_state.get("_active_provider_request") is not req:
+            return
+        if (core_state.get("recall_aborted")
+                or is_soft_barge_in_aborted(event)
+                or is_steering_aborted(event)):
+            return
+        prepared = core_state.get("prepared")
+        if not isinstance(prepared, dict) or prepared.get("channel") != "private":
+            return
+        session = getattr(getattr(self, "staging", None), "session", None)
+        application = getattr(session, "application", None)
+        if application is None or getattr(application, "proactive", None) is None:
+            return
+        observer = getattr(session, "core_reply_observations", None)
+        try:
+            target_ctx = prepared.get("context")
+            enabled, tz_name = await application.proactive.reactive_prefix_capture_options(target_ctx)
+            if not enabled:
+                return
+            from .astrbot_host.reactive_prefix_capture import (
+                capture_foreground_reactive_prefix,
+                resolve_foreground_provider_id,
+            )
+            native_context = (
+                getattr(getattr(self, "staging", None), "context", None)
+                or getattr(self, "context", None)
+            )
+            active_provider_id = await resolve_foreground_provider_id(
+                req, prepared, event=event, native_context=native_context,
+            )
+            reactive_payload = capture_foreground_reactive_prefix(
+                req,
+                prepared,
+                event=event,
+                native_context=native_context,
+                provider_id=active_provider_id,
+            )
+            if reactive_payload is not None:
+                await application.proactive.record_reactive_prefix(
+                    target_ctx,
+                    **reactive_payload,
+                    submit=getattr(observer, "submit", None),
+                    timezone_name=tz_name,
+                    skip_enabled_check=True,
+                )
+        except Exception as error:
+            logger.debug("[CompanionV2] 前台续写前缀快照捕获跳过 error_type=%s", type(error).__name__)
+
     # Purely read-only observation after every request hook (including third-party
-    # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
+    # hooks, CORE/admin boundary stripping, presentation finalization, and canonical
+    # tool sorting). Never mutates req.
     @filter.on_llm_request(priority=-1000005)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
@@ -5584,12 +5637,16 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.dsh.provenance import is_internal
             if is_internal(event):
                 return
+        except Exception:
+            pass
+        try:
             from .astrbot_host.kv_prefix_drift_guard import observe_core_request_kv_prefix_drift
             staging_now = getattr(getattr(self, "staging", None), "now", None)
             clock = (lambda: staging_now().astimezone()) if callable(staging_now) else None
             observe_core_request_kv_prefix_drift(self._kv_prefix_guard(), event, req, now=clock)
         except Exception:
             pass
+        await self._capture_reactive_proactive_prefix(event, req)
 
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
     @filter.on_agent_begin(priority=-1000002)

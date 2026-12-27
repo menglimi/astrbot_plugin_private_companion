@@ -5,13 +5,18 @@ outer ten-attempt loop and disables the SDK retry layer on a private client view
 The V2 gateway alone owns tool execution, fallback and durable accounting.
 """
 
+from collections import OrderedDict
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable, signature
 from logging import DEBUG, getLogger
 import json
 import re
+import threading
+from time import monotonic
 from types import SimpleNamespace
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
@@ -49,6 +54,154 @@ STRUCTURED_TOOL = "emit_json"
 logger = getLogger(__name__)
 _MEDIA_KEYS = frozenset(("url", "image_url", "data", "data_base64", "video_data", "input_audio"))
 _SECRET_KEYS = frozenset(("api_key", "access_token", "authorization", "password", "secret", "token"))
+_PROMPT_CACHE_KEY_UNSUPPORTED_TTL_SECONDS = 1800.0
+_PROMPT_CACHE_KEY_MAX_ENTRIES = 128
+_PROMPT_CACHE_KEY_LOCK = threading.Lock()
+_PROMPT_CACHE_KEY_UNSUPPORTED: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+
+def _prompt_cache_key_negatively_cached(provider_id: str, model: str) -> bool:
+    key = (provider_id, model)
+    now = monotonic()
+    with _PROMPT_CACHE_KEY_LOCK:
+        expires = _PROMPT_CACHE_KEY_UNSUPPORTED.get(key)
+        if expires is None:
+            return False
+        if now >= expires:
+            _PROMPT_CACHE_KEY_UNSUPPORTED.pop(key, None)
+            return False
+        _PROMPT_CACHE_KEY_UNSUPPORTED.move_to_end(key)
+        return True
+
+
+def _mark_prompt_cache_key_unsupported(provider_id: str, model: str) -> None:
+    key = (provider_id, model)
+    expires = monotonic() + _PROMPT_CACHE_KEY_UNSUPPORTED_TTL_SECONDS
+    with _PROMPT_CACHE_KEY_LOCK:
+        _PROMPT_CACHE_KEY_UNSUPPORTED[key] = expires
+        _PROMPT_CACHE_KEY_UNSUPPORTED.move_to_end(key)
+        while len(_PROMPT_CACHE_KEY_UNSUPPORTED) > _PROMPT_CACHE_KEY_MAX_ENTRIES:
+            _PROMPT_CACHE_KEY_UNSUPPORTED.popitem(last=False)
+
+
+def _background_prompt_cache_key(envelope, *, allow_fg_key: bool = True) -> str | None:
+    """Build a deterministic role-level ``prompt_cache_key`` for background tasks.
+
+    When a reactive-continuation proactive request carries the foreground
+    session's sticky ``prefix_cache_key`` verified on the same provider
+    (``allow_fg_key=True``), reuse it directly so OpenAI-compatible multi-node
+    relays route ``proactive.speak`` to the exact same warm KV-Cache replica as
+    foreground chat. Cross-provider calls pass ``allow_fg_key=False`` and fall
+    back to the provider-local ``pc-bg:<role_digest>`` key.
+    """
+    original = getattr(envelope, "original", None)
+    if original is None or getattr(original, "output_format", "conversation") == "conversation":
+        return None
+    if allow_fg_key and getattr(original, "output_format", "") == "proactive_prose":
+        fg_key = str(getattr(original, "prefix_cache_key", "") or "").strip()
+        if fg_key:
+            return fg_key
+    role_binding = getattr(original, "role_binding", None)
+    role_ref = getattr(role_binding, "role", None)
+    role_key = (
+        getattr(role_ref, "key", None)
+        or getattr(role_ref, "role_id", None)
+        or getattr(role_ref, "subject_id", None)
+    )
+    if not isinstance(role_key, str) or not role_key.strip():
+        return None
+    inst = getattr(role_ref, "installation_id", None)
+    scoped_role = (
+        f"{inst.strip()}:{role_key.strip()}"
+        if isinstance(inst, str) and inst.strip()
+        else role_key.strip()
+    )
+    return "pc-bg:" + digest(["bg_prompt_cache_v1", scoped_role])[:24]
+
+
+def _tool_choice_none_unsupported(error: BaseException) -> bool:
+    status = extract_error_status_code(error)
+    if status not in (400, 422) and not isinstance(error, TypeError):
+        return False
+    text = f"{type(error).__name__}: {error}".casefold()
+    if "prompt_cache_key" in text:
+        return False
+    return any(
+        marker in text
+        for marker in ("tool_choice", "tools", "function", "none is not")
+    )
+
+
+_OFFICIAL_OPENAI_CACHE_HOSTS = frozenset({"api.openai.com"})
+
+
+def _mapping_has_prompt_cache_key(mapping) -> bool:
+    """True when ``mapping`` or a nested ``extra_body`` mapping contains ``prompt_cache_key``."""
+    cursor = mapping
+    for _ in range(8):
+        if not isinstance(cursor, Mapping):
+            break
+        if "prompt_cache_key" in cursor:
+            return True
+        cursor = cursor.get("extra_body")
+    return False
+
+
+def _provider_has_custom_prompt_cache_key(provider_config, native=None) -> bool:
+    """True when the user explicitly configured ``prompt_cache_key`` in ``custom_extra_body`` or ``extra_body``."""
+    for source in (provider_config, getattr(native, "provider_config", None)):
+        if not isinstance(source, Mapping):
+            continue
+        if _mapping_has_prompt_cache_key(source.get("custom_extra_body")):
+            return True
+        if _mapping_has_prompt_cache_key(source.get("extra_body")):
+            return True
+    return False
+
+
+def _provider_allows_prompt_cache_key(
+    provider_config,
+    native=None,
+    *,
+    has_explicit_fg_key: bool = False,
+) -> bool:
+    """Honor AstrBot's ``enable_prompt_cache_key``, Azure ``api_version``, and host rules.
+
+    - Explicit ``enable_prompt_cache_key="off"`` / ``False`` always disables injection.
+    - Explicit ``enable_prompt_cache_key="on"`` / ``True`` always enables injection.
+    - Azure providers (``api_version`` configured) never receive ``prompt_cache_key``.
+    - In ``auto`` / unset mode, allow official OpenAI hosts (empty or ``api.openai.com``)
+      or an explicit foreground-captured ``prefix_cache_key`` already verified on this provider.
+    """
+    cfg = provider_config if isinstance(provider_config, Mapping) else {}
+    explicit = cfg.get("enable_prompt_cache_key")
+    if explicit is not None and explicit != "":
+        if isinstance(explicit, str):
+            norm = explicit.strip().lower()
+            if norm != "auto":
+                return norm in {"1", "true", "yes", "on"}
+        else:
+            return bool(explicit)
+    if cfg.get("api_version"):
+        return False
+    if has_explicit_fg_key:
+        return True
+    api_base = str(cfg.get("api_base") or "").strip()
+    if not api_base and native is not None:
+        client_base = getattr(getattr(native, "client", None), "base_url", None)
+        api_base = str(client_base).strip() if client_base is not None else ""
+    if not api_base:
+        return True
+    parsed = urlparse(api_base)
+    return parsed.scheme in {"https", "http"} and (
+        (parsed.hostname or "").lower() in _OFFICIAL_OPENAI_CACHE_HOSTS
+    )
+
+
+def _prompt_cache_key_unsupported(error: BaseException) -> bool:
+    status = extract_error_status_code(error)
+    text = f"{type(error).__name__}: {error}".casefold()
+    return "prompt_cache_key" in text and (status in (400, 422) or isinstance(error, TypeError))
 
 
 def _developer_content(value):
@@ -1220,10 +1373,9 @@ class AstrBotTextProvider:
         """这一轮实际写进 payload 的 temperature；None 表示不写这个键。
 
         后台结构化任务默认**不写**（模型页的「温度锁 0」默认关闭）；开启后锁 0。
-        对话按模型页的设置值来，留空则完全沿用 provider 默认——插件的 provider
-        配置 ``custom_extra_body`` 仍然可以覆盖同键，那个旋钮始终留给人。
+        对话与自由文本续写（proactive_prose）按对话温度处理，绝不锁 0 抹平语感。
         """
-        if output_format != "conversation":
+        if output_format not in ("conversation", "proactive_prose"):
             return 0.0 if self.background_temperature_locked else None
         return self.conversation_temperature
 
@@ -1382,12 +1534,18 @@ class AstrBotTextProvider:
                 if (callable(getattr(native, "_query_stream", None))
                         or callable(getattr(native, "text_chat_stream", None))):
                     native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
-            outbound_tools = _anthropic_tools(wire) if anthropic_native else wire.tools
+            disable_prefix_tools = bool(getattr(wire, "disable_tool_choice", False))
+            # Gemini native wrapper does not guarantee tools + tool_choice="none"; omit
+            # prefix-only tools cleanly on Gemini while preserving full system+history prefix.
+            effective_wire_tools = () if (disable_prefix_tools and self.kind == "gemini") else wire.tools
+            outbound_tools = _anthropic_tools(wire) if (anthropic_native and effective_wire_tools) else effective_wire_tools
             signature_tools = list(outbound_tools)
             tool_specs = [self.function_tool_type(**t, handler=None) for t in outbound_tools]
             structured_tool = None
-            if (self.is_anthropic and wire.output_format not in ("conversation", "memory_reflection")
-                    and not wire.tools):
+            if (self.is_anthropic
+                    and (envelope.original.response_format != "text" or bool(envelope.original.response_schema_json))
+                    and wire.output_format not in ("conversation", "memory_reflection", "proactive_prose")
+                    and not effective_wire_tools):
                 structured_entry = {
                     "name": STRUCTURED_TOOL,
                     "description": "Return the final structured result for the current task.",
@@ -1485,6 +1643,33 @@ class AstrBotTextProvider:
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
                     payload["temperature"] = temperature
+                fg_cache_key = (
+                    str(getattr(envelope.original, "prefix_cache_key", "") or "").strip()
+                    if getattr(envelope.original, "output_format", "") == "proactive_prose"
+                    else ""
+                )
+                fg_cache_provider = (
+                    str(getattr(envelope.original, "prefix_cache_provider_id", "") or "").strip()
+                    if getattr(envelope.original, "output_format", "") == "proactive_prose"
+                    else ""
+                )
+                fg_same_provider = bool(fg_cache_provider) and (fg_cache_provider == self.provider_id)
+                fg_cache_key_explicit = bool(
+                    fg_cache_key
+                    and getattr(envelope.original, "prefix_cache_key_explicit", False)
+                    and fg_same_provider
+                )
+                bg_cache_key = _background_prompt_cache_key(envelope, allow_fg_key=fg_same_provider)
+                if (
+                    bg_cache_key
+                    and not _mapping_has_prompt_cache_key(payload)
+                    and not _provider_has_custom_prompt_cache_key(self.config, native)
+                    and _provider_allows_prompt_cache_key(
+                        self.config, native, has_explicit_fg_key=fg_cache_key_explicit,
+                    )
+                    and not _prompt_cache_key_negatively_cached(self.provider_id, str(target_model or ""))
+                ):
+                    payload["prompt_cache_key"] = bg_cache_key
             else:
                 from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
 
@@ -1545,6 +1730,8 @@ class AstrBotTextProvider:
                     native._prepare_query_config = _prepare_query_config_with_json_mime
             if structured_tool is not None:
                 payload["tool_choice"] = {"type": "tool", "name": structured_tool}
+            elif disable_prefix_tools and tools is not None:
+                payload["tool_choice"] = {"type": "none"} if anthropic_native else "none"
             reasoning_overrides = self._reasoning_overrides(
                 payload.get("model", envelope.model_override or self.model),
                 envelope.reasoning_policy,
@@ -1673,6 +1860,8 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
+            prompt_cache_key_downgraded = False
+            prefix_tools_downgraded = False
             empty_stream_nonstream_retried = False
             while True:
                 try:
@@ -1713,9 +1902,40 @@ class AstrBotTextProvider:
                     )
                     if stream_active:
                         raise
-                    # A relay or native SDK may reject optional structured-output or
-                    # reasoning-control fields before generation begins. Allow at most
-                    # one downgrade retry per field class so requests remain bounded.
+                    # Check prompt_cache_key rejection BEFORE tool_choice=none so a relay
+                    # rejecting prompt_cache_key keeps prefix tools intact for KV-Cache alignment.
+                    if (not prompt_cache_key_downgraded and "prompt_cache_key" in payload
+                            and _prompt_cache_key_unsupported(error)):
+                        logger.info(
+                            "[CompanionV2] 后台模型协议不接受 prompt_cache_key，剥离重试并记入 30m 负缓存 provider=%s",
+                            self.provider_id,
+                        )
+                        payload.pop("prompt_cache_key", None)
+                        _mark_prompt_cache_key_unsupported(
+                            self.provider_id,
+                            str(payload.get("model", envelope.model_override or self.model) or ""),
+                        )
+                        prompt_cache_key_downgraded = True
+                        if transcript is not None and transcript.stream is None:
+                            transcript = StreamTranscript(transcript.client, transcript.on_content)
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
+                    if (disable_prefix_tools and not prefix_tools_downgraded
+                            and (tools is not None or "tool_choice" in payload)
+                            and _tool_choice_none_unsupported(error)):
+                        logger.info(
+                            "[CompanionV2] 模型协议不支持 prefix tools + tool_choice=none，剥离工具声明重试 provider=%s error_type=%s",
+                            self.provider_id, type(error).__name__,
+                        )
+                        tools = None
+                        payload.pop("tool_choice", None)
+                        prefix_tools_downgraded = True
+                        if transcript is not None and transcript.stream is None:
+                            transcript = StreamTranscript(transcript.client, transcript.on_content)
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
                     if (not format_downgraded_retry and "response_format" in payload
                             and self._response_format_unsupported(error)):
                         logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",

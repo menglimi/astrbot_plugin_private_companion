@@ -153,6 +153,10 @@ window.CompanionExperiencePresets = (() => {
     { value: 1800, label: "1800 秒（30 分钟 · 推荐）" },
     { value: 3600, label: "3600 秒（1 小时）" },
   ]);
+  const COMPOSE_PROTOCOL_OPTIONS = Object.freeze([
+    { value: "reactive_continuation_v2", label: "多轮热续写（推荐·复用前台缓存与语感）" },
+    { value: "legacy_json", label: "经典结构化 JSON" },
+  ]);
 
   // The server expands a named preset. These labels also cover hosts that do
   // not yet publish the concrete parameters and their saved overrides.
@@ -311,6 +315,11 @@ window.CompanionExperiencePresets = (() => {
         choices: CROSS_PLATFORM_QUIET_SECONDS_OPTIONS,
         aliases: ["跨平台静默时长", "跨端静默秒数", "跨平台冷却", "cross_platform_quiet_seconds"],
         note: "灵动升级设为 1800 秒（30 分钟）：另一平台刚聊完至少静默 30 分钟；设为 0 表示跟随「对话结束后至少等候」。" }),
+    field(CONTACT, "compose_protocol", "主动消息起草协议", "reactive_continuation_v2", "legacy_json",
+      { tier: "core", privateOnly: true,
+        choices: COMPOSE_PROTOCOL_OPTIONS,
+        aliases: ["主动消息起草协议", "多轮热续写", "主动热续写", "纯文本主动", "compose_protocol", "reactive_continuation_v2", "legacy_json"],
+        note: "规划通过后直接复用前台完整角色档案与近期多轮对话自然续写纯文本，提升拟人语感与缓存命中；官方预警、余额提醒与管理诊断始终保留结构化协议。" }),
 
     // === L2 可选进阶体验（默认保留用户当前选择，可按需勾选/选档） ===
     extra(MODEL_RT, "background_streaming_policy", "后台任务流式传输策略", "inherit",
@@ -937,7 +946,7 @@ window.CompanionExperiencePresets = (() => {
   const EXPERIENCE_GROUP_LABELS = Object.freeze({
     [REPLY]: "对话与表达节奏",
     [GROUP_PART]: "群聊主动插话与参与",
-    [CONTACT]: "跨平台主动防打扰",
+    [CONTACT]: "主动联系与防打扰",
     [LIFE]: "作息与睡眠策略",
     [STATE]: "日程与状态融入",
     [EXPRESSION]: "表达习惯学习",
@@ -1089,6 +1098,10 @@ window.CompanionExperiencePresets = (() => {
       off: "关闭跨平台防打扰",
       linked_only: "仅已关联同人账号（推荐 · 多用户安全）",
       same_role_private: "同角色全部私聊（仅限单人自用 Bot）",
+    }),
+    compose_protocol: Object.freeze({
+      reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
+      legacy_json: "经典结构化 JSON",
     }),
   });
 

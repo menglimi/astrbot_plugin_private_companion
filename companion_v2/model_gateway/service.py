@@ -103,7 +103,7 @@ BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "APIConnectionError", "RemoteProtocolError",
 })
 BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
-_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection"})
+_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection", "proactive_prose"})
 
 
 def is_background_structured_format(output_format: object) -> bool:
@@ -555,7 +555,7 @@ class LocalModelGateway:
         output_format = getattr(request, "output_format", "")
         updated_shared_prefix = getattr(request, "shared_system_prefix", None)
         if updated_shared_prefix is not None:
-            if output_format in ("proactive_contact", "proactive_plan", "proactive_judge"):
+            if output_format in ("proactive_contact", "proactive_plan", "proactive_judge", "proactive_prose"):
                 merge_fn = getattr(self.role_reference, "merge_into_prefix", None)
                 if callable(merge_fn):
                     merged = merge_fn(updated_shared_prefix, run.task.spec.context, observed_at)
@@ -985,7 +985,7 @@ class LocalModelGateway:
                     return committed
 
                 def record_prompt_snapshot(messages):
-                    if envelope.original.output_format != "proactive_contact":
+                    if envelope.original.output_format not in ("proactive_contact", "proactive_prose"):
                         return
                     try:
                         self._record_proactive_prompt_snapshot(
@@ -1001,7 +1001,7 @@ class LocalModelGateway:
                         provider.generate(replace(provider_envelope, before_dispatch=before_dispatch,
                                                   record_cache_signature=record_cache_signature,
                                                   record_prompt_snapshot=(record_prompt_snapshot
-                                                      if envelope.original.output_format == "proactive_contact" else None),
+                                                      if envelope.original.output_format in ("proactive_contact", "proactive_prose") else None),
                                                   on_reply_prefix=publish_prefix if on_reply_prefix is not None else None,
                                                   reply_prefix_ready=reply_prefix_ready)),
                         timeout=provider_timeout)

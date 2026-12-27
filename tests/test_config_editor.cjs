@@ -499,8 +499,10 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 218);
-  assert.equal(new Set(contact.map(item => item.field)).size, 218);
+  assert.equal(contact.length, 219);
+  assert.equal(new Set(contact.map(item => item.field)).size, 219);
+  assert.ok(contact.some(item => item.field === 'compose_protocol'
+    && item.label === '主动消息起草协议' && item.sectionTitle === '生成上下文'));
   assert.ok(contact.some(item => item.field === 'cross_platform_quiet_scope'
     && item.sectionTitle === '免打扰、跨平台防打扰与临时暂停'));
   assert.ok(contact.some(item => item.field === 'cross_platform_quiet_seconds'
@@ -2044,7 +2046,7 @@ const CONTACT_KINDS = {
   ],
   text: [
     "affection.pause_until", "balance_currency_label", "care.pause_until", "chat.pause_until",
-    "creation.pause_until", "date_checkin_time", "dedup_policies", "environment.pause_until",
+    "compose_protocol", "creation.pause_until", "date_checkin_time", "dedup_policies", "environment.pause_until",
     "followup.pause_until", "greeting.pause_until", "greeting_evening_window", "greeting_morning_window",
     "greeting_noon_window", "insomnia_night_end", "insomnia_night_start",
     "invitation.pause_until", "life.pause_until", "meal.pause_until", "meal_dinner_time",
@@ -2084,6 +2086,7 @@ const CONTACT_DEFAULTS = {
   reminder_followup_interval_minutes: 10, reminder_followup_max_count: 2,
   news_source_kind: 'host', news_hot_sources: 'weibo,hackernews', official_alert_min_severity: '',
   proactive_intensity_preset: 'off', balance_currency_label: '元',
+  compose_protocol: 'legacy_json',
   proactive_expression_style: 'casual_im', proactive_cadence_engine: 'auto_jev',
   proactive_hour_activity_curve: '0.22,0.16,0.12,0.10,0.10,0.14,0.28,0.50,0.66,0.72,0.78,0.92,'
     + '1.0,0.94,0.82,0.74,0.78,0.92,1.0,0.98,0.88,0.70,0.48,0.32',
@@ -2237,15 +2240,15 @@ test('a legacy pending revision conflict restores its draft without replaying th
   await drains();
 });
 
-test('the contact section renders all 211 editable fields exactly once', async () => {
+test('the contact section renders all 212 editable fields exactly once', async () => {
   const harnessed = await contactLoaded();
   const painted = harnessed.painted['proactive.contact'];
   assert.ok(painted, '主动联系偏好必须画进自己的挂载点');
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   const expected = plain(Object.keys(CONTACT_FIELDS));
-  assert.equal(rendered.length, 211, '211 个可编辑字段一个都不能少');
-  assert.equal(new Set(rendered).size, 211, '同一个字段不能出现在两段里');
+  assert.equal(rendered.length, 212, '212 个可编辑字段一个都不能少');
+  assert.equal(new Set(rendered).size, 212, '同一个字段不能出现在两段里');
   assert.deepEqual(rendered.slice().sort(), expected.slice().sort());
   assert.deepEqual(plain(container.order).slice().sort(), expected.slice().sort());
   /* 24 段全部画出来，段落 id 是测试能定位依赖说明的锚点。 */

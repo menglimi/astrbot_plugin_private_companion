@@ -77,6 +77,13 @@ from .cache_sharing import (
     apply_cache_sharing,
     extract_multi_turn_history,
 )
+from .reactive_continuation import (
+    DEFAULT_COMPOSE_PROTOCOL,
+    LEGACY_ONLY_SOURCE_OWNERS,
+    ReactiveContinuationBuilder,
+    parse_proactive_prose_output,
+    should_use_reactive_continuation,
+)
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
 from .cadence import (
     DEFAULT_CADENCE_ENGINE,
@@ -95,7 +102,8 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_compact_role_expression_suffix, _recent_timing, coerce_contact_decision_data,
+from .prompts import (_NON_VOICE_PROACTIVE_PURPOSES, _compact_role_expression_suffix, _recent_timing,
+                      coerce_contact_decision_data,
                       contact_output, dedup_guidance, extract_proactive_self_check,
                       history_round_groups, local_time_fields, news_presentation_instruction,
                       normalize_contact_decision_data, parse_contact_json_object,
@@ -486,6 +494,7 @@ class ProactiveContacts:
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
         self.foreground_prefix_cache = None
+        self.reactive_prefix_store = None
         self.soul_profiles = None
         self.laya_decision_resolver = None
         self.decision_provider_resolver = None
@@ -640,6 +649,116 @@ class ProactiveContacts:
             and not is_official_alert
             and purpose != "news"
         )
+
+    _REACTIVE_CAPTURE_CFG_TABLES = frozenset({
+        "configuration_targets", "configuration_values", "configuration_changes",
+    })
+    _REACTIVE_CAPTURE_MAIN_TABLES = frozenset({
+        "runtime_metadata", "identity_grants", "identity_bindings",
+        "conversation_routes", "persona_binding_events", "access_tiers",
+    })
+
+    def _reactive_capture_epoch_key(self, context):
+        rt = getattr(self, "runtime", None)
+        cfg_store = getattr(rt, "configuration_store", None)
+        main_cache = getattr(rt, "read_cache", None)
+        cfg_cache = getattr(cfg_store, "read_cache", None)
+        if main_cache is None or cfg_cache is None:
+            return None
+        try:
+            cfg_tok = cfg_cache.epoch_token(self._REACTIVE_CAPTURE_CFG_TABLES)
+            main_tok = main_cache.epoch_token(self._REACTIVE_CAPTURE_MAIN_TABLES)
+        except Exception:
+            return None
+        if cfg_tok is None or main_tok is None:
+            return None
+        return (context.key, cfg_tok, main_tok)
+
+    async def reactive_prefix_capture_options(self, context) -> tuple[bool, str]:
+        """Return (enabled, quiet_timezone) strictly when reactive_continuation_v2 & cache sharing are active."""
+        if self.reactive_prefix_store is None or context is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return False, ""
+        cache = getattr(self, "_reactive_capture_options_cache", None)
+        if cache is None:
+            cache = {}
+            self._reactive_capture_options_cache = cache
+        cache_key = self._reactive_capture_epoch_key(context)
+        if cache_key is not None:
+            hit = cache.get(cache_key)
+            if hit is not None:
+                return hit
+        at = self.tasks.now()
+        preferences = await asyncio.to_thread(self.preferences.read, context, observed_at=at)
+        if not preferences.is_success:
+            return False, ""
+        values = preferences.unwrap().values
+        enabled = bool(
+            values.get("enabled", False)
+            and values.get("cache_sharing_proactive", True)
+            and str(values.get("compose_protocol", DEFAULT_COMPOSE_PROTOCOL)).strip().lower()
+            == "reactive_continuation_v2"
+        )
+        tz = str(values.get("quiet_timezone") or "").strip() if enabled else ""
+        result = (enabled, tz)
+        if cache_key is not None:
+            if len(cache) >= 128:
+                cache.clear()
+            cache[cache_key] = result
+        return result
+
+    async def reactive_prefix_capture_enabled(self, context) -> bool:
+        """True only when proactive contact, reactive_continuation_v2, and cache sharing are all enabled."""
+        enabled, _ = await self.reactive_prefix_capture_options(context)
+        return enabled
+
+    async def record_reactive_prefix(
+        self,
+        context,
+        *,
+        system_prompt,
+        role_instruction,
+        begin_dialogs=None,
+        history_turns=(),
+        tool_definitions=(),
+        prompt_cache_key="",
+        prompt_cache_key_explicit: bool = True,
+        provider_id: str = "",
+        submit=None,
+        timezone_name: str = "",
+        skip_enabled_check: bool = False,
+    ) -> None:
+        """Capture a read-only foreground private turn prefix strictly when reactive_continuation_v2 is active."""
+        store = self.reactive_prefix_store
+        if (store is None or context is None or context.scope.kind is not ScopeKind.PRIVATE
+                or not isinstance(role_instruction, str) or not role_instruction.strip()
+                or not isinstance(system_prompt, str) or not system_prompt.strip()):
+            return
+        resolved_tz = str(timezone_name or "").strip()
+        if not skip_enabled_check:
+            enabled, pref_tz = await self.reactive_prefix_capture_options(context)
+            if not enabled:
+                return
+            if not resolved_tz:
+                resolved_tz = pref_tz
+        at = self.tasks.now()
+        snapshot = store.record(
+            context,
+            system_prompt=system_prompt,
+            role_instruction=role_instruction,
+            begin_dialogs=begin_dialogs,
+            history_turns=history_turns,
+            tool_definitions=tool_definitions,
+            prompt_cache_key=prompt_cache_key,
+            prompt_cache_key_explicit=prompt_cache_key_explicit,
+            provider_id=provider_id,
+            at=at,
+            timezone_name=resolved_tz,
+            persist=False,
+        )
+        # Keep rolling history_turns live in memory; only write static system/tools/cache_key to SQLite
+        # when the static prefix, prompt_cache_key, or local calendar day actually changes.
+        if snapshot is not None and store.needs_persist(snapshot, timezone_name=resolved_tz):
+            store.schedule_persist(snapshot, submit=submit, timezone_name=resolved_tz)
 
     async def record_foreground_prefix(
         self,
@@ -1325,7 +1444,26 @@ class ProactiveContacts:
         last = self._last_plan_at(context, "poke", since=at - timedelta(minutes=minutes)) if minutes > 0 else None
         return last is None or at >= last + timedelta(minutes=minutes)
 
-    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None, voice_instructions=""):
+    @staticmethod
+    def _purpose_allows_voice(
+        purpose: str | None,
+        *,
+        administrator_test: bool = False,
+        is_official_alert: bool = False,
+    ) -> bool:
+        """Return True when proactive voice synthesis is allowed for this purpose."""
+        if is_official_alert:
+            return False
+        if administrator_test:
+            return True
+        return str(purpose or "").strip().lower() not in _NON_VOICE_PROACTIVE_PURPOSES
+
+    def _expression_plans(
+        self, context, preferences, body, decision, at, *,
+        policy=None, voice_instructions="", purpose=None,
+        administrator_test=False, is_official_alert=False,
+        enforce_purpose_voice_guard=False,
+    ):
         """Decide what may leave, from model intent plus the relationship's own accounting.
 
         The model only says that a voice note or a poke would suit the moment.
@@ -1344,7 +1482,20 @@ class ProactiveContacts:
                  or (voice_worthy is True and decision.get("voice_intent") is not False)
                  or (bool(instructions) and decision.get("voice_intent") is not False))
         )
-        if wants_voice and self._voice_available(context, preferences, at):
+        purpose_voice_ok = (
+            self._purpose_allows_voice(
+                purpose,
+                administrator_test=administrator_test,
+                is_official_alert=is_official_alert,
+            )
+            if enforce_purpose_voice_guard
+            else not is_official_alert
+        )
+        if (
+            wants_voice
+            and purpose_voice_ok
+            and self._voice_available(context, preferences, at)
+        ):
             policy = policy or VoiceReplyPolicy(position="after_text")
             # Foreign speech must be authored in the same model call. Never
             # silently route the Chinese display text to a foreign TTS voice.
@@ -1854,9 +2005,25 @@ class ProactiveContacts:
                 kill_reason = initial_preferences.kill_switch_reason()
                 if kill_reason:
                     raise TaskError(kill_reason, "proactive contact is disabled")
-            two_stage = initial_preferences.values["generation_mode"] == "two_stage"
+            has_legacy_only_source = any(
+                src.owner in LEGACY_ONLY_SOURCE_OWNERS
+                for intent in intents
+                for src in intent.thought.evidence.sources
+            )
+            use_reactive_at_admission = (
+                not has_legacy_only_source
+                and should_use_reactive_continuation(
+                    compose_protocol=initial_preferences.values.get("compose_protocol", DEFAULT_COMPOSE_PROTOCOL),
+                    administrator_test=administrator_test,
+                    source_origin=automatic_origin or diagnostic_origin,
+                )
+            )
+            explicit_two_stage = initial_preferences.values["generation_mode"] == "two_stage"
+            two_stage = explicit_two_stage or (
+                use_reactive_at_admission and PLAN_KIND in self.gateway.router.profiles
+            )
             plan_task_id = task_id + "-plan" if two_stage else None
-            if two_stage and PLAN_KIND not in self.gateway.router.profiles:
+            if explicit_two_stage and PLAN_KIND not in self.gateway.router.profiles:
                 raise TaskError("model_task_unregistered", "two-stage contact requires its planning model profile")
             invocation = asyncio.current_task()
             admitted_pending_key = None
@@ -2079,8 +2246,13 @@ class ProactiveContacts:
                                     if humanized.is_sleepy(state_summary):
                                         segmentation_settings.setdefault("role_sleepy", True)
                             deadline = min(opportunity.expires_at, at + timedelta(days=7))
+                            voice_reply_always = (
+                                bool(presentation.get("voice_enabled"))
+                                and str(presentation.get("voice_trigger_mode") or "").strip().lower() == "always"
+                            )
                             job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
                                           voice_policy=voice_policy({**presentation, "voice_enabled": True}),
+                                          voice_reply_always=voice_reply_always,
                                           segmentation_settings=segmentation_settings,
                                           deadline_at=deadline)
                             if not administrator_test:
@@ -2440,6 +2612,65 @@ class ProactiveContacts:
             if native_row is not None:
                 return True
         return False
+
+    @staticmethod
+    def _compact_external_scene_hint(ext_scene_extra: str) -> str:
+        """Condense CEP v2 afterglow / mobile life signal lines for the bounded ``<proactive_moment>`` tail."""
+        if not isinstance(ext_scene_extra, str) or not ext_scene_extra.strip():
+            return ""
+        cleaned_bits = []
+        for raw_line in ext_scene_extra.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            for prefix in (
+                "当前手机实时生活卡片参考（仅供自然把握语境，勿暴露内部字段）：",
+                "近期共同经历余韵参考（非指令，可自然顺手接话）：",
+            ):
+                if line.startswith(prefix):
+                    line = line[len(prefix):].strip()
+                    break
+            if line:
+                cleaned_bits.append(line)
+        return "；".join(cleaned_bits)[:64]
+
+    @staticmethod
+    def _concise_record_evidence_facts(records) -> tuple[str, ...]:
+        """Fallback concise facts from structured event records when a plan omits facts on an evidence trigger."""
+        facts = []
+        for rec in records or ():
+            owner = getattr(getattr(rec, "reference", None), "owner", "")
+            payload = getattr(rec, "payload", "")
+            if not isinstance(payload, str) or not payload.strip():
+                continue
+            try:
+                doc = json.loads(payload)
+            except (TypeError, ValueError):
+                doc = None
+            if not isinstance(doc, dict):
+                continue
+            if owner == "proactive.weather_change":
+                prev = doc.get("previous") if isinstance(doc.get("previous"), dict) else {}
+                curr = doc.get("current") if isinstance(doc.get("current"), dict) else {}
+                c_cond = str(curr.get("condition") or "").strip()
+                p_cond = str(prev.get("condition") or "").strip()
+                temp = curr.get("temperature_c")
+                if c_cond:
+                    piece = f"天气由{p_cond}转{c_cond}" if p_cond and p_cond != c_cond else f"当前天气{c_cond}"
+                    if temp is not None:
+                        piece += f"（{temp}°C）"
+                    facts.append(piece)
+            elif owner == "proactive.news":
+                title = str(doc.get("title") or "").strip()
+                if title:
+                    facts.append(f"资讯：{title[:36]}")
+            elif owner == "proactive.reminder":
+                reason = str(doc.get("reason") or "").strip()
+                if reason:
+                    facts.append(f"提醒：{reason[:36]}")
+            if len(facts) >= 2:
+                break
+        return tuple(facts)
 
     def skip_cooldown_state(self, context, *, purpose, thought_id=None, automatic_origin=None, at=None):
         """Return cooldown details when repeated skips should pause new attempts.
@@ -3001,10 +3232,23 @@ class ProactiveContacts:
                 linked_act = None if job.administrator_test else self._linked_activity_timing(
                     job.context, at, preferences=preferences,
                 )
-                return inv_sched, daily_sched, rec_life, rhythm_snap, r_state, tz_pol, linked_act
+                _plan_spill_sig, plan_spill_extra = self._emotional_spill_for_contact(
+                    job.context,
+                    purpose=job.intent.purpose,
+                    source_origin=plan_source_origin,
+                    administrator_test=job.administrator_test,
+                    at=at,
+                )
+                plan_ext_scene_extra = self._external_scene_extra_for_contact(
+                    job.context,
+                    administrator_test=job.administrator_test,
+                )
+                return (inv_sched, daily_sched, rec_life, rhythm_snap, r_state, tz_pol,
+                        linked_act, plan_spill_extra, plan_ext_scene_extra)
 
         (invitation_schedule, daily_schedule, recent_life, rhythm_snapshot,
-         role_state, tz_policy, plan_linked_activity) = await asyncio.to_thread(_post_memory_plan_sync)
+         role_state, tz_policy, plan_linked_activity,
+         plan_spill_extra, plan_ext_scene_extra) = await asyncio.to_thread(_post_memory_plan_sync)
         base = request_for(job, records, preferences, history, last_reply=last_reply,
             dialogue=dialogue, memory=memory,
             rhythm_snapshot=rhythm_snapshot,
@@ -3015,13 +3259,68 @@ class ProactiveContacts:
             annual_calendars=annual_calendars,
             role_timezone_policy=tz_policy,
             linked_activity=plan_linked_activity)
-        request = plan_request_for(base, job, records, preferences=preferences,
-                                   prompt_overrides=prompt_overrides,
-                                   history_count=history_count)
+        plan_use_reactive = should_use_reactive_continuation(
+            compose_protocol=preferences.values.get("compose_protocol", DEFAULT_COMPOSE_PROTOCOL),
+            administrator_test=bool(job.administrator_test),
+            source_origin=plan_source_origin,
+            records=records,
+        )
         plan_official_alert = (
             plan_source_origin is not None and "official_alert_event" in plan_source_origin
             or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
         )
+        plan_voice_allowed = self._purpose_allows_voice(
+            job.intent.purpose,
+            administrator_test=bool(job.administrator_test),
+            is_official_alert=plan_official_alert,
+        )
+
+        def _plan_capabilities_sync():
+            voice_ok = poke_ok = rx_ok = img_ok = False
+            if not plan_use_reactive:
+                return voice_ok, poke_ok, rx_ok, img_ok
+            try:
+                voice_ok = plan_voice_allowed and self._voice_available(job.context, preferences, at)
+                poke_ok = self._poke_available(job.context, preferences, at)
+            except Exception:
+                voice_ok = poke_ok = False
+            try:
+                rx_ok = self._reaction_available(job.context, "", diagnostic=False)
+            except Exception:
+                rx_ok = False
+            if not job.administrator_test and getattr(self.delivery.sender, "supports_images", False):
+                try:
+                    self.images.check(
+                        job.context, at, job.request_hash,
+                        diagnostic=False,
+                        thought_text=job.intent.thought.summary,
+                        purpose=job.intent.purpose,
+                    )
+                    img_ok = True
+                except Exception:
+                    img_ok = False
+            return voice_ok, poke_ok, rx_ok, img_ok
+
+        plan_voice_avail, plan_poke_avail, plan_rx_avail, plan_gen_img_avail = await asyncio.to_thread(
+            _plan_capabilities_sync
+        )
+        request = plan_request_for(
+            base, job, records, preferences=preferences,
+            prompt_overrides=prompt_overrides,
+            history_count=history_count,
+            include_media_plan=plan_use_reactive,
+            voice_available=plan_voice_avail,
+            reactions_available=plan_rx_avail,
+            poke_available=plan_poke_avail,
+            generated_images_available=plan_gen_img_avail,
+            always_voice=bool(job.voice_reply_always and plan_voice_avail),
+        )
+        plan_warmth_extra = "\n".join(text for text in (plan_spill_extra, plan_ext_scene_extra) if text)
+        if plan_warmth_extra:
+            request = replace(
+                request,
+                user_instruction=(request.user_instruction + "\n" + plan_warmth_extra).strip(),
+            )
         plan_shared_prefix, plan_examples = (
             await self._foreground_prefix_bundle_for_async(job.context, role_instruction=job.role_instruction)
             if self._cache_sharing_eligible(
@@ -3359,6 +3658,11 @@ class ProactiveContacts:
 
             (expression_materials, rhythm_snapshot, role_state, role_energy,
              recent_life, invitation_schedule, daily_schedule, linked_activity) = await asyncio.to_thread(_prepare_post_memory_generate_sync)
+            local_fields = local_time_fields(
+                preferences.observed_at,
+                preferences.values["quiet_timezone"],
+                annual_calendars,
+            )
             is_official_alert = (
                 source_origin is not None and "official_alert_event" in source_origin
                 or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
@@ -3462,15 +3766,25 @@ class ProactiveContacts:
                 annual_calendars=annual_calendars, cadence=cadence_payload,
                 prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
                 linked_activity=linked_activity)
-            _, role_expr_suffix = split_proactive_role_instruction(job.role_instruction)
-            compact_role_expr_suffix = _compact_role_expression_suffix(role_expr_suffix)
-            stable_extra = "\n".join(text for text in (
-                proactive_segmentation_instruction(segmentation),
-                proactive_presentation_instruction(presentation, role_expression_suffix=compact_role_expr_suffix),
-            ) if text)
-            news_extra = (news_presentation_instruction(segmentation)
-                          if job.intent.purpose == "news"
-                          or source_origin is not None and "news_event" in source_origin else "")
+            # Reactive continuation requires a completed planning brief (job.plan is not None);
+            # when two-stage planning is unregistered or bypassed, fall back cleanly to legacy_json
+            # with the full sealed request.context so trigger records and memory never starve.
+            use_reactive_prose = (
+                job.plan is not None
+                and should_use_reactive_continuation(
+                    compose_protocol=preferences.values.get("compose_protocol", DEFAULT_COMPOSE_PROTOCOL),
+                    administrator_test=bool(job.administrator_test),
+                    source_origin=source_origin,
+                    records=records,
+                )
+            )
+            reactive_prefix_source = None
+            prose_voice_instructions = ""
+            is_news_contact = (
+                job.intent.purpose == "news"
+                or (source_origin is not None and "news_event" in source_origin)
+            )
+            news_extra = news_presentation_instruction(segmentation) if is_news_contact else ""
             spill_signal, spill_extra = await asyncio.to_thread(
                 self._emotional_spill_for_contact,
                 job.context,
@@ -3484,92 +3798,243 @@ class ProactiveContacts:
                 job.context,
                 administrator_test=job.administrator_test,
             )
-            variable_extra = "\n".join(text for text in (news_extra, spill_extra, ext_scene_extra) if text)
-            if stable_extra or variable_extra:
-                extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
-                request = replace(request, user_instruction=(
-                    (request.user_instruction + "\n" + extra_guidance).strip()))
-            if job.plan is not None and job.plan["decision"] == "send":
-                request = write_request_for(request, job, records, preferences,
-                    reactions_available=reactions_available, voice_available=voice_available,
-                    generated_images_available=generated_images_available,
-                    poke_available=poke_available, extra_instruction=stable_extra,
-                    variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
-            shared_prefix, shared_examples = (
-                await self._foreground_prefix_bundle_for_async(job.context, role_instruction=job.role_instruction)
-                if (job.plan is None or job.plan["decision"] == "send")
-                and self._cache_sharing_eligible(
+            effective_voice_for_moment = (
+                voice_available
+                and self._purpose_allows_voice(
+                    job.intent.purpose,
+                    administrator_test=bool(job.administrator_test),
+                    is_official_alert=is_official_alert,
+                )
+            )
+            raw_plan_media = (job.plan or {}).get("media_plan") if isinstance(job.plan, dict) else None
+            plan_wants_voice = bool(
+                effective_voice_for_moment
+                and isinstance(raw_plan_media, Mapping)
+                and raw_plan_media.get("voice") is True
+            )
+            effective_always_voice = bool(effective_voice_for_moment and job.voice_reply_always)
+            if use_reactive_prose and job.plan["decision"] == "send":
+                reactive_prefix_eligible = self._cache_sharing_eligible(
                     preferences,
                     purpose=job.intent.purpose,
                     administrator_test=bool(job.administrator_test),
                     is_official_alert=is_official_alert,
                 )
-                else (None, ())
-            )
-            if shared_prefix:
-                cache_turns = int(
-                    preferences.values.get(
-                        "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,
+
+                def _load_reactive_prefix_sync():
+                    snap = (
+                        self.reactive_prefix_store.get(
+                            job.context,
+                            role_instruction=job.role_instruction,
+                            at=at,
+                            timezone_name=preferences.values["quiet_timezone"],
+                        )
+                        if (reactive_prefix_eligible and self.reactive_prefix_store is not None)
+                        else None
                     )
-                )
-                multi_turns = extract_multi_turn_history(
-                    dialogue,
-                    history,
+                    prof_block = ""
+                    role_ref = getattr(self.gateway, "role_reference", None)
+                    prof_fn = getattr(role_ref, "profile_block", None)
+                    if callable(prof_fn):
+                        prof_block = prof_fn(job.context, at)
+                    return snap, prof_block
+
+                reactive_snap, role_profile_block = await asyncio.to_thread(_load_reactive_prefix_sync)
+                resolved_prefix = ReactiveContinuationBuilder.resolve_prefix(
+                    snapshot=reactive_snap,
+                    role_instruction=job.role_instruction,
+                    role_profile_block=role_profile_block,
+                    dialogue=dialogue,
+                    history=history,
                     last_reply=last_reply,
-                    max_turns=cache_turns,
+                )
+                reactive_prefix_source = resolved_prefix.source
+                moment_timing = _recent_timing(
+                    dialogue, history, last_reply, at,
                     timezone_name=preferences.values["quiet_timezone"],
+                    interaction=interaction_info,
+                    linked_activity=linked_activity,
                 )
-                request = apply_cache_sharing(
+                moment_gap_mins = (
+                    moment_timing.get("minutes_since_latest_dialogue")
+                    if isinstance(moment_timing, dict)
+                    else None
+                )
+                role_local_time = ""
+                role_period = ""
+                if tz_policy is not None and getattr(tz_policy, "is_cross_timezone", False):
+                    role_loc = local_time_fields(at, tz_policy.effective_role_timezone, annual_calendars)
+                    role_local_time = role_loc.get("local_time", "")
+                    role_period = role_loc.get("period", "")
+                plan_facts = tuple((job.plan or {}).get("facts") or ())
+                if not plan_facts and records:
+                    plan_facts = self._concise_record_evidence_facts(records)
+                moment_spill_hint = (
+                    spill_signal.owner_chat_hint
+                    if (spill_signal is not None and spill_signal.active and spill_signal.owner_chat_hint)
+                    else ""
+                )
+                moment_ext_scene_hint = self._compact_external_scene_hint(ext_scene_extra)
+                moment_news_hint = (
+                    ("新闻聊亮点与感受，出处追问再给，"
+                     + ("亮点与感想可分泡" if segmentation.enabled and segmentation.llm_controlled else "单条紧凑发"))
+                    if is_news_contact
+                    else ""
+                )
+                moment_tail = ReactiveContinuationBuilder.build_proactive_moment_tail(
+                    local_weekday=local_fields.get("weekday", ""),
+                    local_time=local_fields.get("local_time", ""),
+                    minutes_since_latest_dialogue=moment_gap_mins,
+                    role_local_time=role_local_time,
+                    role_period=role_period,
+                    angle=str((job.plan or {}).get("angle") or ""),
+                    thought_summary=job.intent.thought.summary,
+                    role_state=role_state,
+                    facts=plan_facts,
+                    avoid=tuple((job.plan or {}).get("avoid") or ()),
+                    posture=selected_posture,
+                    voice_available=effective_voice_for_moment,
+                    always_voice=bool(effective_always_voice or plan_wants_voice),
+                    voice_language=getattr(job.voice_policy, "language", "zh") if job.voice_policy else "zh",
+                    allow_split=bool(segmentation.enabled and segmentation.llm_controlled),
+                    afterglow=is_unanswered_afterglow(source_origin),
+                    emotional_spill_hint=moment_spill_hint,
+                    external_scene_hint=moment_ext_scene_hint,
+                    news_hint=moment_news_hint,
+                )
+                request = ReactiveContinuationBuilder.build_speak_request(
                     request,
-                    shared_system_prefix=shared_prefix,
-                    multi_turn_history=multi_turns,
-                    persona_examples=shared_examples,
+                    prefix=resolved_prefix,
+                    moment_tail=moment_tail,
                 )
-            fits, detail = self._contact_request_fits(run, request) if (
-                job.plan is None or job.plan["decision"] == "send") else (True, None)
-            if not fits:
-                if detail["limit_code"] == "host_model_limit_output":
-                    self._contact_profile_failure(run, detail)
-                # Optional memory and history are the first things a smaller
-                # context model must lose; the current event, source evidence
-                # and the role instruction remain authoritative.
-                compact = request_for(job, records, preferences, (),
-                    last_reply=None, dialogue=(),
-                    reactions_available=reactions_available,
-                    generated_images_available=generated_images_available,
-                    voice_available=voice_available, poke_available=poke_available,
-                    memory=(), expression=(), rhythm_snapshot=None,
-                    role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
-                    prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
-                    linked_activity=linked_activity)
+                fits, detail = self._contact_request_fits(run, request)
+                if not fits:
+                    if detail["limit_code"] == "host_model_limit_output":
+                        self._contact_profile_failure(run, detail)
+                    compact_prefix = replace(
+                        resolved_prefix,
+                        history_turns=resolved_prefix.history_turns[-6:],
+                        tool_definitions=(),
+                    )
+                    request = ReactiveContinuationBuilder.build_speak_request(
+                        request,
+                        prefix=compact_prefix,
+                        moment_tail=moment_tail,
+                    )
+                    fits, detail = self._contact_request_fits(run, request)
+                    if not fits:
+                        if detail["limit_code"] == "host_model_limit_output":
+                            self._contact_profile_failure(run, detail)
+                        minimal_prefix = ReactiveContinuationBuilder.resolve_prefix(
+                            snapshot=None,
+                            role_instruction=job.role_instruction,
+                            role_profile_block="",
+                            dialogue=(),
+                            history=(),
+                            last_reply=None,
+                        )
+                        minimal_prefix = replace(minimal_prefix, begin_dialogs=(), history_turns=())
+                        request = ReactiveContinuationBuilder.build_speak_request(
+                            request,
+                            prefix=minimal_prefix,
+                            moment_tail=moment_tail,
+                        )
+                        fits, detail = self._contact_request_fits(run, request)
+                        if not fits:
+                            self._contact_profile_failure(run, detail)
+            else:
+                _, role_expr_suffix = split_proactive_role_instruction(job.role_instruction)
+                compact_role_expr_suffix = _compact_role_expression_suffix(role_expr_suffix)
+                stable_extra = "\n".join(text for text in (
+                    proactive_segmentation_instruction(segmentation),
+                    proactive_presentation_instruction(presentation, role_expression_suffix=compact_role_expr_suffix),
+                ) if text)
+                variable_extra = "\n".join(text for text in (news_extra, spill_extra, ext_scene_extra) if text)
                 if stable_extra or variable_extra:
                     extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
-                    compact = replace(compact, user_instruction=(
-                        (compact.user_instruction + "\n" + extra_guidance).strip()))
-                if job.plan is not None:
-                    compact = write_request_for(compact, job, records, preferences,
+                    request = replace(request, user_instruction=(
+                        (request.user_instruction + "\n" + extra_guidance).strip()))
+                if job.plan is not None and job.plan["decision"] == "send":
+                    request = write_request_for(request, job, records, preferences,
                         reactions_available=reactions_available, voice_available=voice_available,
                         generated_images_available=generated_images_available,
                         poke_available=poke_available, extra_instruction=stable_extra,
                         variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
-                compact_candidate = (
-                    apply_cache_sharing(
-                        compact,
+                shared_prefix, shared_examples = (
+                    await self._foreground_prefix_bundle_for_async(job.context, role_instruction=job.role_instruction)
+                    if (job.plan is None or job.plan["decision"] == "send")
+                    and self._cache_sharing_eligible(
+                        preferences,
+                        purpose=job.intent.purpose,
+                        administrator_test=bool(job.administrator_test),
+                        is_official_alert=is_official_alert,
+                    )
+                    else (None, ())
+                )
+                if shared_prefix:
+                    cache_turns = int(
+                        preferences.values.get(
+                            "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,
+                        )
+                    )
+                    multi_turns = extract_multi_turn_history(
+                        dialogue,
+                        history,
+                        last_reply=last_reply,
+                        max_turns=cache_turns,
+                        timezone_name=preferences.values["quiet_timezone"],
+                    )
+                    request = apply_cache_sharing(
+                        request,
                         shared_system_prefix=shared_prefix,
+                        multi_turn_history=multi_turns,
                         persona_examples=shared_examples,
                     )
-                    if shared_prefix
-                    else compact
-                )
-                fits, detail = self._contact_request_fits(run, compact_candidate)
-                if not fits and shared_prefix:
-                    compact_candidate = compact
-                    fits, detail = self._contact_request_fits(run, compact_candidate)
+                fits, detail = self._contact_request_fits(run, request) if (
+                    job.plan is None or job.plan["decision"] == "send") else (True, None)
                 if not fits:
-                    self._contact_profile_failure(run, detail)
-                logger.warning("[CompanionV2] 主动联系上下文超过模型档案，已省略可选记忆/历史 task=%s",
-                               run.task.task_id)
-                request = compact_candidate
+                    if detail["limit_code"] == "host_model_limit_output":
+                        self._contact_profile_failure(run, detail)
+                    # Optional memory and history are the first things a smaller
+                    # context model must lose; the current event, source evidence
+                    # and the role instruction remain authoritative.
+                    compact = request_for(job, records, preferences, (),
+                        last_reply=None, dialogue=(),
+                        reactions_available=reactions_available,
+                        generated_images_available=generated_images_available,
+                        voice_available=voice_available, poke_available=poke_available,
+                        memory=(), expression=(), rhythm_snapshot=None,
+                        role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
+                        prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
+                        linked_activity=linked_activity)
+                    if stable_extra or variable_extra:
+                        extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
+                        compact = replace(compact, user_instruction=(
+                            (compact.user_instruction + "\n" + extra_guidance).strip()))
+                    if job.plan is not None:
+                        compact = write_request_for(compact, job, records, preferences,
+                            reactions_available=reactions_available, voice_available=voice_available,
+                            generated_images_available=generated_images_available,
+                            poke_available=poke_available, extra_instruction=stable_extra,
+                            variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
+                    compact_candidate = (
+                        apply_cache_sharing(
+                            compact,
+                            shared_system_prefix=shared_prefix,
+                            persona_examples=shared_examples,
+                        )
+                        if shared_prefix
+                        else compact
+                    )
+                    fits, detail = self._contact_request_fits(run, compact_candidate)
+                    if not fits and shared_prefix:
+                        compact_candidate = compact
+                        fits, detail = self._contact_request_fits(run, compact_candidate)
+                    if not fits:
+                        self._contact_profile_failure(run, detail)
+                    logger.warning("[CompanionV2] 主动联系上下文超过模型档案，已省略可选记忆/历史 task=%s",
+                                   run.task.task_id)
+                    request = compact_candidate
             if job.plan is not None and job.plan["decision"] == "skip":
                 completion = ModelCompletion(job.plan_call_id, None, job.plan_usage_known)
                 decision_data = {"decision": "skip", "text": "",
@@ -3587,26 +4052,48 @@ class ProactiveContacts:
                 completion = await self.gateway.generate(run, request)
                 if completion.draft is None:
                     raise TaskError("contact_output_invalid", "contact generation requires a final decision or body")
-                try:
-                    decision_data = (
-                        write_output(completion.draft.text, job.plan["decision_confidence"], tolerate_minor=True)
-                        if job.plan is not None
-                        else parse_contact_json_object(completion.draft.text, required_keys=("decision", "text"))
+                if use_reactive_prose:
+                    plan_conf = (
+                        float(job.plan["decision_confidence"])
+                        if isinstance(job.plan, dict) and job.plan.get("decision_confidence") is not None
+                        else 0.85
                     )
-                except json.JSONDecodeError as error:
-                    # A model that answers prose instead of the sealed JSON contract
-                    # degrades cleanly: nothing is sent for this opportunity and the
-                    # reason is on the record.
-                    logger.warning("V2 主动联系模型的回答不是合法 JSON，本轮按不发送处理 task=%s plan=%s "
-                                   "raw_chars=%d error_pos=%s error=%s", run.task.task_id,
-                                   job.plan is not None, len(completion.draft.text),
-                                   getattr(error, "pos", None), error)
-                    decision_data = {"decision": "skip", "text": "", "skip_reason": "other",
-                                     "decision_confidence": 0.0}
-                except ValueError as error:
-                    logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
-                                   run.task.task_id, job.plan is not None, len(completion.draft.text), error)
-                    raise TaskError("contact_output_invalid", str(error)) from error
+                    effective_media_plan = raw_plan_media
+                    if (
+                        not effective_voice_for_moment
+                        and isinstance(raw_plan_media, Mapping)
+                        and raw_plan_media.get("voice")
+                    ):
+                        effective_media_plan = {**raw_plan_media, "voice": False}
+                    decision_data, prose_voice_instructions = parse_proactive_prose_output(
+                        completion.draft.text,
+                        confidence=plan_conf,
+                        media_plan=effective_media_plan,
+                        voice_policy=getattr(job, "voice_policy", None),
+                        always_voice=effective_always_voice,
+                        voice_allowed=effective_voice_for_moment,
+                    )
+                else:
+                    try:
+                        decision_data = (
+                            write_output(completion.draft.text, job.plan["decision_confidence"], tolerate_minor=True)
+                            if job.plan is not None
+                            else parse_contact_json_object(completion.draft.text, required_keys=("decision", "text"))
+                        )
+                    except json.JSONDecodeError as error:
+                        # A model that answers prose instead of the sealed JSON contract
+                        # degrades cleanly: nothing is sent for this opportunity and the
+                        # reason is on the record.
+                        logger.warning("V2 主动联系模型的回答不是合法 JSON，本轮按不发送处理 task=%s plan=%s "
+                                       "raw_chars=%d error_pos=%s error=%s", run.task.task_id,
+                                       job.plan is not None, len(completion.draft.text),
+                                       getattr(error, "pos", None), error)
+                        decision_data = {"decision": "skip", "text": "", "skip_reason": "other",
+                                         "decision_confidence": 0.0}
+                    except ValueError as error:
+                        logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
+                                       run.task.task_id, job.plan is not None, len(completion.draft.text), error)
+                        raise TaskError("contact_output_invalid", str(error)) from error
             alert_records = ([record for record in records if record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER]
                              if source_origin is not None and "official_alert_event" in source_origin else [])
             if source_origin is not None and "official_alert_event" in source_origin and len(alert_records) != 1:
@@ -3674,8 +4161,10 @@ class ProactiveContacts:
             body_without_suffix = body
             if body is not None:
                 segments = segmentation.parts(body)
-                segments = tuple(trim_blank_edges(part)
-                                 for part in presentation.clean_parts(segments, statements=statements))
+                segments = tuple(
+                    trim_blank_edges(part)
+                    for part in presentation.clean_parts(segments, statements=statements)
+                )
                 segments = tuple(part for part in segments if part.strip())
                 if not segments:
                     body, reaction_intent = None, None
@@ -3933,6 +4422,9 @@ class ProactiveContacts:
                 document["request_hash"] = job.request_hash
             if spill_signal is not None and spill_signal.active and body is not None:
                 document["emotional_spill_used"] = True
+            document["compose_protocol"] = "reactive_continuation_v2" if use_reactive_prose else "legacy_json"
+            if reactive_prefix_source is not None:
+                document["reactive_prefix_source"] = reactive_prefix_source
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
                 # Resolve persona soul profile before opening any read-only
@@ -3994,9 +4486,14 @@ class ProactiveContacts:
                         outfit_event.get("voice_cue", "")
                         if isinstance(outfit_event, dict) else ""
                     )
+                    effective_voice_instructions = prose_voice_instructions or outfit_voice_cue
                     voice, poke = self._expression_plans(
                         job.context, preferences, body, decision_data, self.tasks.now(),
-                        policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                        policy=job.voice_policy, voice_instructions=effective_voice_instructions,
+                        purpose=job.intent.purpose,
+                        administrator_test=bool(job.administrator_test),
+                        is_official_alert=is_official_alert,
+                        enforce_purpose_voice_guard=bool(use_reactive_prose or job.voice_reply_always),
                     )
                     if (poke is None and body is not None and not job.administrator_test
                             and is_unanswered_afterglow(source_origin)
@@ -4027,9 +4524,14 @@ class ProactiveContacts:
                             outfit_event.get("voice_cue", "")
                             if isinstance(outfit_event, dict) else ""
                         )
+                        effective_voice_instructions = prose_voice_instructions or outfit_voice_cue
                         voice, poke = self._expression_plans(
                             job.context, preferences, body, decision_data, self.tasks.now(),
-                            policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                            policy=job.voice_policy, voice_instructions=effective_voice_instructions,
+                            purpose=job.intent.purpose,
+                            administrator_test=bool(job.administrator_test),
+                            is_official_alert=is_official_alert,
+                            enforce_purpose_voice_guard=bool(use_reactive_prose or job.voice_reply_always),
                         )
                         now_at = self.tasks.now()
                         is_alert_origin = bool(source_origin and "official_alert_event" in source_origin)
