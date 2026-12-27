@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.agenda.planning import KIND as PLANNING_KIND, planning_profile
+from companion_v2.agenda.planning_output import planning_schema_hint
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.refs import AudienceRef
@@ -476,7 +477,15 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         req = seen_requests[0]
         self.assertEqual(req.output_format, "role_state")
         self.assertEqual(req.response_format, "json_object")
-        self.assertIsNone(req.response_schema_json)
+        self.assertEqual(json.loads(req.response_schema_json), {
+            "type": "object",
+            "required": ["state", "calendar_changes"],
+            "additionalProperties": False,
+            "properties": {
+                "state": app.state_maintenance._STATE_RESPONSE_SCHEMA,
+                "calendar_changes": planning_schema_hint("intervention")["properties"]["changes"],
+            },
+        })
         self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.user_instruction)
         purposes = {m.purpose for m in req.context.materials}
         self.assertIn("maintenance_basis", purposes)
@@ -525,6 +534,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             )
         self.assertEqual([item["state"] for item in outcomes], ["succeeded"])
         self.assertEqual(len(rechecked), 2)
+        self.assertEqual(app.calendar_planning.results[context.key]["saved"], 0)
 
     async def test_combined_degradation_falls_back_sequentially_state_then_calendar(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()

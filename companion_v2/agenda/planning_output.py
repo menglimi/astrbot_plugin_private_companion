@@ -330,6 +330,13 @@ INTERVENTION_INSTRUCTION = (
 ) + ACTIVITY_KIND_HINT
 
 
+_INTERVENTION_TARGET_REQUIRED_KEYS = {
+    "move": {"action", "id", "revision", "sequence", "start"},
+    "refine": {"action", "id", "revision", "sequence", "detail"},
+    "cancel": {"action", "id", "revision"},
+}
+
+
 _DEFAULT_PLANNING_SCHEMA_HINT = {
     "type": ["object", "array"],
     "items": {
@@ -390,7 +397,10 @@ def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
                         "type": "object",
                         "required": ["action"],
                         "properties": {
-                            "action": {"type": "string"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", *_INTERVENTION_TARGET_REQUIRED_KEYS],
+                            },
                             "id": {"type": "string"},
                             "revision": {"type": "integer"},
                             "sequence": {"type": "integer"},
@@ -403,9 +413,15 @@ def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
                 },
             },
         }
+    default_properties = _DEFAULT_PLANNING_SCHEMA_HINT["properties"]
+    items_schema = default_properties["items"]
+    # Generate canonical items; decode still uses the permissive fallback hint.
     properties = {
-        "items": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["items"],
-        "exploration_queries": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["exploration_queries"],
+        "items": {
+            **items_schema,
+            "items": {**items_schema["items"], "required": ["title", "start", "minutes"]},
+        },
+        "exploration_queries": default_properties["exploration_queries"],
     }
     if include_outfit:
         properties["outfit_prompt"] = {"type": "string"}
@@ -1182,11 +1198,9 @@ def parse_intervention(data, job):
                     **({"outing_kind": outing_kind} if outing_kind else {})}))
                 continue
 
-            if action not in {"move", "refine", "cancel"}:
+            required_keys = _INTERVENTION_TARGET_REQUIRED_KEYS.get(action)
+            if required_keys is None:
                 raise ValueError(f"unsupported action '{action}'")
-            required_keys = {"move": {"action", "id", "revision", "sequence", "start"},
-                             "refine": {"action", "id", "revision", "sequence", "detail"},
-                             "cancel": {"action", "id", "revision"}}[action]
             missing_keys = sorted(required_keys - set(raw_change))
             if missing_keys or type(raw_change.get("id")) is not str:
                 raise ValueError(f"{action} missing required fields {missing_keys or ['id']}")

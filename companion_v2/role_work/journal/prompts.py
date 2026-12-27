@@ -11,6 +11,7 @@ from companion_v2.conversation.foreground import PromptMaterial, PromptRequest, 
 
 from .materials import material_document
 from .models import JournalKind
+from .writing_output import DERIVATIVES_SCHEMA, draft_schema
 
 
 COMMON = JOURNAL_GUIDANCE
@@ -118,6 +119,7 @@ def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), st
         rules = (overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE), JOURNAL_EVIDENCE,
                  JOURNAL_DERIVE_FORMAT)
         output_format = "journal_derivatives"
+        schema = DERIVATIVES_SCHEMA
     else:
         context.append(material("writing_materials", [material_document(item) for item in job.materials]))
         context.extend(material("recent_journal", entry_document(
@@ -142,11 +144,12 @@ def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), st
 
             dream_guidance = build_dream_material_prompt(dream_fragments)
         output_format = "journal"
+        schema = draft_schema(job.target.key.kind, inline_derivatives=inline_derivatives)
     instruction = "\n".join(rule.strip() for rule in rules if rule)
     user_instruction = "\n".join(part.strip() for part in (inner_voice, dream_guidance) if part) if parent is None else ""
     request = PromptRequest(job.event, job.role_instruction, SealedForegroundContext(tuple(context), (), ()),
                             instruction, job.context.role_binding, output_format=output_format,
-                            user_instruction=user_instruction)
+                            response_schema_json=json.dumps(schema), user_instruction=user_instruction)
     from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
     channel = PrefixChannel.JOURNAL_DIARY if job.target.key.kind is JournalKind.DIARY else PrefixChannel.JOURNAL_DREAM
     return apply_background_zone_prefix(

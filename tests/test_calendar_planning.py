@@ -12,7 +12,9 @@ from companion_v2.agenda.models import Frequency, Schedule
 from companion_v2.agenda.planning import KIND, CalendarPlanning, planning_profile
 from companion_v2.agenda.planning_config import configured_annual_calendars, planning_values
 from companion_v2.agenda.planning_inputs import capture, validate, MATERIAL_CHARS, planning_calendar_context
-from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality, parse_output
+from companion_v2.agenda.planning_output import (
+    INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality, parse_output, planning_schema_hint,
+)
 from companion_v2.agenda.planning import _is_meal_block
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
@@ -20,6 +22,7 @@ from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.conversation.state_context import ConversationStateContext
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode
+from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.foundation.refs import AudienceRef, SourceRef, VersionRef, OperationRef
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.identity_policy.models import AuthorizationTier
@@ -168,6 +171,41 @@ class PlanningOutputTests(unittest.TestCase):
         event = items[0][0]
         job["existing"] = [(event["title"], event["schedule"]["anchor"], event["duration_minutes"])]
         self.assertEqual(parse_output(json.dumps([item]), job)[0], [])
+
+    def test_plan_generation_schema_requires_canonical_fields_but_allows_no_items(self):
+        item = {key: value for key, value in output().items() if key != "detail"}
+        for mode in ("daily", "horizon"):
+            with self.subTest(mode=mode):
+                schema = planning_schema_hint(mode)
+                self.assertFalse(validate_against_schema_hint({"items": []}, schema))
+                self.assertFalse(validate_against_schema_hint({"items": [item]}, schema))
+                self.assertTrue(validate_against_schema_hint({"items": [{}]}, schema))
+                for missing in ("title", "start", "minutes"):
+                    with self.subTest(missing=missing):
+                        partial = {key: value for key, value in item.items() if key != missing}
+                        self.assertTrue(validate_against_schema_hint({"items": [partial]}, schema))
+
+    def test_plan_parser_still_accepts_legacy_duration_and_description(self):
+        item = output()
+        item["description"] = item.pop("detail")
+        item["end"] = (datetime.fromisoformat(item["start"]) + timedelta(minutes=item.pop("minutes"))).isoformat()
+        for mode in ("daily", "horizon"):
+            with self.subTest(mode=mode):
+                # Prose and a bare array exercise the tolerant decoder as well.
+                items, rejected = parse_output("计划：" + json.dumps([item]), dict(self.job(), mode=mode))
+                self.assertEqual(rejected, ())
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0][0]["duration_minutes"], 30)
+                self.assertEqual(items[0][0]["detail"], item["description"])
+
+    def test_intervention_generation_schema_uses_canonical_actions(self):
+        schema = planning_schema_hint("intervention")
+        self.assertFalse(validate_against_schema_hint({"changes": []}, schema))
+        for action in ("create", "move", "refine", "cancel"):
+            with self.subTest(action=action):
+                self.assertFalse(validate_against_schema_hint({"changes": [{"action": action}]}, schema))
+        self.assertTrue(validate_against_schema_hint({"changes": [{}]}, schema))
+        self.assertTrue(validate_against_schema_hint({"changes": [{"action": "delete"}]}, schema))
 
     def test_empty_plan_is_allowed_and_unfinished_json_is_not_inferred(self):
         self.assertEqual(parse_output('{"items":[]}', self.job()), ([], ()))
