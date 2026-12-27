@@ -234,7 +234,7 @@ class CepV2CapabilitiesAndEmptyShortCircuitTests(unittest.IsolatedAsyncioTestCas
         self.assertEqual(caps["lifecycle_state"], "ready")
         self.assertEqual(caps["cep_protocol_version"], "cep.v1")
         self.assertEqual(caps["cep_v2_version"], "cep.v2")
-        self.assertEqual(caps["supported_cep_versions"], ["cep.v1", "cep.v2"])
+        self.assertEqual(caps["supported_cep_versions"], ["cep.v1", "cep.v2", "cep.v2.5"])
         self.assertIn("product_id", caps)
         self.assertIn("implemented_domains", caps)
         expected_matrix = {
@@ -378,6 +378,14 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
             user_id="u-a", role_id="role-a", scope="private", action="image.generate", now=t0 + 10,
         )
         self.assertIn("窗边书桌", brief_gen)
+        brief_win = await api.extension_bus.collect_visual_brief_v2(
+            user_id="u-a", window_id=priv_a.key, role_id="role-a", scope="private", action="image.generate", now=t0 + 10,
+        )
+        self.assertIn("窗边书桌", brief_win)
+        brief_other_win = await api.extension_bus.collect_visual_brief_v2(
+            user_id="u-a", window_id="private:qq:other", role_id="role-a", scope="private", action="image.generate", now=t0 + 10,
+        )
+        self.assertEqual(brief_other_win, "")
         brief_edit = await api.extension_bus.collect_visual_brief_v2(
             user_id="u-a", role_id="role-a", scope="private", action="image.edit", now=t0 + 10,
         )

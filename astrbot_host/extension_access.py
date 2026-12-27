@@ -6,6 +6,7 @@ from functools import wraps
 import json
 from pathlib import Path
 import secrets
+from typing import Any, Protocol, runtime_checkable
 
 from companion_v2.execution.models import TaskError, digest, encode
 
@@ -174,56 +175,211 @@ def _clean_plugin_text(raw, max_chars: int, *, first_line_only: bool = False) ->
     return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
 
 
+@runtime_checkable
+class ExtensionVerifier(Protocol):
+    """Host-agnostic extension identity, liveness, metadata, and session-ID seam.
+
+    AstrBot hosts use :class:`AstrBotExtensionVerifier` (backed by ``StarMetadata``
+    and AstrBot UMO strings) by default. A standalone Companion daemon can inject
+    its own ``ExtensionVerifier`` on ``controller.extension_verifier`` without
+    spoofing AstrBot Star objects or platform UMO formats.
+    """
+
+    def is_plugin_active(self, plugin_id: str, plugin: Any) -> bool: ...
+
+    def resolve_metadata(self, plugin_id: str) -> dict[str, str]: ...
+
+
+class AstrBotExtensionVerifier:
+    """Default ``ExtensionVerifier`` backed by AstrBot's registered Star registry."""
+
+    def __init__(self, controller: Any) -> None:
+        self.controller = controller
+
+    def _lookup_star(self, plugin_id: str) -> Any:
+        if self.controller is None or not isinstance(plugin_id, str):
+            return None
+        clean_id = plugin_id.strip()
+        if not clean_id:
+            return None
+        context = getattr(self.controller, "context", None)
+        lookup = getattr(context, "get_registered_star", None)
+        if not callable(lookup):
+            lookup = getattr(self.controller, "get_registered_star", None)
+        if callable(lookup):
+            try:
+                found = lookup(clean_id)
+                if found is not None:
+                    return found
+            except Exception:
+                pass
+        list_all = getattr(context, "get_all_stars", None)
+        if not callable(list_all):
+            list_all = getattr(self.controller, "get_all_stars", None)
+        if callable(list_all):
+            try:
+                for star in list_all() or ():
+                    if (
+                        getattr(star, "name", None) == clean_id
+                        or getattr(star, "root_dir_name", None) == clean_id
+                    ):
+                        return star
+            except Exception:
+                pass
+        return None
+
+    def is_plugin_active(self, plugin_id: str, plugin: Any) -> bool:
+        if not plugin_id or plugin is None or getattr(self.controller, "_terminated", False):
+            return False
+        clean_id = str(plugin_id).strip()
+        if not clean_id:
+            return False
+        meta = self._lookup_star(clean_id)
+        if meta is None:
+            return False
+        meta_name = getattr(meta, "name", None)
+        meta_root = getattr(meta, "root_dir_name", None)
+        id_matches = (meta_name == clean_id) or (meta_root == clean_id)
+        return (
+            id_matches
+            and getattr(meta, "activated", False) is True
+            and getattr(meta, "star_cls", None) is plugin
+        )
+
+    def is_extension_installed_active(self, extension_id: str) -> bool | None:
+        """Return True if installed & active, False if installed & inactive, None if unknown."""
+        meta = self._lookup_star(extension_id)
+        if meta is None:
+            return None
+        clean_id = extension_id.strip()
+        meta_name = getattr(meta, "name", None)
+        meta_root = getattr(meta, "root_dir_name", None)
+        if meta_name is not None and meta_name != clean_id and meta_root != clean_id:
+            return None
+        return getattr(meta, "activated", False) is True
+
+    def resolve_metadata(self, plugin_id: str) -> dict[str, str]:
+        empty = {"display_name": "", "description": ""}
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return empty
+        clean_id = plugin_id.strip()
+        meta = self._lookup_star(clean_id)
+        if meta is None:
+            return empty
+        meta_name = getattr(meta, "name", None)
+        meta_root = getattr(meta, "root_dir_name", None)
+        if meta_name is not None and meta_name != clean_id and meta_root != clean_id:
+            return empty
+        display_name = _clean_plugin_text(
+            getattr(meta, "display_name", None),
+            _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+            first_line_only=True,
+        )
+        description = _clean_plugin_text(
+            getattr(meta, "short_desc", None),
+            _MAX_PLUGIN_DESCRIPTION_CHARS,
+            first_line_only=True,
+        ) or _clean_plugin_text(
+            getattr(meta, "desc", None),
+            _MAX_PLUGIN_DESCRIPTION_CHARS,
+            first_line_only=True,
+        )
+        return {"display_name": display_name, "description": description}
+
+    def format_session_id(self, scope: Any) -> str:
+        platform = getattr(scope, "platform", "")
+        session_id = getattr(scope, "session_id", "")
+        return f"{platform}:FriendMessage:{session_id}"
+
+
+def resolve_extension_verifier(controller: Any) -> Any:
+    """Return an injected standalone verifier if mounted, else the default AstrBot adapter."""
+    if controller is not None:
+        injected = getattr(controller, "extension_verifier", None)
+        if injected is None:
+            injected = getattr(controller, "_extension_verifier", None)
+        if injected is not None:
+            return injected
+    return AstrBotExtensionVerifier(controller)
+
+
+def format_host_session_id(controller: Any, scope: Any) -> str:
+    """Format the host session identifier via injected verifier/formatter or AstrBot UMO default."""
+    verifier = resolve_extension_verifier(controller)
+    fmt = getattr(verifier, "format_session_id", None)
+    if callable(fmt):
+        formatted = fmt(scope)
+        if isinstance(formatted, str) and formatted.strip():
+            return formatted.strip()
+    if controller is not None:
+        ctrl_fmt = getattr(controller, "session_id_formatter", None)
+        if callable(ctrl_fmt):
+            formatted = ctrl_fmt(scope)
+            if isinstance(formatted, str) and formatted.strip():
+                return formatted.strip()
+    host_sid = getattr(scope, "host_session_id", None)
+    if isinstance(host_sid, str) and host_sid.strip():
+        return host_sid.strip()
+    return f"{scope.platform}:FriendMessage:{scope.session_id}"
+
+
+def extension_installed_active(controller: Any, extension_id: str) -> bool | None:
+    """Check whether ``extension_id`` is currently installed & active via the host verifier."""
+    if controller is None or getattr(controller, "_terminated", False):
+        return False
+    if not isinstance(extension_id, str) or not extension_id.strip():
+        return None
+    verifier = resolve_extension_verifier(controller)
+    checker = getattr(verifier, "is_extension_installed_active", None)
+    if callable(checker):
+        try:
+            return checker(extension_id.strip())
+        except Exception:
+            return None
+    return AstrBotExtensionVerifier(controller).is_extension_installed_active(extension_id.strip())
+
+
 def _resolve_plugin_metadata(controller, plugin_id: str) -> dict[str, str]:
-    """Dynamically read display_name and concise 1-line description from AstrBot StarMetadata."""
+    """Dynamically read display_name and concise 1-line description via the host verifier."""
     empty = {"display_name": "", "description": ""}
-    if controller is None or not isinstance(plugin_id, str):
+    if controller is None or not isinstance(plugin_id, str) or not plugin_id.strip():
         return empty
-    clean_id = plugin_id.strip()
-    if not clean_id:
-        return empty
-    context = getattr(controller, "context", None)
-    lookup = getattr(context, "get_registered_star", None)
-    if not callable(lookup):
-        lookup = getattr(controller, "get_registered_star", None)
-    if not callable(lookup):
+    verifier = resolve_extension_verifier(controller)
+    resolver = getattr(verifier, "resolve_metadata", None)
+    if not callable(resolver):
         return empty
     try:
-        meta = lookup(clean_id)
+        raw = resolver(plugin_id.strip())
     except Exception:
         return empty
-    if meta is None:
+    if not isinstance(raw, dict):
         return empty
-    meta_name = getattr(meta, "name", None)
-    if meta_name is not None and meta_name != clean_id:
-        return empty
-    display_name = _clean_plugin_text(
-        getattr(meta, "display_name", None),
-        _MAX_PLUGIN_DISPLAY_NAME_CHARS,
-        first_line_only=True,
-    )
-    description = _clean_plugin_text(
-        getattr(meta, "short_desc", None),
-        _MAX_PLUGIN_DESCRIPTION_CHARS,
-        first_line_only=True,
-    ) or _clean_plugin_text(
-        getattr(meta, "desc", None),
-        _MAX_PLUGIN_DESCRIPTION_CHARS,
-        first_line_only=True,
-    )
-    return {"display_name": display_name, "description": description}
+    return {
+        "display_name": _clean_plugin_text(
+            raw.get("display_name"),
+            _MAX_PLUGIN_DISPLAY_NAME_CHARS,
+            first_line_only=True,
+        ),
+        "description": _clean_plugin_text(
+            raw.get("description"),
+            _MAX_PLUGIN_DESCRIPTION_CHARS,
+            first_line_only=True,
+        ),
+    }
 
 
 def plugin_active(controller, plugin_id, plugin):
-    """Match an actual live Star, never a display name or caller-supplied ID alone."""
+    """Match an actual live extension instance via the host verifier (never ID alone)."""
     if not plugin_id or plugin is None or getattr(controller, "_terminated", False):
         return False
-    lookup = getattr(getattr(controller, "context", None), "get_registered_star", None)
-    if not callable(lookup):
+    verifier = resolve_extension_verifier(controller)
+    checker = getattr(verifier, "is_plugin_active", None)
+    if not callable(checker):
         return False
-    meta = lookup(plugin_id)
-    return (getattr(meta, "name", None) == plugin_id and getattr(meta, "activated", False) is True
-            and getattr(meta, "star_cls", None) is plugin)
+    try:
+        return bool(checker(plugin_id, plugin))
+    except Exception:
+        return False
 
 
 def gateway_status_allowed(controller, entry):
@@ -340,7 +496,7 @@ def private_window(api, selection):
     persona = bound_persona(api, session, bot_id, role_id)
     _check(persona, "persona_not_resolved")
     owner = scope.account_id
-    sid = f"{scope.platform}:FriendMessage:{scope.session_id}"
+    sid = format_host_session_id(controller, scope)
     verify = getattr(application, "private_account_link_active_binding", None)
     if callable(verify):
         active = verify({"platform": scope.platform, "account_id": scope.account_id,
@@ -680,6 +836,28 @@ class WindowGrants:
             self.api.extension_bus.clear_external_state(
                 window_id=identity["window_id"], owner_extension_id=extension_id,
             )
+        contribs = getattr(self.api, "_contributions", None)
+        if contribs is not None and sorted_caps:
+            granted_set = set(sorted_caps)
+            try:
+                for rec in list(contribs.list_diagnostics(extension_id=extension_id)):
+                    if not isinstance(rec, dict) or rec.get("status") != "needs_authorization":
+                        continue
+                    code = str(rec.get("code") or "")
+                    if code not in (
+                        "account_not_authorized",
+                        "capability_denied",
+                        "authorization_changed",
+                        "missing_window_authorization",
+                    ):
+                        continue
+                    missing = [c for c in (rec.get("missing_capabilities") or ()) if c]
+                    if (missing and set(missing) <= granted_set) or (
+                        not missing and view["requested"] and set(view["requested"]) <= granted_set
+                    ):
+                        contribs.clear_diagnostic(extension_id, method_name=str(rec.get("method_name") or ""))
+            except Exception:
+                pass
         self.api.emit_event_nowait(EXTENSION_PERMISSIONS_CHANGED_TOPIC, {"extension_id": extension_id})
         return self.dashboard(selection)
 
