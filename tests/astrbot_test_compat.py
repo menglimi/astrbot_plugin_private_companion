@@ -48,7 +48,16 @@ class HostFollowUpTestAdapter:
             asyncio.create_task(_relay())
             return receipt
 
-        turn = NS(id=target_id, session=session, steer=steer, done=False, emit=lambda _event: None)
+        turn = NS(
+            id=target_id,
+            session=session,
+            steer=steer,
+            done=False,
+            emit=lambda _event: None,
+            input=NS(event=runner_event),
+            elapsed_seconds=0.0,
+            has_emitted_visible_text=False,
+        )
         self._turns[umo] = turn
         agent_ctx = getattr(getattr(runner, "run_context", None), "context", None)
         if agent_ctx is not None:

@@ -1114,7 +1114,7 @@ def _snapshot_database(source: Path, target: Path, *,
             origin = handle
         destination = sqlite3.connect(str(target))
         try:
-            origin.backup(destination)
+            origin.backup(destination, pages=128, sleep=0.005)
             destination.commit()
             # A self-contained payload: no WAL flag, no sidecar to forget.
             mode = destination.execute("PRAGMA journal_mode = DELETE").fetchone()
@@ -1463,14 +1463,33 @@ class InstallationBackup:
         staged_main = scratch / "main.sqlite3"
         main_kind = main_source.kind
         try:
-            # Phase 1: the only artifact that needs the shared connection and its lock.
-            with self.runtime.read_snapshot() as connection:
-                schema_version = _schema_version_in(connection)
+            # Phase 1: copy the main SQLite file via its own WAL-safe read-only
+            # connection so multi-second backups never stall concurrent readers
+            # or writers behind ``read_snapshot()``, and read ``schema_version``
+            # directly from the copied snapshot so metadata and payload match
+            # without mutating ``main.sqlite3`` mtime (preserving idempotency).
+            try:
+                _snapshot_database(main_source.path, staged_main)
+            except _NotSQLiteDatabase:
+                _copy_verified(main_source.path, staged_main)
+                main_kind = "file"
+                with self.runtime.read_snapshot() as connection:
+                    schema_version = _schema_version_in(connection)
+            except BackupError:
+                with self.runtime.read_snapshot() as connection:
+                    schema_version = _schema_version_in(connection)
+                    try:
+                        _snapshot_database(main_source.path, staged_main, connection=connection)
+                    except _NotSQLiteDatabase:
+                        _copy_verified(main_source.path, staged_main)
+                        main_kind = "file"
+            else:
+                snap_conn = sqlite3.connect(str(_io_path(staged_main)), timeout=5.0)
                 try:
-                    _snapshot_database(main_source.path, staged_main, connection=connection)
-                except _NotSQLiteDatabase:
-                    _copy_verified(main_source.path, staged_main)
-                    main_kind = "file"
+                    snap_conn.row_factory = sqlite3.Row
+                    schema_version = _schema_version_in(snap_conn)
+                finally:
+                    snap_conn.close()
         except BaseException:
             _drop_sidecars(staged_main)
             staged_main.unlink(missing_ok=True)

@@ -207,7 +207,7 @@ def _inspect_core_reply_scenario(
     overrides: Mapping[str, str],
     perception: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    from astrbot_host.core_reply_perception import (
+    from companion_v2.conversation.static_contract import (
         CORE_REPLY_POLICY,
         CORE_REPLY_STYLE,
         FIRST_PERSON_THINKING_MONOLOGUE,

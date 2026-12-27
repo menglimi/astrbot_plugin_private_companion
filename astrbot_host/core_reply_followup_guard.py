@@ -1408,6 +1408,44 @@ class CoreReplyFollowUpGuard:
         return True
 
     @staticmethod
+    def _has_actively_progressing_handoff_turn(turns: Sequence[_ActiveTurn]) -> bool:
+        """Return True when a prior active turn has already entered AstrBot's core pipeline.
+
+        Covers pre-agent hooks (e.g. ``on_llm_request`` media/video understanding) that
+        legitimately run before ``on_agent_begin`` attaches a live host runner, so the
+        cross-speaker isolation queue extends cleanly up to ``live_hard_deadline`` instead
+        of prematurely timing out into AstrBot's blind FIFO session lock.
+        """
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+
+        for turn in turns:
+            if turn.finished:
+                continue
+            task = turn.owner_task
+            if task is None or task.done():
+                continue
+            ev = turn.event
+            if ev is None or _event_stopped_or_suppressed(ev):
+                continue
+            getter = getattr(ev, "get_extra", None)
+            if not callable(getter):
+                continue
+            try:
+                core_state = getter(CORE_REPLY_CONTEXT_EXTRA)
+            except Exception:
+                core_state = None
+            if not isinstance(core_state, Mapping):
+                continue
+            if core_state.get("_core_handoff_timeout") is True:
+                continue
+            if (
+                core_state.get("_core_handoff_complete") is True
+                or core_state.get("_core_request_seen") is True
+            ):
+                return True
+        return False
+
+    @staticmethod
     def _event_mentions_other_only(event: Any, bot_account_id: str | None = None) -> bool:
         """Return True when a group follow-up explicitly @-mentions someone other than the bot."""
         message_obj = getattr(event, "message_obj", None)
@@ -2831,22 +2869,28 @@ class CoreReplyFollowUpGuard:
                             break
 
                 remaining = deadline - now
+                handoff_progressing = False
                 if remaining <= 0:
-                    if (
+                    host_progressing = (
                         host_live_any
-                        and now < live_hard_deadline
                         and self._is_host_runner_actively_progressing(
                             umo, exclude_event=event, now=now,
                         )
-                    ):
+                    )
+                    handoff_progressing = (
+                        not host_progressing
+                        and self._has_actively_progressing_handoff_turn(other_group_turns)
+                    )
+                    if (host_progressing or handoff_progressing) and now < live_hard_deadline:
                         live_extensions += 1
                         deadline = min(live_hard_deadline, now + probe_step)
                         remaining = deadline - now
                         if live_extensions == 1:
                             logger.info(
                                 "[CompanionV2] 群聊前序宿主轮次仍在活跃运行，继续留在隔离队列保留多目标合并 "
-                                "event_ref=%s waited_ms=%d",
+                                "event_ref=%s stage=%s waited_ms=%d",
                                 event_ref or "unknown",
+                                "host_runner" if host_progressing else "core_handoff",
                                 round(max(0.0, now - started_at) * 1000),
                             )
                     elif (
@@ -2879,7 +2923,7 @@ class CoreReplyFollowUpGuard:
                         continue
                     remaining = min(remaining, stale_remaining)
 
-                if host_live_any and (is_head or media_bypass_eligible or remaining <= self._host_poll_interval_seconds * 2):
+                if (host_live_any or handoff_progressing) and (is_head or media_bypass_eligible or remaining <= self._host_poll_interval_seconds * 2):
                     step_timeout = min(remaining, self._host_poll_interval_seconds)
                 else:
                     step_timeout = remaining

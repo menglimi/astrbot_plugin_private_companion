@@ -247,10 +247,11 @@ def _prefetch(batch, root):
 
 
 def prefetch_sources_in_batch(runtime, batch, references):
-    """Bulk-prefetch source metadata and outgoing edges into an active validation batch.
+    """Bulk-prefetch source metadata and transitive outgoing edges into an active validation batch.
 
-    Replaces hundreds of point queries on ``sources`` and ``source_dependencies``
-    with chunked ``IN (...)`` index seeks while keeping exact validation semantics.
+    Replaces hundreds of point queries and per-node recursive CTEs on ``sources`` and
+    ``source_dependencies`` with chunked ``IN (...)`` index seeks while keeping exact
+    validation semantics.
     """
     if batch is None or not batch.active or batch.runtime is not runtime:
         return
@@ -259,57 +260,72 @@ def prefetch_sources_in_batch(runtime, batch, references):
         return
     meta_rows = batch.extras.setdefault("sources.meta_rows", {})
     aud_meta = batch.extras.setdefault("sources.audience_meta", {})
-    missing_meta = []
-    seen_meta = set()
-    missing_edges = []
-    seen_edges = set()
-    for reference in references:
-        src_key = key(reference)
-        if src_key not in meta_rows and src_key not in seen_meta:
-            seen_meta.add(src_key)
-            missing_meta.append(src_key)
-        if src_key not in batch.edges and src_key not in seen_edges:
-            seen_edges.add(src_key)
-            missing_edges.append(src_key)
-    for start in range(0, len(missing_meta), _PREFETCH_CHUNK_SIZE):
-        chunk = missing_meta[start:start + _PREFETCH_CHUNK_SIZE]
-        wanted = set(chunk)
-        unique_ids = list(dict.fromkeys(k[0] for k in chunk))
-        placeholders = ",".join("?" for _ in unique_ids)
-        rows = connection.execute(
-            f"SELECT {_SOURCE_BATCH_META_COLUMNS} FROM sources WHERE source_id IN ({placeholders})",
-            unique_ids,
-        ).fetchall()
-        found = set()
-        for row in rows:
-            row_key = (row["source_id"], row["lineage_id"], row["source_revision"])
-            if row_key in wanted:
-                found.add(row_key)
-                meta_rows[row_key] = row
-                aud_meta[row_key] = (row["recipients_json"], row["content_hash"])
-                batch.rows[row_key] = row
-        for row_key in chunk:
-            if row_key not in found:
-                meta_rows[row_key] = None
-                batch.rows[row_key] = None
-    for start in range(0, len(missing_edges), _PREFETCH_CHUNK_SIZE):
-        chunk = missing_edges[start:start + _PREFETCH_CHUNK_SIZE]
-        wanted = set(chunk)
-        unique_ids = list(dict.fromkeys(k[0] for k in chunk))
-        placeholders = ",".join("?" for _ in unique_ids)
-        edge_rows = connection.execute(
-            f"""SELECT dependent_id, dependent_lineage, dependent_revision,
-                       input_id, input_lineage, input_revision
-                FROM source_dependencies WHERE dependent_id IN ({placeholders})""",
-            unique_ids,
-        ).fetchall()
-        grouped = {row_key: [] for row_key in chunk}
-        for row in edge_rows:
-            dep_key = (row["dependent_id"], row["dependent_lineage"], row["dependent_revision"])
-            if dep_key in wanted:
-                grouped[dep_key].append((row["input_id"], row["input_lineage"], row["input_revision"]))
-        for row_key, edges in grouped.items():
-            batch.edges[row_key] = edges
+    frontier = [key(reference) for reference in references]
+    visited_frontier = set()
+    while frontier:
+        missing_meta = []
+        seen_meta = set()
+        missing_edges = []
+        seen_edges = set()
+        next_frontier = []
+        for src_key in frontier:
+            if src_key in visited_frontier:
+                continue
+            visited_frontier.add(src_key)
+            if src_key not in meta_rows and src_key not in seen_meta:
+                seen_meta.add(src_key)
+                missing_meta.append(src_key)
+            if src_key not in batch.edges:
+                if src_key not in seen_edges:
+                    seen_edges.add(src_key)
+                    missing_edges.append(src_key)
+            else:
+                for child_key in batch.edges[src_key]:
+                    if child_key not in visited_frontier:
+                        next_frontier.append(child_key)
+        for start in range(0, len(missing_meta), _PREFETCH_CHUNK_SIZE):
+            chunk = missing_meta[start:start + _PREFETCH_CHUNK_SIZE]
+            wanted = set(chunk)
+            unique_ids = list(dict.fromkeys(k[0] for k in chunk))
+            placeholders = ",".join("?" for _ in unique_ids)
+            rows = connection.execute(
+                f"SELECT {_SOURCE_BATCH_META_COLUMNS} FROM sources WHERE source_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            found = set()
+            for row in rows:
+                row_key = (row["source_id"], row["lineage_id"], row["source_revision"])
+                if row_key in wanted:
+                    found.add(row_key)
+                    meta_rows[row_key] = row
+                    aud_meta[row_key] = (row["recipients_json"], row["content_hash"])
+                    batch.rows[row_key] = row
+            for row_key in chunk:
+                if row_key not in found:
+                    meta_rows[row_key] = None
+                    batch.rows[row_key] = None
+        for start in range(0, len(missing_edges), _PREFETCH_CHUNK_SIZE):
+            chunk = missing_edges[start:start + _PREFETCH_CHUNK_SIZE]
+            wanted = set(chunk)
+            unique_ids = list(dict.fromkeys(k[0] for k in chunk))
+            placeholders = ",".join("?" for _ in unique_ids)
+            edge_rows = connection.execute(
+                f"""SELECT dependent_id, dependent_lineage, dependent_revision,
+                           input_id, input_lineage, input_revision
+                    FROM source_dependencies WHERE dependent_id IN ({placeholders})""",
+                unique_ids,
+            ).fetchall()
+            grouped = {row_key: [] for row_key in chunk}
+            for row in edge_rows:
+                dep_key = (row["dependent_id"], row["dependent_lineage"], row["dependent_revision"])
+                if dep_key in wanted:
+                    child_key = (row["input_id"], row["input_lineage"], row["input_revision"])
+                    grouped[dep_key].append(child_key)
+                    if child_key not in visited_frontier:
+                        next_frontier.append(child_key)
+            for row_key, edges in grouped.items():
+                batch.edges[row_key] = edges
+        frontier = next_frontier
 
 
 def _load_batch_node(batch, current):

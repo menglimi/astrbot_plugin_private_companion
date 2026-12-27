@@ -551,7 +551,7 @@ class PromptAdapter:
                 result["distilled_cfg_scale"] = preset.distilled_cfg_scale or 3.5
 
         if aspect_ratio and "width" not in result and "height" not in result:
-            from astrbot_host.native_extensions.image_native.types import aspect_ratio_dimensions
+            from .aspect_ratios import aspect_ratio_dimensions
 
             w, h = aspect_ratio_dimensions(
                 aspect_ratio,
