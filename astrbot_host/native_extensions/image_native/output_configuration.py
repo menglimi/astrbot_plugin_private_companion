@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from companion_v2.secret_mask import mask_proxy_url, mask_secret
+
 from .types import MAX_REFERENCE_IMAGES, NativeImageError, fingerprint
 from .local_upscale import configuration as postprocess_configuration
 
@@ -362,9 +364,6 @@ def _revision_source(value):
     return source
 
 
-from companion_v2.secret_mask import mask_proxy_url, mask_secret
-
-
 def _mask_api_key(value):
     """Return a non-reversible masked key hint (never plaintext)."""
     return mask_secret(value)
@@ -410,7 +409,7 @@ def _network(value, previous):
                                                        "proxy_api_requests"}:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
-    proxy = result.get("download_proxy", previous.get("download_proxy", ""))
+    proxy = result.get("download_proxy", "")
     use_environment_proxy = result.get("use_environment_proxy", previous.get("use_environment_proxy", False))
     proxy_api_requests = result.get("proxy_api_requests", previous.get("proxy_api_requests", False))
     result.pop("download_proxy_set", None)
@@ -418,6 +417,9 @@ def _network(value, previous):
     clear = result.pop("clear_download_proxy", False)
     if (not isinstance(proxy, str) or len(proxy) > 2048 or type(use_environment_proxy) is not bool
             or type(clear) is not bool or type(proxy_api_requests) is not bool):
+        raise NativeImageError("invalid_configuration")
+    proxy = proxy.strip()
+    if clear and proxy:
         raise NativeImageError("invalid_configuration")
     if clear:
         proxy = ""
@@ -484,6 +486,8 @@ def _connection(value, previous, *, allow_idle_unload: bool = False):
     if not isinstance(key, str) or type(clear) is not bool:
         raise NativeImageError("invalid_configuration")
     cleaned_key = _normalize_api_key(key)
+    if clear and cleaned_key:
+        raise NativeImageError("invalid_configuration")
     previous_key = previous.get("api_key", "")
     fallback_key = _normalize_api_key(previous_key) if isinstance(previous_key, str) else ""
     result["api_key"] = "" if clear else cleaned_key or fallback_key

@@ -373,6 +373,8 @@ class MultiPrivateBridge(NativePrivateBridge):
             return ""
         kind = _normalize_runtime_scope_kind(scope_kind) or _event_runtime_scope_kind(event)
         meta_name = str(getattr(getattr(event, "platform_meta", None), "name", "") or "").strip().casefold()
+        if meta_name in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS and not kind:
+            return ""
         self._store_runtime_self_id_entry(pid, aid, kind, self_id)
         if kind and meta_name not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
             self._store_runtime_self_id_entry(pid, aid, "", self_id)
@@ -403,7 +405,7 @@ class MultiPrivateBridge(NativePrivateBridge):
                 meta_name = ""
         # Scope-divergent platforms (e.g. QQ Official C2C 'unknown_selfid' vs Group mention ID)
         # must never fall back across scopes to an untyped entry; probe live scope first.
-        if not (kind and meta_name in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS):
+        if meta_name not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
             base = self._lookup_cached_or_stored_runtime_self_id(pid, aid, "")
             if base:
                 return base
@@ -575,11 +577,10 @@ class MultiPrivateBridge(NativePrivateBridge):
 
     async def capture(self, event):
         if getattr(getattr(event.message_obj, "type", None), "value", None) == "GroupMessage":
-            try:
+            captured = await self.groups.capture(event, allow_text_fallback=True)
+            if captured.is_success:
                 self.remember_runtime_self_id(event, scope_kind="group")
-            except Exception:
-                pass
-            return await self.groups.capture(event, allow_text_fallback=True)
+            return captured
         message, session, meta = event.message_obj, event.session, event.platform_meta
         if (not isinstance(event, self.event_type)
                 or getattr(getattr(message, "type", None), "value", None) != "FriendMessage"
@@ -656,10 +657,6 @@ class MultiPrivateBridge(NativePrivateBridge):
         """Keep authenticated group text when optional native media is unavailable."""
         if getattr(getattr(event.message_obj, "type", None), "value", None) != "GroupMessage":
             return Outcome.failed("host_scene_unsupported", "text-only fallback requires a native group event")
-        try:
-            self.remember_runtime_self_id(event, scope_kind="group")
-        except Exception:
-            pass
         # 文本化捕获把每个视频折成一行「[视频不可用]」，位置到那一刻就不在任何
         # 返回值里了。趁组件还在，先按 capture() 的取值规则留给请求钩子；它按窗口
         # 的视频理解开关决定要不要真的补挂。取不到位置不影响这一轮正常回复。
@@ -668,8 +665,10 @@ class MultiPrivateBridge(NativePrivateBridge):
                                     component_reader=self.groups.component_reader)
         captured = await self.groups.capture_text_only(
             event, include_parsed_forwards=include_parsed_forwards)
-        if positions and captured.is_success:
-            remember_capture(captured.unwrap(), positions)
+        if captured.is_success:
+            self.remember_runtime_self_id(event, scope_kind="group")
+            if positions:
+                remember_capture(captured.unwrap(), positions)
         return captured
 
     @staticmethod
@@ -1527,7 +1526,7 @@ class MultiHostSession:
             candidate_kinds = []
             if scope_kind:
                 candidate_kinds.append(scope_kind)
-            if not (scope_kind and meta_name_norm in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS):
+            if meta_name_norm not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
                 candidate_kinds.append("")
             for candidate_kind in candidate_kinds:
                 try:
@@ -3106,6 +3105,7 @@ class MultiHostSession:
                 context_section_snapshots = ()
                 daily_pin_date = ""
                 context_sections, expression_signal_ids = (), ()
+                cross_window_coverage = "none"
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
                 perception_style = None

@@ -17,6 +17,8 @@ def test_mask_secret_and_proxy_url_never_leak_plaintext():
     assert mask_secret("") == ""
     assert mask_secret("   ") == ""
     assert mask_secret("abc") == "••••"
+    assert mask_secret(["raw"]) == "••••"
+    assert mask_proxy_url("http://user:password@[invalid") == "••••"
     assert mask_secret("abcd12") == "••••12"
     assert mask_secret("sk-1234567890abcd") == "sk-••••abcd"
     assert mask_secret("nap_abcdef123456") == "nap_••••3456"
@@ -108,9 +110,11 @@ def test_native_extension_settings_expose_hints_preserve_on_blank_and_clear_expl
 
 def test_image_output_network_download_proxy_hint_and_roundtrip(tmp_path: Path):
     from astrbot_host.native_extensions.image_native.output_configuration import (
+        _connection,
         _network,
         public_configuration,
     )
+    from astrbot_host.native_extensions.image_native.types import NativeImageError
 
     class _FakeConfig(dict):
         def save_config(self):
@@ -150,6 +154,26 @@ def test_image_output_network_download_proxy_hint_and_roundtrip(tmp_path: Path):
     # Explicit clear removes proxy.
     cleared = _network({**net, "clear_download_proxy": True}, {"download_proxy": "http://127.0.0.1:7890"})
     assert cleared["download_proxy"] == ""
+    with pytest.raises(NativeImageError):
+        _network({"clear_download_proxy": True, "download_proxy": "https://example.org"}, {})
+    with pytest.raises(NativeImageError):
+        _connection({"clear_api_key": True, "api_key": "new"}, {})
+
+
+def test_tts_fallback_templates_do_not_copy_live_secrets(monkeypatch):
+    import sys
+    from astrbot_host import model_api
+
+    api = model_api.ModelWebAPI.__new__(model_api.ModelWebAPI)
+    provider = {"id": "voice", "type": "demo", "provider_type": "tts", "api_key": "demo-only-value",
+                "proxy": "http://user:demo-password@proxy.example.com:8080"}
+    monkeypatch.setitem(sys.modules, "astrbot.core.config.default", None)
+    monkeypatch.setattr(model_api, "ensure_breeze_provider", lambda logger: "unavailable")
+    monkeypatch.setattr(api, "_provider_manager", lambda: SimpleNamespace(providers_config=[provider]))
+    payload = api._tts_provider_payload()
+    assert "demo-only-value" not in str(payload)
+    assert "demo-password" not in str(payload)
+    assert payload["items"][0]["secret_hints"]["proxy"] == "http://••••@proxy.example.com:8080"
 
 
 def test_tts_provider_update_preserves_on_blank_and_supports_explicit_clear():
@@ -189,6 +213,8 @@ def test_tts_provider_update_preserves_on_blank_and_supports_explicit_clear():
 
     cleared = api._normalized_tts_provider_update(current, {"values": {"clear_api_key": True}}, schema_bundle)
     assert cleared["api_key"] == ""
+    with pytest.raises(TaskError):
+        api._normalized_tts_provider_update(current, {"values": {"clear_api_key": True, "api_key": "new"}}, schema_bundle)
 
 
 def test_quota_station_public_dict_exposes_masked_hints_only():

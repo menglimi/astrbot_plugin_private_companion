@@ -108,6 +108,8 @@ test("panelScope('action') restores topbar private-window selector & simple mode
 
   const parsedQuery = vm.runInContext("parseCepDeepLinkParams('?section=action&focus=cep-auth&ext=astrbot_plugin_map_companion')", ctx);
   assert.deepEqual({ ...parsedQuery }, { section: "action", focus: "cep-auth", ext: "astrbot_plugin_map_companion" });
+  assert.equal(vm.runInContext("parseCepDeepLinkParams('?section=action&focus=other')", ctx), null);
+  assert.equal(vm.runInContext("parseCepDeepLinkParams('?section=phone&focus=cep-auth').section", ctx), "action");
 
   const parsedMsg = vm.runInContext("parseCepDeepLinkParams({ section: 'action', focus: 'cep-auth', ext: 'astrbot_plugin_map_companion' })", ctx);
   assert.deepEqual({ ...parsedMsg }, { section: "action", focus: "cep-auth", ext: "astrbot_plugin_map_companion" });

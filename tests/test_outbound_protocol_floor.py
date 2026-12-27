@@ -21,6 +21,7 @@ from astrbot_host.protocol_floor_guard import (
     UNMANAGED_PROTOCOL_FLOOR_EXTRA,
     install_unmanaged_protocol_floor,
     restore_unmanaged_protocol_floor,
+    wrap_stream_with_protocol_floor,
 )
 from companion_v2.conversation.protocol_floor import (
     StreamingProtocolFloorFilter,
@@ -290,6 +291,35 @@ class OutboundProtocolFloorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("哼，测试一下就知道了。\n\n这段应该干净分段显示，绝不能漏出原始标记！", delivered)
         self.assertIn("わかったわ", delivered)
         self.assertGreaterEqual(len(ev.streamed_chunks), 2)
+
+    async def test_streaming_preserves_bracketed_words_links_and_enabled_protocols(self):
+        text = "[東京タワー] [こんにちは] [気だるげに](url) [pause](url) 你好"
+        self.assertEqual(strip_unhandled_companion_protocols(text), text)
+        floor = StreamingProtocolFloorFilter()
+        self.assertEqual("".join(floor.feed(ch) for ch in text) + floor.finish(), text)
+        for split in (True, False):
+            for voice in (True, False):
+                floor = StreamingProtocolFloorFilter(allow_split=split, allow_voice=voice)
+                raw = "甲<<PRIVATE_COMPANION_SPLIT>><pc_tts>乙</pc_tts>[[PC_SKIP]]<think>内部</think>"
+                result = "".join(floor.feed(ch) for ch in raw) + floor.finish()
+                self.assertEqual(result, "甲" + ("<<PRIVATE_COMPANION_SPLIT>>" if split else "\n\n")
+                                 + ("<pc_tts>乙</pc_tts>" if voice else "乙"))
+
+    async def test_hidden_blocks_are_opaque_even_with_markdown_and_string_tail(self):
+        raw = "甲<think>隐藏`不显示`\n```\n代码\n```\n</think>乙"
+        for size in (1, 4, len(raw)):
+            floor = StreamingProtocolFloorFilter()
+            result = "".join(floor.feed(raw[i:i+size]) for i in range(0, len(raw), size)) + floor.finish()
+            self.assertEqual(result, "甲乙")
+        floor = StreamingProtocolFloorFilter()
+        self.assertEqual(floor.feed("<think>" + "内容" * 10000 + "[debug]内部"), "")
+        self.assertLess(len(floor._pending), 100)
+        self.assertEqual(floor.finish(), "")
+
+        async def stream():
+            yield "正文["
+
+        self.assertEqual("".join([chunk async for chunk in wrap_stream_with_protocol_floor(stream())]), "正文[")
 
     async def test_streaming_preserves_markdown_code_across_arbitrary_splits(self):
         md = (

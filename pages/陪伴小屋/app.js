@@ -673,7 +673,7 @@ function syncFromHash(){
     try{history.replaceState(null,'',currentNavigationHref());}catch{}
     return;
   }
-  const deepLink=parseCepDeepLinkParams(hashQuery||window.location.search);
+  const deepLink=parseCepDeepLinkParams(hashQuery);
   if(deepLink){
     return openCepDeepLink(deepLink,{replace:true});
   }
@@ -744,6 +744,7 @@ function integrationStateCopy(id){
 }
 async function probeHost(){
   await product.connect(onProductChanged);
+  void followConfigurationLink().catch(()=>toast('无法定位指定设置，请在小屋中选择。'));
   void refreshCepPendingBadge(false);
   void window.CompanionBrandIcon?.load?.();
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先轻量只读探测；
@@ -2888,7 +2889,7 @@ function mountPanelWorkspaces(){
      真正的读写与重画都在区块自己的函数里（见 mountQzoneSection）。 */
   guarded('QQ 空间拓展',()=>{if($('#actionQzoneBody'))mountQzoneSection();});
   const grants=$('#cepAuthorizationWorkspace');
-  const activeCepDeepLink=consumeActiveCepDeepLink();
+  const activeCepDeepLink=grants&&window.CompanionCepAuthorization&&consumeActiveCepDeepLink();
   guarded('外部插件授权',()=>grants
     ?window.CompanionCepAuthorization?.mount(grants,{
       api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
@@ -2962,8 +2963,8 @@ function parseCepDeepLinkParams(source){
   const cleanSection=/^[a-z0-9_-]{1,40}$/i.test(section)?section:'';
   const cleanFocus=/^[a-z0-9_-]{1,40}$/i.test(focus)?focus:'';
   const cleanExt=/^[A-Za-z0-9._-]{1,128}$/.test(ext)?ext:'';
-  if(cleanFocus==='cep-auth'||(cleanSection==='action'&&(cleanFocus||cleanExt))){
-    return {section:cleanSection||'action',focus:cleanFocus||'cep-auth',ext:cleanExt};
+  if(cleanFocus==='cep-auth'||(cleanSection==='action'&&!focus&&cleanExt)){
+    return {section:'action',focus:'cep-auth',ext:cleanExt};
   }
   return null;
 }

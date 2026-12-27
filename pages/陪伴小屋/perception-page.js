@@ -182,6 +182,8 @@ window.CompanionPerceptionPage = (() => {
         const owner = node.dataset.perceptionForm, sectionId = node.dataset.perceptionSection;
         const previous = providers?.reality?.settings?.[sectionId];
         return {owner, sectionId, groupId:node.dataset.perceptionGroup,
+          cleared:[...node.querySelectorAll("[data-perception-clear-secret]:checked")]
+            .map(input => input.dataset.perceptionClearSecret),
           fields:[...node.querySelectorAll("[data-perception-field]")].filter(input => {
             const value = input.type === "checkbox" ? input.checked : input.type === "number" ? Number(input.value) : input.value;
             return input.type === "password" ? !!input.value : value !== previous?.[input.dataset.perceptionField];
@@ -199,7 +201,13 @@ window.CompanionPerceptionPage = (() => {
           if (input) {
             if (input.type === "checkbox") input.checked = item.checked;
             else input.value = item.value;
+            if (input.type === "password") input.dispatchEvent(new Event("input", {bubbles:true}));
           }
+        }
+        for (const box of target?.querySelectorAll("[data-perception-clear-secret]") || []) {
+          if (!draft.cleared.includes(box.dataset.perceptionClearSecret)) continue;
+          box.checked = true;
+          box.dispatchEvent(new Event("change", {bubbles:true}));
         }
       }
       const saved = [...root.querySelectorAll(`[data-perception-provider="${provider}"] [data-perception-group]`)]

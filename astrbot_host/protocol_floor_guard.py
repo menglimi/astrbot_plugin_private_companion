@@ -99,14 +99,16 @@ async def wrap_stream_with_protocol_floor(
         allow_voice=allow_voice,
         allow_reply_target=allow_reply_target,
     )
+    string_stream = False
     async for chunk in generator:
         if getattr(chunk, "type", None) in _CONTROL_TYPES:
             flushed = floor.flush_segment()
             if flushed:
-                yield MessageChain(chain=[Plain(flushed)])
+                yield flushed if string_stream else MessageChain(chain=[Plain(flushed)])
             yield chunk
             continue
         if isinstance(chunk, str):
+            string_stream = True
             visible = floor.feed(chunk)
             if visible:
                 yield visible
@@ -115,9 +117,10 @@ async def wrap_stream_with_protocol_floor(
         if not isinstance(chain, (list, tuple)):
             flushed = floor.flush_segment()
             if flushed:
-                yield MessageChain(chain=[Plain(flushed)])
+                yield flushed if string_stream else MessageChain(chain=[Plain(flushed)])
             yield chunk
             continue
+        string_stream = False
         output: list[Any] = []
         changed = False
         for component in chain:
@@ -145,7 +148,7 @@ async def wrap_stream_with_protocol_floor(
 
     trailing = floor.finish()
     if trailing:
-        yield MessageChain(chain=[Plain(trailing)])
+        yield trailing if string_stream else MessageChain(chain=[Plain(trailing)])
 
 
 def install_unmanaged_protocol_floor(

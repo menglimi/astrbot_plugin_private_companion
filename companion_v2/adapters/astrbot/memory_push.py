@@ -150,7 +150,7 @@ def _prepare_push_fields(
         value.casefold() for value in (scope_platform_id, raw_platform) if value
     }
     if scope_platform_id and platform and scope_platform_id != platform:
-        metadata.setdefault("platform_instance_id", scope_platform_id)
+        metadata["platform_instance_id"] = scope_platform_id
 
     scope_account_id = _clean_bot_id(getattr(scope_obj, "account_id", None))
     scope_bot_id = _clean_bot_id(getattr(scope_obj, "bot_id", None))
@@ -197,8 +197,8 @@ def _prepare_push_fields(
     # derived key strictly in metadata["v2_derived_bot_id"] and align owner_bot_id, bot_id,
     # and subject["id"] to the single canonical bot identifier.
     concrete_owner_bot_id = (
-        meta_runtime_self_id
-        or resolved_runtime_self_id
+        resolved_runtime_self_id
+        or meta_runtime_self_id
         or _concrete_candidate(resolved_owner_bot_id)
         or _concrete_candidate(meta_owner_bot_id)
         or _concrete_candidate(scope_account_id)
@@ -217,6 +217,8 @@ def _prepare_push_fields(
         or sanitize_memory_push_name(resolved.get("bot_name"))
     )
 
+    if resolved_runtime_self_id or meta_runtime_self_id:
+        metadata["runtime_self_id"] = owner_bot_id
     if owner_bot_id:
         metadata["owner_bot_id"] = owner_bot_id
         metadata["bot_id"] = owner_bot_id

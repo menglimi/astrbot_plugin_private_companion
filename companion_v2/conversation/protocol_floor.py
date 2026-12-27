@@ -15,18 +15,13 @@ import re
 
 import regex
 
-from .segment_control import (
-    LLM_SEGMENT_MARKER,
-    _token_matches,
-    clean_tokens,
-)
+from .segment_control import _token_matches
 from .text_processing import (
     BOUNDARY_FLAG_TAG_NAME,
     CLOSING_TAG_NAME,
     REACTION_EXPRESSION_TAG_NAME,
     REPLY_TARGET_TAG_NAME,
     TURN_DONE_TAG_NAME,
-    _CONTROL_SENTINEL_START,
     _PROTOCOL_GT,
     _PROTOCOL_LT,
     _STREAM_META_TAG_NAME,
@@ -44,23 +39,14 @@ from .voice_markup import (
     VOICE_TAG_NAME_PATTERN,
     _BODY_CUES,
     _PAUSE_NAMES,
-    strip_performance_controls,
-    strip_turn_instructions,
 )
 from .voice_reply import strip_voice_markup
 
-_BARE_KANA_STAGE_DIRECTION_RE = re.compile(
-    r"(?<!\[)[\[［](?=[^\[\]［］\r\n]{1,28}[\u3040-\u30ff\u31f0-\u31ff])"
-    r"[^\[\]［］\r\n]{2,28}[\]］](?!\]|\s*\()[ \t]?"
+# Match known delivery cues only. Bracketed Japanese words can be ordinary prose.
+_JAPANESE_CUES = ("気だるげに", "囁くように", "ささやくように", "小声で", "ため息", "息を吸う", "息を吐く")
+_JAPANESE_CUE_RE = re.compile(
+    rf"(?<![\[［])[\[［](?:{'|'.join(_JAPANESE_CUES)})[\]］](?![\]］]|\s*\()[ \t]?"
 )
-
-
-def _strip_bare_stage_directions(text: str) -> str:
-    if type(text) is not str or not text:
-        return text
-    if ("[" not in text and "［" not in text) or not re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", text):
-        return text
-    return _BARE_KANA_STAGE_DIRECTION_RE.sub("", text)
 
 
 # ---------------------------------------------------------------------------
@@ -92,8 +78,6 @@ _STRAY_VOICE_OR_INSTR_TAG_RE = re.compile(
     rf")",
     re.IGNORECASE | re.DOTALL,
 )
-
-_EMPTY_LINES_AROUND_SPLIT_RE = re.compile(r"[ \t]*\r?\n[ \t]*")
 
 
 def _all_split_spans(run: str) -> tuple[tuple[int, int], ...]:
@@ -250,7 +234,7 @@ def strip_unhandled_companion_protocols(
     if not allow_voice:
         cleaned = _map_non_code_runs(
             cleaned,
-            lambda run: _strip_bare_stage_directions(
+            lambda run: _JAPANESE_CUE_RE.sub("",
                 _strip_stray_voice_tags_from_run(strip_voice_markup(run, singsing=True))
             ),
         )
@@ -314,7 +298,7 @@ _STREAM_BRACKET_SKIP_RE = regex.compile(
 _STREAM_VOICE_CUE_RE = regex.compile(
     rf"(?:{VOICE_PROTOCOL_LT}\s*/?\s*(?:{'|'.join(_PAUSE_NAMES)})(?=[\s/>\uff1e&]|\Z)[^<\r\n]*?{VOICE_PROTOCOL_GT}"
     rf"|(?<!\[)\[(?:{'|'.join(sorted(set(_BODY_CUES) | {'singsing'}, key=len, reverse=True))})\](?!\]|\s*\()"
-    rf"|(?<!\[)[\[［](?=[^\[\]［］\r\n]{{1,28}}[\u3040-\u30ff\u31f0-\u31ff])[^\[\]［］\r\n]{{2,28}}[\]］](?!\]|\s*\()[ \t]?)",
+    rf"|{_JAPANESE_CUE_RE.pattern})",
     regex.IGNORECASE,
 )
 
@@ -352,11 +336,6 @@ def _stream_scanner(*, allow_split: bool, allow_voice: bool):
 
 # Conservative check for a dangling partial token prefix at the very end of a chunk
 # when regex partial matching needs an extra safety net (e.g. a bare `<`, `&`, `\`, `{`, `[`).
-_PARTIAL_HEAD_TOKENS = (
-    "<", "＜", "《", "&lt;", "&#", "\\<", "{{", "[[", "［",
-)
-
-
 def _trailing_partial_start(text: str, *, allow_split: bool, allow_voice: bool) -> int | None:
     """Return index of the earliest possible incomplete protocol prefix at end of *text*, or None."""
     if not text:
@@ -426,20 +405,7 @@ def _looks_like_voice_cue_head(sub: str) -> bool:
     if not inner:
         return True
     low = inner.lower()
-    # Known ASCII/Chinese body cues prefix check
-    for cue in (*_BODY_CUES, "singsing"):
-        if cue.startswith(low):
-            return True
-    # Bare Japanese kana stage direction prefix (contains kana or starts with kanji/kana up to 28 chars)
-    if re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", inner):
-        return True
-    # Short CJK bracket could turn into a kana stage direction like `[気だるげに]` after `[気`
-    if len(inner) <= 8 and all(
-        ("\u4e00" <= c <= "\u9fff") or ("\u3040" <= c <= "\u30ff") or c in "、，・ "
-        for c in inner
-    ):
-        return True
-    return False
+    return any(cue.startswith(low) for cue in (*_BODY_CUES, *_JAPANESE_CUES, "singsing"))
 
 
 class StreamingProtocolFloorFilter:
@@ -533,7 +499,7 @@ class StreamingProtocolFloorFilter:
             if self._inside_block:
                 closing = _partial_protocol_match(self._block_close_pattern, buf)
                 if closing is None or closing.partial:
-                    self._pending = buf
+                    self._pending = buf[closing.start():] if closing else ""
                     return
                 buf = buf[closing.end():]
                 self._inside_block = False
@@ -543,7 +509,7 @@ class StreamingProtocolFloorFilter:
             if self._dsml_depth > 0:
                 dsml_m = _partial_protocol_match(_STREAM_DSML_OPEN_RE, buf)
                 if dsml_m is None or dsml_m.partial:
-                    self._pending = buf
+                    self._pending = buf[dsml_m.start():] if dsml_m else ""
                     return
                 if dsml_m.group("close"):
                     self._dsml_depth = max(0, self._dsml_depth - 1)
@@ -572,15 +538,21 @@ class StreamingProtocolFloorFilter:
                 self._pending = buf[match.start():]
                 return
 
+            # A closing bracket at the chunk boundary may still be a Markdown link.
+            if not final and not self.allow_voice and match.group("vcue") and match[0][0] in "[［":
+                if not buf[match.end():].strip():
+                    self._emit_visible(out, buf[:match.start()])
+                    self._pending = buf[match.start():]
+                    return
             before = buf[:match.start()]
             # If this is a split marker, avoid emitting trailing spaces/tabs before it.
-            if match.group("split") is not None:
+            if not self.allow_split and match.group("split") is not None:
                 before = before.rstrip(" \t")
             self._emit_visible(out, before)
             raw = match.group(0)
             buf = buf[match.end():]
 
-            if match.group("split") is not None:
+            if not self.allow_split and match.group("split") is not None:
                 if self._emitted_any_visible:
                     self._pending_split_sep = True
                 self._swallow_leading_nl_after_split = True
@@ -589,7 +561,7 @@ class StreamingProtocolFloorFilter:
             if match.group("bskip") is not None:
                 continue
 
-            if match.group("vcue") is not None:
+            if not self.allow_voice and match.group("vcue") is not None:
                 continue
 
             if match.group("dsml") is not None:
@@ -610,7 +582,9 @@ class StreamingProtocolFloorFilter:
                 continue
 
             if norm_name in {"pcinstr", "pccinstr"}:
-                if not is_close and not is_self:
+                if self.allow_voice:
+                    self._emit_visible(out, raw)
+                elif not is_close and not is_self:
                     self._inside_block = True
                     self._block_close_pattern = _stream_close_pattern(r"p[\s._-]*c{1,2}[\s._-]*instr")
                 continue
@@ -735,6 +709,9 @@ class StreamingProtocolFloorFilter:
                 continue
 
             # Case 3: Normal prose (outside code spans) — detect fence opening or inline backticks.
+            # Resolve an opening or closing control tag before interpreting Markdown.
+            if ch in ("`", "~"):
+                flush_prose()
             if not self._inside_block and self._dsml_depth == 0:
                 if self._at_line_start and (ch in (" ", "`", "~") or self._fence_line_buf):
                     self._fence_line_buf += ch
@@ -869,34 +846,22 @@ class StreamingProtocolFloorFilter:
         self._pending_split_sep = False
         self._swallow_leading_nl_after_split = False
 
-        if pending:
-            if inside_block or inside_dsml:
-                match = re.search(_CONTROL_SENTINEL_START, pending)
-                if match is not None:
-                    recovered = strip_unhandled_companion_protocols(
-                        pending[match.start():],
-                        allow_split=self.allow_split,
-                        allow_voice=self.allow_voice,
-                        allow_reply_target=self.allow_reply_target,
-                    )
-                    if recovered:
-                        self._emit_visible(out, recovered)
-            else:
-                cleaned = strip_unhandled_companion_protocols(
-                    pending,
-                    allow_split=self.allow_split,
-                    allow_voice=self.allow_voice,
-                    allow_reply_target=self.allow_reply_target,
-                )
-                # Drop dangling incomplete protocol heads at EOF (e.g. truncated `<<PRIVATE_COMPANION_`).
-                if cleaned and _looks_like_truncated_protocol_eof(
-                    cleaned,
-                    allow_split=self.allow_split,
-                    allow_voice=self.allow_voice,
-                ):
-                    cleaned = ""
-                if cleaned:
-                    self._emit_visible(out, cleaned)
+        if pending and not (inside_block or inside_dsml):
+            cleaned = strip_unhandled_companion_protocols(
+                pending,
+                allow_split=self.allow_split,
+                allow_voice=self.allow_voice,
+                allow_reply_target=self.allow_reply_target,
+            )
+            # Drop dangling incomplete protocol heads at EOF (e.g. truncated `<<PRIVATE_COMPANION_`).
+            if cleaned and _looks_like_truncated_protocol_eof(
+                cleaned,
+                allow_split=self.allow_split,
+                allow_voice=self.allow_voice,
+            ):
+                cleaned = ""
+            if cleaned:
+                self._emit_visible(out, cleaned)
         return "".join(out)
 
 

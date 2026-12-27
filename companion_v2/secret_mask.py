@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 def mask_secret(value: object) -> str:
     """Return a non-reversible masked tail hint for a secret string (never plaintext)."""
+    if not isinstance(value, str):
+        return "••••" if value else ""
     raw = str(value or "").strip()
     if not raw:
         return ""
@@ -37,7 +39,7 @@ def mask_proxy_url(value: object) -> str:
     try:
         parsed = urlsplit(raw)
     except ValueError:
-        return mask_secret(raw)
+        return "••••"
     if parsed.scheme and parsed.hostname:
         host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
         try:
@@ -47,4 +49,4 @@ def mask_proxy_url(value: object) -> str:
         if parsed.username is not None or parsed.password is not None:
             return f"{parsed.scheme}://••••@{host}{port}"
         return f"{parsed.scheme}://{host}{port}"
-    return mask_secret(raw)
+    return "••••"

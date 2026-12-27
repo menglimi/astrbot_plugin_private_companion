@@ -3102,7 +3102,6 @@ def prepare_core_reply_event(
             from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
             from .core_reply_presentation import (
                 core_reply_presentation, present_core_reply_stream, presented_stream,
-                strip_internal_expression_stream,
             )
             managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
             # Do not flip delivery_guard_active before iterating a managed core

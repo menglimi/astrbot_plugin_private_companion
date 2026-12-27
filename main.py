@@ -2901,7 +2901,6 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.debug("[CompanionV2] 外部 hear_voice/gemini_stt 已接管本轮语音回复，跳过重复受理")
             return
         if not self.staging.claims(event):
-            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
             # 不是本插件的目标：这条消息从来没有进入它的预期范围，回复与否都不是
             # 它的失败，既不写台账也不出日志——平台日志不该被别人的群消息刷屏。
             if self._claims_target(event):
@@ -2910,7 +2909,6 @@ class PrivateCompanionV2StagingPlugin(Star):
                     # 启动失败）。接不了这条本该由它回的消息，是预期未回。
                     self._record_no_reply(event, self._admission_reason(), stage="admission",
                                           origin_key=self._origin_key_for_event(event))
-                install_unmanaged_protocol_floor(event)
                 return
             # 不属于任何目标（未绑定、也没配进来）的私聊：默认什么都不做，
             # 消息留给 AstrBot 自己的管线。只有配置里明确打开"婉拒陌生号"时，
@@ -2928,8 +2926,6 @@ class PrivateCompanionV2StagingPlugin(Star):
             receipt = await refuse_stranger(self.staging, event, on_outcome=observe_stranger_outcome)
             if receipt is not None:
                 suppress_default_reply(event)
-            else:
-                install_unmanaged_protocol_floor(event)
             return
         try:
             target = self.staging.target_for_event(event)
@@ -5637,6 +5633,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
             return
+        from .astrbot_host.protocol_floor_guard import restore_unmanaged_protocol_floor
+        restore_unmanaged_protocol_floor(event)
         from .astrbot_host.core_reply_image_delivery import remember_returned_generated_images
         from .astrbot_host.core_reply_steering import finish_steering_turn
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring

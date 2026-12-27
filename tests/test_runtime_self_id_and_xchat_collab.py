@@ -188,6 +188,7 @@ class RuntimeSelfIdAndMemoryPushTests(MemoryPluginDeclaration, unittest.Isolated
             get_self_id=lambda: "unknown_selfid",
         )
         self.assertEqual(bridge1.remember_runtime_self_id(c2c_event), "unknown_selfid")
+        self.assertEqual(bridge1.runtime_self_id("QQ官方", "QQ官方"), "")
         self.assertEqual(stored[_runtime_self_id_storage_key("QQ官方", "QQ官方", "private")], "unknown_selfid")
         self.assertEqual(stored[_runtime_self_id_storage_key("QQ官方", "QQ官方", "group")], "group_bot_openid_99")
         self.assertNotIn(_runtime_self_id_storage_key("QQ官方", "QQ官方"), stored)
@@ -643,6 +644,8 @@ class CrossChatCollaborationTests(unittest.TestCase):
             # Third question with unverified (source=None) reply -> must NOT attach unverified reply!
             service.record_input(conn, grp_ctx, NOW + timedelta(minutes=4), "明天天气怎么样", "g-3", source=src3, peer_count=4)
             service.record_reply(conn, grp_ctx, NOW + timedelta(minutes=4, seconds=5), text="未验证来源不应挂载", event_key="r-3")
+            service.record_reply(conn, grp_ctx, NOW + timedelta(minutes=4, seconds=10),
+                                 text="另一条群消息", event_key="r-4", source=src_r2)
 
         snap = service.snapshot(priv_ctx, NOW + timedelta(minutes=5))
         recent = snap["recent_group_activity"]

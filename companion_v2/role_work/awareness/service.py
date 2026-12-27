@@ -500,11 +500,10 @@ class RoleAwareness:
             for _later_at, _later_idx, later in timeline[pos + 1:]:
                 if later["group_id"] != item["group_id"]:
                     continue
-                if later["kind"] == "spoke":
-                    break
                 if later["kind"] == "reply" and later["topic"] and self._visible_topic(later, context, at):
                     entry["reply"] = later["topic"]
-                    break
+                # An unavailable first reply also ends this turn.
+                break
             items.append(entry)
         items.sort(key=lambda item: item["at"])
         return items[-limit:]
