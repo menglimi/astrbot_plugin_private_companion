@@ -636,6 +636,8 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 
 另感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 对表达规则自动采纳与冷却设置、中文口语节奏、情绪声学微调和语音扩展接口的贡献、[mofei-114](https://github.com/mofei-114) 对活动状态和约定回访改进的贡献，以及 [JosephTian876](https://github.com/JosephTian876) 后续实现相关改进。未通过 GitHub 合并按钮纳入的 PR 也保留在[贡献记录](docs/README.md#插件贡献者)中。
 
+感谢 [JosephTian876](https://github.com/JosephTian876) 改进流式回复、记忆归属、跨窗上下文、扩展授权与密钥草稿，感谢 [XINGCHINA2789](https://github.com/XINGCHINA2789) 修复和风天气响应处理与小屋配置搜索。感谢 [RiderCat](https://github.com/RiderCat) 和 [yazhou1zhongguo2-pixel](https://github.com/yazhou1zhongguo2-pixel) 分别定位地图扩展注册和便签翻页问题。
+
 ### 许可证
 
 本仓库当前源码采用 **陪伴插件非商业源码共享许可协议 1.0**（`LicenseRef-Private-Companion-NC-1.0`）。[许可全文](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
