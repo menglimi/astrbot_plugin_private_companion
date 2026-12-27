@@ -442,11 +442,31 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schema["required"]), set(FIELDS) - {"online_mode"})
         properties = schema["properties"]
-        self.assertEqual(properties["mood"]["properties"]["joy"]["maximum"], 10)
-        self.assertIn("applicable", properties["cycle"]["properties"]["applicability"]["enum"])
+        mood_object = next(branch for branch in properties["mood"]["anyOf"] if branch.get("type") == "object")
+        cycle_object = next(branch for branch in properties["cycle"]["anyOf"] if branch.get("type") == "object")
+        self.assertEqual(mood_object["properties"]["joy"]["maximum"], 10)
+        self.assertIn("applicable", cycle_object["properties"]["applicability"]["enum"])
+        self.assertIn("description", cycle_object["required"])
+        self.assertEqual(cycle_object["properties"]["description"]["type"], ["string", "null"])
+        self.assertNotIn("format", schema["properties"]["conditions"]["items"]["properties"]["expires_at"])
+        self.assertEqual(properties["health_level"]["type"], ["string", "null"])
         self.assertEqual(properties["conditions"]["items"]["required"], ["kind", "text", "expires_at"])
         self.assertEqual(properties["review_after_minutes"]["maximum"], 10080)
         self.assertIn("bedroom", properties["room_category"]["enum"])
+
+        def validate_anthropic_schema_shape(value):
+            if isinstance(value, dict):
+                if "enum" in value:
+                    self.assertIn("type", value)
+                if isinstance(value.get("type"), list) and "object" in value["type"]:
+                    self.assertFalse({"properties", "required", "maxLength"}.intersection(value))
+                for child in value.values():
+                    validate_anthropic_schema_shape(child)
+            elif isinstance(value, list):
+                for child in value:
+                    validate_anthropic_schema_shape(child)
+
+        validate_anthropic_schema_shape(schema)
         self.assertIn("须有明确确认或执行回执，不可仅凭时间流逝推断", envelope.original.user_instruction)
         replay = await app.state_maintenance.run(context, "原角色人格提示", "manual")
         self.assertTrue(replay["replayed"])
@@ -668,6 +688,8 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             {"health_level": "well"},  # removed because the associated text is absent
             {"room_category": "bogus"}, {"cycle": {"applicability": "bogus"}},
             {"mood": {"joy": "oops", "intensity": {}}},
+            {"mood": {"intensity": None}},
+            {"mood": {"intensity": ""}},
         )
         for index, payload in enumerate(invalid):
             with self.subTest(payload=payload):

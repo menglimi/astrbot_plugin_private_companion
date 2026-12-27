@@ -248,7 +248,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
     return replace(base, context=SealedForegroundContext(materials, (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
                    output_format="proactive_contact", response_format="json_object",
-                   response_schema_json=json.dumps(contact_schema(staged_write=True)))
+                   response_schema_json=json.dumps(contact_schema(staged_write=True, official_alert=official_alert)))
 
 
 def write_output(text, confidence, *, tolerate_minor=False):

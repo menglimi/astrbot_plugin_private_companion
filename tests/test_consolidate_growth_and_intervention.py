@@ -570,9 +570,13 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             raise AssertionError(f"unexpected format {fmt}")
 
         self.model_behavior = model
-        outcomes = await execute_both_interventions(
-            app, context, instruction, "both-req-fallback", expected_input_epoch=0,
-        )
+        discard = app.gateway.ledger.discard
+        with patch.object(app.gateway.ledger, "discard", wraps=discard) as discard_spy:
+            outcomes = await execute_both_interventions(
+                app, context, instruction, "both-req-fallback", expected_input_epoch=0,
+            )
+        self.assertEqual(discard_spy.call_count, 1)
+        self.assertTrue(discard_spy.call_args.args[0])
 
         self.assertEqual(call_order, ["combined", "state", "calendar"])
         self.assertEqual([item["state"] for item in outcomes], ["succeeded", "succeeded"])
@@ -627,6 +631,11 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             with self.assertRaises(TaskError) as err:
                 parse_combined_intervention_output(bad, calendar_job={})
             self.assertEqual(err.exception.code, "combined_intervention_output_invalid")
+
+    def test_combined_state_normalization_is_owned_by_state_maintenance(self):
+        with self.assertRaises(TypeError):
+            parse_combined_intervention_output('{"state": {}, "calendar_changes": []}',
+                                               calendar_job={}, normalize_state=False)
 
     def test_sequential_fallback_never_amplifies_provider_outage_or_unknown_usage(self):
         from companion_v2.role_work.combined_intervention import _should_fallback_sequential

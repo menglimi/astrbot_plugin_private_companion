@@ -1001,6 +1001,19 @@ _PROACTIVE_OPTIONAL_TEXT_FIELDS = (
 )
 
 
+_SELF_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "in_character": {"type": "boolean"},
+        "intrusive_risk": {"type": "string", "enum": sorted(SELF_CHECK_RISKS)},
+        "send_decision": {"type": "string", "enum": sorted(SELF_CHECK_DECISIONS)},
+        "reason": {"type": "string", "maxLength": 240},
+    },
+    "required": ["in_character", "intrusive_risk", "send_decision", "reason"],
+    "additionalProperties": False,
+}
+
+
 def contact_schema(*, plan=False, staged_write=False, official_alert=False):
     properties = {
         "decision": {"type": "string", "enum": ["send", "skip"]},
@@ -1014,8 +1027,11 @@ def contact_schema(*, plan=False, staged_write=False, official_alert=False):
             properties[key] = {"type": "array", "items": {"type": "string"}, "maxItems": 6}
     else:
         required.append("text")
-        allowed = _allowed_contact_fields(official_alert=official_alert or None, staged_write=staged_write)
-        properties["self_check"] = {"type": "object"}
+        allowed = set(_allowed_contact_fields(official_alert=official_alert or None, staged_write=staged_write))
+        if staged_write and not official_alert:
+            allowed.difference_update({"coverage", "coverage_quote"})
+        properties["self_check"] = _SELF_CHECK_SCHEMA
+        properties["image_subject_mode"] = {"type": "string", "enum": list(PROACTIVE_IMAGE_SUBJECT_MODES)}
         properties.update({key: {"type": "boolean"} for key in _PROACTIVE_BOOL_FIELDS})
         properties = {key: properties.get(key, {"type": "string"}) for key in sorted(allowed)}
     return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}

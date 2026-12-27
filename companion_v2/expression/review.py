@@ -62,10 +62,12 @@ def _review_result(raw, original, claims, protected_statements):
     text = value["text"].strip()
     if value["decision"] == "unchanged":
         return original
-    if (not text or len(text) > min(65536, max(256, len(original) * 2))
+    if not text:
+        return None
+    if (len(text) > min(65536, max(256, len(original) * 2))
             or any(statement in original and statement not in text for statement in (
                 *(claim.statement for claim in claims), *protected_statements))):
-        return None
+        return original
     return text
 
 

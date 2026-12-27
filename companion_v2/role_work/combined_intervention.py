@@ -26,10 +26,7 @@ from companion_v2.agenda.planning_output import (
 )
 from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.execution.models import TaskError, digest, encode_prompt
-from companion_v2.role_work.state.model_wire import (
-    LOCATION_ENUM_FORMAT_HINT,
-    sanitize_location_enums,
-)
+from companion_v2.role_work.state.model_wire import LOCATION_ENUM_FORMAT_HINT
 
 
 logger = logging.getLogger(__name__)
@@ -135,7 +132,7 @@ def combined_calendar_material(calendar_job) -> PromptMaterial:
     return PromptMaterial(CALENDAR_OWNER, "planning_material", encode_prompt(calendar_job["material"]))
 
 
-def parse_combined_intervention_output(raw_text: str, *, calendar_job, normalize_state=True):
+def parse_combined_intervention_output(raw_text: str, *, calendar_job):
     """Validate top-level ``{state, calendar_changes}`` and delegate calendar checks to ``parse_intervention``."""
     data = _decode_json_object(raw_text)
     if (
@@ -147,9 +144,6 @@ def parse_combined_intervention_output(raw_text: str, *, calendar_job, normalize
             "combined_intervention_output_invalid",
             "combined intervention output must provide state object and calendar_changes list",
         )
-    # Maintenance tracks explicit nulls before applying the same normalization.
-    if normalize_state:
-        sanitize_location_enums(data["state"])
     calendar_items, calendar_rejected = parse_intervention({"changes": data["calendar_changes"]}, calendar_job)
     return data["state"], calendar_items, calendar_rejected
 

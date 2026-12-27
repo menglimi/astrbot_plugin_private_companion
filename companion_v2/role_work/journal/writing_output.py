@@ -73,7 +73,7 @@ _DRAFT_SCHEMA = _object_schema({
     "body": {"type": "string"},
     "form": {"type": "string"},
     "recall": {"type": "null"},
-    "afterglow": {"type": "string", "const": ""},
+    "afterglow": {"type": "string", "enum": [""]},
 })
 _DRAFT_REQUIRED_FIELDS = frozenset(_DRAFT_SCHEMA["required"])
 _DRAFT_ALLOWED_FIELDS = _DRAFT_REQUIRED_FIELDS | frozenset({"derivatives"})
@@ -131,7 +131,7 @@ def draft_output(text, job):
 
 
 def parse_derivatives_value(value, parent):
-    if not isinstance(value, dict) or value.keys() != DERIVATIVES_SCHEMA["properties"].keys():
+    if not isinstance(value, dict) or set(value) != {"summary", "dream_fragments", "continuity"}:
         raise ValueError("derived result must contain only its material fields")
     fragments = value["dream_fragments"]
     if not isinstance(fragments, list) or len(fragments) > _MAX_DREAM_FRAGMENTS:
@@ -139,7 +139,7 @@ def parse_derivatives_value(value, parent):
     texts, origins = [], []
     known = {item.material_id for item in parent.draft.materials}
     for fragment in fragments:
-        if not isinstance(fragment, dict) or fragment.keys() != _FRAGMENT_SCHEMA["properties"].keys():
+        if not isinstance(fragment, dict) or set(fragment) != {"text", "material_ids"}:
             raise ValueError("fragment must retain its provenance")
         ids = fragment["material_ids"]
         if (not isinstance(ids, list) or any(not isinstance(item, str) or item not in known for item in ids)

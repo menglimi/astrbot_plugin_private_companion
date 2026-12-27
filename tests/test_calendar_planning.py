@@ -13,7 +13,8 @@ from companion_v2.agenda.planning import KIND, CalendarPlanning, planning_profil
 from companion_v2.agenda.planning_config import configured_annual_calendars, planning_values
 from companion_v2.agenda.planning_inputs import capture, validate, MATERIAL_CHARS, planning_calendar_context
 from companion_v2.agenda.planning_output import (
-    INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality, parse_output, planning_schema_hint,
+    _ALLOWED_PLAN_ITEM_KEYS, INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality,
+    parse_output, planning_schema_hint,
 )
 from companion_v2.agenda.planning import _is_meal_block
 from companion_v2.configuration.models import ConfigurationError
@@ -206,6 +207,40 @@ class PlanningOutputTests(unittest.TestCase):
                 self.assertFalse(validate_against_schema_hint({"changes": [{"action": action}]}, schema))
         self.assertTrue(validate_against_schema_hint({"changes": [{}]}, schema))
         self.assertTrue(validate_against_schema_hint({"changes": [{"action": "delete"}]}, schema))
+
+    def test_planning_schemas_cover_allowed_item_and_intervention_fields_and_stay_anthropic_safe(self):
+        def walk(node):
+            if isinstance(node, dict):
+                yield node
+                for val in node.values():
+                    yield from walk(val)
+            elif isinstance(node, list):
+                for item in node:
+                    yield from walk(item)
+
+        for mode in ("daily", "horizon"):
+            schema = planning_schema_hint(mode, include_outfit=mode == "daily")
+            item_props = schema["properties"]["items"]["items"]["properties"]
+            self.assertEqual(set(item_props), set(_ALLOWED_PLAN_ITEM_KEYS))
+            for node in walk(schema):
+                self.assertNotIn("const", node)
+                if "enum" in node:
+                    self.assertIn("type", node)
+                    self.assertNotIn(None, node["enum"])
+                if isinstance(node.get("type"), list):
+                    self.assertFalse(set(node) & {"properties", "required", "maxLength", "minLength"})
+
+        intervention = planning_schema_hint("intervention")
+        change_props = intervention["properties"]["changes"]["items"]["properties"]
+        for field in ("presence", "interruptibility", "activity_kind", "room_category", "outing_kind"):
+            self.assertIn(field, change_props)
+        for node in walk(intervention):
+            self.assertNotIn("const", node)
+            if "enum" in node:
+                self.assertIn("type", node)
+                self.assertNotIn(None, node["enum"])
+            if isinstance(node.get("type"), list):
+                self.assertFalse(set(node) & {"properties", "required", "maxLength", "minLength"})
 
     def test_empty_plan_is_allowed_and_unfinished_json_is_not_inferred(self):
         self.assertEqual(parse_output('{"items":[]}', self.job()), ([], ()))

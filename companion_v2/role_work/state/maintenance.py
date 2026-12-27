@@ -2541,8 +2541,6 @@ class StateMaintenance:
         optional or recoverable slots. Returns the model-supplied fields that
         did not fall back, independently of whether their values changed.
         """
-        if type(data) is not dict:
-            raise TaskError("role_state_contract", "provide a state object")
         prev = previous_values if isinstance(previous_values, Mapping) else None
 
         unknown_keys = sorted(key for key in data if key not in PERSONA_STATE_FIELDS)
@@ -2574,8 +2572,6 @@ class StateMaintenance:
                 logger.debug("[CompanionV2] 状态维护温和截断 presence original_len=%d new_len=%d",
                              len(raw_presence), len(bounded_presence))
             data["presence"] = bounded_presence
-        elif data.get("presence") is not None:
-            supplied.discard("presence")
 
         for text_field in ("hunger", "health", "sleep", "busy", "location"):
             if text_field not in data or data[text_field] is None:
@@ -2642,8 +2638,6 @@ class StateMaintenance:
                         data["cycle"] = copy.deepcopy(prev["cycle"])
                     else:
                         data["cycle"] = coerced_cycle
-            elif type(raw_cycle) is not str:
-                supplied.discard("cycle")
 
         if "conditions" in data:
             raw_conditions = data["conditions"]
@@ -2792,7 +2786,6 @@ class StateMaintenance:
         else:
             raw_int = raw_mood.get("intensity")
             if raw_int is None:
-                authored = True
                 intensity = None
             elif type(raw_int) is str:
                 norm_int = raw_int.strip().lower()
@@ -2800,7 +2793,6 @@ class StateMaintenance:
                     authored = True
                     intensity = norm_int
                 elif norm_int in ("", "none", "null"):
-                    authored = True
                     intensity = None
                 else:
                     intensity = prev_intensity
@@ -2936,43 +2928,43 @@ class StateMaintenance:
             **_STATE_OUTPUT_SCHEMA_HINT["properties"],
             **{field: {"type": ["string", "null"], "maxLength": 8 if field == "presence" else 256}
                for field in ("hunger", "health", "sleep", "busy", "location", "presence")},
-            **{field: {"enum": [*sorted(values), None]}
+            **{field: {"type": ["string", "null"], "enum": [*sorted(values), None]}
                for field, values in {**STATUS_LEVELS, **LOCATION_ENUMS, "online_mode": ONLINE_MODES}.items()},
-            "mood": {
-                "type": ["object", "string", "null"], "maxLength": 256,
-                "required": ["baseline", *mood.AXES, "intensity"], "additionalProperties": False,
-                "properties": {
+            "mood": {"anyOf": [
+                {"type": "object", "required": ["baseline", *mood.AXES, "intensity"],
+                 "additionalProperties": False, "properties": {
                     **{axis: {"type": "integer", "minimum": mood.MINIMUM, "maximum": mood.MAXIMUM}
                        for axis in ("baseline", *mood.AXES)},
-                    "intensity": {"enum": [*mood.INTENSITIES, None]},
+                    "intensity": {"type": ["string", "null"], "enum": [*mood.INTENSITIES, None]},
                     "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
-                },
-            },
-            "cycle": {
-                "type": ["object", "string", "null"], "maxLength": 256,
-                "required": ["applicability"], "additionalProperties": False,
-                "properties": {
-                    "applicability": {"enum": list(cycle.APPLICABILITY)},
+                }},
+                {"type": "string", "maxLength": 256}, {"type": "null"},
+            ]},
+            "cycle": {"anyOf": [
+                {"type": "object", "required": ["applicability", "description"],
+                 "additionalProperties": False, "properties": {
+                    "applicability": {"type": "string", "enum": list(cycle.APPLICABILITY)},
                     "description": {"type": ["string", "null"], "maxLength": 256},
-                    "feeling": {
-                        "type": ["object", "null"], "required": ["episode_id", "trend"],
-                        "additionalProperties": False,
-                        "properties": {
+                    "feeling": {"anyOf": [
+                        {"type": "object", "required": ["episode_id", "trend"],
+                         "additionalProperties": False, "properties": {
                             "episode_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
-                            "trend": {"enum": list(cycle_feelings.TRENDS)},
-                        },
-                    },
-                },
-            },
+                            "trend": {"type": "string", "enum": list(cycle_feelings.TRENDS)},
+                        }},
+                        {"type": "null"},
+                    ]},
+                }},
+                {"type": "string", "maxLength": 256}, {"type": "null"},
+            ]},
             "conditions": {
                 "type": "array", "maxItems": 16,
                 "items": {
                     "type": "object", "required": ["kind", "text", "expires_at"],
                     "additionalProperties": False,
                     "properties": {
-                        "kind": {"enum": sorted(_CONDITION_KINDS)},
+                        "kind": {"type": "string", "enum": sorted(_CONDITION_KINDS)},
                         "text": {"type": "string", "minLength": 1, "maxLength": 512},
-                        "expires_at": {"type": ["string", "null"], "format": "date-time"},
+                        "expires_at": {"type": ["string", "null"]},
                     },
                 },
             },
@@ -3242,7 +3234,7 @@ class StateMaintenance:
                     raise TaskError("combined_intervention_output_invalid",
                                     "combined intervention needs a complete response")
                 data, calendar_items, calendar_rejected = parse_combined_intervention_output(
-                    result.draft.text, calendar_job=combined_cal, normalize_state=False)
+                    result.draft.text, calendar_job=combined_cal)
                 after_minutes = review_appointment.minutes(data.pop("review_after_minutes", None))
                 logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
                              run.task.task_id, data)
