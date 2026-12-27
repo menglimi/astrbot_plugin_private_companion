@@ -1,7 +1,7 @@
 """Contact expression remains a persona decision; evidence and intent are data."""
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import json
 import logging
 import math
@@ -903,6 +903,10 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None,
     latest_dialogue = latest(dialogue_parsed)
     latest_user = latest(dialogue_parsed, "user")
     latest_proactive = latest(proactive_parsed)
+    gap_anchor = latest_dialogue or most_recent
+    gap_minutes = age_minutes(gap_anchor) if gap_anchor is not None else 0
+    crossed_local_day = False
+    crossed_overnight = False
     timing = {
         "latest_message_role": most_recent[0],
         "latest_message_at": most_recent[1].isoformat(),
@@ -923,6 +927,18 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None,
         except Exception:
             local_zone = None
         if local_zone is not None:
+            now_local = now.astimezone(local_zone)
+            anchor_local = gap_anchor[1].astimezone(local_zone) if gap_anchor is not None else now_local
+            crossed_local_day = now_local.date() > anchor_local.date()
+            crossed_overnight = bool(
+                (crossed_local_day and gap_minutes >= 240)
+                or (
+                    not crossed_local_day
+                    and anchor_local.time() < time(5, 30)
+                    and now_local.hour >= 6
+                    and gap_minutes >= 240
+                )
+            )
             timing.update({
                 "latest_message_local_at": most_recent[1].astimezone(local_zone).isoformat(),
                 "latest_assistant_message_local_at": (
@@ -938,6 +954,21 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None,
                     latest_proactive[1].astimezone(local_zone).isoformat() if latest_proactive else None
                 ),
             })
+    if gap_minutes > 720:
+        dialogue_gap_band = "long"
+    elif crossed_overnight:
+        dialogue_gap_band = "overnight"
+    elif gap_minutes < 30:
+        dialogue_gap_band = "fresh"
+    elif gap_minutes < 120:
+        dialogue_gap_band = "short"
+    elif gap_minutes < 360:
+        dialogue_gap_band = "medium"
+    else:
+        dialogue_gap_band = "long"
+    timing["crossed_local_day"] = crossed_local_day
+    timing["crossed_overnight"] = crossed_overnight
+    timing["dialogue_gap_band"] = dialogue_gap_band
     return timing
 
 
@@ -1248,11 +1279,27 @@ def contact_output(text, *, official_alert=None, require_confidence=False, toler
     if tolerate_minor:
         data = coerce_contact_decision_data(raw_data, official_alert=official_alert, staged_write=False)
     else:
-        if set(raw_data) - allowed:
+        filtered_raw = raw_data
+        # Tolerate optional bounded ``avoid`` list on explicit ``skip`` so prompts
+        # shared between two-stage planning and single-stage contact never trip schema validation.
+        if (
+            raw_data.get("decision") == "skip"
+            and "avoid" in raw_data
+            and (
+                raw_data["avoid"] is None
+                or (
+                    type(raw_data["avoid"]) is list
+                    and len(raw_data["avoid"]) <= 6
+                    and all(type(item) is str and len(item) <= 300 for item in raw_data["avoid"])
+                )
+            )
+        ):
+            filtered_raw = {k: v for k, v in raw_data.items() if k != "avoid"}
+        if set(filtered_raw) - allowed:
             raise ValueError("contact output must use its explicit decision and bounded text contract")
         # Normalize optional fields explicitly emitted as null/None by strict-schema or
         # degraded providers while keeping required keys strictly validated.
-        data = normalize_contact_decision_data(raw_data, required_keys=required)
+        data = normalize_contact_decision_data(filtered_raw, required_keys=required)
     confidence = data.get("decision_confidence")
     if (not required.issubset(data)
             or data["decision"] not in ("send", "skip") or not isinstance(data["text"], str)

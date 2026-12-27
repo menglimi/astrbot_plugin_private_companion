@@ -571,9 +571,21 @@ class ProactiveContacts:
         if coordinator is not None:
             return coordinator
         schedule = getattr(self, "schedule", None)
+        if schedule is not None:
+            bound = getattr(schedule, "_linked_coordinator", None)
+            if bound is not None:
+                return bound
+        from .linked_group import LinkedProactiveCoordinator
+        router = getattr(getattr(self, "delivery", None), "private_account_router", None)
+        if router is not None:
+            return LinkedProactiveCoordinator(
+                self.runtime,
+                resolve_context=getattr(router, "resolve", None),
+                check_persona=getattr(getattr(router, "app", None), "private_account_link_persona", None),
+                account_available=getattr(router, "available", None),
+            )
         if schedule is not None and callable(getattr(schedule, "_linked_coordinator_instance", None)):
             return schedule._linked_coordinator_instance()
-        from .linked_group import LinkedProactiveCoordinator
         return LinkedProactiveCoordinator(self.runtime)
 
     def _suppression_contexts(self, context, *, preferences=None, at=None):
@@ -2672,6 +2684,41 @@ class ProactiveContacts:
                 break
         return tuple(facts)
 
+    def _has_group_user_input_after(self, context, since_stamp: str, *, at=None) -> bool:
+        """True if this window or any cross-platform suppression peer received user input after ``since_stamp``."""
+        if self._has_user_input_after(context, since_stamp):
+            return True
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return False
+        try:
+            coordinator, _rg, peers = self._suppression_contexts(context, at=at)
+        except Exception:
+            return False
+        if len(peers) <= 1:
+            return False
+        for peer in peers:
+            if peer.key == context.key:
+                continue
+            if self._has_user_input_after(peer, since_stamp):
+                return True
+        try:
+            since_dt = normalize_utc(datetime.fromisoformat(since_stamp), field="defer input cutoff")
+            rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
+            snap = coordinator.group_latest_activity(
+                context, peers, at=at or self.tasks.now(), rhythm=rhythm, history=self.history,
+            )
+            latest_input_raw = (
+                snap.get("latest_input_at")
+                if isinstance(snap, Mapping)
+                else getattr(snap, "latest_input_at", None)
+            )
+            latest_dt = self._parse_utc_iso(latest_input_raw)
+            if latest_dt is not None and latest_dt > since_dt:
+                return True
+        except Exception:
+            pass
+        return False
+
     def skip_cooldown_state(self, context, *, purpose, thought_id=None, automatic_origin=None, at=None):
         """Return cooldown details when repeated skips should pause new attempts.
 
@@ -2739,15 +2786,59 @@ class ProactiveContacts:
                             "cooldown_until": newest_at + window,
                         }
 
-        has_event_trigger = isinstance(automatic_origin, dict) and any(
-            isinstance(key, str) and key not in _COOLDOWN_EXEMPT_EVENT_TRIGGERS and key.endswith("_event") and value is not None
-            for key, value in automatic_origin.items()
-        )
-        # Per-window hourly hard cap across automatic proactive attempts (exempts explicit reminders).
         is_explicit_reminder = (
             isinstance(automatic_origin, dict)
             and automatic_origin.get("reminder_voice_event") is not None
         )
+        has_event_trigger = isinstance(automatic_origin, dict) and any(
+            isinstance(key, str) and key not in _COOLDOWN_EXEMPT_EVENT_TRIGGERS and key.endswith("_event") and value is not None
+            for key, value in automatic_origin.items()
+        )
+        # Honor an explicit Stage-1 short deferral (defer_minutes 15..180) on voluntary
+        # contacts; clears immediately once fresh user input arrives and never blocks urgent events.
+        if not has_event_trigger and not is_explicit_reminder:
+            defer_scan_cutoff = stamp(at_utc - timedelta(minutes=185))
+            peer_keys = [context.key]
+            try:
+                _coord, _rg, peers = self._suppression_contexts(context, at=at_utc)
+                for peer in peers:
+                    pkey = getattr(peer, "key", None)
+                    if pkey and pkey not in peer_keys:
+                        peer_keys.append(pkey)
+            except Exception:
+                pass
+            placeholders = ",".join("?" for _ in peer_keys)
+            latest_defer_row = self.runtime.read_one(
+                f"""SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key IN ({placeholders})
+                     AND created_at >= ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND json_extract(record_json, '$.decision') = 'skip'
+                     AND json_extract(record_json, '$.defer_until') IS NOT NULL
+                   ORDER BY created_at DESC LIMIT 1""",
+                (*peer_keys, defer_scan_cutoff),
+            )
+            if latest_defer_row is not None:
+                try:
+                    defer_doc = json.loads(latest_defer_row["record_json"])
+                    raw_defer_until = defer_doc.get("defer_until") if isinstance(defer_doc, dict) else None
+                    if isinstance(raw_defer_until, str) and raw_defer_until:
+                        defer_until_dt = normalize_utc(
+                            datetime.fromisoformat(raw_defer_until),
+                            field="plan defer timestamp",
+                        )
+                        if (at_utc < defer_until_dt
+                                and not self._has_group_user_input_after(
+                                    context, latest_defer_row["created_at"], at=at_utc,
+                                )):
+                            return {
+                                "gate": "plan_defer_cooldown",
+                                "skip_reason": "pre_compose_skip_cooldown",
+                                "cooldown_until": defer_until_dt,
+                            }
+                except (TypeError, ValueError):
+                    pass
+        # Per-window hourly hard cap across automatic proactive attempts (exempts explicit reminders).
         hourly_cap = getattr(self, "hourly_window_cap", PROACTIVE_WINDOW_HOURLY_CAP)
         if not is_explicit_reminder and isinstance(hourly_cap, int) and hourly_cap > 0:
             hour_cutoff = at_utc - timedelta(hours=1)
@@ -3885,6 +3976,15 @@ class ProactiveContacts:
                     local_weekday=local_fields.get("weekday", ""),
                     local_time=local_fields.get("local_time", ""),
                     minutes_since_latest_dialogue=moment_gap_mins,
+                    crossed_overnight=bool(
+                        isinstance(moment_timing, dict) and moment_timing.get("crossed_overnight")
+                    ),
+                    crossed_local_day=bool(
+                        isinstance(moment_timing, dict) and moment_timing.get("crossed_local_day")
+                    ),
+                    dialogue_gap_band=str(
+                        moment_timing.get("dialogue_gap_band") or ""
+                    ) if isinstance(moment_timing, dict) else "",
                     role_local_time=role_local_time,
                     role_period=role_period,
                     angle=str((job.plan or {}).get("angle") or ""),
@@ -3893,6 +3993,7 @@ class ProactiveContacts:
                     facts=plan_facts,
                     avoid=tuple((job.plan or {}).get("avoid") or ()),
                     posture=selected_posture,
+                    body_chars_limit=int(proactive_rhythm.body_chars(preferences) or 0),
                     voice_available=effective_voice_for_moment,
                     always_voice=bool(effective_always_voice or plan_wants_voice),
                     voice_language=getattr(job.voice_policy, "language", "zh") if job.voice_policy else "zh",
@@ -4425,6 +4526,11 @@ class ProactiveContacts:
             document["compose_protocol"] = "reactive_continuation_v2" if use_reactive_prose else "legacy_json"
             if reactive_prefix_source is not None:
                 document["reactive_prefix_source"] = reactive_prefix_source
+            if body is None and isinstance(job.plan, dict):
+                raw_defer = job.plan.get("defer_minutes")
+                if type(raw_defer) is int and 15 <= raw_defer <= 180:
+                    document["defer_minutes"] = raw_defer
+                    document["defer_until"] = stamp(at + timedelta(minutes=raw_defer))
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
                 # Resolve persona soul profile before opening any read-only

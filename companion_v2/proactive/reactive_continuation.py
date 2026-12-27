@@ -1201,6 +1201,9 @@ class ReactiveContinuationBuilder:
         local_weekday: str = "",
         local_time: str = "",
         minutes_since_latest_dialogue: int | float | None = None,
+        crossed_overnight: bool = False,
+        crossed_local_day: bool = False,
+        dialogue_gap_band: str = "",
         role_local_time: str = "",
         role_period: str = "",
         angle: str = "",
@@ -1209,6 +1212,7 @@ class ReactiveContinuationBuilder:
         facts: Sequence[str] = (),
         avoid: Sequence[str] = (),
         posture: str | None = None,
+        body_chars_limit: int = 0,
         voice_available: bool = False,
         always_voice: bool = False,
         voice_language: str = "zh",
@@ -1219,21 +1223,51 @@ class ReactiveContinuationBuilder:
         news_hint: str = "",
         max_chars: int = MAX_PROACTIVE_MOMENT_CHARS,
     ) -> str:
-        """Render the ephemeral ``<= 350``-char natural Chinese ``<proactive_moment>`` user tail."""
+        """Render the ephemeral ``<= 350``-char natural Chinese ``<proactive_moment>`` user tail.
+
+        Budget priority guarantees that safety-critical user veto boundaries
+        (``avoid``) are ALWAYS reserved ahead of optional scene decoration or
+        posture hints so vetoes (e.g. ``"先别去"``) can never be truncated away.
+        """
         budget = max(120, min(MAX_PROACTIVE_MOMENT_CHARS, int(max_chars)))
 
-        # Line 1: time & relative dialogue gap.
+        # Line 1 (Priority 1): time, relative dialogue gap, and overnight boundary marker.
         clock_bits = " ".join(bit for bit in (local_weekday.strip(), local_time.strip()) if bit)
         gap_note = _format_gap_cn(minutes_since_latest_dialogue)
+        band = str(dialogue_gap_band or "").strip().lower()
+        effective_overnight = bool(crossed_overnight or band in ("overnight", "overnight_reset"))
         time_line = f"此刻 {clock_bits}" if clock_bits else "此刻"
-        if gap_note:
-            time_line += f"（{gap_note}）"
+        boundary_note = (
+            "已跨夜"
+            if effective_overnight
+            else (
+                "已跨日"
+                if crossed_local_day and not gap_note
+                else ("隔较久" if band == "long" and not gap_note else "")
+            )
+        )
+        gap_parts = [part for part in (gap_note, boundary_note) if part]
+        if gap_parts:
+            time_line += f"（{'·'.join(gap_parts)}）"
         if role_local_time:
             role_clock = f"{role_period}{role_local_time}".strip()
             time_line += f"，你当地时间 {role_clock}"
         time_line += "。"
 
-        # Line 2: concise live state/scene/evidence/warmth.
+        # Line 2 (Priority 2 — HARD PROTECTED): user veto / avoid boundaries (up to 3 x 36 chars).
+        clean_avoid = [
+            _WHITESPACE_COLLAPSE_RE.sub(" ", item.strip())[:36]
+            for item in (avoid or ())
+            if isinstance(item, str) and item.strip()
+        ][:3]
+        avoid_line = ("避开：" + "、".join(clean_avoid) + "。") if clean_avoid else ""
+
+        # Line 3 (Priority 3): micro-hook / angle.
+        hook_text = (angle or thought_summary or "").strip()
+        hook_text = _WHITESPACE_COLLAPSE_RE.sub(" ", hook_text)[:88]
+        hook_line = f"切口：{hook_text}。" if hook_text else ""
+
+        # Line 4 (Priority 4): concise facts / news / emotional afterglow / CEP v2 scene / live role state.
         scene = _compact_scene_line(
             role_state,
             facts,
@@ -1243,25 +1277,15 @@ class ReactiveContinuationBuilder:
         )
         scene_line = f"线索：{scene}。" if scene else ""
 
-        # Line 3: micro-hook / angle.
-        hook_text = (angle or thought_summary or "").strip()
-        hook_text = _WHITESPACE_COLLAPSE_RE.sub(" ", hook_text)[:88]
-        hook_line = f"切口：{hook_text}。" if hook_text else ""
-
-        # Line 4: posture / afterglow / avoid.
-        meta_bits: list[str] = []
+        # Line 5 (Priority 5 — lowest optional decoration): posture / afterglow / length cap.
+        style_bits: list[str] = []
         if posture and posture in POSTURE_LABELS:
-            meta_bits.append(f"姿态：{POSTURE_LABELS[posture]}")
+            style_bits.append(f"姿态：{POSTURE_LABELS[posture]}")
         elif afterglow:
-            meta_bits.append("顺着刚才余温轻接一句")
-        clean_avoid = [
-            _WHITESPACE_COLLAPSE_RE.sub(" ", item.strip())[:24]
-            for item in (avoid or ())
-            if isinstance(item, str) and item.strip()
-        ][:2]
-        if clean_avoid:
-            meta_bits.append("避开：" + "、".join(clean_avoid))
-        meta_line = "；".join(meta_bits) + "。" if meta_bits else ""
+            style_bits.append("顺着刚才余温轻接一句")
+        if isinstance(body_chars_limit, int) and body_chars_limit > 0:
+            style_bits.append(f"篇幅控制在 {body_chars_limit} 字以内")
+        style_line = "；".join(style_bits) + "。" if style_bits else ""
 
         # Closing output instruction (ALWAYS preserved in full!).
         lang_label = _LANGUAGE_LABELS.get(str(voice_language or "zh").strip().lower(), "中文")
@@ -1280,31 +1304,90 @@ class ReactiveContinuationBuilder:
         open_tag = "<proactive_moment>\n"
         close_tag = "\n</proactive_moment>"
         fixed_overhead = len(open_tag) + len(close_tag) + len(closing) + 1
-        body_budget = max(40, budget - fixed_overhead)
+        body_budget = max(0, budget - fixed_overhead)
 
-        body_lines: list[str] = []
+        # Allocate budget in strict safety-first priority:
+        #   1. avoid_line (HARD RESERVED FIRST — even under ultra-tight max_chars=120!)
+        #   2. time_line -> 3. hook_line -> 4. scene_line -> 5. style_line
+        selected: dict[str, str] = {}
         used = 0
-        for candidate in (time_line, hook_line, scene_line, meta_line):
-            if not candidate:
-                continue
-            needed = len(candidate) + (1 if body_lines else 0)
+
+        def _cost(line_text: str) -> int:
+            return len(line_text) + (1 if selected else 0)
+
+        # 1. Hard-reserve avoid_line FIRST so user vetoes NEVER truncate under any budget!
+        if avoid_line and body_budget > 0:
+            if len(avoid_line) <= body_budget:
+                selected["avoid"] = avoid_line
+                used = len(avoid_line)
+            elif body_budget >= 6:
+                selected["avoid"] = avoid_line[: body_budget - 2].rstrip("，；、 ") + "…。"
+                used = len(selected["avoid"])
+            else:
+                selected["avoid"] = avoid_line[:body_budget]
+                used = len(selected["avoid"])
+
+        # 2. Pack time_line into remaining budget without ever crowding out avoid_line.
+        if time_line and body_budget > used:
+            needed = _cost(time_line)
             if used + needed <= body_budget:
-                body_lines.append(candidate)
+                selected["time"] = time_line
                 used += needed
             else:
-                remain = body_budget - used - (1 if body_lines else 0)
-                if remain >= 14:
-                    body_lines.append(candidate[: remain - 2].rstrip("，；、 ") + "…。")
-                break
+                remain = body_budget - used - (1 if selected else 0)
+                if remain >= 12:
+                    selected["time"] = time_line[: remain - 2].rstrip("，；、 ") + "。"
+                    used += len(selected["time"]) + (1 if len(selected) > 1 else 0)
 
-        inner = "\n".join((*body_lines, closing))
-        rendered = f"{open_tag}{inner}{close_tag}"
-        if len(rendered) > budget:
-            # Hard safety clamp preserving tags and closing instruction.
-            avail = max(0, budget - len(open_tag) - len(close_tag) - len(closing) - 1)
-            compact_body = "\n".join(body_lines)[:avail].rstrip()
-            inner = f"{compact_body}\n{closing}" if compact_body else closing
+        # 3-5. Pack remaining lines into leftover budget without ever touching reserved avoid_line.
+        for slot_key, candidate in (
+            ("hook", hook_line),
+            ("scene", scene_line),
+            ("style", style_line),
+        ):
+            if not candidate:
+                continue
+            needed = _cost(candidate)
+            if used + needed <= body_budget:
+                selected[slot_key] = candidate
+                used += needed
+            else:
+                remain = body_budget - used - (1 if selected else 0)
+                if remain >= 14:
+                    clipped = candidate[: remain - 2].rstrip("，；、 ") + "…。"
+                    selected[slot_key] = clipped
+                    used += len(clipped) + (1 if len(selected) > 1 else 0)
+
+        # Emit in natural reading order (time -> hook -> avoid -> scene -> style).
+        # If total somehow still exceeds budget, drop lowest-priority lines first (NEVER avoid!).
+        drop_order = ("style", "scene", "hook", "time")
+        while True:
+            body_lines = [
+                selected[key]
+                for key in ("time", "hook", "avoid", "scene", "style")
+                if key in selected
+            ]
+            inner = "\n".join((*body_lines, closing))
             rendered = f"{open_tag}{inner}{close_tag}"
+            if len(rendered) <= budget:
+                return rendered
+            dropped = False
+            for drop_key in drop_order:
+                if drop_key in selected:
+                    selected.pop(drop_key)
+                    dropped = True
+                    break
+            if not dropped:
+                break
+        # Final fallback when budget is smaller than tags + closing + avoid_line itself:
+        avail = max(0, budget - len(open_tag) - len(close_tag) - len(closing) - 1)
+        avoid_only = selected.get("avoid", "")
+        if avoid_only and avail > 0:
+            compact_body = avoid_only[:avail].rstrip()
+        else:
+            compact_body = ""
+        inner = f"{compact_body}\n{closing}" if compact_body else closing
+        rendered = f"{open_tag}{inner}{close_tag}"
         return rendered[:budget]
 
     @classmethod

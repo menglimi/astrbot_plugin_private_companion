@@ -14,7 +14,7 @@ particular does **not** exempt a message from quiet hours -- a night message is
 only possible where the relationship's quiet hours leave room for it.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.date_context import period_label
@@ -33,6 +33,9 @@ from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 ANCHOR_PURPOSE = "greeting"
 INSOMNIA_PURPOSE = "care"
 DAY_ANCHORS = ("morning_greeting", "noon_greeting", "evening_greeting")
+LATE_NIGHT_SLEEP_START = time(1, 0)
+LATE_NIGHT_SLEEP_END = time(5, 30)
+LATE_NIGHT_MORNING_GRACE_MINUTES = 240
 ANCHOR_MEANING = {
     "morning_greeting": ("早上有一个轻轻碰面的机会", "早上"),
     "noon_greeting": ("午间有一个自然开口的机会", "午间"),
@@ -105,6 +108,36 @@ class GreetingContactEvents:
         if not last:
             return True
         return at >= datetime.fromisoformat(last) + timedelta(minutes=minutes)
+
+    def _morning_sleep_grace_ok(self, preferences, at, interaction, marker):
+        """Protect late-night sleepers from premature morning greetings.
+
+        When the user's latest message fell in local late-night hours
+        (``01:00–05:30``) on the same local day, hold ``morning_greeting`` until
+        at least ``LATE_NIGHT_MORNING_GRACE_MINUTES`` (4 hours) have elapsed.
+        """
+        if (not isinstance(marker, dict)
+                or marker.get("kind") != "day_anchor"
+                or marker.get("anchor") != "morning_greeting"
+                or interaction is None):
+            return True
+        last = interaction.get("last_input_at")
+        if not last:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(str(last).strip().replace("Z", "+00:00"))
+            zone = self._zone(preferences)
+            last_local = last_dt.replace(tzinfo=zone) if last_dt.tzinfo is None else last_dt.astimezone(zone)
+            at_local = at.replace(tzinfo=zone) if at.tzinfo is None else at.astimezone(zone)
+            if (last_local.date() == at_local.date()
+                    and LATE_NIGHT_SLEEP_START <= last_local.time() < LATE_NIGHT_SLEEP_END):
+                return (
+                    at_local.astimezone(timezone.utc)
+                    >= last_local.astimezone(timezone.utc) + timedelta(minutes=LATE_NIGHT_MORNING_GRACE_MINUTES)
+                )
+        except Exception:
+            return True
+        return True
 
     def _sleep_hint(self, context, at):
         """The role's own live sleep condition as a hint only, when it is readable."""
@@ -253,6 +286,8 @@ class GreetingContactEvents:
             slot = self._anchor_slot(context, preferences, at)
         if slot is None or not self._idle_ok(preferences, at, interaction):
             return None
+        if not self._morning_sleep_grace_ok(preferences, at, interaction, slot[1]):
+            return None
         return slot
 
     def select(self, context, preferences, at, interaction=None):
@@ -301,7 +336,7 @@ class GreetingContactEvents:
                 )
             summary = (
                 f"现在是本地日期 {marker['local_date']} 的「{topic}」时段：{why}。"
-                "结合角色此刻真实的身心状态、手边日常或昨晚余温顺口搭一句即可，没有自然切口再留白。"
+                "像熟人随口搭一句就好，结合角色此刻真实体感、手边日常或昨晚余温从自己这边自然起话（跨夜后先不替对方猜位置、醒睡或是否在身边），没有自然切口再留白。"
                 + cross_tz_hint
                 + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else "")
             )

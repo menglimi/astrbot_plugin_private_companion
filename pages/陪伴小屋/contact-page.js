@@ -2432,7 +2432,7 @@ window.CompanionContactPage = (() => {
           })()),
           srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, (() => {
             const raw = Number(value("planning_history_material_limit"));
-            const configured = Number.isFinite(raw) ? raw : 6;
+            const configured = Number.isFinite(raw) ? raw : 8;
             const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
             const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
             return parentZero

@@ -380,7 +380,8 @@ def analyze_recent_cadence(
     if forbid_question:
         directives.append(
             "禁止以问号（? / ？）结尾：近期已连续多条主动消息用问句收尾，"
-            "本轮改用纯陈述、观察碎片、轻唤停顿或感叹收尾。"
+            "本轮改用纯陈述、观察碎片、轻唤停顿或感叹收尾；"
+            "但不要把原本想猜问的事改成替对方下位置、醒睡或同在/不在身边的未核实结论。"
         )
     if forbid_gang:
         directives.append(

@@ -375,8 +375,8 @@ class JudgeVerdict:
                 "task_id": self.task_id or None, "category": self.category}
 
 
-JUDGE_DIALOGUE_TURN_LIMIT = 6
-JUDGE_DIALOGUE_MAX_CHARS = 1800
+JUDGE_DIALOGUE_TURN_LIMIT = 12
+JUDGE_DIALOGUE_MAX_CHARS = 3200
 JUDGE_HISTORY_ITEM_LIMIT = 3
 JUDGE_SAME_TURN_MAX_CHARS = 8192
 
