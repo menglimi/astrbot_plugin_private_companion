@@ -2444,9 +2444,16 @@ window.CompanionProduct = (() => {
     if(message && typeof message==="object" && message.type==="companion:navigate-cottage"){
       const sameOrigin = !event.origin || event.origin==="null" || event.origin===window.location.origin;
       if(!sameOrigin) return;
+      const cleanToken=(raw,maxLen)=>{
+        const s=typeof raw==="string"?raw.trim().slice(0,maxLen):"";
+        return /^[A-Za-z0-9._-]+$/.test(s)?s:"";
+      };
       try{
         document.dispatchEvent(new CustomEvent("companion:cottage-return",{detail:{
           space_id:typeof message.space_id==="string"?message.space_id.slice(0,120):"",
+          section:cleanToken(message.section,48),
+          focus:cleanToken(message.focus,48),
+          ext:cleanToken(message.ext||message.extension_id,128),
         }}));
       }catch(_){}
       try{
