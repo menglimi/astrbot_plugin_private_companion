@@ -294,6 +294,52 @@ test("MiHome filters locally by room or alias without dropping other aliases whe
   manager.stop();
 });
 
+test("MiHome management stages only visible aliases and drops drafts on cancel", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.mapping_revision = "original";
+  mi.devices = [{did:"1", aliases:["主灯","吊灯"], room_name:"客厅"}, {did:"2", aliases:["卧室灯"], room_name:"卧室"}];
+  mi.mappings = mi.devices.flatMap(device => device.aliases.map(alias => ({alias, did:device.did, category:"灯"})));
+  mi.categories = ["无类别", "灯"];
+  mi.tool_settings.control_tool.allowed_devices = ["主灯"];
+  const saves = [];
+  window.CompanionProduct = {request:async (_method, _route, body) => {
+    saves.push(structuredClone(body));
+    return structuredClone(record);
+  }};
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {extensionId:"reality", device:"mihome", record});
+  assert.match(root.innerHTML, /data-mihome-room/);
+  assert.match(root.innerHTML, /data-mihome-view="list"/);
+  manager.toggleMihomeManage();
+  assert.equal((root.innerHTML.match(/data-mihome-grant/g) || []).length, 3);
+  assert.doesNotMatch(root.innerHTML, /data-native-mihome-power-toggle/);
+  const rows = mi.mappings.map(({did, alias, category}) => {
+    const grant = {checked:alias === "主灯"};
+    const input = {value:alias};
+    return {dataset:{did, nativeMihomeAlias:alias, originalCategory:category, allowed:String(grant.checked), canGrant:"true"},
+      hidden:did === "2", querySelector:selector => selector === "[data-mihome-grant]" ? grant
+        : selector === "[data-native-mihome-alias-input]" ? input : {value:category}};
+  });
+  root.querySelectorAll = selector => selector === ".mihome-edit" ? rows : [];
+  manager.batchMihomeAccess(true);
+  assert.equal(manager.mihomeEdits.size, 1);
+  manager.toggleMihomeManage();
+  assert.equal(manager.mihomeEdits.size, 0);
+  assert.equal(saves.length, 0);
+  manager.toggleMihomeManage();
+  rows[1].querySelector("[data-mihome-grant]").checked = false;
+  manager.batchMihomeAccess(true);
+  rows[0].querySelector("[data-native-mihome-alias-input]").value = "主灯新别名";
+  manager.editMihomeRow(rows[0]);
+  assert.equal(rows[0].querySelector("[data-mihome-grant]").checked, false);
+  await manager.saveMihomeMappings();
+  assert.deepEqual(saves, [{extension_id:"reality", action:"mihome_save_mappings", payload:{
+    mapping_revision:"original", mappings:[{...mi.mappings[0], alias:"主灯新别名"},
+      {...mi.mappings[1], allowed:true}, mi.mappings[2]],
+  }}]);
+  manager.stop();
+});
+
 test("MiHome restores confirmed power after remount and sync, but drops a rebound alias", async () => {
   const {window} = context(), record = extensionRecord(), root = fakeRoot();
   record.settings.mihome.control_tool.allowed_devices = ["lamp"];

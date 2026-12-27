@@ -1835,13 +1835,15 @@ window.CompanionPerceptionOverviewPage = (() => {
     // 保留工作区处理逻辑
     const page = root.parentElement;
     const mihomePanel = page?.querySelector("#perception-detail-mihome");
-    if (mihomePanel) {
+    const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
+    // 新面板由内置扩展管理，概览刷新只更新旧版的只读目录。
+    const hasConsole = mihomeWorkspace?.hasAttribute?.("data-mihome-console");
+    if (mihomePanel && !hasConsole) {
       if (mihomePanel.dataset?.perceptionSingleHidden !== undefined) {
         mihomePanel.dataset.perceptionSingleHidden = mihomeEnabled ? "0" : "1";
       } else mihomePanel.hidden = !mihomeEnabled;
     }
-    const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
-    if (mihomeWorkspace) mihomeWorkspace.innerHTML = mihomeEnabled
+    if (mihomeWorkspace && !hasConsole) mihomeWorkspace.innerHTML = mihomeEnabled
       ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 <time title="${esc(mihomeStatus.snapshot_at)}">${esc(formatLocalTimestamp(mihomeStatus.snapshot_at))}</time>。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
         ? `<ul>${configuredDevices.map(item => `<li class="perception-mihome-device"><span><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><small>${esc((item.aliases || []).join("、") || "未设置别名")}</small></span><b class="state-${item.online === true ? "online" : item.online === false ? "offline" : "unknown"}">${item.online === true ? "在线" : item.online === false ? "离线" : "未核实"}</b></li>`).join("")}</ul>`
         : `<p class="memory-notice" role="status">只读状态已启用，暂时没有已映射设备。</p>`}` : "";

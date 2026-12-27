@@ -464,6 +464,7 @@ class MiHomeWebAPI:
             "categories": list(CATEGORY_OPTIONS),
             "tool_settings": settings,
             "mapping_errors": mapping_errors,
+            "mapping_revision": self._config_revision(_MAPPING_REVISION_KEYS),
             "snapshot_at": self._device_snapshot_at,
         }
 
@@ -1308,27 +1309,42 @@ class MiHomeWebAPI:
         return {"alias": alias, "available": bool(properties), "display_properties": displayed,
                 "reason": "" if properties else "no_readable_properties", "properties": properties}
 
-    async def extension_save_mappings(self, mappings: Any) -> dict[str, Any]:
-        """Persist the small alias-to-DID surface used by companion pages."""
+    async def extension_save_mappings(self, mappings: Any, *, revision: str | None = None) -> dict[str, Any]:
+        """Save aliases and explicit permission edits together, with one configuration write."""
         if not isinstance(mappings, list):
             raise WebAPIError("设备映射必须是数组。")
         new_device_map, new_category_map = self._parse_mapping_rows({"mappings": mappings})
-        known_devices = {row["did"] for row in self._cached_device_rows() if not row.get("missing_from_cloud")}
-        old_device_map, _, _ = self._mapping_snapshot()
-        unknown_dids = sorted(set(new_device_map.values()) - known_devices - set(old_device_map.values()))
-        if known_devices and unknown_dids:
-            raise WebAPIError("设备 DID 不在最近同步清单中。")
-        current_control = self._tool_settings()["control_tool"]
-        retained = [alias for alias in current_control["allowed_devices"]
-                    if alias in old_device_map and old_device_map[alias] == new_device_map.get(alias)]
+        edits = {item.get("alias"): item["allowed"] for item in mappings if "allowed" in item}
+        if any(alias not in new_device_map or type(value) is not bool for alias, value in edits.items()):
+            raise WebAPIError("设备控制权限必须对应有效的别名和开关值。")
         async with self._operation_lock:
+            if revision is not None or edits:
+                self._ensure_revision(self._expected_revision({"revision": revision}), _MAPPING_REVISION_KEYS)
+            known_devices = {row["did"] for row in self._cached_device_rows() if not row.get("missing_from_cloud")}
+            old_device_map, _, _ = self._mapping_snapshot()
+            unknown_dids = set(new_device_map.values()) - known_devices - set(old_device_map.values())
+            if (known_devices and unknown_dids) or any(
+                allowed and new_device_map[alias] not in known_devices for alias, allowed in edits.items()
+            ):
+                raise WebAPIError("设备 DID 不在最近同步清单中。")
+            control = self._tool_settings()["control_tool"]
+            retained = [alias for alias in control["allowed_devices"]
+                        if alias in old_device_map and old_device_map[alias] == new_device_map.get(alias)
+                        and edits.get(alias, True)]
+            retained.extend(alias for alias, allowed in edits.items() if allowed and alias not in retained)
+            previous = {key: self._config[key] for key in _MAPPING_REVISION_KEYS if key in self._config}
             self._config["device_map"] = json.dumps(new_device_map, ensure_ascii=False, indent=2)
             self._config["device_category_map"] = json.dumps(new_category_map, ensure_ascii=False, indent=2)
-            self._config["control_tool"] = {
-                **current_control,
-                "allowed_devices": retained,
-            }
-            await self._persist_config()
+            self._config["control_tool"] = {**control, "allowed_devices": retained}
+            try:
+                await self._persist_config()
+            except (Exception, asyncio.CancelledError):
+                for key in _MAPPING_REVISION_KEYS:
+                    if key in previous:
+                        self._config[key] = previous[key]
+                    else:
+                        self._config.pop(key, None)
+                raise
         return self.extension_snapshot()
 
     # ------------------------------------------------------------------

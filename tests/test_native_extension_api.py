@@ -191,6 +191,39 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused["data"]["code"], refused["message"])
         self.assertFalse(service._reality_touch_camera_consented(service._user("200")))
 
+    async def test_mihome_management_saves_permissions_and_names_as_one_revision(self):
+        from astrbot_host.native_extensions.reality.mihome_web_api import WebAPIError
+
+        service = await self.enable("reality")
+        api = service.mihome_web_api
+        api._device_snapshot = [{"did": did, "name": name, "model": "ouxim.switch.sw1a02"}
+                                for did, name in [("100", "床头灯"), ("200", "吊灯")]]
+        config = service.mihome_config
+        config["device_map"] = json.dumps({"灯": "100", "床头灯": "100", "吊灯": "200"})
+        config["control_tool"] = {"enable": False, "admin_only": True, "allowed_devices": ["灯", "床头灯"]}
+        initial = (await self.call())["data"]["extensions"]["reality"]["management"]["mihome"]
+        rows = [{"alias": "灯", "did": "100", "allowed": False},
+                {"alias": "床头灯", "did": "100"}, {"alias": "客厅灯", "did": "200", "allowed": True}]
+        action = {"extension_id": "reality", "action": "mihome_save_mappings",
+                  "payload": {"mappings": rows, "mapping_revision": initial["mapping_revision"]}}
+        result = await self.call(PREFIX + "/action", body=action)
+        self.assertEqual(result["status"], "ok", result)
+        saved = json.loads(service.config.path.read_text(encoding="utf-8"))["mihome"]
+        self.assertEqual(json.loads(saved["device_map"]), {"灯": "100", "床头灯": "100", "客厅灯": "200"})
+        self.assertEqual(saved["control_tool"], {"enable": False, "admin_only": True,
+                                                 "allowed_devices": ["床头灯", "客厅灯"]})
+        revision = result["data"]["management"]["mihome"]["mapping_revision"]
+        self.assertNotEqual(revision, initial["mapping_revision"])
+        rows[0]["allowed"] = True
+        self.assertEqual((await self.call(PREFIX + "/action", body=action))["status"], "error")
+        self.assertEqual(config, saved)
+        with patch.object(api, "_persist_config", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                await api.extension_save_mappings(rows, revision=revision)
+        self.assertEqual(config, saved)
+        with self.assertRaises(WebAPIError):
+            await api.extension_save_mappings(rows)
+
     async def test_mihome_device_status_and_power_actions_reach_the_page_provider(self):
         service = await self.enable("reality")
         calls = []
@@ -201,7 +234,7 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             async def extension_sync_devices(self): return {}
             async def extension_refresh_states(self): return {"updated": 2}
             async def extension_logout(self): return {}
-            async def extension_save_mappings(self, mappings): return {}
+            async def extension_save_mappings(self, mappings, *, revision=None): return {}
             async def terminate(self): return None
 
             async def extension_read_device_status(self, alias):

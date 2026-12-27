@@ -2712,9 +2712,9 @@
         section: "reality",
         sectionTitle: "现实触及 · 米家与家居",
         field: "perception_mihome_status",
-        label: "米家设备状态与智能家居感知",
-        help: "查看已同步的米家智能家居设备状态与环境传感器读数。",
-        aliases: ["米家设备状态", "米家与家居", "智能家居状态", "家居设备"],
+        label: "米家设备控制与管理",
+        help: "按房间查看和调节家电，编辑别名、设备类别及控制权限。",
+        aliases: ["米家设备状态", "米家与家居", "智能家居状态", "家居设备", "米家控制", "批量授权", "设备别名"],
         location: { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-mihome", root: "#mihomeStatusWorkspace" },
       },
       {

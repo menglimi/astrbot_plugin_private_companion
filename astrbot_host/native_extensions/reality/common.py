@@ -79,7 +79,9 @@ class RealityMiHomeExtensionAPI:
         elif action == 'logout':
             result = await web_api.extension_logout()
         elif action == 'save_mappings':
-            result = await web_api.extension_save_mappings(payload.get('mappings', []))
+            result = await web_api.extension_save_mappings(
+                payload.get('mappings'), revision=payload.get('mapping_revision'),
+            )
         elif action == 'device_status':
             result = await web_api.extension_read_device_status(alias)
         elif action == 'control_power':
