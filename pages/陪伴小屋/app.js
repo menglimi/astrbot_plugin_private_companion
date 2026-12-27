@@ -7766,7 +7766,7 @@ function extractDedicatedAllFeatureRows({replyPayload,statePayload,memoryPayload
   /* 7. 插件全局 _conf_schema.json 核心布尔开关（去重已在上面展示的 poke/segmentation/soft_limit） */
   if(Array.isArray(catalogPayload?.plugin_config)){
     const globalAllow=new Set([
-      'storage.auto_backup_enabled','multi_host.enabled',
+      'storage.auto_backup_enabled',
       'model.fallback_on_refusal','model.streaming','runtime.enable_daily_model_hard_limit',
     ]);
     for(const item of catalogPayload.plugin_config){
