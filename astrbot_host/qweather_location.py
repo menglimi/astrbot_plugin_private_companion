@@ -42,7 +42,8 @@ async def resolve_qweather_location(session, location, credentials, at):
     url = f"https://{credentials.host}{ENDPOINT}"
     async with session.get(url, params=params, headers=credentials.headers(at),
                            allow_redirects=False) as response:
-        if (response.status != 200 or response.content_length is not None
+        if (response.status != 200 or getattr(response, "content_type", "") == "application/problem+json"
+                or response.content_length is not None
                 and response.content_length > MAX_RESPONSE_BYTES):
             raise ValueError("QWeather location lookup is unavailable")
         raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
