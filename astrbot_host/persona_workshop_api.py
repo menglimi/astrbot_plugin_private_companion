@@ -610,6 +610,8 @@ class PersonaWorkshopWebAPI:
                  "Import the reviewed explicit role-canon fields into V2"),
                 (PREFIX + "/profile-export", self.profile_export, ["GET"],
                  "Export the current role-canon fields as a portable JSON document"),
+                (PREFIX + "/profile-persona-text", self.profile_persona_text, ["GET"],
+                 "Deterministically compile the current role-canon fields into AstrBot persona text"),
                 (PREFIX + "/profile-import/preview", self.profile_import_preview, ["POST"],
                  "Preview a role-canon import as per-field differences"),
                 (PREFIX + "/profile-import/apply", self.profile_import_apply, ["POST"],
@@ -1106,6 +1108,47 @@ class PersonaWorkshopWebAPI:
                 "fields": {name: value for name, value in values.items() if name not in excluded},
             }
             return outcome_response(Outcome.success(document))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed("role_profile_storage_unavailable",
+                                                   "the role profile store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            return outcome_response(Outcome.failed("role_profile_export_invalid", str(error)))
+
+    async def profile_persona_text(self):
+        from companion_v2.role_profile.persona_export import compile_role_profile_to_persona_text
+        from .web_api import outcome_response
+        try:
+            unknown = set(request.query) - {"style", "include_image_hint"}
+            if unknown:
+                raise ValueError("unsupported query fields for profile persona text export")
+            style = str(request.query.get("style") or "full").strip().lower()
+            raw_hint = str(request.query.get("include_image_hint") or "").strip().lower()
+            if raw_hint in ("", "0", "false", "no"):
+                include_image_hint = False
+            elif raw_hint in ("1", "true", "yes"):
+                include_image_hint = True
+            else:
+                raise ValueError("include_image_hint must be a boolean value")
+            username = request.username
+            controller = self.controller
+            async with controller._control_lock:
+                session, runtime, observed_at, resolved_username = self._snapshot(controller, username)
+
+            def load_profile():
+                self._authorize_snapshot(session, runtime, observed_at, resolved_username)
+                _, _, _snapshot, values = self._role_profile_snapshot_for(runtime, session)
+                return values, session.profile.target.role_binding.role.subject_id
+
+            values, role_id = await asyncio.to_thread(load_profile)
+            compiled = compile_role_profile_to_persona_text(
+                values,
+                style=style,
+                include_image_hint=include_image_hint,
+            )
+            compiled["role_id"] = role_id
+            return outcome_response(Outcome.success(compiled))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:

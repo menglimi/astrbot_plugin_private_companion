@@ -2337,7 +2337,11 @@ window.CompanionProduct = (() => {
     let handoff = null;
     if (context.kind === "persona" && pendingWorkshopHandoff
         && Date.now() - pendingWorkshopHandoff.at < 30000) {
-      handoff = {text: pendingWorkshopHandoff.text, personaId: pendingWorkshopHandoff.personaId};
+      handoff = {
+        text: pendingWorkshopHandoff.text,
+        personaId: pendingWorkshopHandoff.personaId,
+        sourceLabel: pendingWorkshopHandoff.sourceLabel || "",
+      };
       pendingWorkshopHandoff = null;
     }
     const viewport = measureWorkspaceViewport(owner);
@@ -2554,10 +2558,15 @@ window.CompanionProduct = (() => {
       pendingWorkshopHandoff={
         text:message.text,
         personaId:typeof message.personaId==="string"?message.personaId.slice(0,200):"",
+        sourceLabel:typeof message.sourceLabel==="string"?message.sourceLabel.slice(0,40):"新的她",
         at:Date.now(),
       };
       document.dispatchEvent(new CustomEvent("companion:persona-handoff",{
-        detail:{text:pendingWorkshopHandoff.text,personaId:pendingWorkshopHandoff.personaId},
+        detail:{
+          text:pendingWorkshopHandoff.text,
+          personaId:pendingWorkshopHandoff.personaId,
+          sourceLabel:pendingWorkshopHandoff.sourceLabel,
+        },
       }));
       return;
     }
@@ -2990,6 +2999,23 @@ window.CompanionProduct = (() => {
     pendingWorkspaceFocus.set(kind, {selector, highlight, at: Date.now()});
     return true;
   }
+  function handoffToPersonaWorkshop({text, personaId = "", sourceLabel = "角色档案"} = {}) {
+    if (typeof text !== "string" || !text.trim()) return false;
+    pendingWorkshopHandoff = {
+      text,
+      personaId: typeof personaId === "string" ? personaId.slice(0, 200) : "",
+      sourceLabel: typeof sourceLabel === "string" && sourceLabel.trim() ? sourceLabel.trim().slice(0, 40) : "角色档案",
+      at: Date.now(),
+    };
+    document.dispatchEvent(new CustomEvent("companion:persona-handoff", {
+      detail: {
+        text: pendingWorkshopHandoff.text,
+        personaId: pendingWorkshopHandoff.personaId,
+        sourceLabel: pendingWorkshopHandoff.sourceLabel,
+      },
+    }));
+    return true;
+  }
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
@@ -3012,7 +3038,7 @@ window.CompanionProduct = (() => {
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
     get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    workspace,focusWorkspace,handoffToPersonaWorkshop,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),

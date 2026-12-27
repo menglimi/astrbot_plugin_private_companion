@@ -6577,7 +6577,7 @@ const SELF_PROFILE_SECTIONS=[
 ];
 /* 档案章节的页眉说明：章节切换时由 selectSelfProfileSection 就地更新。 */
 const SELF_CHAPTER_COPY={
-  identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。按角色供后台任务参考（生日也会用于对话日期感知）；日常对话的人格设定请在 AstrBot「人格设定」中维护。'],
+  identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。本页档案仅按角色供后台任务（日程、日记、主动规划、复盘与出图）使用，主对话只读取生日用于日期感知，绝不会与 AstrBot「人格设定」重复注入；填好后也可在页底一键整理为 AstrBot 人格文本复制使用。'],
   appearance:['第 02 章','外貌与识别','发型、瞳色、服饰与能稳定辨认角色的识别点；图像识别线索用于头像、截图和水印。'],
   personality:['第 03 章','性格与习惯','性格描述、日常习惯与稳定反应；写得越具体，角色在陌生场景里越不容易走样。'],
   voice:['第 04 章','表达口吻','自称、说话方式、情绪表达、口吻示例与日记/梦境专用的内心独白声线；内心声线只影响日记与复盘，不改动聊天缓存。'],
@@ -7121,7 +7121,14 @@ function renderConfigEditors(){
       role_profile:{presentation:'journal',sectionTabPrefix:'self-chapter-',initialSection:selfProfileSection,navigationLimit:9}
     });
     configEditorMounts.push(roleProfileConfigMount);
-    window.CompanionRoleProfileTransfer?.refresh?.();
+    window.CompanionRoleProfileTransfer?.refresh?.(()=>{
+      const instance=roleProfileConfigMount?.state?.instances?.find(item=>item.group==='role_profile');
+      if(!instance?.state?.draft||typeof instance.state.draft!=='object')return null;
+      return {
+        fields:{...instance.state.draft},
+        dirty:typeof instance.state.dirty==='function'?Boolean(instance.state.dirty()):false,
+      };
+    });
   }
   if($('#relationshipProfileConfigWorkspace')){
     mountSelfRelationshipEditor($('#relationshipProfileConfigWorkspace'));
@@ -7362,6 +7369,9 @@ document.addEventListener('companion:persona-mode-change',event=>{
   syncPersonaModeUI(mode);
 });
 document.addEventListener('companion:persona-handoff',()=>{
+  if(route!=='manage'||manageTab!=='governance'||selfPane!=='questionnaire'){
+    route='manage';manageTab='governance';selfPane='questionnaire';
+  }
   switchPersonaMode('questionnaire');
 });
 function renderHostWorkspace(){return product.workspace("host");}
