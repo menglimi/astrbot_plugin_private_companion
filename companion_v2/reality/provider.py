@@ -331,7 +331,8 @@ def _parse_verb(arguments: dict[str, Any]) -> tuple[str, str | None, Any]:
         number = int(text)
     except ValueError as exc:
         raise NativeRealityError("invalid_reality_device_value") from exc
-    if not 1 <= number <= 100:
+    # 色温单位取决于型号，设备画像在下发前校验具体范围。
+    if number < 1 or (x == "set_brightness" and number > 100):
         raise NativeRealityError("invalid_reality_device_value")
     return x, prop, number
 

@@ -227,8 +227,70 @@ test("MiHome adjustments use the property field and retain the confirmed setting
   await manager.applyMihomeProperty("lamp", "brightness", "35");
   assert.deepEqual(calls.at(-1), {extension_id:"reality", action:"mihome_device_action",
     payload:{alias:"lamp", property:"brightness", value:"35"}});
-  assert.match(root.innerHTML, /亮度已确认执行/);
+  assert.match(root.innerHTML, /亮度已调至 35/);
   assert.match(root.innerHTML, /data-native-mihome-prop="brightness" value="35"/);
+  manager.stop();
+});
+
+test("MiHome shows model-specific units, retains a draft through other adjustments and labels numeric modes", async () => {
+  const {manager, calls, root} = mihomePanel(action => {
+    if (action === "mihome_device_profile") return {writable_properties:[
+      {key:"mode", name:"模式", kind:"select", options:["制冷", "制热"], value_labels:{"0":"制冷", "1":"制热"}},
+      {key:"target_temperature", name:"温度", kind:"number", minimum:16, maximum:31, step:0.5, unit:"°C"},
+    ]};
+    if (action === "mihome_device_status") return {available:true, properties:{on:true, mode:0, target_temperature:26}};
+    return {confirmed:true, value:1};
+  });
+  await manager.toggleMihomeCard("lamp");
+  assert.match(root.innerHTML, /aria-pressed="true" class="is-active" data-native-mihome-set="mode"[^>]*>制冷/);
+  assert.match(root.innerHTML, /min="16" max="31" step="0.5"/);
+  const editor = {value:"26", dataset:{nativeMihomeProp:"target_temperature"}};
+  const slider = {value:"25.5", closest:() => ({
+    closest:() => ({dataset:{nativeMihomeAlias:"lamp"}}),
+    querySelector:selector => selector.includes("range") ? slider : editor,
+  })};
+  manager.mihomeInput(slider);
+  assert.equal(editor.value, "25.5");
+  assert.equal(calls.length, 2);
+  await manager.applyMihomeProperty("lamp", "mode", "制热");
+  assert.match(root.innerHTML, /模式已调至 制热/);
+  assert.match(root.innerHTML, /data-native-mihome-prop="target_temperature" value="25.5"/);
+  manager.stop();
+});
+
+test("MiHome filters locally by room or alias without dropping other aliases when saving", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.tool_settings.control_tool.allowed_devices = ["音箱"];
+  mi.devices = [{did:"123", name:"小爱音箱", aliases:["音箱","小爱"], room_name:"书房",
+                 power_supported:false, adjustable:true}];
+  mi.mappings = mi.devices[0].aliases.map(alias => ({did:"123", alias, category:"音箱类别"}));
+  const requests = [];
+  window.CompanionProduct = {request:async (_method, _url, body) => {
+    requests.push(structuredClone(body));
+    return structuredClone(record);
+  }};
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record,
+  });
+  assert.doesNotMatch(root.innerHTML, /data-native-mihome-power-toggle|0 台在线/);
+  assert.match(root.innerHTML, /data-native-mihome-detail="音箱"/);
+  const row = {dataset:{nativeMihomeAlias:"音箱", did:"123", search:"小爱 书房", allowed:"true", tone:"unknown"},
+    querySelector:selector => ({value:selector.includes("alias-input") ? "音箱" : "音箱类别"})};
+  const group = {querySelectorAll:() => [row], querySelector:() => ({})};
+  root.querySelector = selector => selector === "[data-mihome-no-results]" ? {} : null;
+  root.querySelectorAll = selector => ({".mihome-room":[group], "[data-native-mihome-row]":[row]})[selector] || [];
+  for (const [query, hidden] of [["小爱",false], ["客厅",true], ["书房",false]]) {
+    manager.mihomeInput({hasAttribute:() => true, value:query});
+    assert.equal(group.hidden, hidden);
+  }
+  manager.mihomeFilter = "on";
+  manager.filterMihome();
+  assert.equal(row.hidden, true);
+  assert.equal(requests.length, 0);
+  manager.toggleMihomeManage();
+  await manager.saveMihomeMappings();
+  assert.deepEqual(requests[0].payload.mappings, mi.mappings);
   manager.stop();
 });
 

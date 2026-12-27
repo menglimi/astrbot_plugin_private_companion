@@ -76,6 +76,7 @@ except ImportError:
         pass
 
 from .mihome_data_manager import MiHomeDataManager  # noqa: E402
+from .mihome_device_profiles import supports_power  # noqa: E402
 
 LOGIN_IDLE = "idle"
 LOGIN_RUNNING = "running"
@@ -130,6 +131,7 @@ class MiHomeClient:
         self._pending_login_state_baseline: Optional[Dict[str, Any]] = None
         self._prepared_device_cache = OrderedDict()
         self._power_states: dict[str, dict] = {}
+        self._power_channels: dict[tuple[str, str, str], list[str]] = {}
         self._worker_script = os.path.join(os.path.dirname(__file__), "_mihome_login_worker.py")
         self._spec_worker_script = os.path.join(
             os.path.dirname(__file__),
@@ -182,6 +184,7 @@ class MiHomeClient:
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
         self._power_states.clear()
+        self._power_channels.clear()
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
@@ -855,6 +858,8 @@ class MiHomeClient:
                 )
                 continue
             base_name = str(prop["name"])
+            if base_name == "on" and not supports_power(model):
+                continue
             if channel and re.fullmatch(r"(?:switch-)?on(?:-\d+){0,2}", base_name):
                 # mijiaAPI 4.4 会给不同服务的同名属性附加编号。
                 base_name = "on"
@@ -1127,6 +1132,7 @@ class MiHomeClient:
                 )
             self._clear_pending_login_state()
             self._power_states.clear()
+            self._power_channels.clear()
             previous_api = self.api
             self.api = None
             previous_session = getattr(previous_api, "session", None)
@@ -1152,6 +1158,7 @@ class MiHomeClient:
                 scene_cache_updated_at="",
                 did_to_name={},
                 did_to_model={},
+                did_to_room={},
             )
             if state_cleared is False:
                 raise MiHomeClientError(
@@ -1335,6 +1342,41 @@ class MiHomeClient:
                     login_generation,
                 )
 
+    def _resolve_rooms(self, devices: dict[str, dict]) -> dict[str, str]:
+        """仅同步目录时补齐房间。房间编号只在各自家庭内有效。"""
+        rooms = {}
+        for did, row in devices.items():
+            name = row.get("room_name") or row.get("roomName")
+            if isinstance(name, str) and name.strip():
+                rooms[did] = name.strip()
+        getter = getattr(self.api, "get_homes_list", None)
+        if not callable(getter) or not any(row.get("home_id") and did not in rooms for did, row in devices.items()):
+            return rooms
+        try:
+            homes = getter()
+        except (RequestException, APIError, LoginError, TimeoutError, KeyError, ValueError) as exc:
+            logger.debug("[MiHome] 房间列表暂不可用: %s", type(exc).__name__)
+            return rooms
+        by_room = {}
+        for home in homes if isinstance(homes, list) else []:
+            if not isinstance(home, dict) or not isinstance(home.get("roomlist"), list):
+                continue
+            for room in home["roomlist"]:
+                if not isinstance(room, dict) or not room.get("name"):
+                    continue
+                name = str(room["name"]).strip()
+                if room.get("id") is not None:
+                    by_room[str(home.get("id")), str(room["id"])] = name
+                if isinstance(room.get("dids"), list):
+                    for did in room["dids"]:
+                        if str(did) in devices:
+                            rooms.setdefault(str(did), name)
+        for did, row in devices.items():
+            key = str(row.get("home_id")), str(row.get("room_id", row.get("roomid")))
+            if key in by_room:
+                rooms.setdefault(did, by_room[key])
+        return rooms
+
     async def get_devices(self) -> List[Dict[str, Any]]:
         self._check_idle()
         self._check_api()
@@ -1374,10 +1416,16 @@ class MiHomeClient:
                         did_to_name[did_str] = str(d.get("name", "未知设备")).strip() or "未知设备"
                         did_to_model[did_str] = str(d.get("model", "")).strip()
 
+                rooms = await self._run_sync_call(
+                    self._resolve_rooms, merged, warn_after=10.0, operation="同步房间名称",
+                )
+                for did, row in merged.items():
+                    row["room_name"] = rooms.get(did) or rooms.get(did.partition(".s")[0], "")
                 state_updates = dict(
                     last_shared_error=shared_error,
                     did_to_name=did_to_name,
                     did_to_model=did_to_model,
+                    did_to_room={did: row["room_name"] for did, row in merged.items() if row["room_name"]},
                 )
                 previous_login_error = str(
                     self.data_manager.load_state().get(
@@ -1624,12 +1672,18 @@ class MiHomeClient:
                 values[self._property_id(item)] = item["value"]
         return values
 
-    def _record_power(self, did: str, value: Any) -> None:
-        # 保留最后一次确定的读数。子设备以完整 DID 存储，不能共用主机的开关。
+    def _record_power(self, did: str, value: Any, method: dict | None = None) -> None:
+        # 主机和子卡片可能指向同一个按键，仅同步 DID、服务和属性均吻合的通道。
+        targets = self._power_channels.get(self._property_id(method), []) if method else []
+        if did not in targets:
+            targets = [did]
         if isinstance(value, bool):
-            self._power_states[did] = {"on": value, "observed_at": time.time(), "stale": False}
+            state = {"on": value, "observed_at": time.time(), "stale": False}
+            for target in targets:
+                self._power_states[target] = state
         else:
-            self._power_states[did] = {**self._power_states.get(did, {}), "stale": True}
+            for target in targets:
+                self._power_states[target] = {**self._power_states.get(target, {}), "stale": True}
 
     def power_snapshot(self, did: str) -> dict | None:
         state = self._power_states.get(did)
@@ -1675,6 +1729,7 @@ class MiHomeClient:
         )
         if self.api is not api:
             return 0
+        self._power_channels = {key: targets for key, (_, _, targets) in queries.items() if len(targets) > 1}
         for did, capabilities in skipped.items():
             previous = self._power_states.get(did, {})
             if previous.get("observed_at", 0) <= started:
@@ -1825,7 +1880,7 @@ class MiHomeClient:
                         for norm_k, prop_info, method in request_meta:
                             val = self._property_value(prop_info, values.get(self._property_id(method)))
                             if norm_k == "on":
-                                self._record_power(did, val)
+                                self._record_power(did, val, method)
                             if val is None:
                                 result["readable_keys"].append(norm_k)
                                 continue
@@ -1912,7 +1967,7 @@ class MiHomeClient:
                 if code == 1:
                     confirmed = await self._confirm_pending_property(device.prop_list[prop], method)
                 if prop == "on":
-                    self._record_power(did, method["value"] if confirmed else None)
+                    self._record_power(did, method["value"] if confirmed else None, method)
             error = ""
             if not confirmed:
                 error = "网关已接收，回读未确认目标状态" if code == 1 else "缺少有效控制回执"
@@ -2121,4 +2176,5 @@ class MiHomeClient:
                     )
             self._clear_prepared_device_cache()
             self._power_states.clear()
+            self._power_channels.clear()
             self.api = None
