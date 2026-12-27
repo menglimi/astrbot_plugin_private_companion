@@ -78,7 +78,7 @@ HOST_CONFIG_KEY_MAX_STEPS = "runtime.async_subagent_max_steps"
 DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED = True
 DEFAULT_MAX_CONCURRENT_PER_ROLE = 3
 MIN_CONCURRENT_PER_ROLE = 1
-MAX_CONCURRENT_PER_ROLE = 3
+MAX_CONCURRENT_PER_ROLE = 8
 
 DEFAULT_TOOL_SCOPE = "kb_and_web"
 VALID_TOOL_SCOPES: frozenset[str] = frozenset({
@@ -139,7 +139,7 @@ BACKGROUND_RESEARCH_CONFIG_SPEC: Mapping[str, Mapping[str, Any]] = MappingProxyT
         "min": MIN_CONCURRENT_PER_ROLE,
         "max": MAX_CONCURRENT_PER_ROLE,
         "smart_upgrade_tier": "L2",
-        "description": "单个角色同时允许运行的只读后台协查任务上限（1–3，默认 3）。",
+        "description": "单个角色同时允许运行的只读后台协查任务上限（1–8，默认 3）。",
         "search_aliases": (
             "后台协查并发上限",
             "异步子代理并发",
