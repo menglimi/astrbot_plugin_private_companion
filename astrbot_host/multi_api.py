@@ -389,6 +389,10 @@ class MultiHostWebAPI:
         installation_perception = NativePerceptionWebAPI(InstallationControllerView(self.controller))
         routes.append((NATIVE_PERCEPTION_PREFIX + "/materials", installation_perception.material_pool,
                        ["GET"], "Read role-wide shared materials"))
+        routes.append((NATIVE_PERCEPTION_PREFIX + "/prospective", installation_perception.prospective_items,
+                       ["GET"], "Read active shared glossary and prospective intentions"))
+        routes.append((NATIVE_PERCEPTION_PREFIX + "/prospective/dismiss", installation_perception.dismiss_prospective,
+                       ["POST"], "Gently dismiss one shared glossary or prospective intention"))
         routes.append((PREFIX + "/preview", self.api_preview, ["GET"], "Companion V2 conversation preview"))
         routes.append((PREFIX + "/batches", self.api_batches, ["GET"], "Companion V2 recent target batches"))
         for action, method in (("probe", "probe"), ("initialize", "initialize_profile"), ("start", "start"),

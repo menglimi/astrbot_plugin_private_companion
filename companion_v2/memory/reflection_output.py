@@ -14,7 +14,8 @@ from companion_v2.sources.privacy import redact_fields, redact_text
 
 from . import codec
 from .models import (DISCOURSE_BASES, MAX_SUPERSEDES_TARGETS, MIN_DURABLE_CONFIDENCE,
-                     NON_DURABLE_DISCOURSE_BASES, PREDICATE_DOMAINS, TEMPORARY_STATE_TTL_DAYS, text)
+                     NON_DURABLE_DISCOURSE_BASES, PLAYFUL_SEED_TTL_DAYS, PREDICATE_DOMAINS,
+                     TEMPORARY_STATE_TTL_DAYS, text)
 from .tools import PROPOSAL_PROPERTIES, decode_proposal
 
 MAX_REFLECTION_PROPOSALS = 16
@@ -206,6 +207,7 @@ _DISCOURSE_BASES = {
     "stable_preference": "stable_preference", "preference": "stable_preference", "稳定偏好": "stable_preference", "偏好": "stable_preference",
     "explicit_plan": "explicit_plan", "plan": "explicit_plan", "明确计划": "explicit_plan", "计划": "explicit_plan",
     "temporary_state": "temporary_state", "temporary": "temporary_state", "临时状态": "temporary_state", "暂时状态": "temporary_state",
+    "playful_seed": "playful_seed", "playful_wish": "playful_seed", "试探小念头": "playful_seed", "玩笑愿望": "playful_seed", "俏皮心愿": "playful_seed",
     "joke_or_banter": "joke_or_banter", "joke": "joke_or_banter", "banter": "joke_or_banter", "玩笑": "joke_or_banter", "调侃": "joke_or_banter", "自嘲": "joke_or_banter",
     "roleplay_or_fiction": "roleplay_or_fiction", "roleplay": "roleplay_or_fiction", "fiction": "roleplay_or_fiction", "角色扮演": "roleplay_or_fiction", "作品情节": "roleplay_or_fiction",
     "hypothetical": "hypothetical", "假设": "hypothetical", "假设推演": "hypothetical",
@@ -443,23 +445,24 @@ def _apply_epistemic_guardrail(proposal, *, now):
     if (proposal.discourse_basis in NON_DURABLE_DISCOURSE_BASES
             and proposal.retention in ("durable", "protected")):
         return proposal, "epistemic_non_durable"
-    if (proposal.retention in ("durable", "protected")
-            and proposal.confidence < MIN_DURABLE_CONFIDENCE):
-        return proposal, "epistemic_low_confidence"
-    if proposal.discourse_basis == "temporary_state":
+    if proposal.discourse_basis in ("temporary_state", "playful_seed"):
         if proposal.retention == "protected":
             return proposal, "epistemic_temporary_cannot_protect"
+        ttl_days = PLAYFUL_SEED_TTL_DAYS if proposal.discourse_basis == "playful_seed" else TEMPORARY_STATE_TTL_DAYS
         if proposal.retention in ("durable", "short"):
-            max_expiry = now + timedelta(days=TEMPORARY_STATE_TTL_DAYS)
+            max_expiry = now + timedelta(days=ttl_days)
             valid_to = proposal.valid_to
             if valid_to is not None and valid_to <= now:
                 return proposal, "epistemic_temporary_expired"
             if valid_to is None or valid_to > max_expiry:
                 valid_to = max_expiry
             if proposal.valid_from is not None and valid_to <= proposal.valid_from:
-                valid_to = proposal.valid_from + timedelta(days=TEMPORARY_STATE_TTL_DAYS)
+                valid_to = proposal.valid_from + timedelta(days=ttl_days)
             if proposal.retention != "short" or proposal.valid_to != valid_to:
                 proposal = replace(proposal, retention="short", valid_to=valid_to)
+    if (proposal.retention in ("durable", "protected")
+            and proposal.confidence < MIN_DURABLE_CONFIDENCE):
+        return proposal, "epistemic_low_confidence"
     return proposal, None
 
 
@@ -544,10 +547,12 @@ def validate_output(reflection, context, manifest, output):
             if not isinstance(subject, str) or (subject != "self" and not subject.startswith("entity:")):
                 raise OutputProblem("invalid_proposal", "details.subject",
                                     detail="subject 使用 self 或有来源的 entity: 引用，第三方归因写在 attribution。")
-            if (normalized.get("discourse_basis") == "temporary_state"
-                    and normalized.get("retention") == "short"
-                    and normalized.get("valid_to") is None):
-                normalized["valid_to"] = stamp(now + timedelta(days=TEMPORARY_STATE_TTL_DAYS))
+            if (normalized.get("discourse_basis") in ("temporary_state", "playful_seed")
+                    and normalized.get("valid_to") is None
+                    and (normalized.get("retention") in (None, "short", "durable"))):
+                ttl_days = PLAYFUL_SEED_TTL_DAYS if normalized.get("discourse_basis") == "playful_seed" else TEMPORARY_STATE_TTL_DAYS
+                normalized["retention"] = "short"
+                normalized["valid_to"] = stamp(now + timedelta(days=ttl_days))
             if normalized.get("retention") == "short" and normalized.get("valid_to") is None:
                 raise OutputProblem("invalid_proposal", "details.valid_to",
                                     detail="retention=short 时请在 details 中补充 valid_to，使用晚于 valid_from 且带时区的到期时间。")

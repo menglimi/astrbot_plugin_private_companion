@@ -111,9 +111,9 @@ window.CompanionConfigEditors = (() => {
      help: "分享自己的生活与作品、外部资讯、环境变化与屏幕观察：外部来源还要各自打开下面触发源里的总闸，这里只决定这一类契机是否参与。",
      fields: purposeFields("share")},
     {id: "greeting", title: "问候与失眠夜",
-     help: "三个问候窗口按免打扰时区解释，必须在当天内结束；深夜开口另有总闸与每日次数，默认关闭。",
+     help: "三个问候窗口按免打扰时区解释，必须在当天内结束；还可按需补充自定义轻碰面时段；深夜开口另有总闸与每日次数，默认关闭。",
      fields: ["enable_daily_greetings", "greeting_morning_window", "greeting_noon_window",
-              "greeting_evening_window", "greeting_idle_minutes", "allow_insomnia_night_message",
+              "greeting_evening_window", "custom_anchor_windows", "greeting_idle_minutes", "allow_insomnia_night_message",
               "insomnia_night_start", "insomnia_night_end", "insomnia_night_daily_limit",
               "insomnia_require_sleep_state"]},
     {id: "morning", title: "起床与晨间确认",
@@ -1823,6 +1823,7 @@ window.CompanionConfigEditors = (() => {
         greeting_morning_window: "早间问候窗口",
         greeting_noon_window: "午间问候窗口",
         greeting_evening_window: "晚间问候窗口",
+        custom_anchor_windows: "自定义问候/锚点时段",
         greeting_idle_minutes: "问候前至少安静（分钟）",
         allow_insomnia_night_message: "允许深夜失眠时段开口",
         insomnia_night_start: "失眠时段开始",
@@ -1977,6 +1978,7 @@ window.CompanionConfigEditors = (() => {
         greeting_morning_window: "本地时间 HH:MM-HH:MM，必须当天内结束，不能跨午夜。",
         greeting_noon_window: "本地时间 HH:MM-HH:MM，必须当天内结束，不能跨午夜。",
         greeting_evening_window: "本地时间 HH:MM-HH:MM，必须当天内结束，不能跨午夜。",
+        custom_anchor_windows: "留空沿用默认三档；需要额外轻碰面时段时可按逗号填写，如「午茶 15:30-16:20, 睡前 22:00-22:30」（当天内 HH:MM-HH:MM，最多 6 组，遵循免打扰与睡眠缓冲）。",
         greeting_idle_minutes: "对方刚说过话的这段时间里不问候，避免打断；0 表示不等待。",
         allow_insomnia_night_message: "深夜开口单独受这条总闸控制，默认关闭；它不会绕过免打扰与暂停。",
         insomnia_night_start: "24 小时制，形如 23:00；可以晚于结束时间表示跨午夜，两者相同表示不设深夜窗口。",
@@ -2110,6 +2112,7 @@ window.CompanionConfigEditors = (() => {
         cross_platform_quiet_scope: ["跨平台防打扰", "跨平台活跃防打扰", "QQ微信防撞车", "跨端防打扰", "linked_only", "same_role_private"],
         cross_platform_quiet_seconds: ["跨平台静默时长", "跨端静默秒数", "跨平台冷却", "QQ聊天微信不发"],
         compose_protocol: ["主动消息起草协议", "多轮热续写", "主动热续写", "热续写", "纯文本主动", "复用前台语感", "compose_protocol", "reactive_continuation_v2", "legacy_json"],
+        custom_anchor_windows: ["自定义问候时段", "自定义锚点", "轻碰面时段", "双人默契时段", "custom_anchor_windows"],
         proactive_expression_style: ["真人随口", "经典完整", "短句", "随口", "主动表达风格", "casual_im", "classic_full"],
         proactive_cadence_engine: ["节奏辅助", "语义辅助", "Laya JEV", "JEV", "防单调", "去AI味", "AI味", "仅本地规则", "轻量LLM", "auto_jev", "rules_only"],
       },
@@ -2122,6 +2125,7 @@ window.CompanionConfigEditors = (() => {
         ...Object.fromEntries(CONTACT_PAUSE_FIELDS.map(name => [name, "line"])),
         quiet_timezone: "line",
         greeting_morning_window: "line", greeting_noon_window: "line", greeting_evening_window: "line",
+        custom_anchor_windows: "line",
         news_source_uid: "line", news_source_url: "line", news_hot_sources: "line",
         dedup_policies: "line", proactive_persona_judge_exempt_purposes: "line",
         balance_currency_label: "line",
@@ -2312,6 +2316,63 @@ window.CompanionConfigEditors = (() => {
       const [start, end] = value.split("-");
       if (!CLOCK.test(start||"") || !CLOCK.test(end||"") || !(start < end))
         return "proactive_contact_window_invalid";
+    }
+    if (typeof values.custom_anchor_windows==="string" && values.custom_anchor_windows.trim()) {
+      const raw = values.custom_anchor_windows.trim();
+      if (raw.length > 512 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(raw))
+        return "proactive_contact_window_invalid";
+      const anchorWindowToken = /([0-2]\d:[0-5]\d)-([0-2]\d:[0-5]\d)/;
+      const isBadAnchorLabel = (rawLabel) => {
+        if (rawLabel == null) return false;
+        if (typeof rawLabel !== "string") return true;
+        const trimmed = rawLabel.trim();
+        if (!trimmed) return false;
+        if (trimmed.startsWith("[") || /[,，;；\r\n]/.test(trimmed) || anchorWindowToken.test(trimmed)) return true;
+        const cleaned = trimmed.replace(/^[\s:：\-—|]+|[\s:：\-—|]+$/g, "");
+        return cleaned.startsWith("[") || anchorWindowToken.test(cleaned);
+      };
+      const seenWindows = new Set();
+      if (raw.startsWith("[")) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { return "proactive_contact_window_invalid"; }
+        if (!Array.isArray(parsed) || parsed.length > 6) return "proactive_contact_window_invalid";
+        for (const entry of parsed) {
+          let win = "";
+          if (typeof entry === "string") {
+            win = entry.trim();
+          } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+            const rawLabel = Object.prototype.hasOwnProperty.call(entry, "label") ? entry.label : entry.name;
+            if (isBadAnchorLabel(rawLabel)) return "proactive_contact_window_invalid";
+            win = typeof entry.window === "string" ? entry.window.trim() : "";
+            if (!win && entry.start && entry.end)
+              win = `${String(entry.start).trim()}-${String(entry.end).trim()}`;
+          } else {
+            return "proactive_contact_window_invalid";
+          }
+          const match = /^([0-2]\d:[0-5]\d)-([0-2]\d:[0-5]\d)$/.exec(win);
+          if (!match || !CLOCK.test(match[1]) || !CLOCK.test(match[2]) || !(match[1] < match[2]))
+            return "proactive_contact_window_invalid";
+          const canonical = `${match[1]}-${match[2]}`;
+          if (seenWindows.has(canonical)) return "proactive_contact_window_invalid";
+          seenWindows.add(canonical);
+        }
+      } else {
+        const chunks = raw.split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean);
+        if (chunks.length > 6) return "proactive_contact_window_invalid";
+        for (const chunk of chunks) {
+          const matches = [...chunk.matchAll(/([0-2]\d:[0-5]\d)-([0-2]\d:[0-5]\d)/g)];
+          if (matches.length !== 1) return "proactive_contact_window_invalid";
+          const match = matches[0];
+          const prefix = (chunk.slice(0, match.index) + " " + chunk.slice(match.index + match[0].length))
+            .replace(/^[\s:：\-—|]+|[\s:：\-—|]+$/g, "");
+          if (isBadAnchorLabel(prefix)) return "proactive_contact_window_invalid";
+          if (!CLOCK.test(match[1]) || !CLOCK.test(match[2]) || !(match[1] < match[2]))
+            return "proactive_contact_window_invalid";
+          const canonical = `${match[1]}-${match[2]}`;
+          if (seenWindows.has(canonical)) return "proactive_contact_window_invalid";
+          seenWindows.add(canonical);
+        }
+      }
     }
     if (typeof values.quiet_timezone==="string" && !isZone(values.quiet_timezone))
       return "proactive_contact_timezone_invalid";

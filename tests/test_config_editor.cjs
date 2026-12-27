@@ -499,8 +499,10 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 219);
-  assert.equal(new Set(contact.map(item => item.field)).size, 219);
+  assert.equal(contact.length, 220);
+  assert.equal(new Set(contact.map(item => item.field)).size, 220);
+  assert.ok(contact.some(item => item.field === 'custom_anchor_windows'
+    && item.sectionTitle === '问候与失眠夜'));
   assert.ok(contact.some(item => item.field === 'compose_protocol'
     && item.label === '主动消息起草协议' && item.sectionTitle === '生成上下文'));
   assert.ok(contact.some(item => item.field === 'cross_platform_quiet_scope'
@@ -2766,4 +2768,53 @@ test('async role_profile load syncs [data-profile-avatar-label] to 更换头像 
   await drains();
   assert.equal(avatarLabel.textContent, '上传头像');
   assert.equal(removeBtn.hidden, true);
+});
+
+test('custom_anchor_windows audit accepts valid JSON arrays and rejects duplicates, >6 items, or >512 chars', () => {
+  const {window} = harness([]);
+  const audit = window.CompanionConfigEditors.spec['proactive.contact'].audit;
+  assert.equal(audit({custom_anchor_windows: ''}), null);
+  assert.equal(audit({custom_anchor_windows: '午茶 15:30-16:20, 睡前 22:00-22:30'}), null);
+  assert.equal(
+    audit({
+      custom_anchor_windows: JSON.stringify([
+        {label: '午茶', window: '15:30-16:30'},
+        {label: '睡前', start: '22:00', end: '22:30'},
+      ]),
+    }),
+    null,
+    'JSON array format supported by backend must not be rejected by naive comma splitting',
+  );
+  assert.equal(
+    audit({custom_anchor_windows: '午茶 15:30-16:30, 下午 15:30-16:30'}),
+    'proactive_contact_window_invalid',
+  );
+  assert.equal(
+    audit({
+      custom_anchor_windows: JSON.stringify([
+        {label: '午茶', window: '15:30-16:30'},
+        {label: '重复', window: '15:30-16:30'},
+      ]),
+    }),
+    'proactive_contact_window_invalid',
+  );
+  assert.equal(
+    audit({custom_anchor_windows: 'a'.repeat(510) + ' 15:30-16:30'}),
+    'proactive_contact_window_invalid',
+  );
+  for (const badLabelInput of [
+    JSON.stringify([{label: '午茶, 甜点', window: '15:30-16:30'}]),
+    JSON.stringify([{label: '午茶，甜点', window: '15:30-16:30'}]),
+    JSON.stringify([{label: '晚间;加餐', window: '21:30-22:00'}]),
+    JSON.stringify([{label: '[早茶]', window: '09:00-09:30'}]),
+    JSON.stringify([{label: '08:00-09:00', window: '15:30-16:30'}]),
+    JSON.stringify([{label: 123, window: '15:30-16:30'}]),
+    '午茶 15:30-16:30, [早茶] 09:00-09:30',
+  ]) {
+    assert.equal(
+      audit({custom_anchor_windows: badLabelInput}),
+      'proactive_contact_window_invalid',
+      `malformed custom anchor label must be rejected before save: ${badLabelInput}`,
+    );
+  }
 });

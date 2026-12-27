@@ -19,6 +19,7 @@ DISCOURSE_BASES = (
     "stable_preference",
     "explicit_plan",
     "temporary_state",
+    "playful_seed",
     "joke_or_banter",
     "roleplay_or_fiction",
     "hypothetical",
@@ -43,6 +44,7 @@ PREDICATE_DOMAINS = (
 )
 MIN_DURABLE_CONFIDENCE = 0.65
 TEMPORARY_STATE_TTL_DAYS = 14
+PLAYFUL_SEED_TTL_DAYS = 7
 MAX_SUPERSEDES_TARGETS = 8
 
 

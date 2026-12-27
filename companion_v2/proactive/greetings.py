@@ -28,6 +28,7 @@ from companion_v2.role_work.state.humanized import energy_phrase
 from .configuration import anchor_window, local_time
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
+from .prospective import parse_custom_anchor_windows
 
 
 ANCHOR_PURPOSE = "greeting"
@@ -113,13 +114,22 @@ class GreetingContactEvents:
         """Protect late-night sleepers from premature morning greetings.
 
         When the user's latest message fell in local late-night hours
-        (``01:00–05:30``) on the same local day, hold ``morning_greeting`` until
-        at least ``LATE_NIGHT_MORNING_GRACE_MINUTES`` (4 hours) have elapsed.
+        (``01:00–05:30``) on the same local day, hold morning anchors (both
+        built-in ``morning_greeting`` and morning custom anchors starting
+        before 11:30) until at least ``LATE_NIGHT_MORNING_GRACE_MINUTES``
+        (4 hours) have elapsed.
         """
-        if (not isinstance(marker, dict)
-                or marker.get("kind") != "day_anchor"
-                or marker.get("anchor") != "morning_greeting"
-                or interaction is None):
+        if not isinstance(marker, dict) or marker.get("kind") != "day_anchor" or interaction is None:
+            return True
+        is_morning_anchor = marker.get("anchor") == "morning_greeting"
+        if not is_morning_anchor and marker.get("custom_anchor"):
+            window_text = str(marker.get("window") or "")
+            start_str = window_text.partition("-")[0]
+            try:
+                is_morning_anchor = bool(start_str) and local_time(start_str) < time(11, 30)
+            except ValueError:
+                is_morning_anchor = False
+        if not is_morning_anchor:
             return True
         last = interaction.get("last_input_at")
         if not last:
@@ -208,12 +218,14 @@ class GreetingContactEvents:
         return "；".join(parts)[:180]
 
     # ---- day anchors -----------------------------------------------------
-    def _anchor_slot(self, context, preferences, at):
+    def _anchor_slots(self, context, preferences, at):
+        """Return all currently open built-in and custom day-anchor slots in priority order."""
         if not preferences.values["enable_daily_greetings"] or preferences.reason(ANCHOR_PURPOSE):
-            return None
+            return ()
         at_utc = at.astimezone(timezone.utc)
         zone = self._zone(preferences)
         day = at_utc.astimezone(zone).date()
+        slots = []
         for name in DAY_ANCHORS:
             start, end = window_bounds(preferences.values["greeting_" + name.split("_")[0] + "_window"])
             opened_utc = _local_wall_to_utc(day, start, zone, bound="start")
@@ -225,8 +237,37 @@ class GreetingContactEvents:
             marker = {"kind": "day_anchor", "anchor": name, "local_date": day.isoformat(),
                       "timezone": zone.key, "opened_at": stamp(opportunity.opened_at),
                       "expires_at": stamp(opportunity.expires_at)}
-            return opportunity, marker
-        return None
+            slots.append((opportunity, marker))
+        raw_custom = preferences.values.get("custom_anchor_windows", "")
+        if raw_custom:
+            try:
+                custom_windows = parse_custom_anchor_windows(raw_custom)
+            except ValueError:
+                custom_windows = ()
+            for custom in custom_windows:
+                opened_utc = _local_wall_to_utc(day, custom.start, zone, bound="start")
+                expires_utc = _local_wall_to_utc(day, custom.end, zone, bound="end")
+                if expires_utc <= opened_utc or not opened_utc <= at_utc < expires_utc:
+                    continue
+                opportunity = Opportunity("greeting-" + digest([context.key, custom.anchor_id, day.isoformat()]),
+                    context.scope, opened_utc, expires_utc)
+                marker = {
+                    "kind": "day_anchor",
+                    "anchor": custom.anchor_id,
+                    "anchor_label": custom.label,
+                    "window": custom.window,
+                    "custom_anchor": True,
+                    "local_date": day.isoformat(),
+                    "timezone": zone.key,
+                    "opened_at": stamp(opportunity.opened_at),
+                    "expires_at": stamp(opportunity.expires_at),
+                }
+                slots.append((opportunity, marker))
+        return tuple(slots)
+
+    def _anchor_slot(self, context, preferences, at):
+        slots = self._anchor_slots(context, preferences, at)
+        return slots[0] if slots else None
 
     # ---- insomnia night --------------------------------------------------
     def _night(self, preferences, at):
@@ -280,47 +321,64 @@ class GreetingContactEvents:
         return opportunity, marker
 
     # ---- selection and validation ---------------------------------------
+    def _slots(self, context, preferences, at, interaction=None):
+        """Return all currently eligible greeting/insomnia slots so overlapping custom anchors are not starved."""
+        if not self._idle_ok(preferences, at, interaction):
+            return ()
+        candidates = []
+        insomnia = self._insomnia_slot(context, preferences, at)
+        if insomnia is not None and self._morning_sleep_grace_ok(preferences, at, interaction, insomnia[1]):
+            candidates.append(insomnia)
+        for anchor_slot in self._anchor_slots(context, preferences, at):
+            if self._morning_sleep_grace_ok(preferences, at, interaction, anchor_slot[1]):
+                candidates.append(anchor_slot)
+        return tuple(candidates)
+
     def _slot(self, context, preferences, at, interaction=None):
-        slot = self._insomnia_slot(context, preferences, at)
-        if slot is None:
-            slot = self._anchor_slot(context, preferences, at)
-        if slot is None or not self._idle_ok(preferences, at, interaction):
-            return None
-        if not self._morning_sleep_grace_ok(preferences, at, interaction, slot[1]):
-            return None
-        return slot
+        slots = self._slots(context, preferences, at, interaction=interaction)
+        return slots[0] if slots else None
 
     def select(self, context, preferences, at, interaction=None):
-        slot = self._slot(context, preferences, at, interaction=interaction)
-        if slot is None:
+        candidates = self._slots(context, preferences, at, interaction=interaction)
+        if not candidates:
             return None
-        opportunity, marker = slot
-        task_id = self.contacts.task_id(context, opportunity)
-        if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
-                or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+        chosen = None
+        for opportunity, marker in candidates:
+            task_id = self.contacts.task_id(context, opportunity)
+            if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
+                    or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+                continue
+            if marker["kind"] == "day_anchor" and marker.get("anchor") == "morning_greeting":
+                # Do not stack a second morning greeting on the same local day when the
+                # morning chain already sent or queued a role_morning greeting.
+                existing_morning = self.runtime.read_one(
+                    """SELECT 1 FROM proactive_contacts
+                       WHERE origin_key = ?
+                         AND json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'
+                         AND json_extract(record_json, '$.automatic_origin.morning_event.action') = 'role_morning'
+                         AND json_extract(record_json, '$.automatic_origin.morning_event.local_date') = ?
+                         AND COALESCE(json_extract(record_json, '$.decision'), 'send') != 'skip'
+                       LIMIT 1""",
+                    (context.key, marker["local_date"]),
+                )
+                if existing_morning is not None:
+                    continue
+            chosen = (opportunity, marker)
+            break
+        if chosen is None:
             return None
-        if marker["kind"] == "day_anchor" and marker.get("anchor") == "morning_greeting":
-            # Do not stack a second morning greeting on the same local day when the
-            # morning chain already sent or queued a role_morning greeting.
-            existing_morning = self.runtime.read_one(
-                """SELECT 1 FROM proactive_contacts
-                   WHERE origin_key = ?
-                     AND json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'
-                     AND json_extract(record_json, '$.automatic_origin.morning_event.action') = 'role_morning'
-                     AND json_extract(record_json, '$.automatic_origin.morning_event.local_date') = ?
-                     AND COALESCE(json_extract(record_json, '$.decision'), 'send') != 'skip'
-                   LIMIT 1""",
-                (context.key, marker["local_date"]),
-            )
-            if existing_morning is not None:
-                return None
+        opportunity, marker = chosen
         if marker["kind"] == "insomnia_night":
             hint = self._sleep_hint(context, at)
             summary = ("现在落在配置的夜间低压力问候窗口，可以留一句轻的话；不把时段当成事实，不报时、不报日期和星期、不追问、不要求回应。"
                        + ("角色状态里有一条睡眠相关的临时状况：" + hint if hint else ""))
             purpose = INSOMNIA_PURPOSE
         else:
-            why, topic = ANCHOR_MEANING[marker["anchor"]]
+            if marker["anchor"] in ANCHOR_MEANING:
+                why, topic = ANCHOR_MEANING[marker["anchor"]]
+            else:
+                topic = str(marker.get("anchor_label") or "约定时刻").strip() or "约定时刻"
+                why = f"落在了双方偏好的「{topic}」轻碰面时段"
             user_sleep = self._user_sleep_hint(context, at) if marker["anchor"] == "morning_greeting" else ""
             tz_policy = resolve_role_timezone_policy(
                 self.runtime, context, user_timezone=preferences.values["quiet_timezone"],
@@ -349,7 +407,7 @@ class GreetingContactEvents:
         if type(marker) is not dict or marker.get("kind") not in ("day_anchor", "insomnia_night"):
             raise TaskError("contact_greeting_invalid", "greeting contact requires its original local slot")
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
-        current = self._slot(context, preferences, at, interaction=interaction)
-        if current is None or current[1] != marker:
+        active_slots = self._slots(context, preferences, at, interaction=interaction)
+        if not any(current_marker == marker for _, current_marker in active_slots):
             raise TaskError("contact_greeting_expired", "original greeting slot is no longer current")
         preferences.require_contact(INSOMNIA_PURPOSE if marker["kind"] == "insomnia_night" else ANCHOR_PURPOSE)

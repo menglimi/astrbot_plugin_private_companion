@@ -203,7 +203,10 @@ class ConversationStateContext:
             except TaskError:
                 state = None
         if state is None or state["state"] == "disabled" or (
-                state["state"] == "unknown" and "sleep_execution" not in state and "life_lease" not in state):
+                state["state"] == "unknown"
+                and "sleep_execution" not in state
+                and "life_lease" not in state
+                and "paused_life_lease" not in state):
             if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
                 return None
             return {
@@ -280,6 +283,7 @@ class ConversationStateContext:
             "storage": captured["storage"],
             "sleep": captured["sleep"],
             **({"life_lease": state["life_lease"]} if state.get("life_lease") else {}),
+            **({"paused_life_lease": state["paused_life_lease"]} if state.get("paused_life_lease") else {}),
             **({"recent_turn_clock": captured["recent_turn_clock"]} if captured.get("recent_turn_clock") else {}),
             "source": state_source,
             "captured_at": stamp(at),
@@ -391,6 +395,7 @@ class ConversationStateContext:
         sealed_fields.discard("schedule_timezone")
         sealed_fields.discard("state_projection_style")
         sealed_fields.discard("life_lease")
+        sealed_fields.discard("paused_life_lease")
         sealed_fields.discard("recent_turn_clock")
         intensity = snapshot.get("humanized_intensity")
         humanized_max_facets = snapshot.get("humanized_max_facets", 0)
@@ -452,6 +457,19 @@ class ConversationStateContext:
                     current[key] != lease[key] for key in ("updated_at", "locked_until"))):
                 raise TaskError("role_state_changed", "activity ended or changed after capture")
             state = {**state, "life_lease": lease, "active_episode": lease}
+        if "paused_life_lease" in snapshot:
+            paused = snapshot["paused_life_lease"]
+            if (snapshot.get("projection_version") != 3 or type(paused) is not dict
+                    or set(paused) != {
+                        "paused_at", "expires_at", "remaining_minutes",
+                        "paused_minutes", "ttl_remaining_minutes", "reason",
+                    }):
+                raise TaskError("state_snapshot_invalid", "invalid paused activity timing")
+            current_paused = state.get("paused_life_lease")
+            if not historical and (not current_paused or any(
+                    current_paused[key] != paused[key] for key in ("paused_at", "expires_at"))):
+                raise TaskError("role_state_changed", "paused activity ended or changed after capture")
+            state = {**state, "paused_life_lease": paused}
         if state.get("revision") != snapshot["revision"] or digest(state) != snapshot["hash"] or digest(activities) != snapshot["activity_hash"]:
             raise TaskError("role_state_changed", "original role state or actual activity changed")
         record = self.service.records.version(context, "current", snapshot["revision"], storage=snapshot.get("storage", "window")) if snapshot["revision"] else None
@@ -485,6 +503,19 @@ class ConversationStateContext:
             feeling_projector=project_feeling_only_simulation,
             cycle_off_projector=project_cycle_hint_off_simulation,
         )
+        paused_lease = state.get("paused_life_lease")
+        if isinstance(paused_lease, Mapping) and isinstance(projected_simulation, Mapping):
+            paused_view = {
+                key: paused_lease[key]
+                for key in ("paused_at", "expires_at", "remaining_minutes", "paused_minutes", "ttl_remaining_minutes", "reason")
+                if key in paused_lease
+            }
+            if scope_kind is ScopeKind.PRIVATE:
+                from companion_v2.role_work.state.continuity import read_paused_private_activity_label
+                paused_label = read_paused_private_activity_label(self.service.runtime, context, paused_lease)
+                if paused_label:
+                    paused_view["activity"] = paused_label
+            projected_simulation = {**projected_simulation, "paused_life_lease": paused_view}
         foreground_activities = project_foreground_activities(
             activities,
             max_completed=1 if (projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only) else 2,

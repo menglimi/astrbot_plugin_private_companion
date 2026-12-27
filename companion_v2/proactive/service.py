@@ -102,6 +102,15 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
+from .prospective import (
+    apply_stage1_prospective_outcome,
+    build_stage1_prospective_bundle,
+    commit_delivered_prospective_activation,
+    filter_suppressed_prospective_memory_contributions,
+    format_stage1_prospective_contribution,
+    reconcile_prospective_reengagement,
+    record_soft_miss,
+)
 from .prompts import (_NON_VOICE_PROACTIVE_PURPOSES, _compact_role_expression_suffix, _recent_timing,
                       coerce_contact_decision_data,
                       contact_output, dedup_guidance, extract_proactive_self_check,
@@ -880,7 +889,11 @@ class ProactiveContacts:
         try:
             sources = tuple(record.reference for record in records)
             snapshot = self.memory_context.contact_capture(context, session_key, sources, deadline_at)
-            return self.memory_context.contact_contributions(snapshot, context)
+            contributions = self.memory_context.contact_contributions(snapshot, context)
+            now_at = self.tasks.now() if self.tasks is not None else deadline_at
+            return filter_suppressed_prospective_memory_contributions(
+                self.runtime, context, contributions, at=now_at,
+            )
         except Exception as error:
             # Memory is optional material for a message the user may already be
             # waiting for: an unavailable owner or an unexpected storage failure
@@ -896,11 +909,16 @@ class ProactiveContacts:
             deadline_at=job.deadline_at,
         )
 
-    async def _external_memory_materials(self, context, *, query=""):
-        """Recall bounded read-only external memory outside any SQLite transaction (fail-open)."""
+    async def _external_memory_raw_and_materials(self, context, *, query=""):
+        """Recall bounded read-only external memory outside any SQLite transaction (fail-open).
+
+        Returns ``(raw_payload_or_none, contributions_tuple)`` so Stage 1 can
+        inspect optional structured ``open_loops`` / ``shared_idioms`` without
+        breaking legacy external memory providers or Stage 2 KV-Cache prefixes.
+        """
         reader = self.external_memory_reader
         if reader is None or context.scope.kind is not ScopeKind.PRIVATE:
-            return ()
+            return None, ()
         try:
             raw = reader(
                 context,
@@ -913,12 +931,12 @@ class ProactiveContacts:
                 raw = await asyncio.wait_for(raw, timeout=EXTERNAL_MEMORY_TIMEOUT_SECONDS)
         except Exception as error:
             logger.warning("V2 proactive external memory recall was unavailable: %s", type(error).__name__)
-            return ()
+            return None, ()
         if not isinstance(raw, Mapping):
-            return ()
+            return None, ()
         raw_items = raw.get("items")
-        if not isinstance(raw_items, (list, tuple)) or not raw_items:
-            return ()
+        if not isinstance(raw_items, (list, tuple)):
+            raw_items = ()
         provider_id = str(raw.get("provider_id") or "external").strip() or "external"
         items, remaining = [], EXTERNAL_MEMORY_MAX_CHARS
         for value in raw_items[:EXTERNAL_MEMORY_LIMIT]:
@@ -933,7 +951,7 @@ class ProactiveContacts:
             items.append(item)
             remaining -= size
         if not items:
-            return ()
+            return raw, ()
         payload = json.dumps(
             {
                 "provider_id": provider_id,
@@ -945,7 +963,7 @@ class ProactiveContacts:
             separators=(",", ":"),
             allow_nan=False,
         )
-        return (
+        return raw, (
             ContextContribution(
                 "memory:external:" + digest([provider_id, payload]),
                 "memory",
@@ -954,6 +972,11 @@ class ProactiveContacts:
                 payload,
             ),
         )
+
+    async def _external_memory_materials(self, context, *, query=""):
+        """Recall bounded read-only external memory outside any SQLite transaction (fail-open)."""
+        _raw, contributions = await self._external_memory_raw_and_materials(context, query=query)
+        return contributions
 
     def _linked_account_context_materials(self, context, at, *, max_chars=LINKED_ACCOUNT_CONTEXT_MAX_CHARS):
         """Read bounded cross-account recent context (observations + proactive deliveries), fail-open."""
@@ -990,19 +1013,33 @@ class ProactiveContacts:
             ),
         )
 
-    async def _all_memory_materials(self, context, records, *, session_key, deadline_at,
-                                    local_fields, purpose, thought_summary, dialogue):
-        """Combine internal V2 memory, bounded linked-account context, and external memory outside any DB transaction."""
+    async def _all_memory_materials_with_external_raw(self, context, records, *, session_key, deadline_at,
+                                                      local_fields, purpose, thought_summary, dialogue):
+        """Combine internal V2 memory, bounded linked-account context, and external memory (plus raw payload)."""
         internal = self._internal_memory_materials(
             context, records, session_key=session_key, deadline_at=deadline_at,
         )
         at = self.tasks.now() if self.tasks is not None else deadline_at
         linked = self._linked_account_context_materials(context, at)
         if self.external_memory_reader is None:
-            return tuple(internal) + tuple(linked)
+            return tuple(internal) + tuple(linked), None
         query = _proactive_memory_query(local_fields, purpose, thought_summary, records, dialogue)
-        external = await self._external_memory_materials(context, query=query)
-        return tuple(internal) + tuple(linked) + tuple(external)
+        raw_external, external = await self._external_memory_raw_and_materials(context, query=query)
+        return tuple(internal) + tuple(linked) + tuple(external), raw_external
+
+    async def _all_memory_materials(self, context, records, *, session_key, deadline_at,
+                                    local_fields, purpose, thought_summary, dialogue):
+        """Combine internal V2 memory, bounded linked-account context, and external memory outside any DB transaction."""
+        materials, _raw_external = await self._all_memory_materials_with_external_raw(
+            context, records,
+            session_key=session_key,
+            deadline_at=deadline_at,
+            local_fields=local_fields,
+            purpose=purpose,
+            thought_summary=thought_summary,
+            dialogue=dialogue,
+        )
+        return materials
 
     def _capture_expression(self, context, at):
         if self.expression_context is None:
@@ -1106,7 +1143,7 @@ class ProactiveContacts:
     })
 
     def _daily_schedule_context(self, context, at, timezone_name):
-        """Compact prev/current/next daily schedule pulse (at most 3 items) for non-invitation contacts."""
+        """Compact prev/current/next role-plan pulse plus today's accepted commitments."""
         if self.calendar is None:
             return None
         zone = ZoneInfo(timezone_name)
@@ -1114,16 +1151,18 @@ class ProactiveContacts:
         start = datetime.combine(local_date, time.min, tzinfo=zone)
         end = datetime.combine(local_date + timedelta(days=1), time.min, tzinfo=zone)
         try:
-            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan",))
+            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan", "commitment"))
         except TaskError:
             return None
         items = [item for item in result["items"] if item["state"] == "accepted"]
         if not items:
             return None
+        role_plans = [item for item in items if item.get("kind", "role_plan") == "role_plan"]
+        commitments = [item for item in items if item.get("kind") == "commitment"]
         prev_item = None
         curr_item = None
         next_item = None
-        for item in sorted(items, key=lambda entry: entry["start"]):
+        for item in sorted(role_plans, key=lambda entry: entry["start"]):
             try:
                 s_dt = datetime.fromisoformat(item["start"])
                 e_dt = datetime.fromisoformat(item["end"])
@@ -1144,6 +1183,7 @@ class ProactiveContacts:
             e_loc = datetime.fromisoformat(entry["end"]).astimezone(zone)
             compact = {
                 "slot": slot_name,
+                "kind": str(entry.get("kind") or "role_plan"),
                 "title": str(entry.get("title") or "")[:64],
                 "start": s_loc.strftime("%H:%M"),
                 "end": e_loc.strftime("%H:%M"),
@@ -1157,6 +1197,20 @@ class ProactiveContacts:
         for slot_name, entry in (("previous", prev_item), ("current", curr_item), ("next", next_item)):
             if entry is not None:
                 selected.append(_compact(slot_name, entry))
+        # Always surface up to 2 today's accepted commitments (upcoming/active first)
+        # so morning_greeting, chat, affection, etc. see agreed commitments directly.
+        today_commitments = []
+        for entry in sorted(commitments, key=lambda item: item["start"]):
+            try:
+                s_dt = datetime.fromisoformat(entry["start"])
+                e_dt = datetime.fromisoformat(entry["end"])
+            except (TypeError, ValueError):
+                continue
+            slot_name = "previous" if e_dt <= at else ("current" if s_dt <= at < e_dt else "next")
+            today_commitments.append((slot_name == "previous", entry["start"], slot_name, entry))
+        today_commitments.sort(key=lambda tup: (tup[0], tup[1]))
+        for _ended, _start, slot_name, entry in today_commitments[:2]:
+            selected.append(_compact(slot_name, entry))
         if not selected:
             return None
         return {
@@ -1172,7 +1226,7 @@ class ProactiveContacts:
         start = datetime.combine(local_date, time.min, tzinfo=zone)
         end = datetime.combine(local_date + timedelta(days=1), time.min, tzinfo=zone)
         try:
-            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan",))
+            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan", "commitment"))
         except TaskError:
             return None
         items = [item for item in result["items"] if item["state"] == "accepted"]
@@ -1181,7 +1235,8 @@ class ProactiveContacts:
         return {
             "date": local_date.isoformat(),
             "partial": result["partial"] or len(items) > len(relevant),
-            "items": [{"title": item["title"][:120], "detail": item["detail"][:160],
+            "items": [{"kind": str(item.get("kind") or "role_plan"),
+                       "title": item["title"][:120], "detail": item["detail"][:160],
                        **{key: datetime.fromisoformat(item[key]).astimezone(zone).isoformat(timespec="minutes")
                           for key in ("start", "end")}}
                       for item in relevant],
@@ -2299,8 +2354,13 @@ class ProactiveContacts:
                     result_data = self._plan_results.pop(plan_task_id, None)
                     if result_data is None:
                         return Outcome.failed("contact_plan_unavailable", "completed planning brief is unavailable")
-                    planned_job = replace(self._pending[plan_task_id], plan=result_data["brief"],
-                        plan_call_id=result_data["call_id"], plan_usage_known=result_data["usage_known"])
+                    planned_job = replace(
+                        self._pending[plan_task_id],
+                        plan=result_data["brief"],
+                        plan_call_id=result_data["call_id"],
+                        plan_usage_known=result_data["usage_known"],
+                        prospective_activation=result_data.get("prospective_activation"),
+                    )
 
                     def _admit_planned_contact_sync():
                         with self.runtime.transaction():
@@ -2400,17 +2460,17 @@ class ProactiveContacts:
             return
         if receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
             self._record_reminder_delivery_failure(request, reason=receipt.failure_code or receipt.status)
-        if request.context.scope.account_id is None:
-            return
-        rejected = receipt.status == "not_sent" and receipt.failure_code == "qq_eventchecker_1200"
-        router = getattr(self.delivery, "private_account_router", None)
-        actual = router.actual_context(request.delivery_id) if router is not None else None
-        self.platform_circuit.record(actual or request.context, at=self.tasks.now(),
-            failure_code=receipt.failure_code if rejected else None,
-            reset_failures=(receipt.status in ("delivered", "accepted")
-                            or receipt.status == "not_sent" and not rejected))
+        if request.context.scope.account_id is not None:
+            rejected = receipt.status == "not_sent" and receipt.failure_code == "qq_eventchecker_1200"
+            router = getattr(self.delivery, "private_account_router", None)
+            actual = router.actual_context(request.delivery_id) if router is not None else None
+            self.platform_circuit.record(actual or request.context, at=self.tasks.now(),
+                failure_code=receipt.failure_code if rejected else None,
+                reset_failures=(receipt.status in ("delivered", "accepted")
+                                or receipt.status == "not_sent" and not rejected))
         if receipt.status == "delivered" and receipt.delivered_at is not None:
             self._record_open_loop_receipt(request, receipt.delivered_at)
+            self._record_prospective_delivery_receipt(request, receipt.delivered_at)
 
     def record_delivery_terminal_failure(self, request, *, reason: str = "delivery_failed"):
         if request.owner != GROUP:
@@ -2512,6 +2572,32 @@ class ProactiveContacts:
             AgendaService(self.runtime).repository.record_open_loop_followup_delivery(
                 memo_id, at=delivered_at)
         except (TypeError, ValueError, KeyError):
+            # Delivery accounting must never make a confirmed platform receipt fail.
+            return
+
+    def _record_prospective_delivery_receipt(self, request, delivered_at):
+        """Commit playful_seed callback & post-delivery reengagement tracking ONLY on confirmed delivery."""
+        if getattr(request, "sequence", 0) != 0:
+            return
+        row = self.runtime.read_one(
+            "SELECT record_json FROM proactive_contacts WHERE contact_id = ?",
+            (request.source_ref,),
+        )
+        if row is None:
+            return
+        try:
+            data = json.loads(row["record_json"])
+            activation = data.get("prospective_activation") if isinstance(data, dict) else None
+            if not isinstance(activation, dict) or not activation:
+                return
+            commit_delivered_prospective_activation(
+                self.runtime,
+                request.context,
+                activation,
+                at=delivered_at,
+                contact_id=request.source_ref,
+            )
+        except Exception:
             # Delivery accounting must never make a confirmed platform receipt fail.
             return
 
@@ -3285,18 +3371,27 @@ class ProactiveContacts:
             return TaskResult("succeeded", result_ref="pre-compose-skip:" + pre_skip["gate"])
         prompt_overrides, history_count, records, history, dialogue, last_reply, annual_calendars = prepared
         local_fields = local_time_fields(at, preferences.values["quiet_timezone"], annual_calendars)
-        memory = () if job.administrator_test else await self._all_memory_materials(
-            job.context, records,
-            session_key="memory-contact-" + digest(job.request_hash),
-            deadline_at=job.deadline_at,
-            local_fields=local_fields,
-            purpose=job.intent.purpose,
-            thought_summary=job.intent.thought.summary,
-            dialogue=dialogue,
-        )
+        if job.administrator_test:
+            memory, raw_external_memory = (), None
+        else:
+            memory, raw_external_memory = await self._all_memory_materials_with_external_raw(
+                job.context, records,
+                session_key="memory-contact-" + digest(job.request_hash),
+                deadline_at=job.deadline_at,
+                local_fields=local_fields,
+                purpose=job.intent.purpose,
+                thought_summary=job.intent.thought.summary,
+                dialogue=dialogue,
+            )
 
         plan_source_origin = job.automatic_origin or job.diagnostic_origin
         def _post_memory_plan_sync():
+            if not job.administrator_test:
+                # Persist any post-delivery user re-engagement strictly OUTSIDE read_snapshot().
+                try:
+                    reconcile_prospective_reengagement(self.runtime, job.context)
+                except Exception as reengage_err:
+                    logger.debug("Prospective re-engagement reconcile skipped: %s", type(reengage_err).__name__)
             with self.runtime.read_snapshot():
                 tz_name = preferences.values["quiet_timezone"]
                 inv_sched = (self._invitation_schedule(job.context, at, tz_name)
@@ -3323,6 +3418,19 @@ class ProactiveContacts:
                 linked_act = None if job.administrator_test else self._linked_activity_timing(
                     job.context, at, preferences=preferences,
                 )
+                prospective_bundle = (
+                    None
+                    if job.administrator_test
+                    else build_stage1_prospective_bundle(
+                        self.runtime,
+                        job.context,
+                        at=at,
+                        external_payload=raw_external_memory,
+                        calendar=self.calendar,
+                        timezone_name=tz_name,
+                        memory_context=self.memory_context,
+                    )
+                )
                 _plan_spill_sig, plan_spill_extra = self._emotional_spill_for_contact(
                     job.context,
                     purpose=job.intent.purpose,
@@ -3335,13 +3443,15 @@ class ProactiveContacts:
                     administrator_test=job.administrator_test,
                 )
                 return (inv_sched, daily_sched, rec_life, rhythm_snap, r_state, tz_pol,
-                        linked_act, plan_spill_extra, plan_ext_scene_extra)
+                        linked_act, prospective_bundle, plan_spill_extra, plan_ext_scene_extra)
 
         (invitation_schedule, daily_schedule, recent_life, rhythm_snapshot,
-         role_state, tz_policy, plan_linked_activity,
+         role_state, tz_policy, plan_linked_activity, prospective_bundle,
          plan_spill_extra, plan_ext_scene_extra) = await asyncio.to_thread(_post_memory_plan_sync)
+        prospective_contrib = format_stage1_prospective_contribution(prospective_bundle)
+        stage1_memory = (*memory, prospective_contrib) if prospective_contrib is not None else memory
         base = request_for(job, records, preferences, history, last_reply=last_reply,
-            dialogue=dialogue, memory=memory,
+            dialogue=dialogue, memory=stage1_memory,
             rhythm_snapshot=rhythm_snapshot,
             role_state=role_state,
             recent_life=recent_life,
@@ -3473,8 +3583,35 @@ class ProactiveContacts:
             except (TypeError, ValueError) as error:
                 raise TaskError("contact_plan_invalid", "planning model returned an invalid brief") from error
             await asyncio.to_thread(run.validate)
-            self._plan_results[run.task.task_id] = {"brief": brief, "call_id": completion.call_id,
-                                                    "usage_known": completion.usage_known}
+            pending_activation = None
+            if prospective_bundle is not None and not job.administrator_test:
+                # Automatic planning-stage retire_intentions intentionally updates local
+                # runtime_metadata suppression only without mutating external memory storage;
+                # explicit user dismissal in WebUI syncs external open loops separately.
+                # Send-side activation (playful_seed cap & soft-miss reengagement) is deferred
+                # until confirmed outbound delivery so [[PC_SKIP]] / Judge drop never burns it.
+                candidate_intention_id = self._open_loop_memo_id(job.automatic_origin)
+                try:
+                    lifecycle = await asyncio.to_thread(
+                        apply_stage1_prospective_outcome,
+                        self.runtime,
+                        job.context,
+                        prospective_bundle,
+                        brief,
+                        at=at,
+                        purpose=job.intent.purpose,
+                        candidate_intention_id=candidate_intention_id,
+                    )
+                    if isinstance(lifecycle, Mapping) and isinstance(lifecycle.get("pending_activation"), Mapping):
+                        pending_activation = dict(lifecycle["pending_activation"])
+                except Exception as lifecycle_err:
+                    logger.debug("Planning-stage prospective lifecycle update skipped: %s", type(lifecycle_err).__name__)
+            self._plan_results[run.task.task_id] = {
+                "brief": brief,
+                "call_id": completion.call_id,
+                "usage_known": completion.usage_known,
+                "prospective_activation": pending_activation,
+            }
             return TaskResult("succeeded", result_ref=completion.call_id)
         except BaseException:
             if completion is not None:
@@ -4716,6 +4853,8 @@ class ProactiveContacts:
                                 document["media_hints"] = media_hints
                             if deferred_expression_review is not None:
                                 document["pending_expression_review"] = deferred_expression_review
+                            if isinstance(job.prospective_activation, Mapping) and job.prospective_activation:
+                                document["prospective_activation"] = dict(job.prospective_activation)
                             if judge_task is not None:
                                 document["judge_rewrite_guard"] = {"statements": statements, "suffix": suffix}
                         if generation is not None:
@@ -4766,6 +4905,30 @@ class ProactiveContacts:
 
             await asyncio.to_thread(_commit_generated_contact_sync)
             committed = True
+            if (
+                job.plan is None
+                and not job.administrator_test
+                and body is None
+                and judge_task is None
+                and model_skip_reason in ("no_natural_opening", "repetitive", "respect_user_boundary", "purpose_mismatch")
+            ):
+                skipped_memo_id = self._open_loop_memo_id(job.automatic_origin)
+                if skipped_memo_id:
+                    from companion_v2.agenda.service import is_promised_callback_memo_id
+                    if not is_promised_callback_memo_id(skipped_memo_id):
+                        try:
+                            await asyncio.to_thread(
+                                record_soft_miss,
+                                self.runtime,
+                                job.context,
+                                f"intent:pc_memo:{skipped_memo_id}",
+                                at=at,
+                                reason=f"single_stage_skip:{model_skip_reason}",
+                                alt_keys=(skipped_memo_id,),
+                                dedup_window_hours=12.0,
+                            )
+                        except Exception:
+                            pass
             self.notify()
             # Memory push happens AFTER platform delivery confirmation in
             # ``push_delivered_contact`` (invoked from ``application._mark_contact_sent``),

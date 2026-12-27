@@ -144,6 +144,10 @@ class NativePerceptionWebAPI:
                 (PREFIX + "/dashboard-summary", self.dashboard_summary, ["GET"],
                  "Read aggregated perception dashboard summary"),
                 (PREFIX + "/materials", self.material_pool, ["GET"], "Read current proactive materials"),
+                (PREFIX + "/prospective", self.prospective_items, ["GET"],
+                 "Read active shared glossary and prospective intentions"),
+                (PREFIX + "/prospective/dismiss", self.dismiss_prospective, ["POST"],
+                 "Gently dismiss one shared glossary or prospective intention"),
                 (PREFIX + "/configure", self.configure, ["POST"], "Save native perception settings"),
                 (PREFIX + "/reset-window", self.reset_window, ["POST"],
                  "Reset window-layer perception overrides to inherit role defaults"),
@@ -1859,6 +1863,441 @@ class NativePerceptionWebAPI:
             logger.exception("[CompanionV2] 角色共享素材读取失败")
             return outcome_response(Outcome.failed(
                 "material_pool_unavailable", "role-wide shared materials are temporarily unavailable"))
+
+    async def _collect_prospective_drawer_items(
+        self,
+        controller,
+        session,
+        observed_at,
+        settings,
+        *,
+        contexts_override=None,
+        overall_budget_seconds: float = 6.0,
+    ):
+        from companion_v2.proactive.prospective import (
+            MAX_DRAWER_ITEMS,
+            build_stage1_prospective_bundle,
+            project_drawer_items,
+        )
+
+        app = session.application
+        runtime = controller.runtime
+        tz_name = str((settings or {}).get("quiet_timezone") or "Asia/Shanghai")
+        if contexts_override is not None:
+            contexts = tuple(contexts_override)
+            unavailable = 0
+        else:
+            contexts, unavailable = self._trace_contexts(controller, session)
+        reader = getattr(getattr(app, "proactive", None), "external_memory_reader", None)
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.5, float(overall_budget_seconds))
+        sem = asyncio.Semaphore(4)
+
+        async def _collect_one(entry):
+            ctx, target_label, role_label = entry
+            ext_raw = None
+            if callable(reader) and getattr(getattr(ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                remaining = deadline - loop.time()
+                if remaining > 0.05:
+                    async with sem:
+                        rem = deadline - loop.time()
+                        if rem > 0.05:
+                            try:
+                                raw = reader(
+                                    ctx,
+                                    query="双人默契 暗号 约定 小习惯",
+                                    purpose="recall",
+                                    limit=8,
+                                    max_chars=2400,
+                                )
+                                if asyncio.iscoroutine(raw) or hasattr(raw, "__await__"):
+                                    raw = await asyncio.wait_for(raw, timeout=min(4.0, rem))
+                                if isinstance(raw, dict):
+                                    ext_raw = raw
+                            except Exception as ext_err:
+                                logger.debug(
+                                    "[CompanionV2] 前瞻抽屉外部记忆读取跳过 error_type=%s",
+                                    type(ext_err).__name__,
+                                )
+            try:
+                bundle = await asyncio.to_thread(
+                    build_stage1_prospective_bundle,
+                    runtime,
+                    ctx,
+                    at=observed_at,
+                    external_payload=ext_raw,
+                    calendar=getattr(app, "calendar", None),
+                    timezone_name=tz_name,
+                    max_intentions=8,
+                    max_idioms=12,
+                    memory=getattr(app, "memory", None),
+                )
+                return project_drawer_items(
+                    bundle,
+                    target_label=target_label,
+                    role_label=role_label,
+                    context_key=ctx.key,
+                ), False
+            except Exception as err:
+                logger.debug("[CompanionV2] 前瞻抽屉窗口读取跳过 error_type=%s", type(err).__name__)
+                return [], True
+
+        per_ctx_results = await asyncio.gather(*(_collect_one(entry) for entry in contexts))
+        unavailable += sum(1 for _, failed in per_ctx_results if failed)
+        all_cards = []
+        seen_card_keys = set()
+        for cards, failed in per_ctx_results:
+            if failed:
+                continue
+            for card in cards:
+                dedup_key = (card.get("context_key", ""), card.get("item_key", ""))
+                if dedup_key in seen_card_keys:
+                    continue
+                seen_card_keys.add(dedup_key)
+                all_cards.append(card)
+                if len(all_cards) >= MAX_DRAWER_ITEMS:
+                    break
+            if len(all_cards) >= MAX_DRAWER_ITEMS:
+                break
+        if unavailable > 0 and len(contexts) > 0 and unavailable >= len(contexts) and not all_cards:
+            drawer_state = "unavailable"
+        elif unavailable > 0:
+            drawer_state = "partial"
+        else:
+            drawer_state = "ready"
+        return {
+            "state": drawer_state,
+            "checked_at": observed_at.isoformat(),
+            "count": len(all_cards),
+            "context_count": len(contexts),
+            "context_unavailable": unavailable,
+            "items": all_cards,
+        }
+
+    async def prospective_items(self):
+        from .web_api import outcome_response
+        try:
+            if request.query:
+                raise TaskError("perception_request_invalid", "target overrides are not accepted")
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            async with self.controller._control_lock:
+                controller = self.controller
+                if controller._terminated:
+                    raise TaskError("staging_host_terminated", "plugin is stopped")
+                session = controller.session or controller.last_session
+                runtime = controller.runtime
+                if session is None or runtime is None:
+                    raise TaskError("staging_not_initialized", "load a V2 profile first")
+                observed_at = controller.now()
+                app, context = session.application, session.profile.target
+
+            def load_contact():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                return require(ProactiveContactManagement(app, context).status(operator))
+
+            contact = await asyncio.to_thread(load_contact)
+            payload = await self._collect_prospective_drawer_items(
+                controller, session, observed_at, contact.get("settings") or {},
+            )
+            return outcome_response(Outcome.success(payload))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+            return outcome_response(Outcome.failed("perception_request_invalid", "invalid prospective request"))
+        except Exception:
+            logger.exception("[CompanionV2] 双人默契与前瞻小约定读取失败")
+            return outcome_response(Outcome.failed(
+                "prospective_unavailable", "shared glossary and prospective intentions are temporarily unavailable"))
+
+    async def dismiss_prospective(self):
+        from companion_v2.agenda.models import AgendaTarget
+        from companion_v2.agenda.service import AgendaService
+        from companion_v2.execution.models import digest
+        from companion_v2.foundation.refs import OperationRef, VersionRef
+        from companion_v2.proactive.prospective import dismiss_prospective_item
+        from .external_memory import dismiss_external_open_loop
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise TaskError("perception_request_invalid", "target overrides are not accepted")
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            raw_body = await request.body()
+            if len(raw_body) > 16384:
+                raise ValueError("request body is too large")
+            body = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("request body must be an object")
+            item_key = str(body.get("item_key") or "").strip()[:240]
+            raw_id = str(body.get("id") or "").strip()[:160]
+            context_key = str(body.get("context_key") or "").strip()[:240]
+            source = str(body.get("source") or "").strip()[:64]
+            origin_kind = str(body.get("origin_kind") or "").strip()[:64]
+            memo_id = str(body.get("memo_id") or "").strip()[:160]
+            memo_revision = body.get("memo_revision")
+            atom_id = str(body.get("atom_id") or "").strip()[:160]
+            if not item_key and not raw_id:
+                raise ValueError("item_key or id is required")
+
+            async with self.controller._control_lock:
+                controller = self.controller
+                if controller._terminated:
+                    raise TaskError("staging_host_terminated", "plugin is stopped")
+                session = controller.session or controller.last_session
+                runtime = controller.runtime
+                if session is None or runtime is None:
+                    raise TaskError("staging_not_initialized", "load a V2 profile first")
+                observed_at = controller.now()
+                app, context = session.application, session.profile.target
+
+            def authorize_and_resolve():
+                operator = dashboard_operator(runtime, username, at=observed_at)
+                # Enforce explicit operator CORE-only write/mutation authorization on both
+                # the session target and target_ctx (never rely on read-only status alone).
+                if getattr(app, "state", None) == "running":
+                    require(app.tasks.check_generation())
+                session_mgmt = ProactiveContactManagement(app, context)
+                session_mgmt._authorize(operator, "configuration.write")
+                contact = require(session_mgmt.status(operator))
+                contexts, _ = self._trace_contexts(controller, session)
+                matched_entry = None
+                for entry in contexts:
+                    if context_key and entry[0].key == context_key:
+                        matched_entry = entry
+                        break
+                if matched_entry is None and not context_key and len(contexts) == 1:
+                    matched_entry = contexts[0]
+                if matched_entry is None:
+                    raise TaskError("prospective_target_unavailable", "target private window is unavailable")
+                target_ctx = matched_entry[0]
+                target_mgmt = ProactiveContactManagement(app, target_ctx)
+                target_mgmt._authorize(operator, "configuration.write")
+                require(target_mgmt.policy.scope_access(
+                    operator, scope=target_ctx.scope, action="configuration.write",
+                    observed_at=observed_at, core_only=True,
+                ))
+                return operator, contact, matched_entry, len(contexts)
+
+            operator, contact, matched_entry, total_contexts = await asyncio.to_thread(authorize_and_resolve)
+            target_ctx = matched_entry[0]
+            effective_key = item_key or raw_id
+
+            # Verify ownership of client-supplied external raw_id / pc_memo / pc_memory_seed
+            # against target_ctx's real prospective items BEFORE mutating memos, atoms, or external memory.
+            verified_external_loop_id = ""
+            verified_external_provider_id = ""
+            verified_external_gloss_alt_keys: tuple[str, ...] = ()
+            verified_memo_id = ""
+            verified_memo_revision = (
+                memo_revision
+                if isinstance(memo_revision, int) and not isinstance(memo_revision, bool) and memo_revision > 0
+                else 0
+            )
+            verified_atom_id = ""
+            verified_atom_revision = 0
+            if (
+                (source == "external_memory" and raw_id)
+                or (origin_kind == "pc_memo" and memo_id)
+                or origin_kind == "pc_memory_seed"
+                or bool(atom_id)
+            ):
+                owned_snapshot = await self._collect_prospective_drawer_items(
+                    controller,
+                    session,
+                    observed_at,
+                    contact.get("settings") or {},
+                    contexts_override=(matched_entry,),
+                )
+                owned_cards = owned_snapshot.get("items") or []
+                if source == "external_memory" and raw_id:
+                    ext_match = next(
+                        (
+                            c for c in owned_cards
+                            if c.get("source") == "external_memory"
+                            and (
+                                raw_id in (c.get("id"), c.get("item_key"))
+                                or (item_key and item_key == c.get("item_key"))
+                            )
+                        ),
+                        None,
+                    )
+                    if ext_match is None:
+                        raise TaskError(
+                            "prospective_item_not_found",
+                            "requested external prospective item does not belong to this private window",
+                        )
+                    matched_id = str(ext_match.get("id") or "").strip()
+                    from companion_v2.proactive.prospective import external_gloss_synthetic_id
+                    syn_gloss_id = external_gloss_synthetic_id(
+                        str(ext_match.get("surface_phrase") or ""),
+                        str(ext_match.get("true_meaning") or ""),
+                    )
+                    if syn_gloss_id:
+                        verified_external_gloss_alt_keys = (
+                            syn_gloss_id,
+                            f"idiom:external_memory:{syn_gloss_id}",
+                        )
+                    # Only dispatch external open-loop lifecycle writes for real provider open_loops;
+                    # pure glossary entries and fabricated host IDs (synthetic_id=True or core-* parsed
+                    # from <core_memory> text) live only in local dismiss state.
+                    if (
+                        matched_id
+                        and ext_match.get("has_external_open_loop")
+                        and not ext_match.get("synthetic_id")
+                        and not matched_id.startswith("core-")
+                    ):
+                        verified_external_loop_id = matched_id
+                        verified_external_provider_id = str(ext_match.get("provider_id") or "").strip()
+                if origin_kind == "pc_memo" and memo_id:
+                    memo_match = next(
+                        (c for c in owned_cards if c.get("memo_id") == memo_id),
+                        None,
+                    )
+                    if memo_match is None:
+                        raise TaskError(
+                            "prospective_item_not_found",
+                            "requested local prospective memo does not belong to this private window",
+                        )
+                    verified_memo_id = memo_id
+                    raw_memo_rev = memo_match.get("memo_revision")
+                    if isinstance(raw_memo_rev, int) and not isinstance(raw_memo_rev, bool) and raw_memo_rev > 0:
+                        verified_memo_revision = raw_memo_rev
+                if origin_kind == "pc_memory_seed" or atom_id:
+                    requested_atom_id = atom_id or raw_id
+                    seed_match = next(
+                        (
+                            c for c in owned_cards
+                            if c.get("origin_kind") == "pc_memory_seed"
+                            and (
+                                (requested_atom_id and requested_atom_id in (c.get("atom_id"), c.get("id")))
+                                or (item_key and item_key == c.get("item_key"))
+                            )
+                        ),
+                        None,
+                    )
+                    if seed_match is None:
+                        raise TaskError(
+                            "prospective_item_not_found",
+                            "requested local prospective memory seed does not belong to this private window",
+                        )
+                    verified_atom_id = str(seed_match.get("atom_id") or "").strip()
+                    raw_atom_rev = seed_match.get("atom_revision")
+                    if isinstance(raw_atom_rev, int) and not isinstance(raw_atom_rev, bool) and raw_atom_rev > 0:
+                        verified_atom_revision = raw_atom_rev
+
+            def apply_local_dismiss():
+                extra_alt_keys = [
+                    k for k in (raw_id, memo_id, atom_id, verified_atom_id, *verified_external_gloss_alt_keys)
+                    if k
+                ]
+                if verified_atom_id:
+                    extra_alt_keys.extend((
+                        f"idiom:pc_local:{verified_atom_id}",
+                        f"intent:pc_memory_seed:{verified_atom_id}",
+                    ))
+                receipt = dismiss_prospective_item(
+                    runtime,
+                    target_ctx,
+                    effective_key,
+                    at=observed_at,
+                    reason="user_dismissed",
+                    alt_keys=tuple(dict.fromkeys(extra_alt_keys)),
+                )
+                if origin_kind == "pc_memo" and verified_memo_id and verified_memo_revision > 0:
+                    try:
+                        agenda = AgendaService(runtime)
+                        target = AgendaTarget(target_ctx.scope, target_ctx.role_binding.role, target_ctx.actor.subject)
+                        op_id = "prospective-dismiss-" + digest([target_ctx.key, verified_memo_id, verified_memo_revision])[:24]
+                        memo_outcome = agenda.change_memo(
+                            operator,
+                            target=target,
+                            memo_id=verified_memo_id,
+                            action="complete",
+                            expected_revision=verified_memo_revision,
+                            expected_role_revision=target_ctx.role_binding.revision,
+                            operation=OperationRef(op_id, "agenda", target_ctx.scope, VersionRef(op_id, 1), op_id),
+                            observed_at=observed_at,
+                        )
+                        if hasattr(memo_outcome, "is_success") and not memo_outcome.is_success:
+                            logger.debug(
+                                "[CompanionV2] prospective dismiss memo complete skipped code=%s",
+                                getattr(getattr(memo_outcome, "failure", None), "code", "unknown"),
+                            )
+                    except Exception as error:
+                        logger.debug("[CompanionV2] prospective dismiss memo complete error_type=%s", type(error).__name__)
+                if verified_atom_id and verified_atom_revision > 0 and getattr(app, "memory", None) is not None:
+                    try:
+                        from companion_v2.memory.management import MemoryManagement
+                        from companion_v2.memory.models import AtomRef
+
+                        manager = MemoryManagement(app.memory, operator)
+                        ref = AtomRef(verified_atom_id, verified_atom_revision)
+                        op_key = "prospective-dismiss-seed-" + digest(
+                            [target_ctx.key, verified_atom_id, verified_atom_revision]
+                        )[:24]
+                        forget_outcome = manager.command(
+                            target_ctx,
+                            atom_id=verified_atom_id,
+                            expected_revision=verified_atom_revision,
+                            view_token=manager.token(target_ctx, ref),
+                            operation_key=op_key,
+                            action="forget",
+                        )
+                        if hasattr(forget_outcome, "is_success") and not forget_outcome.is_success:
+                            logger.debug(
+                                "[CompanionV2] prospective dismiss seed forget skipped code=%s",
+                                getattr(getattr(forget_outcome, "failure", None), "code", "unknown"),
+                            )
+                    except Exception as error:
+                        logger.debug("[CompanionV2] prospective dismiss seed forget error_type=%s", type(error).__name__)
+                return receipt
+
+            dismiss_receipt = await asyncio.to_thread(apply_local_dismiss)
+            external_synced = False
+            if verified_external_loop_id:
+                native_ctx = getattr(root_controller(controller), "context", None)
+                external_synced = await dismiss_external_open_loop(
+                    native_ctx,
+                    app,
+                    target_ctx,
+                    loop_id=verified_external_loop_id,
+                    action="forgotten",
+                    reason="user_dismissed",
+                    provider_id=verified_external_provider_id,
+                )
+
+            # Avoid full 128-context re-scan on single-item dismissal: refresh only when
+            # there is 1 target context; multi-context drawers remove item_key locally in O(1).
+            response_payload = {
+                "checked_at": observed_at.isoformat(),
+                "dismissed": bool(dismiss_receipt.get("dismissed")),
+                "item_key": effective_key,
+                "context_key": target_ctx.key,
+                "external_synced": external_synced,
+            }
+            if total_contexts <= 1:
+                refreshed = await self._collect_prospective_drawer_items(
+                    controller,
+                    session,
+                    observed_at,
+                    contact.get("settings") or {},
+                    contexts_override=(matched_entry,),
+                )
+                response_payload = {**refreshed, **response_payload}
+            return outcome_response(Outcome.success(response_payload))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+            return outcome_response(Outcome.failed("perception_request_invalid", "invalid prospective dismiss request"))
+        except Exception:
+            logger.exception("[CompanionV2] 双人默契与前瞻小约定淡忘失败")
+            return outcome_response(Outcome.failed(
+                "prospective_dismiss_failed", "unable to dismiss this item right now"))
 
     async def news_diagnostic(self):
         from .web_api import outcome_response

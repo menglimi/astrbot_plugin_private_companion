@@ -623,6 +623,16 @@ class CoreReplyObservations:
                             mark_cont(context, at=at, reason="life_lease_released")
                         if context.scope.kind is ScopeKind.PRIVATE:
                             self._complete_promised_callbacks_sync(context, at=at)
+                    elif isinstance(lease_result, dict) and (
+                        lease_result.get("paused") is True or lease_result.get("resumed") is True
+                    ):
+                        mark_cont = getattr(self.session.application.state_maintenance, "mark_continuity_changed", None)
+                        if callable(mark_cont):
+                            mark_cont(
+                                context,
+                                at=at,
+                                reason="life_lease_paused" if lease_result.get("paused") is True else "life_lease_resumed",
+                            )
                     elif (
                         isinstance(lease_result, dict)
                         and isinstance(normalized_lease, dict)

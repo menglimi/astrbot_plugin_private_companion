@@ -89,7 +89,7 @@ async def read_memory(self, request):
 | `query` | 本轮查询文本；统计请求为空 |
 | `limit` / `max_chars` | 本次资料预算；统计请求 `max_chars=0` |
 
-返回 `{"items": []}` 表示本次没有找到资料。条目必须有字符串 `content`；`id`、`occurred_at`、`source` 为可选字符串，其余字段不进入模型提示。宿主只选取预算内的完整条目，超出预算的条目会略过。provider 应按请求身份过滤资料，不能只凭昵称、查询文本或相同平台用户 ID 跨角色、跨 Bot 合并记忆。宿主在等待结束后重新检查权限与注册状态，丢弃已失效的结果。
+返回 `{"items": []}` 表示本次没有找到资料。条目必须有字符串 `content`；`id`、`occurred_at`、`source` 为可选字符串，其余字段不进入模型提示。宿主只选取预算内的完整条目，超出预算的条目会略过。若 provider 同时维护前瞻约定或双人默契，可在同一 `purpose="recall"` 响应中附加可选的 `open_loops`、`shared_idioms` 或 `relational_glossary` 列表（或在 `items` 中返回 `<core_memory>` 块），供主动联系规划与前瞻抽屉统一读取。provider 应按请求身份过滤资料，不能只凭昵称、查询文本或相同平台用户 ID 跨角色、跨 Bot 合并记忆。宿主在等待结束后重新检查权限与注册状态，丢弃已失效的结果。
 
 ## 写入
 
@@ -111,6 +111,7 @@ async def write_memory(self, record):
 记录包含 `schema`、`source_plugin`、`memory_id`、`kind`、`content`、`scope`、`session_id`、`platform`、`occurred_at`、`tags`、`metadata`、`confidence`、`importance` 和 `context`。
 
 - `kind` 为 `persona_life` 或 `proactive_message`；日记/梦境的细分类型位于 `metadata`。
+- 若 provider 注册时显式启用了 `linked_memory_read=True`，用户在管理页淡忘外部前瞻约定（open loop）时，宿主还会向 `write(record)` 投递 `kind="open_loop_lifecycle"`（附 `purpose="recall"`、`action`、`loop_id`、`memory_id`、`reason`、`context` 与可撤销的 `_memory_read_lease`）；未启用 `linked_memory_read=True` 的纯 v1 provider 不会收到该类型写请求。支持该类型的 provider 可通过 `registry.authorize_memory_read(record)` 校验跨账号授权范围并返回更新后的 `memory_id`（或 `{"ok": True}`），不支持时直接返回空字符串即可。
 - `context` 与读取请求使用同一身份格式，宿主原生生产者会提供它。手动构造的旧记录可能为 `None`，provider 可拒收无法归属的记录。
 - 日记是角色级资料，按 `context.scope.installation_id`、`context.scope.bot_id` 和 `context.role` 归属；其 `scope` 可为 `unknown`。不要把日记的合成 `session_id` 当作某位用户的私聊身份。
 - `memory_id` 在同一记录重放时保持稳定。provider 应以 `source_plugin + memory_id` 幂等写入，保留时间、来源、归属和否定条件。通用接口不使用旧桥的 4000 字符截断。
