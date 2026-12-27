@@ -200,6 +200,11 @@ async def _call_provider_stateless(
     return authored, [], None, getattr(authored, "usage", None)
 
 
+def _repair_prosody_hint(policy) -> str:
+    from companion_v2.conversation.voice_prosody import rhythm_hint, shape_from_policy
+    return rhythm_hint(shape_from_policy(policy), getattr(policy, "language", ""))
+
+
 def _build_repair_messages(core, policy, parts):
     return [
         Message(
@@ -219,6 +224,7 @@ def _build_repair_messages(core, policy, parts):
                     capability_instruction(policy),
                     policy.extra_prompt,
                     core["prepared"].get("voice_provider_instruction", ""),
+                    _repair_prosody_hint(policy),
                 ) if part)
             ),
         ),

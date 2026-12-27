@@ -1109,6 +1109,102 @@
         "min": 0,
         "max": 180,
         "hint": "流式 TTS 接收音频数据期间，若单次等待下一块字节超过此秒数仍无响应，则立即中止挂死连接并释放会话语音锁（触发备选 Provider 切换），避免卡满整轮总超时；设为 0 表示跟随合成总超时。"
+      },
+      "prosody_enabled": {
+        "description": "启用口语节奏与声学微调",
+        "type": "bool",
+        "default": false,
+        "hint": "关闭时零开销、不改变日常语音；开启后只在原有语音任务里补充口语节奏提示，不额外调用模型。"
+      },
+      "prosody_rhythm": {
+        "description": "启用口语节奏提示",
+        "type": "bool",
+        "default": true,
+        "hint": "只在生成朗读台词时补充自然口语节奏规则，不改原意和表演控制。"
+      },
+      "prosody_tidy": {
+        "description": "整理朗读台词标点",
+        "type": "bool",
+        "default": true,
+        "hint": "只收敛台词节点里过长的省略号和拖腔波浪号，保留单个停顿、数字、括号与链接。"
+      },
+      "prosody_shape_enabled": {
+        "description": "启用声学微调",
+        "type": "bool",
+        "default": false,
+        "hint": "仅对成功合成后的普通 WAV 微调一次；特殊场景或格式不支持时保持原音。"
+      },
+      "prosody_emotion_shape": {
+        "description": "按情绪微调声学参数",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开启。中文单一段首情绪在语种基础上微调，局部快慢优先。"
+      },
+      "prosody_zh_pitch": {
+        "description": "中文音高倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.96 至 1.04，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_zh_tempo": {
+        "description": "中文语速倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.95 至 1.05，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_zh_eq": {
+        "description": "中文均衡",
+        "type": "string",
+        "options": [
+          "off",
+          "warm"
+        ],
+        "default": "off",
+        "hint": "off 关闭；warm 为 180 Hz +1 dB 暖声均衡（试验预设）。"
+      },
+      "prosody_ja_pitch": {
+        "description": "日语音高倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.96 至 1.04，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_ja_tempo": {
+        "description": "日语语速倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.95 至 1.05，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_ja_eq": {
+        "description": "日语均衡",
+        "type": "string",
+        "options": [
+          "off",
+          "warm"
+        ],
+        "default": "off",
+        "hint": "off 关闭；warm 为 180 Hz +1 dB 暖声均衡（试验预设）。"
+      },
+      "prosody_en_pitch": {
+        "description": "英语音高倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.96 至 1.04，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_en_tempo": {
+        "description": "英语语速倍率",
+        "type": "float",
+        "default": 1.0,
+        "hint": "0.95 至 1.05，1.0 为不变；超出范围自动回到 1.0。"
+      },
+      "prosody_en_eq": {
+        "description": "英语均衡",
+        "type": "string",
+        "options": [
+          "off",
+          "warm"
+        ],
+        "default": "off",
+        "hint": "off 关闭；warm 为 180 Hz +1 dB 暖声均衡（试验预设）。"
       }
     }
   },
@@ -1127,7 +1223,10 @@
         "description": "群聊高峰合并范围",
         "hint": "speaker 按发言人合并连发，group 在共用聊天窗口内合并多人讨论。",
         "type": "string",
-        "options": ["speaker", "group"],
+        "options": [
+          "speaker",
+          "group"
+        ],
         "default": "speaker"
       },
       "burst_window_seconds": {

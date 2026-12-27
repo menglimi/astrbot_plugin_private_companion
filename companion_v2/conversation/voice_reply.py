@@ -28,6 +28,7 @@ from .voice_markup import (
     strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
     visible_speech,
 )
+from .voice_prosody import coerce_shape
 
 
 class AuthoredSpeech(str):
@@ -420,6 +421,21 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
+    # 口语节奏与声学微调（默认全关；非法值保守回中性，不阻塞整份配置保存）。
+    prosody_enabled: bool = False
+    prosody_rhythm: bool = True
+    prosody_tidy: bool = True
+    prosody_shape_enabled: bool = False
+    prosody_emotion_shape: bool = True
+    prosody_zh_pitch: float = 1.0
+    prosody_zh_tempo: float = 1.0
+    prosody_zh_eq: str = "off"
+    prosody_ja_pitch: float = 1.0
+    prosody_ja_tempo: float = 1.0
+    prosody_ja_eq: str = "off"
+    prosody_en_pitch: float = 1.0
+    prosody_en_tempo: float = 1.0
+    prosody_en_eq: str = "off"
     # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
     drift_bridge_mode: str = "persona_llm"
     group_ambient_max_stale_seconds: int = 55
@@ -428,6 +444,18 @@ class VoiceReplyPolicy:
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
             raise ValueError("voice reply asmr switch must be boolean")
+        prosody_defaults = {"prosody_enabled": False, "prosody_rhythm": True, "prosody_tidy": True,
+                            "prosody_shape_enabled": False, "prosody_emotion_shape": True}
+        for name, default in prosody_defaults.items():
+            value = getattr(self, name)
+            object.__setattr__(self, name, value if type(value) is bool else default)
+        for code in ("zh", "ja", "en"):
+            shape = coerce_shape(getattr(self, f"prosody_{code}_pitch"),
+                                 getattr(self, f"prosody_{code}_tempo"),
+                                 getattr(self, f"prosody_{code}_eq"))
+            object.__setattr__(self, f"prosody_{code}_pitch", shape.pitch)
+            object.__setattr__(self, f"prosody_{code}_tempo", shape.tempo)
+            object.__setattr__(self, f"prosody_{code}_eq", shape.eq)
         choices = ((self.trigger_mode, {"always", "request", "adaptive"}),
                    (self.generation_mode, {"plain", "model_tag"}),
                    (self.conversion_scope, {"full", "partial"}),
