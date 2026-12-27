@@ -71,6 +71,12 @@ class DeliveryRequest:
                       "deadline_at": datetime.fromisoformat(data["deadline_at"])})
 
 
+DEFAULT_DELIVERY_TIMEOUT_SECONDS = 60
+IMAGE_DELIVERY_TIMEOUT_SECONDS = 180
+VOICE_MEDIA_DELIVERY_TIMEOUT_SECONDS = 360
+VOICE_MEDIA_DELIVERY_OWNERS = frozenset({"proactive.contact"})
+
+
 @dataclass(frozen=True)
 class DeliveryOwner:
     name: str
@@ -79,6 +85,7 @@ class DeliveryOwner:
     history_read: object = None
     history_keys: Callable[[set[str]], set[str]] | None = None
     history_prefetch: Callable | None = None
+    timeout_seconds: int | None = None
 
     def __post_init__(self):
         _opaque(self.name, field="delivery owner")
@@ -91,6 +98,10 @@ class DeliveryOwner:
             raise ValueError("historical keys require an owner lookup")
         if self.history_prefetch is not None and not callable(self.history_prefetch):
             raise ValueError("historical prefetch requires a callable owner hook")
+        if self.timeout_seconds is not None and (
+            type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= VOICE_MEDIA_DELIVERY_TIMEOUT_SECONDS
+        ):
+            raise ValueError("delivery owner timeout_seconds must be an integer within 1..360")
 
     @property
     def kind(self):
@@ -98,6 +109,31 @@ class DeliveryOwner:
 
 
 class OutboundDelivery:
+    @staticmethod
+    def _owner_timeout_seconds(owner) -> int:
+        explicit = getattr(owner, "timeout_seconds", None)
+        if type(explicit) is int and explicit > 0:
+            return explicit
+        if getattr(owner, "name", None) in VOICE_MEDIA_DELIVERY_OWNERS:
+            return VOICE_MEDIA_DELIVERY_TIMEOUT_SECONDS
+        return DEFAULT_DELIVERY_TIMEOUT_SECONDS
+
+    @staticmethod
+    def _effective_send_timeout(envelope) -> float:
+        """Keep fast 60s timeout for plain-text deliveries; extend only for voice/media payloads."""
+        voice = getattr(envelope, "voice", None)
+        if voice is not None:
+            voice_budget = getattr(voice, "timeout_seconds", None)
+            if type(voice_budget) is int and voice_budget > 0:
+                return float(max(
+                    DEFAULT_DELIVERY_TIMEOUT_SECONDS,
+                    min(VOICE_MEDIA_DELIVERY_TIMEOUT_SECONDS, voice_budget + 60),
+                ))
+            return float(VOICE_MEDIA_DELIVERY_TIMEOUT_SECONDS)
+        if getattr(envelope, "images", ()):
+            return float(IMAGE_DELIVERY_TIMEOUT_SECONDS)
+        return float(DEFAULT_DELIVERY_TIMEOUT_SECONDS)
+
     def __init__(self, runtime, sender, owners, *, concurrency=2):
         owners = tuple(owners)
         if not owners or len({o.name for o in owners}) != len(owners):
@@ -115,7 +151,8 @@ class OutboundDelivery:
         self.operations = OperationRepository(runtime)
         self.registrations = tuple(TaskRegistration(TaskDefinition(o.kind, "delivery", o.action,
             Lane.BACKGROUND, side_effect=SideEffect.MESSAGE_DELIVERY, binding=sender.binding,
-            timeout_seconds=60, max_attempts=3 if o.name in ("proactive.contact", "agenda.reminder") else 1,
+            timeout_seconds=self._owner_timeout_seconds(o),
+            max_attempts=3 if o.name in ("proactive.contact", "agenda.reminder") else 1,
             concurrency=concurrency), self.validate) for o in owners)
 
     def attach(self, tasks):
@@ -252,14 +289,21 @@ class OutboundDelivery:
                 # established bounded backoff/deadline, keeping this exact outbox.
                 return TaskResult("failed", retryable=True)
         envelope = await asyncio.to_thread(self._dispatch, run)
+        send_timeout = self._effective_send_timeout(envelope)
         try:
             if self.private_account_router is not None:
                 request = await asyncio.to_thread(
                     lambda: DeliveryRequest.restore(self._row(envelope.part_id)["request_json"])
                 )
-                receipt = await self.private_account_router.send(envelope, request, self.sender)
+                receipt = await asyncio.wait_for(
+                    self.private_account_router.send(envelope, request, self.sender),
+                    timeout=send_timeout,
+                )
             else:
-                receipt = await self.sender.send(envelope)
+                receipt = await asyncio.wait_for(
+                    self.sender.send(envelope),
+                    timeout=send_timeout,
+                )
             if not isinstance(receipt, DeliveryReceipt) or (receipt.part_id, receipt.operation_id) != (envelope.part_id, envelope.operation_id):
                 raise TaskError("delivery_receipt_mismatch", "sender returned no receipt for this dispatch")
             return await asyncio.to_thread(self._complete_receipt_and_result, receipt)

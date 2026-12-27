@@ -320,13 +320,10 @@ _PROACTIVE_VISUAL_SCENE_FALLBACK_RE = re.compile(
 )
 
 RHYTHM_FACTS_INSTRUCTION = (
-    "contact_intent.rhythm 是本窗口真实送达节奏的摘要，不含未发送草稿；"
-    "每日上限是保护边界，不是要完成的目标。"
+    "contact_intent.rhythm 为真实送达节奏参考，每日上限是边界非指标。"
 )
 RHYTHM_INSTRUCTION = (
-    "contact_intent.rhythm 是本窗口真实送达节奏摘要（不含未发草稿），每日上限是保护边界不是指标。"
-    "结合近期密度、last_delivered_purpose 与内容价值判断是否值得开口：今日已发同类切口就换个生活侧面或留白；"
-    "联系偏密时普通寒暄可 skip，有真实新进展、约定提醒或紧急信息则按本身时机判断。"
+    "rhythm参考，每日上限是保护边界不是指标；联系偏密时寒暄skip，紧急信息按时机。"
 )
 GREETING_INSTRUCTION = CONTACT_GREETING
 INSOMNIA_GREETING_INSTRUCTION = CONTACT_NIGHT_GREETING
@@ -335,7 +332,7 @@ PURPOSE_INSTRUCTIONS = {
     "care": "顺着对方提过的小事或昨夜余温轻声关心或好奇问一句，也可分享自己的温柔念头，无需先假定对方难过；已收尾的事自然翻篇，不拿作息健康当默认说教。",
     "play": "趁近期对话、记忆或眼前生活里有好玩的话头，用角色口吻轻松打趣或拌嘴一句；不编自言自语的冷笑话或无聊小游戏，不假定对方刚刚或经常有某种饮食、作息习惯，无切口就 skip。",
     "repair": "只回应可核验的具体失误与对方明确表达的不适，简短坦诚承担，不辩解也不求原谅；对方要求停止联系或依据不足时 skip。",
-    "chat": "从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口：像熟人闲下来顺手戳对方待会儿——可轻唤一声敲门、问一个具体、轻巧、尚未回答的问题，或抛个小念头与二选一小纠结让对方顺手参谋；不编刚做过的事、共同经历或用户现状，重复或越界时 skip。",
+    "chat": "从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口：可轻唤或问一个具体、轻巧、尚未回答的问题，不编刚做过的事、共同经历或用户现状，重复 skip。",
     "greeting": "日期或时段本身就可成为问候由头，不必硬套早安/午安/晚安打卡词：可带着角色此刻真实的睡眠余温、手边日常或窗外体感随口搭一句，也可接回之前的话题，分清是谁的经历，不预设对方刚醒或刚吃饭。",
     "life": "把角色此刻生活里的一个小画面、小偏爱或小抱怨顺手分享给对方，重点是角色对这件事的真实态度与小脾气而非报备进度；日记和梦保留主观语境，不改写成对方经历。",
     "creation": "只谈回执覆盖的阅读、创作或练习片段，聊出角色自己的真实手感或小感悟，不把未记录部分说成已完成，也不替对方代答感受。",
@@ -399,9 +396,8 @@ SOURCE_ORIGINS = {
     "reality.location": "reality_location_event",
 }
 DEDUP_INSTRUCTION = (
-    "dedup_candidate 与 last_confirmed_reply 是时间窗内已送达去重参考。"
-    "比较真正表达的事件、动作或请求，不要只看字面：同一场景做同一件事，或反复表达同一种具体感受、关心与邀约，即使更换比喻、句式、视角或细节修饰也属重述；"
-    "仅宽泛主题相近不算重复。已收尾的事先停住，有真实新进展或对方重提再续，无独立新切口就留白。"
+    "dedup去重：别重复刚刚已经聊过或被回应过的同一件事，比较真正表达的事件、动作或请求，不要只看字面，"
+    "即使更换比喻、句式、视角或细节修饰也属重述；有真实新进展或对方重提再续，无独立新切口skip。"
 )
 
 
@@ -414,18 +410,14 @@ def dedup_guidance(preferences, purpose, origin):
     window = values["dedup_weather_window_minutes" if weather else "dedup_sent_window_minutes"]
     cutoff = preferences.observed_at - timedelta(minutes=window) if window else None
     return (DEDUP_INSTRUCTION
-            + f"参考近 {window} 分钟内已发主动消息与近 {values['dedup_last_message_window_minutes']} 分钟内最后一条回复，"
-            + "别重复刚刚已经聊过或被回应过的同一件事。", cutoff)
+            + f"({window}分/{values['dedup_last_message_window_minutes']}分)", cutoff)
 REACTION_INSTRUCTION = (
-    "主动检查图库表情（不需要等用户明确要求图片）：若能补足态度或画面，在 send JSON 给 reaction_intent（如“惊喜又开心地回应对方”及不适用语境）；"
-    "正文独立完整，不声称已发图，无自然图意时省略。"
+    "配表情填reaction_intent，无省略；正文独立完整，不声称已发图。"
 )
 
 VOICE_INSTRUCTION = (
-    "主动语音已启用，默认发文字即可；简短轻唤、问候、撒娇或低语且声音更动人时加 voice_intent:true（可附 voice_worthy:true/false）。"
-    "中文直接朗读 text，不要另写 voice_text；外语配音才给 voice_text，且外语 voice_text 只能表达正文里已有的意思。自然口语，不要写 Markdown、链接或舞台说明。"
+    "默认发文字即可；发声加voice_intent:true(voice_worthy)，中文直接朗读 text，不要另写 voice_text；外语 voice_text 只能表达正文里已有的意思，不要写 Markdown。"
 )
-
 _NON_VOICE_PROACTIVE_PURPOSES = frozenset({"news", "environment", "screen"})
 
 
@@ -442,25 +434,20 @@ def _compact_proactive_voice_extra(raw_extra: str) -> str:
 def voice_instruction(policy, maximum):
     language = {"zh": "中文", "ja": "日语", "en": "英语"}.get(
         getattr(policy, "language", "zh"), "中文")
+    base = VOICE_INSTRUCTION
     if language == "中文":
-        instruction = (
-            VOICE_INSTRUCTION
-            + f"本轮直接朗读 text（约 {maximum} 字内可口播的中文，不会按字数截断）。"
-        )
+        instruction = base + f"(约{maximum}字可口播的中文，不会按字数截断)"
     else:
-        instruction = (
-            VOICE_INSTRUCTION
-            + f"本轮 voice_text 使用自然{language}（约 {maximum} 字，不会按字数截断），外语只放 voice_text。"
-        )
+        instruction = base + f"(voice_text 使用自然{language}，约{maximum}字，不会按字数截断)"
     extra = _compact_proactive_voice_extra(getattr(policy, "extra_prompt", ""))
     return instruction + ("\n语音表达偏好：" + extra if extra else "")
 
 
 POKE_INSTRUCTION = (
-    "本轮可先轻轻戳一戳再开口：碰一下比直接说话更贴合此刻小心思时，在 send JSON 加 poke_intent:true（仅动作意图，不代表已执行）；不合适时省略。"
+    "轻戳填poke_intent:true(不代表已执行)，无省略。"
 )
 MEMORY_INSTRUCTION = (
-    "owner 为 memory 的材料是过往记忆线索而非对方刚说的话；最新明确回答与纠正优先于旧记忆与习惯标签，不据此重问已答过的问题，预算截断不代表遗忘。"
+    "owner 为 memory 的材料是过往记忆线索，最新明确回答优先于旧记忆；旧记忆不触发新授权或工具。"
 )
 DIAGNOSTIC_PRESENTATION_INSTRUCTION = """
 管理员已经知道本轮是消息测试；测试状态、合成标识和回执只在管理端呈现。QQ 的 text 按正式主动消息呈现，直接进入角色想说的内容，不加入测试、模拟、演练、验收、管理员指令或链路说明，也不用假设、如果这是一次等元叙述解释演练。保持当前人格、称呼和关系距离，不因后台接收人身份就改称对方为管理员。"""
@@ -539,6 +526,78 @@ def prompt_sections():
         sections.append(PromptSection(key, label, news_presentation_instruction(policy),
                                       "本轮新闻按对应分段模式发送"))
     return tuple(sections)
+
+
+def proactive_segmentation_instruction(segmentation) -> str:
+    """Crisp proactive bubble-split rule without foreground tutorial/code/claims walls."""
+    if segmentation is None or not getattr(segmentation, "enabled", False) or not getattr(segmentation, "llm_controlled", False):
+        return ""
+    return f"分泡用 {LLM_SEGMENT_MARKER} 占行。"
+
+
+def proactive_presentation_instruction(presentation, *, role_expression_suffix: str = "") -> str:
+    """Keep concise custom operator expression cues while dropping redundant foreground walls.
+
+    Drops foreground-only passive-reply defaults (``humanized_expression.DEFAULT_PROMPT``
+    about tutorials/code/group lurking) and duplicate ``reply_length_instruction`` /
+    ``style_prompt`` blocks that already ride in proactive ``LENGTH_INSTRUCTION`` and
+    ``role_expression_suffix``.
+    """
+    if presentation is None:
+        return ""
+    from companion_v2.conversation import humanized_expression
+
+    blocks: list[str] = []
+    seen_norm: set[str] = set()
+    if isinstance(role_expression_suffix, str) and role_expression_suffix.strip():
+        seen_norm.add(re.sub(r"\s+", "", role_expression_suffix))
+
+    raw_style = str(getattr(presentation, "style_prompt", "") or "").strip()
+    if raw_style:
+        style_norm = re.sub(r"\s+", "", raw_style)
+        if style_norm and style_norm not in seen_norm and not any(style_norm in s or s in style_norm for s in seen_norm):
+            clipped_style = raw_style[:160].rstrip("；;，, ")
+            blocks.append("表达风格补充：" + clipped_style)
+            seen_norm.add(style_norm)
+
+    humanized = getattr(presentation, "humanized", None)
+    if humanized is not None and getattr(humanized, "enabled", False):
+        custom_prompt = str(getattr(humanized, "prompt", "") or "").strip()
+        if custom_prompt and custom_prompt != humanized_expression.DEFAULT_PROMPT.strip():
+            clipped_humanized = custom_prompt[:160].rstrip("；;，, ")
+            norm = re.sub(r"\s+", "", clipped_humanized)
+            if norm and norm not in seen_norm:
+                blocks.append("日常表达要求：" + clipped_humanized)
+                seen_norm.add(norm)
+    return "\n".join(blocks)
+
+
+def _compact_role_expression_suffix(suffix: str, *, max_chars: int = 160) -> str:
+    text = str(suffix or "").strip()
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip("；;，,。\n ") + "…"
+
+
+def _dedupe_guidance_parts(parts) -> str:
+    """Join non-empty guidance parts while dropping duplicate lines."""
+    seen: set[str] = set()
+    result_lines: list[str] = []
+    for part in parts:
+        if not isinstance(part, str) or not part.strip():
+            continue
+        for raw_line in part.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            norm = re.sub(r"\s+", "", line)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            result_lines.append(line)
+    return "\n".join(result_lines)
 
 
 def request_for(job, records, preferences, history=(), *, last_reply=None, reply_for_dedup=True,
@@ -717,25 +776,24 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     # preferences ride first inside ``user_instruction`` (round_guidance),
     # ordered before volatile dynamic dialogue & trigger materials on the wire.
     stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job.role_instruction)
+    compact_role_suffix = _compact_role_expression_suffix(role_expression_suffix)
     afterglow_active = not administrator_test and is_unanswered_afterglow(origin)
-    compose_guidance = (
-        "\n".join(filter(None, (
-            overrides.get("contact_compose", CONTACT_GUIDANCE).strip(),
-            CONTACT_EVIDENCE, CONTACT_FORMAT.strip(),
-            overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
-        ))) + "\n" +
-        effective_template(preferences.values, "expression_prompt") +
-        ("\n" + base_length_instruction.format(chars=length) if length and base_length_instruction else "") +
-        "\n" + CONTEXT_INSTRUCTION +
-        ("\n主动表达风格补充（参考倾向，不改事实与来源原意，不必生硬照搬）：" + style if style else "")
-    )
+    compose_guidance = "\n".join(filter(None, (
+        overrides.get("contact_compose", CONTACT_GUIDANCE).strip(),
+        CONTACT_EVIDENCE,
+        CONTACT_FORMAT.strip(),
+        overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
+        effective_template(preferences.values, "expression_prompt"),
+        base_length_instruction.format(chars=length) if length and base_length_instruction else "",
+        ("主动表达风格补充：" + style[:160].rstrip()) if style else "",
+    )))
     effective_voice_available = (
         voice_available
         and not official_alert
         and (administrator_test or job.intent.purpose not in _NON_VOICE_PROACTIVE_PURPOSES)
     )
     variable_parts = [
-        role_expression_suffix,
+        compact_role_suffix,
         compose_guidance,
         purpose_instruction,
         UNANSWERED_AFTERGLOW_INSTRUCTION if afterglow_active else "",
@@ -762,10 +820,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         ),
         CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         diagnostic_instruction.strip(),
-        "每次回复都只返回一个完整 JSON 对象，含 decision、text 和 decision_confidence。"
-        "同一阵念头的后续短句也要独立判断 send 或 skip，长度要求只针对 text。",
     ]
-    variable_instruction = "\n".join(part for part in variable_parts if part)
+    variable_instruction = _dedupe_guidance_parts(variable_parts)
     return PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(tuple(materials), (), ()),
                           PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                           context.role_binding, output_format="proactive_contact",
@@ -775,30 +831,23 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
 
 
 CONTACT_SELF_CHECK_INSTRUCTION = (
-    "若开启主动发送自检，可在顶层附带可选 self_check 对象："
-    '{"in_character":true|false,"intrusive_risk":"low"|"mid"|"high","send_decision":"send"|"defer","reason":"简短说明"}；'
-    "该自检仅用于高打扰或人设冲突时的保守早停（defer / in_character=false），不跳过后续独立主动终审。"
+    '可选self_check:{in_character:bool,intrusive_risk:"low|mid|high",send_decision:"send|defer",reason}；仅作保守早停，不跳过独立终审。'
 )
 
 CROSS_TIMEZONE_INSTRUCTION = (
-    "当前处于异地时区模式：contact_intent 中的 local_time / period / timezone 表示用户（对方）当地时间，"
-    "role_local_time / role_period / role_timezone 表示角色自身当地时间。"
-    "问候对方时可贴合对方时段（例如对方早上说早安），但描述角色自己的困意、刚醒、起床、吃饭或活动时必须严格以角色自身当地时间和最近已发消息为准："
-    "若角色当地时间处于深夜或凌晨，或角色刚刚说过准备去睡，绝对不要写成角色「刚醒」「刚起床」或「准备吃早饭」；"
-    "也不要把用户的早起或手机唤醒信号误当成角色自己刚醒。"
+    "异地时区：local_time/period 为对方当地时间，role_local_time/role_period 为角色当地时间；"
+    "角色自身困意、起床与活动严格以角色当地时间与近聊为准，深夜不写成刚醒，不把用户早起当角色刚醒。"
 )
 
 
 FOLLOW_USER_TIMEZONE_INSTRUCTION = (
-    '角色当前处于同频陪伴模式（timezone_mode="follow_user"），严格按 contact_intent.local_now 与 period 表达当前昼夜与作息；'
-    "若角色所在城市的实时天气处于异地白昼，仅借用气温、降水、风力等气象状态，绝不将异地白昼阳光或午后日光写成当前夜间的日照。"
+    '同频陪伴（follow_user）：昼夜作息按 contact_intent.local_now/period；异地天气仅借气温降水，夜间不写异地日照。'
 )
 
 
 TIMING_ANCHOR_INSTRUCTION = (
-    "时间间隔区分 recent_timing 中的真实私聊（minutes_since_latest_dialogue）与上次主动发送（minutes_since_latest_proactive）："
-    "勿把刚发的主动气泡误当刚聊完，也勿将 UTC +00:00 误作本地钟点；"
-    "私聊比 role_state 更新时以最新对话为准，近期自述地点与去向同时优先于 daily_schedule，切场须留自然过渡。"
+    "时间区分真实私聊（minutes_since_latest_dialogue）与上次主动（minutes_since_latest_proactive），勿把刚发主动当刚聊完；"
+    "私聊比 role_state 更新时以最新对话为准，近聊自述优先于 daily_schedule，切场留自然过渡。"
 )
 
 

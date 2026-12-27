@@ -49,13 +49,30 @@ PREFIX_METADATA_NS = "foreground_prefix:v2:"
 LEGACY_PREFIX_METADATA_NS = "foreground_prefix:v1:"
 DEFAULT_CACHE_SHARING_HISTORY_TURNS = 8
 MAX_CACHE_SHARING_HISTORY_TURNS = 24
+MAX_WIRE_MULTI_TURNS = 32
+MAX_PERSONA_EXAMPLE_TURNS = 64
+MAX_WIRE_TURN_CHARS = 16384
+MAX_SHARED_SYSTEM_PREFIX_CHARS = 131072
 MAX_MULTI_TURN_CHARS = 4200
 DEDUP_TIME_WINDOW_SECONDS = 180.0
 UNANSWERED_TIMELINE_GAP_SECONDS = 900.0
 PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
+BEGIN_DIALOGS_HEADER = "以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情："
 
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息\s*·\s*[^】]+】\s*")
 _WHITESPACE_RE = re.compile(r"\s+")
+_BEGIN_DIALOGS_HEADER_LINE_RE = re.compile(
+    r"^[ \t]*以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情[:：][ \t]*$"
+)
+_PROTOCOL_SPLIT_TOKEN_RE = re.compile(r"<<[A-Z0-9_:-]+>>")
+_DIALOG_PC_TAG_WRAPPER_RE = re.compile(
+    r"</?\s*pc_(?:tts|voice|instr|reaction_expression)\b[^>]*>",
+    re.IGNORECASE,
+)
+_DIALOG_PC_INSTR_BLOCK_RE = re.compile(
+    r"<\s*pc_(?:instr|reaction_expression)\b[^>]*>[\s\S]*?<\s*/\s*pc_(?:instr|reaction_expression)\s*>",
+    re.IGNORECASE,
+)
 
 # Foreground-only XML blocks (context injections, tool catalogs, voice tags).
 _XML_STRIP_BLOCKS_RE = re.compile(
@@ -173,17 +190,134 @@ def persona_sha256(role_instruction: str | None) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def sanitize_begin_dialog_content(
+    content: str,
+    *,
+    preserve_split_marker: bool = False,
+) -> str:
+    """Sanitize internal protocol markers inside one ``begin_dialogs`` turn without deleting it."""
+    if not isinstance(content, str):
+        return ""
+    text = content.replace("\r\n", "\n").replace("\r", "\n")
+    text = _DIALOG_PC_INSTR_BLOCK_RE.sub("", text)
+    text = _DIALOG_PC_TAG_WRAPPER_RE.sub("", text)
+    if preserve_split_marker:
+        # Preserve <<PRIVATE_COMPANION_SPLIT>> verbatim while stripping other internal markers.
+        text = re.sub(
+            r"<<(?!PRIVATE_COMPANION_SPLIT>>)[A-Z0-9_:-]+>>",
+            "",
+            text,
+        )
+    else:
+        text = re.sub(r"[ \t]*\n?[ \t]*<<[A-Z0-9_:-]+>>[ \t]*\n?[ \t]*", "\n", text)
+    lines = [line.rstrip() for line in text.split("\n")]
+    cleaned = "\n".join(lines)
+    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", cleaned).strip()
+    return cleaned
+
+
+def _parse_begin_dialogs_json(raw_json: str, *, preserve_split_marker: bool = False) -> tuple[tuple[str, str], ...]:
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    turns: list[tuple[str, str]] = []
+    for item in parsed:
+        if not isinstance(item, Mapping):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        cleaned = sanitize_begin_dialog_content(content, preserve_split_marker=preserve_split_marker)
+        if cleaned:
+            turns.append((role, cleaned))
+    return normalize_multi_turn_messages(turns, max_turns=MAX_PERSONA_EXAMPLE_TURNS)
+
+
+def extract_begin_dialogs(
+    raw_text: str | None,
+    *,
+    preserve_split_marker: bool = False,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Extract serialized ``begin_dialogs`` before line-level sanitization and remove the header cleanly.
+
+    Prevents ``_DIRTY_LINE_PATTERNS`` (such as ``<<PRIVATE_COMPANION_SPLIT>>``) from
+    vaporizing persona few-shot dialogs or leaving a dangling header inside ``system_prompt``.
+    """
+    if not isinstance(raw_text, str) or not raw_text:
+        return "", ()
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if "以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情" not in normalized:
+        return normalized, ()
+
+    lines = normalized.split("\n")
+    kept_lines: list[str] = []
+    extracted: list[tuple[str, str]] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if _BEGIN_DIALOGS_HEADER_LINE_RE.match(line):
+            # Look ahead past optional blank lines for a JSON array block.
+            look = idx + 1
+            while look < total and not lines[look].strip():
+                look += 1
+            if look < total and lines[look].lstrip().startswith("["):
+                # Try single-line JSON first (canonical persona_instruction format),
+                # then accumulate multi-line JSON array if wrapped.
+                candidate = lines[look].strip()
+                parsed_turns = _parse_begin_dialogs_json(
+                    candidate, preserve_split_marker=preserve_split_marker,
+                )
+                if parsed_turns:
+                    extracted.extend(parsed_turns)
+                    idx = look + 1
+                    continue
+                acc_lines = [lines[look]]
+                end_idx = look + 1
+                found = False
+                while end_idx < total and end_idx - look <= 400:
+                    acc_lines.append(lines[end_idx])
+                    parsed_turns = _parse_begin_dialogs_json(
+                        "\n".join(acc_lines).strip(),
+                        preserve_split_marker=preserve_split_marker,
+                    )
+                    if parsed_turns:
+                        extracted.extend(parsed_turns)
+                        idx = end_idx + 1
+                        found = True
+                        break
+                    end_idx += 1
+                if found:
+                    continue
+            # Even if the JSON block was already stripped/corrupted, drop the dangling header!
+            idx += 1
+            continue
+        kept_lines.append(line)
+        idx += 1
+
+    body = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept_lines)).strip()
+    dialogs = normalize_multi_turn_messages(extracted, max_turns=MAX_PERSONA_EXAMPLE_TURNS)
+    return body, dialogs
+
+
 def sanitize_foreground_prefix(raw_system_prompt: str | None) -> str:
     """Extract only the pure, stable role prefix from a foreground ``system_prompt``.
 
     Strips foreground-only tool instructions, chat-only JSON prohibitions,
     voice/reaction channel markup rules, volatile daily/turn sections, and
     real-time / microsecond timestamps so the cached prefix stays stable across
-    turns and never contradicts proactive JSON contracts.
+    turns and never contradicts proactive JSON contracts. Serialized
+    ``begin_dialogs`` blocks and their header are separated cleanly so they are
+    mounted as real alternating multi-turn messages rather than vaporized or
+    left with a dangling header.
     """
     if not isinstance(raw_system_prompt, str) or not raw_system_prompt.strip():
         return ""
-    text = raw_system_prompt.replace("\r\n", "\n").replace("\r", "\n")
+    text, _ = extract_begin_dialogs(raw_system_prompt)
     text = _XML_STRIP_BLOCKS_RE.sub("", text)
     text = _DIRTY_SECTION_RE.sub("", text)
 
@@ -352,6 +486,7 @@ class ForegroundPrefixSnapshot:
     window_key: str = ""
     role_revision: str = ""
     reset_watermark: str = ""
+    begin_dialogs: tuple[tuple[str, str], ...] = ()
 
 
 class ForegroundPrefixCache:
@@ -373,6 +508,7 @@ class ForegroundPrefixCache:
         self._scopes_by_window: dict[str, set[str]] = {}
         self._invalidated_windows: dict[str, str] = {}
         self._persist_tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
         self._closed = False
 
     @staticmethod
@@ -465,15 +601,32 @@ class ForegroundPrefixCache:
         *,
         role_instruction: str | None = None,
         persona_hash: str | None = None,
+        begin_dialogs: Any = None,
         at: datetime | None = None,
         persist: bool = True,
     ) -> ForegroundPrefixSnapshot | None:
         """Sanitize and record a pure role prefix strictly for ``(scope_key, role_id, persona_sha256)``.
 
-        Skips persistence when the cached ``(system_hash, persona_sha256)`` for
-        this window/role is unchanged so warm foreground turns perform zero
+        Skips persistence when the cached ``(system_hash, persona_sha256, begin_dialogs)``
+        for this window/role is unchanged so warm foreground turns perform zero
         SQLite writes.
         """
+        _, prompt_dialogs = extract_begin_dialogs(system_prompt)
+        if begin_dialogs is not None:
+            resolved_dialogs = normalize_multi_turn_messages(
+                tuple(
+                    (item[0], sanitize_begin_dialog_content(item[1]))
+                    for item in begin_dialogs
+                    if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], str)
+                ),
+                max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+            )
+        elif prompt_dialogs:
+            resolved_dialogs = prompt_dialogs
+        elif isinstance(role_instruction, str) and role_instruction:
+            _, resolved_dialogs = extract_begin_dialogs(role_instruction)
+        else:
+            resolved_dialogs = ()
         clean_prefix = sanitize_foreground_prefix(system_prompt)
         if not clean_prefix:
             return None
@@ -504,6 +657,7 @@ class ForegroundPrefixCache:
                 and existing.system_hash == new_hash
                 and existing.role_id == role_id
                 and existing.persona_sha256 == p_hash
+                and existing.begin_dialogs == resolved_dialogs
                 and not _is_reset_invalidated(existing, reset_watermark)
             ):
                 return existing
@@ -517,6 +671,7 @@ class ForegroundPrefixCache:
                 window_key=w_key,
                 role_revision=role_rev,
                 reset_watermark=reset_watermark,
+                begin_dialogs=resolved_dialogs,
             )
             self._by_scope[scope_key] = snapshot
             if w_key:
@@ -542,6 +697,7 @@ class ForegroundPrefixCache:
             "persona_sha256": snapshot.persona_sha256,
             "window_key": snapshot.window_key,
             "reset_watermark": snapshot.reset_watermark,
+            "begin_dialogs": [[role, text] for role, text in snapshot.begin_dialogs],
         })
         try:
             with self.runtime.transaction() as connection:
@@ -568,7 +724,7 @@ class ForegroundPrefixCache:
 
         Never spawns unmanaged fire-and-forget tasks; exceptions are logged cleanly.
         """
-        if self._closed or self.runtime is None or not snapshot.scope_key:
+        if self._closing or self._closed or self.runtime is None or not snapshot.scope_key:
             return None
         if callable(submit):
             try:
@@ -626,12 +782,13 @@ class ForegroundPrefixCache:
             return sum(1 for task in self._persist_tasks if not task.done())
 
     async def close(self, *, timeout: float = 1.0) -> None:
-        """Mark closed and drain/cancel all tracked persistence tasks before DB shutdown."""
+        """Stop accepting new writes and drain/cancel all tracked persistence tasks before DB shutdown."""
         with self._lock:
-            self._closed = True
+            self._closing = True
             pending = tuple(task for task in self._persist_tasks if not task.done())
         if not pending:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
             return
         try:
@@ -642,6 +799,7 @@ class ForegroundPrefixCache:
                 await asyncio.gather(*still_pending, return_exceptions=True)
         finally:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
 
     def _load_persisted(self, scope_key: str) -> ForegroundPrefixSnapshot | None:
@@ -670,6 +828,12 @@ class ForegroundPrefixCache:
             stored_scope = str(data.get("scope_key") or "").strip()
             if not clean_prompt or not role_id or not p_hash or stored_scope != scope_key:
                 return None
+            raw_dialogs = data.get("begin_dialogs")
+            stored_dialogs = (
+                normalize_multi_turn_messages(raw_dialogs, max_turns=MAX_PERSONA_EXAMPLE_TURNS)
+                if isinstance(raw_dialogs, list)
+                else ()
+            )
             return ForegroundPrefixSnapshot(
                 system_prompt=clean_prompt,
                 system_hash=foreground_system_hash(clean_prompt),
@@ -680,6 +844,7 @@ class ForegroundPrefixCache:
                 window_key=str(data.get("window_key") or ""),
                 role_revision=str(data.get("role_revision") or ""),
                 reset_watermark=str(data.get("reset_watermark") or ""),
+                begin_dialogs=stored_dialogs,
             )
         except (TypeError, ValueError):
             return None
@@ -867,7 +1032,11 @@ def _normalize_dedup_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", _strip_proactive_marker(text)).strip()
 
 
-def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
+def normalize_multi_turn_messages(
+    turns: Any,
+    *,
+    max_turns: int = MAX_WIRE_MULTI_TURNS,
+) -> tuple[tuple[str, str], ...]:
     """Normalize a sequence of ``(role, text)`` pairs into strictly alternating user/assistant turns.
 
     Adjacent turns with the same role are merged with a newline (skipping
@@ -906,7 +1075,16 @@ def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
             normalized[-1][1] = normalized[-1][1] + "\n" + "\n".join(new_lines)
         else:
             normalized.append([role, text])
-    return tuple((role, text) for role, text in normalized)
+    effective_max = max(1, int(max_turns))
+    if len(normalized) > effective_max:
+        normalized = normalized[-effective_max:]
+    bounded: list[tuple[str, str]] = []
+    for role, text in normalized:
+        if len(text) > MAX_WIRE_TURN_CHARS:
+            trimmed = text[: MAX_WIRE_TURN_CHARS - 1].rstrip()
+            text = (trimmed + "…") if trimmed else text[:MAX_WIRE_TURN_CHARS]
+        bounded.append((role, text))
+    return tuple(bounded)
 
 
 def _parse_iso_preserving_tz(raw: str | None) -> tuple[datetime | None, Any]:
@@ -1158,17 +1336,41 @@ def apply_cache_sharing(
     *,
     shared_system_prefix: str | None,
     multi_turn_history: tuple[tuple[str, str], ...] = (),
+    persona_examples: tuple[tuple[str, str], ...] | None = None,
 ) -> PromptRequest:
-    """Attach a sanitized shared prefix and normalized history onto a full proactive ``PromptRequest``.
+    """Attach a sanitized shared prefix, ``begin_dialogs`` turns, and normalized history onto a proactive ``PromptRequest``.
 
     When ``multi_turn_history`` is non-empty, strips duplicate ``recent_private_dialogue``
     and ``confirmed_background_message`` materials already represented in the multi-turn
     wire history, and prunes ``DIALOGUE_INSTRUCTION`` from ``user_instruction`` so the
     model is not given 450 chars of field docs for a stripped JSON material.
     """
+    _, inline_dialogs = extract_begin_dialogs(shared_system_prefix)
     clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
     if not clean_prefix:
         return request
+    if len(clean_prefix) > MAX_SHARED_SYSTEM_PREFIX_CHARS:
+        clean_prefix = clean_prefix[:MAX_SHARED_SYSTEM_PREFIX_CHARS].rstrip()
+        if not clean_prefix:
+            return request
+    if persona_examples is not None:
+        normalized_examples = normalize_multi_turn_messages(
+            tuple(
+                (item[0], sanitize_begin_dialog_content(item[1]))
+                for item in persona_examples
+                if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], str)
+            ),
+            max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+        )
+    elif inline_dialogs:
+        normalized_examples = inline_dialogs
+    elif getattr(request, "persona_examples", ()):
+        normalized_examples = normalize_multi_turn_messages(
+            request.persona_examples, max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+        )
+    else:
+        fallback_source = getattr(request, "role_guard_instruction", None) or getattr(request, "role_instruction", None)
+        _, normalized_examples = extract_begin_dialogs(fallback_source)
     normalized_turns = normalize_multi_turn_messages(multi_turn_history)
     updated_context = request.context
     updated_user_instruction = request.user_instruction
@@ -1194,11 +1396,13 @@ def apply_cache_sharing(
         context=updated_context,
         user_instruction=updated_user_instruction,
         shared_system_prefix=clean_prefix,
+        persona_examples=normalized_examples,
         multi_turn_history=normalized_turns,
     )
 
 
 __all__ = [
+    "BEGIN_DIALOGS_HEADER",
     "DEDUP_TIME_WINDOW_SECONDS",
     "DEFAULT_CACHE_SHARING_HISTORY_TURNS",
     "ForegroundPrefixCache",
@@ -1206,15 +1410,18 @@ __all__ = [
     "LEGACY_PREFIX_METADATA_NS",
     "MAX_CACHE_SHARING_HISTORY_TURNS",
     "MAX_MULTI_TURN_CHARS",
+    "MAX_PERSONA_EXAMPLE_TURNS",
     "PREFIX_METADATA_NS",
     "PROACTIVE_SESSION_START_ANCHOR",
     "apply_cache_sharing",
+    "extract_begin_dialogs",
     "extract_multi_turn_history",
     "foreground_system_hash",
     "normalize_multi_turn_messages",
     "persona_sha256",
     "role_id_for",
     "role_revision_for",
+    "sanitize_begin_dialog_content",
     "sanitize_foreground_prefix",
     "scope_key_for",
     "window_key_for",

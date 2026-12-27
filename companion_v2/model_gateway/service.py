@@ -544,24 +544,47 @@ class LocalModelGateway:
         """Apply the self page to the task role while preserving the host persona guard."""
         if run.task.spec.kind not in TASK_ROLE_REFERENCE_KINDS:
             return request
+        observed_at = self.tasks.now()
         reference = self.role_reference.instruction(
-            run.task.spec.context, self.tasks.now(), captured_persona=request.role_instruction,
+            run.task.spec.context, observed_at, captured_persona=request.role_instruction,
         )
         if not reference or reference == request.role_instruction:
             return request
         # Check the captured AstrBot persona even when the model sees the self page.
         guard = request.role_guard_instruction if request.role_guard_instruction is not None else request.role_instruction
-        updated_shared_prefix = request.shared_system_prefix
-        if updated_shared_prefix is not None and request.output_format not in ("proactive_contact", "proactive_plan"):
-            from companion_v2.role_work.background_prefix import build_background_zone_a
-            bundle, _suffix = build_background_zone_a(request.role_binding, reference)
-            if bundle is not None and bundle.rendered_system_text:
-                updated_shared_prefix = bundle.rendered_system_text
+        output_format = getattr(request, "output_format", "")
+        updated_shared_prefix = getattr(request, "shared_system_prefix", None)
+        if updated_shared_prefix is not None:
+            if output_format in ("proactive_contact", "proactive_plan", "proactive_judge"):
+                merge_fn = getattr(self.role_reference, "merge_into_prefix", None)
+                if callable(merge_fn):
+                    merged = merge_fn(updated_shared_prefix, run.task.spec.context, observed_at)
+                    if merged:
+                        updated_shared_prefix = merged
+                else:
+                    from companion_v2.role_profile.task_reference import (
+                        extract_role_profile_section,
+                        merge_role_profile_into_prefix,
+                    )
+                    section = extract_role_profile_section(reference)
+                    if section:
+                        updated_shared_prefix = merge_role_profile_into_prefix(updated_shared_prefix, section)
+            else:
+                from companion_v2.role_work.background_prefix import build_background_zone_a
+                bundle, _suffix = build_background_zone_a(request.role_binding, reference)
+                if bundle is not None and bundle.rendered_system_text:
+                    updated_shared_prefix = bundle.rendered_system_text
+        if hasattr(request, "shared_system_prefix"):
+            return replace(
+                request,
+                role_instruction=reference,
+                role_guard_instruction=guard,
+                shared_system_prefix=updated_shared_prefix,
+            )
         return replace(
             request,
             role_instruction=reference,
             role_guard_instruction=guard,
-            shared_system_prefix=updated_shared_prefix,
         )
 
     def estimate(self, run: TaskRun, request: PromptRequest):

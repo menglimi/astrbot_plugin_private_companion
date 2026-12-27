@@ -402,7 +402,7 @@ def _slim_judge_dialogue(dialogue):
     return tuple(reversed(kept))
 
 
-def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, multi_turn_history=()):
+def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, multi_turn_history=(), persona_examples=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
     local_fields = job.get("local") or {}
@@ -547,6 +547,7 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
             request,
             shared_system_prefix=shared_system_prefix,
             multi_turn_history=multi_turn_history,
+            persona_examples=persona_examples,
         )
     return request
 
