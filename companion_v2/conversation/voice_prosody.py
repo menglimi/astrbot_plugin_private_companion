@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""语音口语节奏与声学微调的纯策略层（A1 文本层；声学参数供 A3 使用）。
+"""语音口语节奏与声学微调的纯策略层。
 
 不依赖 AstrBot、网络或子进程。所有函数对非法输入保守回退到中性值。
 """
@@ -13,7 +13,6 @@ from typing import Any, Mapping, Sequence
 PITCH_MIN, PITCH_MAX = 0.96, 1.04
 TEMPO_MIN, TEMPO_MAX = 0.95, 1.05
 EQ_CHOICES = frozenset(("off", "warm"))
-WARM_EQ_FILTER = "equalizer=f=180:t=q:w=1:g=1"
 LANGUAGES = ("zh", "ja", "en")
 
 
@@ -83,7 +82,10 @@ def _as_bool(value: Any, default: bool) -> bool:
 def _finite_number(value: Any) -> float | None:
     if type(value) is bool or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -117,7 +119,7 @@ def parse_prosody(values: Mapping[str, Any] | None) -> ProsodySettings:
     """从扁平配置读取 voice_prosody_*；非法字段单独回中性，不影响其他字段。"""
     if not isinstance(values, Mapping):
         return ProsodySettings()
-    settings = ProsodySettings(
+    return ProsodySettings(
         enabled=_as_bool(values.get("voice_prosody_enabled", False), False),
         rhythm=_as_bool(values.get("voice_prosody_rhythm", True), True),
         tidy=_as_bool(values.get("voice_prosody_tidy", True), True),
@@ -132,7 +134,6 @@ def parse_prosody(values: Mapping[str, Any] | None) -> ProsodySettings:
             for code in LANGUAGES
         ),
     )
-    return settings
 
 
 def rhythm_hint(settings: ProsodySettings | None, language: str) -> str:
@@ -145,9 +146,17 @@ def rhythm_hint(settings: ProsodySettings | None, language: str) -> str:
     return "语音口语节奏（仅本轮朗读）：" + _COMMON_HINT + _LANGUAGE_HINTS[language]
 
 
+def policy_rhythm_hint(policy) -> str:
+    if not policy.prosody_enabled or not policy.prosody_rhythm:
+        return ""
+    if policy.asmr_enabled and policy.asmr_mode == "always":
+        return ""
+    return rhythm_hint(ProsodySettings(enabled=True), policy.language)
+
+
 # Protect markup before normalizing punctuation so offsets never drift.
-_LITERAL = re.compile(r'```.*?```|`[^`\n]*`|(?:https?://|www\.)\S+|~~[^~\n]+~~|\[[^\]\n]*\]\([^\n)]*\)', re.S)
-_NODE = re.compile(_LITERAL.pattern + r'|<[^>\n]*>|\[[^\]\n]*\]|［[^］\n]*］|\([^()\n]*\)|(?P<ellipsis>…{3,})|(?P<drag>~{2,})', re.S)
+LITERAL = re.compile(r'```.*?```|`[^`\n]*`|(?:https?://|www\.)\S+|~~[^~\n]+~~|\[[^\]\n]*\]\([^\n)]*\)', re.S)
+_NODE = re.compile(LITERAL.pattern + r'|<[^>\n]*>|\[[^\]\n]*\]|［[^］\n]*］|\([^()\n]*\)|(?P<ellipsis>…{3,})|(?P<drag>~{2,})', re.S)
 
 
 def tidy_speech_node(value: str) -> str:
@@ -217,11 +226,8 @@ def choose_shape(settings: ProsodySettings | None, language: str, *,
     if not settings or not settings.enabled or not settings.shape_enabled or scene != 'normal' or language not in LANGUAGES:
         return NEUTRAL_SHAPE
     base = settings.shape_for(language)
-    key = cues[0] if settings.emotion_shape and len(cues) == 1 else ''
+    key = cues[0] if language == 'zh' and settings.emotion_shape and len(cues) == 1 else ''
     dp, dt = _DELTAS.get(key, (0., 0.))
-    if language != 'zh':
-        dp = dp if base.pitch == 1.0 else 0.
-        dt = dt if base.tempo == 1.0 else 0.
     pitch = min(PITCH_MAX, max(PITCH_MIN, base.pitch + dp))
     tempo = 1.0 if local_rate else min(TEMPO_MAX, max(TEMPO_MIN, base.tempo + dt))
     return coerce_shape(pitch, tempo, base.eq)

@@ -60,6 +60,12 @@ class RenderCuesPlainTests(unittest.TestCase):
             "别急。慢慢来。",
         )
 
+    def test_plain_respects_attributes_and_literal_spans(self):
+        text = '<slow rate="0.9">别急</slow><pause time="1s"/>[A组]。'
+        self.assertEqual(render_cues_for("plain", text), "别急[A组]。")
+        literal = "`[兴奋] <fast>示例</fast>` 和 [轻笑](https://example.org)"
+        self.assertEqual(render_cues_for("plain", literal), literal)
+
     def test_plain_drops_stray_local_tag_marks(self):
         self.assertEqual(render_cues_for("plain", "别急。<whisper>慢慢来。"), "别急。慢慢来。")
 

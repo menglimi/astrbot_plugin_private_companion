@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""A3a 声学微调测试：WAV 解析、pitch/tempo/EQ、失败回原音、跳过规则。"""
+"""声学微调测试：WAV 解析、pitch/tempo/EQ、失败回原音、跳过规则。"""
 from __future__ import annotations
 
 import array
@@ -13,6 +13,9 @@ import wave
 from astrbot_host.audio.voice_shape import (
     ShapePlan, _build_af, is_shapeable_wav, shape_or_original,
 )
+from astrbot_host.subprocess_kit import resolve_media_binary
+
+requires_ffmpeg = unittest.skipUnless(resolve_media_binary("ffmpeg"), "real audio processing requires FFmpeg")
 
 
 def _sine(freq=440, sr=24000, sec=3.0):
@@ -40,12 +43,14 @@ def _freq(data):
 
 
 class ShapeAudioTests(unittest.TestCase):
+    @requires_ffmpeg
     def test_pitch_shifts_frequency(self):
         a = _sine(440)
         out = asyncio.run(shape_or_original(a, ShapePlan(pitch=1.04)))
         self.assertNotEqual(out, a)
         self.assertAlmostEqual(_freq(out), 440 * 1.04, delta=440 * 1.04 * 0.01)
 
+    @requires_ffmpeg
     def test_tempo_shortens_duration(self):
         a = _sine(440)
         out = asyncio.run(shape_or_original(a, ShapePlan(tempo=1.05)))
@@ -53,6 +58,7 @@ class ShapeAudioTests(unittest.TestCase):
             dur = w.getnframes() / w.getframerate()
         self.assertAlmostEqual(dur, 3.0 / 1.05, delta=0.06)
 
+    @requires_ffmpeg
     def test_eq_warm_changes_samples(self):
         a = _sine(440)
         out = asyncio.run(shape_or_original(a, ShapePlan(eq="warm")))
@@ -71,6 +77,7 @@ class ShapeAudioTests(unittest.TestCase):
         self.assertFalse(is_shapeable_wav(a))
         self.assertIs(asyncio.run(shape_or_original(a, ShapePlan(pitch=1.02))), a)
 
+    @requires_ffmpeg
     def test_stereo_wav_supported(self):
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:

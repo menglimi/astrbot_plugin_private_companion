@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""普通语音的声学微调（A3a）：WAV 解析 + FFmpeg rubberband / equalizer。
+"""普通语音的声学微调：WAV 解析 + FFmpeg rubberband / equalizer。
 
 只处理成功合成、可完整解析的 16-bit PCM WAV；其余格式、特殊场景、
 中性参数、超限或任何失败都原样返回输入音频，不重试合成、不新增有损编码。
@@ -9,10 +9,14 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import shutil
 import struct
 import wave
-from dataclasses import dataclass
+from weakref import WeakKeyDictionary
+
+from companion_v2.conversation.voice_prosody import (
+    PITCH_MAX, PITCH_MIN, TEMPO_MAX, TEMPO_MIN, Shape as ShapePlan,
+)
+from ..subprocess_kit import resolve_media_binary, run_managed_subprocess_async
 
 # 允许处理的音频上限（秒）与子进程时间上限（秒）。
 MAX_SHAPE_SECONDS = 30.0
@@ -26,28 +30,13 @@ _EQ_FILTERS = {
     "warm": "equalizer=f=180:t=q:w=1:g=1",
 }
 
-from weakref import WeakKeyDictionary
 _limits = WeakKeyDictionary()
 
 logger = logging.getLogger("[CompanionV2][prosody]")
 
 
-@dataclass(frozen=True)
-class ShapePlan:
-    pitch: float = 1.0
-    tempo: float = 1.0
-    eq: str = "off"
-
-    @property
-    def is_neutral(self) -> bool:
-        return abs(self.pitch - 1.0) < 1e-6 and abs(self.tempo - 1.0) < 1e-6 and self.eq == "off"
-
-
-def _plan_from(value, *, max_pitch: float = 1.04) -> ShapePlan:
-    """把 prosody.Shape 或 dict 归一成 ShapePlan；非法一律中性。
-
-    ``max_pitch`` 默认沿用普通声学校验上限；只有受控的扩展通道可以放宽。
-    """
+def _plan_from(value) -> ShapePlan:
+    """Validate the complete plan before constructing an FFmpeg filter."""
     if value is None:
         return ShapePlan()
     pitch = getattr(value, "pitch", None)
@@ -64,7 +53,7 @@ def _plan_from(value, *, max_pitch: float = 1.04) -> ShapePlan:
         tempo = float(tempo if tempo is not None else 1.0)
     except (TypeError, ValueError, OverflowError):
         return ShapePlan()
-    if not (0.96 <= pitch <= max_pitch) or not (0.95 <= tempo <= 1.05):
+    if not (PITCH_MIN <= pitch <= PITCH_MAX) or not (TEMPO_MIN <= tempo <= TEMPO_MAX):
         return ShapePlan()
     eq = str(eq or "off").strip().casefold()
     if eq not in _EQ_FILTERS:
@@ -91,7 +80,7 @@ def _read_wav_info(audio: bytes) -> tuple[int, int, int, int] | None:
                 return None
             if len(stream.readframes(nframes)) != nframes * channels * sampwidth:
                 return None
-    except (EOFError, wave.Error, struct.error, ValueError, OSError):
+    except (EOFError, wave.Error, struct.error, ValueError, OSError, RuntimeError):
         return None
     if comptype != "NONE" or sampwidth != 2:
         return None
@@ -122,57 +111,39 @@ def _build_af(plan: ShapePlan) -> str:
 
 
 async def _run_ffmpeg(audio, af):
-    exe = shutil.which('ffmpeg')
+    exe = resolve_media_binary("ffmpeg")
     if not exe:
         return None
-    proc = await asyncio.create_subprocess_exec(
-        exe, '-hide_banner', '-loglevel', 'error', '-f', 'wav', '-i', 'pipe:0',
-        '-af', af, '-fs', '10000000', '-f', 'wav', '-acodec', 'pcm_s16le', 'pipe:1',
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
-    task = asyncio.create_task(proc.communicate(audio))
-    try:
-        out, _ = await asyncio.shield(task)
-        return out if proc.returncode == 0 else None
-    finally:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await asyncio.gather(task, return_exceptions=True)
-        await proc.wait()
+    result = await run_managed_subprocess_async(
+        exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0",
+        "-af", af, "-fs", "10000000", "-f", "wav", "-acodec", "pcm_s16le", "pipe:1",
+        input_bytes=audio, timeout=SHAPE_TIMEOUT_S, stderr=asyncio.subprocess.DEVNULL,
+    )
+    return result.stdout if result.returncode == 0 else None
 
 
-def _fix_streamed_wav_header(out: bytes) -> bytes:
-    """ffmpeg 写往 pipe 的 wav 无法回填长度：把 RIFF 大小与 data 大小按实际字节修正。
-
-    nframes 的占位值（0x7fffffff）会让 wave 读到 2147483647 帧，必须按数据区实际大小重写。
-    """
-    if len(out) < 44 or out[:4] != b"RIFF" or out[8:12] != b"WAVE":
-        return out
-    # 找 data chunk。
-    pos = 12
-    while pos + 8 <= len(out):
-        cid = out[pos:pos + 4]
-        csize = struct.unpack_from("<I", out, pos + 4)[0]
-        if cid == b"data":
-            payload_start = pos + 8
-            payload = len(out) - payload_start
-            buf = bytearray(out)
-            struct.pack_into("<I", buf, 4, len(out) - 8)
-            struct.pack_into("<I", buf, pos + 4, payload)
-            return bytes(buf)
-        if pos + 8 + csize > len(out):
-            break
-        pos += 8 + (csize + (csize & 1))
-    return out
+def _finalize_streamed_wav(audio):
+    """Replace a streaming WAV's placeholder lengths with received lengths."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return audio
+    riff_size = struct.unpack_from("<I", audio, 4)[0]
+    cursor = 12
+    while cursor + 8 <= len(audio):
+        size = struct.unpack_from("<I", audio, cursor + 4)[0]
+        if (audio[cursor:cursor + 4] == b"data" and size in {0xFFFFFF00, 0xFFFFFFFF}
+                and riff_size > len(audio) - 8):
+            finalized = bytearray(audio)
+            struct.pack_into("<I", finalized, 4, len(audio) - 8)
+            struct.pack_into("<I", finalized, cursor + 4, len(audio) - cursor - 8)
+            return bytes(finalized)
+        cursor += 8 + size + (size & 1)
+    return audio
 
 
 def _validate_output(original, out, tempo=1.0):
     if not out or len(out) > 10_000_000:
         return None
-    out = _fix_streamed_wav_header(out)
+    out = _finalize_streamed_wav(out)
     before, after = _read_wav_info(original), _read_wav_info(out)
     if not before or not after or before[:3] != after[:3]:
         return None
@@ -186,17 +157,20 @@ def _validate_output(original, out, tempo=1.0):
     return out
 
 
-async def shape_or_original(audio: bytes, shape, *, timeout_s=SHAPE_TIMEOUT_S,
-                            max_pitch: float = 1.04) -> bytes:
+async def shape_or_original(audio: bytes, shape, *, timeout_s=SHAPE_TIMEOUT_S) -> bytes:
+    if not isinstance(audio, (bytes, bytearray)) or timeout_s <= 0:
+        return audio
     loop = asyncio.get_running_loop()
     start = loop.time()
-    plan = _plan_from(shape, max_pitch=max_pitch)
+    plan = _plan_from(shape)
     fmt = 'wav' if audio[:4] == b'RIFF' else 'other'
+
     def finish(result, reason):
         logger.info('[prosody] shape %s format=%s pitch=%s tempo=%s eq=%s in_bytes=%d out_bytes=%d elapsed_ms=%d',
                     reason, fmt, plan.pitch, plan.tempo, plan.eq, len(audio), len(result),
                     int((loop.time() - start) * 1000))
         return result
+
     if plan.is_neutral:
         return audio
     if not is_shapeable_wav(audio):
@@ -208,6 +182,7 @@ async def shape_or_original(audio: bytes, shape, *, timeout_s=SHAPE_TIMEOUT_S,
     async def process():
         async with sem:
             return await _run_ffmpeg(bytes(audio), _build_af(plan))
+
     try:
         out = await asyncio.wait_for(process(), min(timeout_s, SHAPE_TIMEOUT_S))
         if not out:

@@ -1114,7 +1114,13 @@
         "description": "启用口语节奏与声学微调",
         "type": "bool",
         "default": false,
-        "hint": "关闭时零开销、不改变日常语音；开启后只在原有语音任务里补充口语节奏提示，不额外调用模型。"
+        "hint": "为普通语音启用下方的节奏、标点和声学设置。沿用本轮语音任务，无需额外调用模型。"
+      },
+      "prosody_extension_id": {
+        "description": "语音扩展插件 ID",
+        "type": "string",
+        "default": "",
+        "hint": "留空关闭。填写后，中文 Drama 3 普通语音会把本段台词发给指定的本机 v1 扩展。音高建议仅在开启声学微调后生效。"
       },
       "prosody_rhythm": {
         "description": "启用口语节奏提示",
@@ -1132,7 +1138,7 @@
         "description": "启用声学微调",
         "type": "bool",
         "default": false,
-        "hint": "仅对成功合成后的普通 WAV 微调一次；特殊场景或格式不支持时保持原音。"
+        "hint": "使用 FFmpeg 微调 30 秒内的 16 位 PCM WAV。音高和语速需要 rubberband 滤镜，处理失败时发送原音。"
       },
       "prosody_emotion_shape": {
         "description": "按情绪微调声学参数",
@@ -1223,10 +1229,7 @@
         "description": "群聊高峰合并范围",
         "hint": "speaker 按发言人合并连发，group 在共用聊天窗口内合并多人讨论。",
         "type": "string",
-        "options": [
-          "speaker",
-          "group"
-        ],
+        "options": ["speaker", "group"],
         "default": "speaker"
       },
       "burst_window_seconds": {

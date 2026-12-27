@@ -88,7 +88,8 @@ class TidySpeechNodeTests(unittest.TestCase):
     def test_idempotent(self):
         once = tidy_speech_node("好………呀~~~~")
         self.assertEqual(once, tidy_speech_node(once))
-        self.assertIs(tidy_speech_node(""), "") or self.assertEqual(tidy_speech_node(None), None)
+        self.assertEqual(tidy_speech_node(""), "")
+        self.assertIsNone(tidy_speech_node(None))
 
 
 class ChooseShapeTests(unittest.TestCase):
@@ -120,7 +121,7 @@ class ChooseShapeTests(unittest.TestCase):
         )
         self.assertEqual(choose_shape(settings, "zh", cues=("excited",)), Shape(1.015, 1.02, "off"))
         self.assertEqual(choose_shape(settings, "zh", cues=("calm",)), Shape(1.0, 0.985, "off"))
-        self.assertEqual(choose_shape(settings, "ja", cues=("excited",)), Shape(1.01, 1.02, "off"))
+        self.assertEqual(choose_shape(settings, "ja", cues=("excited",)), Shape(1.01, 1.0, "off"))
         self.assertEqual(choose_shape(settings, "zh", cues=("excited", "calm")),
                          Shape(1.0, 1.0, "off"))
         self.assertEqual(choose_shape(settings, "zh", cues=()), NEUTRAL_SHAPE)
@@ -148,6 +149,20 @@ class PolicyFieldTests(unittest.TestCase):
         self.assertEqual(policy.prosody_zh_tempo, 1.0)
         self.assertEqual(policy.prosody_ja_eq, "off")
 
+    def test_registry_accepts_multipliers_above_one_and_legacy_settings(self):
+        from companion_v2.conversation import reply_settings
+        policy = VoiceReplyPolicy(prosody_enabled=True, prosody_zh_pitch=1.02, prosody_ja_tempo=1.03)
+        fields = reply_settings.configuration_fields(reply_settings.SegmentationPolicy(), False, 0, policy)
+        by_name = {field.field_id.rsplit(".", 1)[-1]: field for field in fields}
+        for lang in ("zh", "ja", "en"):
+            for key, low, high in (("pitch", 0.96, 1.04), ("tempo", 0.95, 1.05)):
+                field = by_name[f"voice_prosody_{lang}_{key}"]
+                self.assertEqual(field.validate(low), low)
+                self.assertEqual(field.validate(high), high)
+        legacy = {name: field.default for name, field in by_name.items() if not name.startswith("voice_prosody_")}
+        reply_settings.validate(legacy)
+        self.assertFalse(reply_settings.voice_policy(legacy).prosody_enabled)
+
     def test_snapshot_reads_policy_fields(self):
         policy = VoiceReplyPolicy(prosody_enabled=True, prosody_zh_tempo=0.98)
         settings = shape_from_policy(policy)
@@ -168,6 +183,24 @@ class PromptInjectionTests(unittest.TestCase):
         note = voice_turn_note({"configured_voice_reply_policy": policy,
                                 "voice_reply_policy": policy})
         self.assertNotIn("语音口语节奏", note)
+
+    def test_disabled_tag_modes_keep_original_instructions(self):
+        for mode, expected in (
+            ("adaptive", "本轮语音可用：可按语境自主决定是否输出语音标签。"),
+            ("always", "本轮语音可用：请按系统语音规则输出语音标签。"),
+            ("request", "本轮已命中语音请求：请按系统语音规则输出语音标签。"),
+        ):
+            policy = VoiceReplyPolicy(generation_mode="model_tag", trigger_mode=mode)
+            note = voice_turn_note({"configured_voice_reply_policy": policy, "voice_reply_policy": policy})
+            self.assertEqual(note, expected)
+
+    def test_asmr_always_skips_rhythm_in_turn_and_repair(self):
+        policy = VoiceReplyPolicy(generation_mode="model_tag", prosody_enabled=True,
+                                  asmr_enabled=True, asmr_mode="always")
+        note = voice_turn_note({"configured_voice_reply_policy": policy, "voice_reply_policy": policy})
+        self.assertNotIn("语音口语节奏", note)
+        repair = _build_repair_messages({"prepared": {}}, policy, ["你好"])
+        self.assertNotIn("语音口语节奏", repair[0].content)
 
     def test_turn_note_uses_turn_language_override(self):
         static = VoiceReplyPolicy(prosody_enabled=True, language="zh", generation_mode="model_tag")

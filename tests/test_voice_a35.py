@@ -10,7 +10,7 @@ from astrbot_host.audio import voice_shape as dsp
 from companion_v2.conversation import reply_settings as rs
 from companion_v2.conversation import voice_prosody as vp
 from companion_v2.foundation.refs import ScopeKind
-from tests.test_voice_shape import _sine
+from tests.test_voice_shape import _sine, requires_ffmpeg
 from tests.test_voice_prosody_integration import _policy, _Event, _Renderer, _crv
 
 
@@ -68,7 +68,8 @@ def test_bridge(monkeypatch, enabled):
     assert renderer._synthesize.await_args.args[1] == ('你好[A组]' if enabled else msg)
 
 
-def test_095():
+@requires_ffmpeg
+def test_slowest_supported_tempo():
     src = _sine()
     out = asyncio.run(dsp.shape_or_original(src, vp.Shape(tempo=.95)))
     with wave.open(io.BytesIO(out)) as w:
@@ -105,20 +106,29 @@ def test_queue_limit_timeout_and_cancel(monkeypatch):
 
 
 def test_cancel_reaps_child(monkeypatch):
+    from companion_v2.foundation import subprocess_kit
+
     async def run():
         started = asyncio.Event()
+
         async def communicate(_):
             started.set()
-            await killed.wait()
-            return b'', None
-        killed = asyncio.Event()
-        child = NS(returncode=None, communicate=communicate, kill=killed.set, wait=AsyncMock())
-        monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(return_value=child))
+            await asyncio.Event().wait()
+
+        child = NS(returncode=None, communicate=communicate)
+        managed = NS(process=child, terminate_tree=AsyncMock(), finalize=AsyncMock())
+        monkeypatch.setattr(dsp, "resolve_media_binary", lambda _: "ffmpeg")
+        monkeypatch.setattr(subprocess_kit, "spawn_managed_subprocess_async", AsyncMock(return_value=managed))
         job = asyncio.create_task(dsp._run_ffmpeg(b'', 'anull'))
         await asyncio.wait_for(started.wait(), 1)
         job.cancel()
         with pytest.raises(asyncio.CancelledError):
             await job
-        assert killed.is_set()
-        child.wait.assert_awaited_once()
+        managed.terminate_tree.assert_awaited()
     asyncio.run(run())
+
+
+def test_missing_ffmpeg_returns_original(monkeypatch):
+    monkeypatch.setattr(dsp, "resolve_media_binary", lambda _: None)
+    src = _sine(sec=.2)
+    assert asyncio.run(dsp.shape_or_original(src, vp.Shape(tempo=.98))) is src

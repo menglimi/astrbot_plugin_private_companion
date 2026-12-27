@@ -320,6 +320,7 @@
       voice_asmr_qq_stereo_mode: "expert",
       voice_asmr_room_tone: "expert",
       voice_prosody_enabled: "advanced",
+      voice_prosody_extension_id: "expert",
       voice_prosody_rhythm: "advanced",
       voice_prosody_tidy: "advanced",
       voice_prosody_shape_enabled: "expert",

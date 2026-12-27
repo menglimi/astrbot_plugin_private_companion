@@ -634,7 +634,7 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 
 负责框架设计的 `6astra`、负责前端设计的 `opus5.5`、负责文本打磨的 `4argon`、负责吃白饭的 `ds4.1f`，`核动力小伙单推和纱酱的有所思`，为开发与测试提供支持的星渊、里恩、墨飛ぶ等群友，以及所有插件的贡献者与使用者们。
 
-另感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 对表达规则自动采纳与冷却设置的贡献、[mofei-114](https://github.com/mofei-114) 对活动状态和约定回访改进的贡献，以及 [JosephTian876](https://github.com/JosephTian876) 后续实现相关改进。未通过 GitHub 合并按钮纳入的 PR 也保留在[贡献记录](docs/README.md#插件贡献者)中。
+另感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 对表达规则自动采纳与冷却设置、中文口语节奏、情绪声学微调和语音扩展接口的贡献、[mofei-114](https://github.com/mofei-114) 对活动状态和约定回访改进的贡献，以及 [JosephTian876](https://github.com/JosephTian876) 后续实现相关改进。未通过 GitHub 合并按钮纳入的 PR 也保留在[贡献记录](docs/README.md#插件贡献者)中。
 
 ### 许可证
 

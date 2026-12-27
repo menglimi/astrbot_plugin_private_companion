@@ -41,6 +41,7 @@ from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
 from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
 from .private_reply_decision import Settings as PrivateReplyDecisionSettings
 from .text_processing import FALLBACK_COPY_FIELDS, OPTIONAL_TEXT_FIELDS, TEXT_DEFAULTS, text_policy
+from .voice_prosody import LANGUAGES, PITCH_MAX, PITCH_MIN, TEMPO_MAX, TEMPO_MIN
 from .voice_reply import VoiceReplyPolicy
 from .media.understanding import (
     DEFAULTS as UNDERSTANDING_DEFAULTS,
@@ -59,6 +60,10 @@ IMAGE_POSITIONS = frozenset(("after_text", "before_text"))
 VOICE_FIELDS = tuple(key for key in asdict(VoiceReplyPolicy())
                      if key not in ("private_probability", "group_probability",
                                     "private_cooldown_seconds", "group_cooldown_seconds"))
+PROSODY_LIMITS = {
+    **{f"voice_prosody_{lang}_pitch": (PITCH_MIN, PITCH_MAX) for lang in LANGUAGES},
+    **{f"voice_prosody_{lang}_tempo": (TEMPO_MIN, TEMPO_MAX) for lang in LANGUAGES},
+}
 GROUP_AIR_DEFAULTS = {"group_air_guard_enabled": True, "group_air_guard_window_seconds": 60,
                       "group_air_guard_max_bot_replies": 3, "group_air_guard_cooldown_seconds": 150,
                       "group_air_guard_polite_loop_limit": 2, "group_high_intensity_enabled": False,
@@ -552,20 +557,7 @@ def validate(values):
         "voice_asmr_ear_motion",
         "voice_asmr_qq_stereo_mode",
         "voice_asmr_room_tone",
-        "voice_prosody_enabled",
-        "voice_prosody_rhythm",
-        "voice_prosody_tidy",
-        "voice_prosody_shape_enabled",
-        "voice_prosody_emotion_shape",
-        "voice_prosody_zh_pitch",
-        "voice_prosody_zh_tempo",
-        "voice_prosody_zh_eq",
-        "voice_prosody_ja_pitch",
-        "voice_prosody_ja_tempo",
-        "voice_prosody_ja_eq",
-        "voice_prosody_en_pitch",
-        "voice_prosody_en_tempo",
-        "voice_prosody_en_eq",
+        *(name for name in voice if name.startswith("voice_prosody_")),
         "voice_drift_bridge_mode",
         "voice_group_ambient_max_stale_seconds",
         "voice_stream_read_idle_timeout_seconds",
@@ -745,9 +737,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
               "voice_group_ambient_max_stale_seconds": (0, 600),
               "voice_stream_read_idle_timeout_seconds": (0, 180),
-              "voice_prosody_zh_pitch": (0.96, 1.04), "voice_prosody_zh_tempo": (0.95, 1.05),
-              "voice_prosody_ja_pitch": (0.96, 1.04), "voice_prosody_ja_tempo": (0.95, 1.05),
-              "voice_prosody_en_pitch": (0.96, 1.04), "voice_prosody_en_tempo": (0.95, 1.05),
+              **PROSODY_LIMITS,
               "reply_diagnostic_limit": (10, 300),
               **PRIVATE_TOOL_LIMITS,
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
@@ -760,14 +750,15 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
                    "private_image_vision_max_chars": (120, 4000),
                    "private_image_vision_wait_seconds": (1, 30),
                    "private_image_provider_failure_cooldown_seconds": (0, 3600)})
+    precision = {"part_gap_log_base": 1, **dict.fromkeys(PROSODY_LIMITS, 4)}
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
-        ValueKind.WEIGHT if name == "part_gap_log_base" else
+        ValueKind.WEIGHT if name == "part_gap_log_base" or name in PROSODY_LIMITS else
         ValueKind.PROBABILITY if name in ("voice_probability", "voice_primary_mention_probability",
                                           "group_wakeup_interest_probability", "group_talk_value") else
         {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY, str: ValueKind.TEXT}[type(value)], value,
         layers=CONFIGURATION_LAYERS, owner_id=OWNER,
         **(dict(zip(("minimum", "maximum"), limits[name])) if name in limits else {}),
-        **({"decimal_places": 1} if name == "part_gap_log_base" else {}))
+        decimal_places=precision.get(name, 6))
         for name, value in defaults.items())
 
 

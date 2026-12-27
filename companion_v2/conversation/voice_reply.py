@@ -28,7 +28,7 @@ from .voice_markup import (
     strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
     visible_speech,
 )
-from .voice_prosody import coerce_shape
+from .voice_prosody import LANGUAGES, coerce_shape
 
 
 class AuthoredSpeech(str):
@@ -421,6 +421,10 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
+    # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
+    drift_bridge_mode: str = "persona_llm"
+    group_ambient_max_stale_seconds: int = 55
+    stream_read_idle_timeout_seconds: int = 20
     # 口语节奏与声学微调（默认全关；非法值保守回中性，不阻塞整份配置保存）。
     prosody_enabled: bool = False
     prosody_rhythm: bool = True
@@ -436,10 +440,7 @@ class VoiceReplyPolicy:
     prosody_en_pitch: float = 1.0
     prosody_en_tempo: float = 1.0
     prosody_en_eq: str = "off"
-    # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
-    drift_bridge_mode: str = "persona_llm"
-    group_ambient_max_stale_seconds: int = 55
-    stream_read_idle_timeout_seconds: int = 20
+    prosody_extension_id: str = ""
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
@@ -449,7 +450,9 @@ class VoiceReplyPolicy:
         for name, default in prosody_defaults.items():
             value = getattr(self, name)
             object.__setattr__(self, name, value if type(value) is bool else default)
-        for code in ("zh", "ja", "en"):
+        extension_id = self.prosody_extension_id
+        object.__setattr__(self, "prosody_extension_id", extension_id.strip() if isinstance(extension_id, str) else "")
+        for code in LANGUAGES:
             shape = coerce_shape(getattr(self, f"prosody_{code}_pitch"),
                                  getattr(self, f"prosody_{code}_tempo"),
                                  getattr(self, f"prosody_{code}_eq"))

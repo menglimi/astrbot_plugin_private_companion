@@ -21,7 +21,10 @@ from companion_v2.conversation.multimodal_gate import (
     resolve_gate_engine,
 )
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
-from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig
+from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig, resolve_effective_voice_cue
+from companion_v2.conversation.voice_prosody import (
+    choose_shape, extract_emotion_cues, local_rate_for, policy_rhythm_hint, shape_from_policy,
+)
 from companion_v2.conversation.voice_reply import (
     HEAD_START_FIRST_CHUNK_CHARS,
     HEAD_START_THRESHOLD_CHARS,
@@ -630,19 +633,15 @@ def voice_turn_note(prepared, *, event=None):
                 "按普通可见文字回复，不要向用户解释这条规则。")
     notes = []
     if active_policy.uses_model_tags:
-        _VOICE_TAG_SHAPE = (
-            "语音标签的唯一合法写法：<pc_tts>要念出口的话</pc_tts>。"
-            "开口要说话就先写这个开标签，说完再写闭标签，一段一个。"
-            "示例：<pc_tts>主人，下午好呀。</pc_tts>"
-            "把口语写进标签，标签外只写给对方看的其他内容；"
-            "正文里单独写一段口语而不包标签，这一段不会被朗读。"
-        )
         if active_policy.trigger_mode == "always":
-            notes.append("本轮必须发语音。" + _VOICE_TAG_SHAPE)
+            notes.append("本轮语音可用：请按系统语音规则输出语音标签。")
         elif active_policy.trigger_mode == "request":
-            notes.append("本轮已命中语音请求，必须发语音。" + _VOICE_TAG_SHAPE)
+            notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
-            notes.append("本轮语音可用，只要本轮有要说给对方听的话，就按下面写法发语音。" + _VOICE_TAG_SHAPE)
+            notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+        hint = policy_rhythm_hint(active_policy)
+        if hint:
+            notes.append(hint)
         if active_policy.language != "zh" and active_policy.foreign_text_mode == "translation":
             notes.append(
                 "每段外语先写语音标签，紧接一份完整中文译文，这份译文就是给对方看的回复。"
@@ -656,14 +655,6 @@ def voice_turn_note(prepared, *, event=None):
                 f"多目标槽位语音隔离：{'、'.join(blocked_ids)} 仅用文字回复不要输出语音标签；"
                 f"{'、'.join(allowed_ids)} 可按语音规则正常使用语音标签。"
             )
-    from companion_v2.conversation.voice_prosody import rhythm_hint, shape_from_policy
-    prosody_hint = (
-        rhythm_hint(shape_from_policy(active_policy), active_policy.language)
-        if active_policy.uses_model_tags
-        else ""
-    )
-    if prosody_hint:
-        notes.append(prosody_hint)
     if active_policy.language != static_policy.language:
         label = _LANGUAGE_LABELS.get(active_policy.language, active_policy.language)
         detail = f"本轮用户指定语种为{label}：语音标签内请改用自然{label}表达。"
@@ -696,11 +687,6 @@ def voice_turn_note(prepared, *, event=None):
             )
         else:
             notes.append("本轮处于沉浸 ASMR 模式：请以轻柔贴耳、语速舒缓的自然低语口吻表达。")
-    if active_policy.uses_model_tags:
-        notes.append(
-            "最后再确认一次：本轮回复里只要有要念给对方听的话，就必须用 "
-            "<pc_tts>…</pc_tts> 把那段话包起来；没包标签的口语不会被朗读。"
-        )
     return "\n".join(notes)
 
 
@@ -1387,7 +1373,32 @@ def _format_tts_error_reason(error: BaseException) -> str:
     return err_name
 
 
-_EXT_CUE_NAMES = frozenset({"soft_breath", "breathy", "shaky_breath", "breathing", "gasp", "panting", "pause"})
+def _prosody_options(policy, chunk, language, *, event, kind, segment_index, chunk_index):
+    if policy.asmr_enabled and resolve_effective_voice_cue(chunk, AsmrRuntimeConfig.from_policy(policy)).is_asmr:
+        return {}
+
+    settings = shape_from_policy(policy)
+    local_rate = local_rate_for(chunk)
+    cues = ()
+    if language == "zh" and policy.uses_model_tags and settings.shape_enabled and settings.emotion_shape:
+        cues = extract_emotion_cues(chunk)
+    options = {
+        "prosody_language": language,
+        "prosody_tidy": settings.tidy,
+        "prosody_controls": policy.uses_model_tags,
+        "prosody_shape": choose_shape(settings, language, cues=cues, local_rate=local_rate),
+    }
+    origin = getattr(event, "unified_msg_origin", "")
+    if language == "zh" and policy.prosody_extension_id and origin:
+        options["prosody_extension"] = {
+            "plugin_id": policy.prosody_extension_id,
+            "umo": str(origin),
+            "segment_ref": f"{segment_index}:{chunk_index or 0}",
+            "local_rate": local_rate,
+            "kind": str(kind or ""),
+            "allow_pitch": settings.shape_enabled,
+        }
+    return options
 
 
 async def _render_chunk(
@@ -1448,25 +1459,6 @@ async def _render_chunk(
         and _callable_accepts_kwarg(renderer, "stream_read_idle_timeout_seconds")
     ):
         render_options["stream_read_idle_timeout_seconds"] = idle_timeout
-    if not singing and getattr(policy, 'prosody_enabled', False):
-        from companion_v2.conversation.asmr_adapters import resolve_effective_voice_cue
-        from companion_v2.conversation.voice_prosody import (
-            choose_shape, extract_emotion_cues, local_rate_for, shape_from_policy,
-        )
-        settings = shape_from_policy(policy)
-        asmr = policy.asmr_enabled and resolve_effective_voice_cue(
-            chunk, AsmrRuntimeConfig.from_policy(policy)).is_asmr
-        if not asmr:
-            cues = extract_emotion_cues(chunk) if policy.uses_model_tags else ()
-            shape = choose_shape(settings, language, cues=cues, local_rate=local_rate_for(chunk))
-            options = dict(prosody_language=language, prosody_tidy=settings.tidy,
-                           prosody_controls=policy.uses_model_tags, prosody_shape=shape)
-            render_options.update({k: v for k, v in options.items() if _callable_accepts_kwarg(renderer, k)})
-            logger.info('[CompanionV2][prosody] lang=%s cue=%s linked=%s shape=%s pitch=%s tempo=%s eq=%s',
-                        language, cues[0] if cues else 'none', settings.emotion_shape,
-                        settings.shape_enabled, shape.pitch, shape.tempo, shape.eq)
-        else:
-            logger.info('[CompanionV2][prosody] skip=asmr')
     if singing:
         render_options["singing"] = True
         umo = getattr(event, "unified_msg_origin", "")
@@ -1483,55 +1475,16 @@ async def _render_chunk(
         if not platform_name:
             platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
         render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
-    if not singing and language == "zh" and _callable_accepts_kwarg(renderer, "extension_cues"):
-        try:
-            from .voice_extensions import request_suggestion
-            from .fish_audio import fish_provider_model, fish_model_family
-            from .voice import _configured_tts_provider
-            provider_id = render_options.get("provider_id") or ""
-            host = getattr(getattr(renderer, "__self__", None), "context", None) or context
-            provider = _configured_tts_provider(host, provider_id) if provider_id else None
-            model = fish_provider_model(provider) if provider is not None else ""
-            asmr_now = False
-            if bool(getattr(policy, "asmr_enabled", False)):
-                from companion_v2.conversation.asmr_adapters import resolve_effective_voice_cue
-                asmr_now = resolve_effective_voice_cue(
-                    chunk, AsmrRuntimeConfig.from_policy(policy)).is_asmr
-            from companion_v2.conversation.voice_prosody import local_rate_for
-            if fish_model_family(model) != "drama_3":
-                logger.info("[CompanionV2][ext] skip reason=provider family=%s model=%s",
-                            fish_model_family(model), model)
-            if fish_model_family(model) == "drama_3" and not asmr_now:
-                getter_umo = getattr(event, "unified_msg_origin", "")
-                suggestion = await request_suggestion(
-                    context, str(getter_umo or ""),
-                    segment_ref=f"{segment_index}:{chunk_index}", language=language,
-                    speech_text=str(chunk), provider_model=model,
-                    local_rate=local_rate_for(chunk), asmr=asmr_now, singing=singing,
-                    kind=str(kind or ""),
-                )
-                if suggestion:
-                    cues = suggestion.get("drama_cues") or []
-                    if cues and all(isinstance(c, str) and c in _EXT_CUE_NAMES for c in cues):
-                        render_options["extension_cues"] = list(cues)[:2]
-                    level = suggestion.get("level")
-                    if isinstance(level, int) and 0 <= level <= 2:
-                        render_options["extension_level"] = level
-                    factor = suggestion.get("pitch_factor")
-                    if (isinstance(factor, (int, float)) and not isinstance(factor, bool)
-                            and 1.0 < float(factor) <= 1.12):
-                        render_options["extension_pitch"] = float(factor)
-                    for key in ("extension_level", "extension_pitch", "extension_cues"):
-                        if key in render_options and not _callable_accepts_kwarg(renderer, key):
-                            render_options.pop(key, None)
-                    logger.info("[CompanionV2][ext] level=%s cues=%s pitch=%s",
-                                render_options.get("extension_level"),
-                                ",".join(render_options.get("extension_cues", [])) or "-",
-                                render_options.get("extension_pitch", 1.0))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("[CompanionV2][ext] skip reason=%s", type(exc).__name__)
+    if not singing and getattr(policy, "prosody_enabled", False):
+        options = _prosody_options(
+            policy, chunk, language, event=event, kind=kind,
+            segment_index=segment_index, chunk_index=chunk_index,
+        )
+        if options and budget is not None:
+            render_options["timeout_seconds"] = min(effective_timeout, budget)
+        for key, value in options.items():
+            if _callable_accepts_kwarg(renderer, key):
+                render_options[key] = value
     render = renderer(context, chunk, **render_options)
     if budget is not None:
         audio = await asyncio.wait_for(render, timeout=budget)
