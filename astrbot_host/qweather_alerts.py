@@ -32,7 +32,8 @@ class QWeatherAlertPort:
             async with session.get(url, params={"lang": RESPONSE_LANGUAGE},
                                   headers=self._credentials.headers(at),
                                   allow_redirects=False) as response:
-                if (response.status != 200 or response.content_length is not None
+                if (response.status != 200 or getattr(response, "content_type", "") == "application/problem+json"
+                        or response.content_length is not None
                         and response.content_length > MAX_RESPONSE_BYTES):
                     raise ValueError("QWeather alert response is unavailable")
                 raw = await response.content.read(MAX_RESPONSE_BYTES + 1)

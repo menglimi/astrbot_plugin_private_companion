@@ -99,6 +99,9 @@ class CepV2CapabilityAndServiceProtocolTests(IsolatedAsyncioTestCase):
         self.assertEqual(caps["protocols"]["service_providers"], SERVICE_PROVIDER_PROTOCOL_VERSION)
         self.assertEqual(set(caps["capability_panel_slots"]), ALLOWED_CAPABILITY_SLOTS)
         self.assertEqual(set(caps["service_provider_types"]), ALLOWED_SERVICE_TYPES)
+        window_methods = ("register_extension", "get_extension_target")
+        self.assertTrue(set(window_methods).issubset(caps["cep_v2_primitives"]))
+        self.assertTrue(self.api.negotiate_cep(client_versions=("cep.v2",), required_primitives=window_methods)["ok"])
         for prim in (
             "register_capability_panel",
             "unregister_capability_panel",

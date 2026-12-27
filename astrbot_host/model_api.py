@@ -34,6 +34,7 @@ from companion_v2.model_gateway.pricing import (
 from companion_v2.model_gateway.pricing_catalog import PriceCatalogStore
 from companion_v2.model_gateway.pricing_expr import validate_tiered_expr_rule
 from companion_v2.proactive.search_settings import SearchSettingsError, SearchSettingsStore
+from companion_v2.secret_mask import mask_proxy_url, mask_secret
 from companion_v2.storage.runtime import StorageOpenError
 
 from .breeze_provider import (
@@ -218,6 +219,10 @@ def _tts_secret_field(key):
         "api-key", "api_key", "api_token", "access_token", "access_key", "secret_key",
         "subscription_key", "password",
     )) or lowered in {"key", "token", "secret"}
+
+
+def _tts_secret_hint(key, value):
+    return mask_proxy_url(value) if key == "proxy" else mask_secret(value)
 
 
 def _tts_bearer_secret_field(key):
@@ -3358,6 +3363,10 @@ class ModelWebAPI:
                 continue
             if provider_type == "fishaudio_tts_api":
                 defaults.setdefault("model", "s2.1-pro-free")
+            # An older host can supply live provider configs as template defaults.
+            for key, value in defaults.items():
+                if _tts_secret_field(key):
+                    defaults[key] = {list: [], dict: {}}.get(type(value), "")
             fields = _schema_fields(defaults, field_metadata, provider_type)
             name = _single_line(display_name, 120)
             if not name or _metadata_unresolved(name) or "�" in name:
@@ -3445,25 +3454,32 @@ class ModelWebAPI:
                 key = field["key"]
                 value = merged.get(key, field.get("default"))
                 entry = dict(field)
+                is_set = value not in (None, "", [], {})
                 if field["secret"]:
-                    entry.update({"value": "", "set": value not in (None, "", [], {})})
+                    entry.update({"value": "", "set": is_set, "secret_hint": _tts_secret_hint(key, value)})
                 else:
-                    entry.update({"value": value, "set": value not in (None, "", [], {})})
+                    entry.update({"value": value, "set": is_set})
                 fields.append(entry)
             for key, value in sorted(merged.items()):
                 if key in known or key in TTS_PROVIDER_SYSTEM_KEYS:
                     continue
                 secret = _tts_secret_field(key)
-                fields.append({"key": key, "type": _field_type(value, {}), "label": _tts_fallback_label(key),
+                is_set = value not in (None, "", [], {})
+                entry = {"key": key, "type": _field_type(value, {}), "label": _tts_fallback_label(key),
                     "hint": _tts_fallback_hint(key), "options": [], "secret": secret, "default": None,
                     "group": _tts_field_group(key), "value": "" if secret else value,
-                    "set": value not in (None, "", [], {})})
-            values, secret_configured = {}, {}
+                    "set": is_set}
+                if secret:
+                    entry["secret_hint"] = _tts_secret_hint(key, value)
+                fields.append(entry)
+            values, secret_configured, secret_hints = {}, {}, {}
             for field in fields:
                 key = field["key"]
                 value = deepcopy(merged.get(key, field.get("default")))
                 if field.get("secret"):
-                    secret_configured[key] = value not in (None, "", [], {})
+                    is_set = value not in (None, "", [], {})
+                    secret_configured[key] = is_set
+                    secret_hints[key] = field["secret_hint"]
                     value = ""
                 values[key] = value
             provider_id = _single_line(config.get("id"), 128)
@@ -3474,7 +3490,8 @@ class ModelWebAPI:
                 "provider_source_id": _single_line(config.get("provider_source_id"), 160),
                 "enable": config.get("enable") is True, "loaded": provider_id in loaded,
                 "is_default": provider_id == using_id, "model": _single_line(merged.get("model") or merged.get("gemini_tts_model"), 160),
-                "fields": fields, "values": values, "secret_configured": secret_configured})
+                "fields": fields, "values": values, "secret_configured": secret_configured,
+                "secret_hints": secret_hints})
         items.sort(key=lambda item: (not item["enable"], not item["loaded"], item["name"].lower(), item["id"].lower()))
         return {"items": items, "templates": list(bundle.get("templates", [])),
                 "fish_audio_models": deepcopy(FISH_AUDIO_MODEL_OPTIONS),
@@ -3544,13 +3561,29 @@ class ModelWebAPI:
         if isinstance(incoming, dict) and "enable" in incoming:
             normalized["enable"] = self._coerce_tts_value(field_map["enable"], incoming.get("enable"))
         values = incoming.get("values") if isinstance(incoming, dict) and isinstance(incoming.get("values"), dict) else {}
+        clear_secrets = set()
+        replaced_secrets = set()
+        raw_clear_list = incoming.get("clear_secrets") if isinstance(incoming, dict) else None
+        if isinstance(raw_clear_list, (list, tuple, set)):
+            for item in raw_clear_list:
+                if isinstance(item, str) and field_map.get(item, {}).get("secret"):
+                    clear_secrets.add(item)
         for key, value in values.items():
             field_key = str(key)
+            if field_key.startswith("clear_"):
+                target_key = field_key[6:]
+                target_field = field_map.get(target_key)
+                if target_field is not None and target_field.get("secret"):
+                    if type(value) is not bool:
+                        raise TaskError("tts_provider_invalid", field_key + " must be boolean")
+                    if value:
+                        clear_secrets.add(target_key)
+                    continue
             field = field_map.get(field_key)
             if field is None:
                 continue
             if field.get("secret"):
-                if value is None:
+                if value is None or (isinstance(value, str) and not value.strip()):
                     continue
                 coerced = self._coerce_tts_value(field, value)
                 if isinstance(coerced, str):
@@ -3561,14 +3594,19 @@ class ModelWebAPI:
                     )
                     if not coerced:
                         continue
-                elif coerced == "":
+                elif coerced in ([], {}):
                     continue
+                replaced_secrets.add(field_key)
                 normalized[field_key] = coerced
                 continue
             coerced = self._coerce_tts_value(field, value)
             if isinstance(coerced, str) and _tts_strip_field(field_key):
                 coerced = coerced.strip()
             normalized[field_key] = coerced
+        if replaced_secrets & clear_secrets:
+            raise TaskError("tts_provider_invalid", "不能同时填写新密钥与清除已保存密钥")
+        for secret_key in clear_secrets:
+            normalized[secret_key] = {"list": [], "object": {}}.get(field_map[secret_key]["type"], "")
         if provider_type == "fishaudio_tts_api" and "model" in values:
             model = str(normalized.get("model") or "").strip().lower()
             old_model = str(current.get("model") or "").strip().lower()

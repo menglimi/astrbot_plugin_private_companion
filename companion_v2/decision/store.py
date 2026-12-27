@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from ..secret_mask import mask_secret
 from .contract import CONFIGURABLE_DECISION_FIELDS
 
 
@@ -214,6 +215,8 @@ DEFAULTS = {
     "decision_fields": DEFAULT_DECISION_FIELDS,
 }
 ALLOWED_CHANGES = frozenset(DEFAULTS)
+ALLOWED_CLEAR_KEYS = frozenset({"clear_api_key", "clear_fallback_api_key"})
+ALLOWED_UPDATE_KEYS = ALLOWED_CHANGES | ALLOWED_CLEAR_KEYS
 _CUSTOM_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _MAX_CUSTOM_HEADERS = 16
 _MAX_CUSTOM_HEADER_VALUE_CHARS = 1024
@@ -935,6 +938,7 @@ class LayaSettingsStore:
             "astrbot_provider_id": values.get("astrbot_provider_id", ""),
             "default_model": values["remote_model"] or MODE_MODELS[values["mode"]],
             "api_key_set": bool(values["api_key"]),
+            "api_key_hint": mask_secret(values["api_key"]),
             # The page prefills the saved address so the operator can see whether
             # Laya's requests are tunnelled. A proxy route is not a credential, so
             # it is reported verbatim; `proxy_set` stays for callers that only
@@ -961,6 +965,7 @@ class LayaSettingsStore:
             "fallback_mode": values["fallback_mode"],
             "fallback_endpoint": values["fallback_endpoint"],
             "fallback_api_key_set": bool(values["fallback_api_key"]),
+            "fallback_api_key_hint": mask_secret(values["fallback_api_key"]),
             "fallback_remote_model": values["fallback_remote_model"],
             "max_retries": values["max_retries"],
             "custom_headers": dict(values["custom_headers"]),
@@ -987,18 +992,28 @@ class LayaSettingsStore:
         current = self._read()
         if type(revision) is not str or revision != current["revision"]:
             raise LayaSettingsError("laya_config_conflict", "Laya 配置已变化，请刷新后再保存")
-        if type(changes) is not dict or not changes or set(changes) - ALLOWED_CHANGES:
+        if type(changes) is not dict or not changes or set(changes) - ALLOWED_UPDATE_KEYS:
             raise LayaSettingsError("laya_config_invalid", "Laya 配置字段无效")
-        next_values = {**current, **changes}
+        next_values = {**current, **{k: v for k, v in changes.items() if k not in ALLOWED_CLEAR_KEYS}}
         if "decision_fields" in changes:
             if type(changes["decision_fields"]) is not dict:
                 raise LayaSettingsError("laya_config_invalid", "decision_fields 配置无效")
             next_values["decision_fields"] = {**current["decision_fields"], **changes["decision_fields"]}
         for secret_key in ("api_key", "fallback_api_key"):
-            if secret_key in changes and type(changes[secret_key]) is str:
-                if len(changes[secret_key]) > 4096:
+            clear_key = f"clear_{secret_key}"
+            clear_flag = changes.get(clear_key, False)
+            if clear_key in changes and type(clear_flag) is not bool:
+                raise LayaSettingsError("laya_config_invalid", f"{clear_key} 配置无效")
+            normalized_secret = ""
+            if secret_key in changes:
+                if type(changes[secret_key]) is not str or len(changes[secret_key]) > 4096:
                     raise LayaSettingsError("laya_config_invalid", f"{secret_key} 配置无效")
                 normalized_secret = _normalize_api_key(changes[secret_key])
+            if clear_flag and normalized_secret:
+                raise LayaSettingsError("laya_config_invalid", f"不能同时填写新的 {secret_key} 并请求清除")
+            if clear_flag:
+                next_values[secret_key] = ""
+            elif secret_key in changes:
                 next_values[secret_key] = current[secret_key] if normalized_secret == "" else normalized_secret
         # `proxy` follows the opposite rule. The page echoes the saved address, so
         # a key that is present but empty is the operator's "direct connection"

@@ -13,6 +13,7 @@ from astrbot.core.message.components import Plain, Record
 
 from companion_v2.conversation.multimodal_gate import is_text_only_request
 from companion_v2.conversation.segment_control import controlled_parts
+from companion_v2.conversation.voice_prosody import policy_rhythm_hint
 from companion_v2.conversation.voice_reply import (
     VoiceIntentTier,
     VoiceReplyPolicy,
@@ -219,6 +220,7 @@ def _build_repair_messages(core, policy, parts):
                     capability_instruction(policy),
                     policy.extra_prompt,
                     core["prepared"].get("voice_provider_instruction", ""),
+                    policy_rhythm_hint(policy),
                 ) if part)
             ),
         ),

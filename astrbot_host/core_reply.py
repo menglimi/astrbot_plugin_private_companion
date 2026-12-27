@@ -1785,6 +1785,8 @@ def prepare_core_reply_event(
     wait_connection_changed: Callable[[], Awaitable[Any]] | None = None,
 ) -> None:
     """Attach reply authorization and guard final delivery on this event."""
+    from .protocol_floor_guard import restore_unmanaged_protocol_floor
+    restore_unmanaged_protocol_floor(event)
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict) or "_original_send" not in state:
         state = {
@@ -3100,7 +3102,6 @@ def prepare_core_reply_event(
             from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
             from .core_reply_presentation import (
                 core_reply_presentation, present_core_reply_stream, presented_stream,
-                strip_internal_expression_stream,
             )
             managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
             # Do not flip delivery_guard_active before iterating a managed core
@@ -3115,9 +3116,19 @@ def prepare_core_reply_event(
             native_bubbles = presentation is not None and platform == "aiocqhttp"
             # Managed core streams run their own protocol filter with live
             # reaction/voice capture hooks so tags are stripped without losing
-            # <pc_tts> / <pc_reaction_expression> intent.
+            # <pc_tts> / <pc_reaction_expression> intent. When a managed turn
+            # passes straight through AstrBot's native stream (seg+voice+reaction
+            # all disabled), enforce the universal protocol floor across chunks
+            # so stray split markers, <pc_tts>/<pc_instr>, [pause], or bare kana
+            # stage cues never leak.
             if stream is not None and hasattr(stream, "__aiter__") and not managed_core_stream:
-                stream = strip_internal_expression_stream(stream)
+                from .protocol_floor_guard import wrap_stream_with_protocol_floor
+                stream = wrap_stream_with_protocol_floor(
+                    stream,
+                    allow_split=False,
+                    allow_voice=False,
+                    allow_reply_target=False,
+                )
             prepared_stream = (presentation if not managed_core_stream and not native_bubbles
                                and hasattr(stream, "__aiter__") else None)
             if prepared_stream is not None:

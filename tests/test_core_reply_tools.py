@@ -168,6 +168,20 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
 
+    async def test_native_memo_list_accepts_object_cursor_and_validates_fields(self):
+        created = await self.call_native("agenda.memo", {"action": "create", "title": "书", "body": "读书"}, "add")
+        memo_id = created["payload"]["object_id"]
+        await self.call_native("agenda.memo", {"action": "pin", "memo_id": memo_id, "expected_revision": 1}, "pin")
+        await self.call_native("agenda.memo", {"action": "create", "title": "花", "body": "浇花"}, "add2")
+        first = await self.call_native("agenda.memo", {"action": "list", "limit": 1}, "first")
+        after = {key: first["payload"][0][key] for key in ("pinned", "memo_id")}
+        self.assertEqual(after, {"pinned": True, "memo_id": memo_id})
+        page = await self.call_native("agenda.memo", {"action": "list", "after": after}, "next")
+        self.assertEqual([item["title"] for item in page["payload"]], ["花"])
+        for i, invalid in enumerate(({}, {**after, "pinned": "true"}, {**after, "memo_id": " "}, {**after, "extra": 1})):
+            denied = await self.call_native("agenda.memo", {"action": "list", "after": invalid}, f"bad-{i}")
+            self.assertEqual(denied["code"], "invalid_tool_arguments")
+
     async def test_native_contact_agreement_replays_without_reapplying_cancelled_pause(self):
         self.grant(self.important, SCOPE, "proactive.contact")
         self.app.proactive = NS(preferences=object())

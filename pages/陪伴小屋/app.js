@@ -400,11 +400,15 @@ function isSimplePrivateView(){
 function keepsGroupInSimplePrivate(){
   return product.simplePrivateShowGroup?.()===true;
 }
+function keepsActionInSimplePrivate(){
+  return lastCepPendingDetail.pendingCount>0||window.CompanionShell?.section==='action';
+}
 function navigationGroups(){
   const groups=[];
   const simplePrivate=isSimplePrivateView();
   const simplePrivateShowGroup=keepsGroupInSimplePrivate();
-  const rail=window.CompanionShell?.railGroups?.({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||[];
+  const simplePrivateShowAction=keepsActionInSimplePrivate();
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate,simplePrivateShowGroup,simplePrivateShowAction,...railLayoutParams()})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
@@ -660,11 +664,18 @@ function scrollToPageAnchor(id){
   return true;
 }
 function syncFromHash(){
-  const hash=location.hash.slice(1);
+  const rawHash=location.hash.slice(1);
+  const qIndex=rawHash.indexOf('?');
+  const hash=qIndex>=0?rawHash.slice(0,qIndex):rawHash;
+  const hashQuery=qIndex>=0?rawHash.slice(qIndex+1):'';
   if(hash&&!hash.includes('/')&&!['life','manage','people','memories','library','activities'].includes(hash)
     &&scrollToPageAnchor(hash)){
     try{history.replaceState(null,'',currentNavigationHref());}catch{}
     return;
+  }
+  const deepLink=parseCepDeepLinkParams(hashQuery);
+  if(deepLink){
+    return openCepDeepLink(deepLink,{replace:true});
   }
   const [next,tab,subtab]=hash.split('/');
   return navigate(next,tab,subtab,{replace:true,scroll:false});
@@ -733,6 +744,7 @@ function integrationStateCopy(id){
 }
 async function probeHost(){
   await product.connect(onProductChanged);
+  void followConfigurationLink().catch(()=>toast('无法定位指定设置，请在小屋中选择。'));
   void refreshCepPendingBadge(false);
   void window.CompanionBrandIcon?.load?.();
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先轻量只读探测；
@@ -2201,6 +2213,10 @@ function renderViewPanel(name){
 function panelScope(){
   const section=window.CompanionShell?.section;
   if(section==='host')return {kind:'accounts',label:'全部账号'};
+  if(section==='action')return {kind:'window',privateOnly:true,requiresWindow:true,concreteOnly:true,
+    privateNotice:'外部插件授权与私聊行动按具体私聊窗口独立配置，请选择具体私聊会话。'};
+  if(section==='phone')return {kind:'window',privateOnly:true,concreteOnly:true,
+    privateNotice:'手机使用记录仅支持私聊，请选择具体私聊会话。'};
   if(section==='maintenance'&&maintenancePane==='reply-diagnostics')return {kind:'window',requiresWindow:true,concreteOnly:true};
   if(section==='data'&&dataPane==='port')return {kind:'window',concreteOnly:true};
   if(section==='data'&&['storage','tuning','backup','layers'].includes(dataPane)||section==='mobile'
@@ -2211,7 +2227,8 @@ function panelScope(){
   if(['decision','models','identity-feelings','perception','contact','understanding'].includes(section)
     ||section==='expression'&&['expression-text','expression-voice','expression-platform'].includes(expressionModule)
     ||window.CompanionShell?.view==='state')return {kind:'window',concreteOnly:true};
-  if(section==='learning'&&learningTab==='chain')return {kind:'window',privateOnly:true,requiresWindow:true,concreteOnly:true};
+  if(section==='learning'&&learningTab==='chain')return {kind:'window',privateOnly:true,requiresWindow:true,concreteOnly:true,
+    privateNotice:'成长链路仅支持私聊，请选择私聊会话。'};
   if(section==='learning'&&learningTab==='expression')return {kind:'window',concreteOnly:true};
   return null;
 }
@@ -2237,7 +2254,7 @@ function roleContextMarkup(){
     <label>配置范围<select data-role-window aria-label="当前角色的会话窗口"><option value=""${!selectedHere?' selected':''}>${scope.requiresWindow?'请选择会话窗口':'角色通用默认'}</option>${groupedOptions}</select></label>
     ${scopePill}
     <a class="role-context-layers-link" href="#manage/data/layers" title="查看、对比或安全删除设置层">${I('layers')}<span>管理设置层</span></a>
-    ${scope.privateOnly&&selected.target_id&&!selectedHere?'<span>成长链路仅支持私聊，请选择私聊会话。</span>':''}
+    ${scope.privateOnly&&selected.target_id&&!selectedHere?`<span>${escapeHTML(scope.privateNotice||'当前页仅支持私聊，请选择具体私聊会话。')}</span>`:''}
     ${product.selectionNotice?.()?`<p role="status">${escapeHTML(product.selectionNotice())}</p>`:''}
   </section>`;
 }
@@ -2872,10 +2889,16 @@ function mountPanelWorkspaces(){
      真正的读写与重画都在区块自己的函数里（见 mountQzoneSection）。 */
   guarded('QQ 空间拓展',()=>{if($('#actionQzoneBody'))mountQzoneSection();});
   const grants=$('#cepAuthorizationWorkspace');
+  const activeCepDeepLink=grants&&window.CompanionCepAuthorization&&consumeActiveCepDeepLink();
   guarded('外部插件授权',()=>grants
     ?window.CompanionCepAuthorization?.mount(grants,{
       api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
       getTarget:currentPermissionTarget,
+      getPrivateWindows:concretePrivateWindowsForCep,
+      selectPrivateWindow:win=>product.choose(win.target_id,win.role_id),
+      openAccountSettings:()=>navigate('manage','host'),
+      preferredExtension:activeCepDeepLink?.ext||'',
+      focusOnMount:Boolean(activeCepDeepLink),
     })
     :window.CompanionCepAuthorization?.unmount());
   const cepPanelHost=$('#shellPanel');
@@ -2919,6 +2942,88 @@ function navigateCepCapabilitySlot(slot,panelId,slotRoute){
 let cepPendingBadgeScope='';
 let cepPendingBadgeSeq=0;
 let lastCepPendingDetail={pendingCount:0,label:'',pendingExtensionIds:[],pendingExtensionNames:[]};
+let pendingCepDeepLink=null;
+function parseCepDeepLinkParams(source){
+  if(!source)return null;
+  let section='',focus='',ext='';
+  if(typeof source==='string'){
+    const raw=source.startsWith('?')?source.slice(1):source;
+    if(!raw)return null;
+    try{
+      const params=new URLSearchParams(raw);
+      section=String(params.get('section')||'').trim();
+      focus=String(params.get('focus')||'').trim();
+      ext=String(params.get('ext')||params.get('extension_id')||'').trim();
+    }catch{return null;}
+  }else if(typeof source==='object'){
+    section=String(source.section||'').trim();
+    focus=String(source.focus||'').trim();
+    ext=String(source.ext||source.extension_id||'').trim();
+  }
+  const cleanSection=/^[a-z0-9_-]{1,40}$/i.test(section)?section:'';
+  const cleanFocus=/^[a-z0-9_-]{1,40}$/i.test(focus)?focus:'';
+  const cleanExt=/^[A-Za-z0-9._-]{1,128}$/.test(ext)?ext:'';
+  if(cleanFocus==='cep-auth'||(cleanSection==='action'&&!focus&&cleanExt)){
+    return {section:'action',focus:'cep-auth',ext:cleanExt};
+  }
+  return null;
+}
+function consumeActiveCepDeepLink(){
+  if(!pendingCepDeepLink)return null;
+  if(Date.now()-pendingCepDeepLink.at>20000){
+    pendingCepDeepLink=null;
+    return null;
+  }
+  const link=pendingCepDeepLink;
+  if(currentPermissionTarget()){
+    pendingCepDeepLink=null;
+  }
+  return link;
+}
+function openCepDeepLink(link,{replace=false}={}){
+  const parsed=parseCepDeepLinkParams(link);
+  if(!parsed)return false;
+  pendingCepDeepLink={...parsed,at:Date.now()};
+  const targetTab=parsed.section||'action';
+  const finish=()=>{
+    if(window.CompanionShell?.section===targetTab&&$('#cepAuthorizationWorkspace')){
+      const focused=window.CompanionCepAuthorization?.focusExtension?.(parsed.ext,{scroll:true});
+      if(focused&&currentPermissionTarget())pendingCepDeepLink=null;
+    }
+  };
+  const nav=navigate('manage',targetTab,'',{replace,scroll:false});
+  if(nav&&typeof nav.then==='function'){
+    return nav.then(allowed=>{if(allowed!==false)requestAnimationFrame(finish);return allowed;});
+  }
+  if(nav!==false)requestAnimationFrame(finish);
+  return nav;
+}
+function concretePrivateWindowsForCep(){
+  const allTargets=Array.isArray(product.targets?.())?product.targets():[];
+  const role=product.role?.(),owner=product.roleTarget?.();
+  const concrete=allTargets.filter(target=>target?.scope_kind==='private'
+    &&target.participant_id&&target.participant_id!=='*'
+    &&Array.isArray(target.roles)&&target.roles.length>0);
+  const preferred=role&&owner
+    ?concrete.filter(target=>target.bot_id===owner.bot_id&&target.roles.some(item=>item.role_id===role.role_id))
+    :[];
+  const rest=concrete.filter(target=>!preferred.includes(target));
+  const ordered=[...preferred,...rest];
+  const windows=ordered.map(target=>{
+    const matchedRole=(role&&target.roles.find(item=>item.role_id===role.role_id))||target.roles[0];
+    return {
+      target_id:target.target_id,
+      bot_id:target.bot_id,
+      role_id:matchedRole.role_id,
+      label:product.targetLabel?.(target)||target.display_name||target.participant_id,
+      role_name:product.roleLabel?.(matchedRole)||matchedRole.role_name||matchedRole.role_id,
+      account_label:product.accountLabel?.(target)||'',
+      currentRole:Boolean(role&&owner&&target.bot_id===owner.bot_id&&matchedRole.role_id===role.role_id),
+    };
+  });
+  const hasWildcardPrivate=allTargets.some(target=>target?.scope_kind==='private'&&target.participant_id==='*');
+  return {windows,hasWildcardOnly:!windows.length&&hasWildcardPrivate};
+}
 function normalizeCepPendingDetail(detail){
   const count=Math.max(0,Number(detail?.pendingCount)||0);
   const ids=Array.isArray(detail?.pendingExtensionIds)?detail.pendingExtensionIds.filter(Boolean).map(String):[];
@@ -2948,9 +3053,14 @@ function syncActionCepCallout(detail=lastCepPendingDetail){
     +`<button type="button" class="button small action-cep-callout-btn" data-action-cep-jump>去确认 ↓</button>`;
 }
 function applyCepPendingBadge(detail){
+  const prevPending=lastCepPendingDetail.pendingCount>0;
   const info=normalizeCepPendingDetail(detail);
   lastCepPendingDetail=info;
   const {pendingCount:count,label}=info;
+  if(isSimplePrivateView()&&prevPending!==(count>0)){
+    renderShellNavigation();
+    return;
+  }
   const targets=[
     ...(document.querySelectorAll?.('[data-shell-section="action"]')||[]),
     ...(document.querySelectorAll?.('#navigationList [data-nav-tab="action"]')||[]),
@@ -3166,13 +3276,14 @@ function renderShellNavigation(){
   if(nav){
     const simplePrivate=isSimplePrivateView();
     const simplePrivateShowGroup=keepsGroupInSimplePrivate();
+    const simplePrivateShowAction=keepsActionInSimplePrivate();
     const viewMode=simplePrivate?'simple_private':'full';
     /* 重建缓存键必须带上布局（隐藏项 + 顺序）：
        只认 viewMode 的话，用户在「外观与设置」里改了导航，左栏不会跟着变。 */
-    const railKey=viewMode+'|'+String(simplePrivateShowGroup)+'|'+JSON.stringify(railLayoutParams());
+    const railKey=viewMode+'|'+String(simplePrivateShowGroup)+'|'+String(simplePrivateShowAction)+'|'+JSON.stringify(railLayoutParams());
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
     if(!nav.querySelector('[data-shell-section]')||nav.dataset.railKey!==railKey){
-      nav.innerHTML=shell?.railHTML({simplePrivate,simplePrivateShowGroup,...railLayoutParams()})||'';
+      nav.innerHTML=shell?.railHTML({simplePrivate,simplePrivateShowGroup,simplePrivateShowAction,...railLayoutParams()})||'';
       nav.dataset.railKey=railKey;
       nav.dataset.viewMode=viewMode;
       delete nav.dataset.selectionKey;
@@ -7655,7 +7766,7 @@ function extractDedicatedAllFeatureRows({replyPayload,statePayload,memoryPayload
   /* 7. 插件全局 _conf_schema.json 核心布尔开关（去重已在上面展示的 poke/segmentation/soft_limit） */
   if(Array.isArray(catalogPayload?.plugin_config)){
     const globalAllow=new Set([
-      'storage.auto_backup_enabled','multi_host.enabled',
+      'storage.auto_backup_enabled',
       'model.fallback_on_refusal','model.streaming','runtime.enable_daily_model_hard_limit',
     ]);
     for(const item of catalogPayload.plugin_config){
@@ -11389,12 +11500,18 @@ window.CompanionSettings={
 };
 async function followConfigurationLink(){
   const bridge=window.AstrBotPluginPage;
+  let context=null;
+  if(bridge?.ready){
+    try{context=await bridge.ready();}catch{context=null;}
+  }
+  const deepLink=parseCepDeepLinkParams(window.location.search)||parseCepDeepLinkParams(context?.query);
+  if(deepLink){
+    if(document.readyState==='loading')await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
+    void openCepDeepLink(deepLink,{replace:true});
+    return;
+  }
   if(!bridge?.ready)return;
-  let path;
-  try{
-    const context=await bridge.ready();
-    path=new URLSearchParams(window.location.search).get('config_path')||context?.query?.config_path;
-  }catch{return;}
+  const path=new URLSearchParams(window.location.search).get('config_path')||context?.query?.config_path;
   if(typeof path!=='string'||!CONFIG_PATH_PATTERN.test(path))return;
   if(document.readyState==='loading')await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
   await ensureRouteAssets(['search','shared'],{styles:true});
@@ -12432,8 +12549,14 @@ document.addEventListener('visibilitychange',()=>{
   if(document.hidden){clearTimeout(homeAgendaClockTimer);homeAgendaClockTimer=null;}
   else{refreshHomeAgendaClock(true);armHomeAgendaClock();}
 });
-document.addEventListener('companion:cottage-return',()=>{
+document.addEventListener('companion:cottage-return',event=>{
   closeDetail();
+  const detail=event?.detail;
+  const deepLink=parseCepDeepLinkParams(detail);
+  if(deepLink){
+    void openCepDeepLink(deepLink);
+    return;
+  }
   goHomeSection('overview');
   if(voxelController)voxelController.reset?.();
 });

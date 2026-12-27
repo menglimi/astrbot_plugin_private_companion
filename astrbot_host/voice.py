@@ -12,7 +12,6 @@ import re
 import logging
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import threading
 from time import monotonic, perf_counter
@@ -29,8 +28,10 @@ from companion_v2.conversation.asmr_adapters import (
 )
 from companion_v2.conversation.voice_markup import (
     MAX_PC_INSTRUCTION_CHARS, SINGING_PROVIDER_CUE, contains_pc_instruction, extract_pc_instructions,
-    prepare_s3_pro_speech, strip_singing_provider_cue, strip_turn_instructions,
+    BREEZE_BODY_CUES, prepare_s3_pro_speech, strip_delivery_tags,
+    strip_singing_provider_cue, strip_turn_instructions,
 )
+from companion_v2.conversation.voice_prosody import LITERAL, direction_emotion, tidy_speech_node
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, detected_speech_language, parse_tts_provider_chain,
     requested_voice_language, with_voice_override, wrap_authored_speech,
@@ -39,12 +40,14 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from companion_v2.sources.privacy import redact_secret_text
 
+from .audio.voice_shape import _finalize_streamed_wav, shape_or_original
 from .breeze_audio import is_breeze
 from .fish_audio import (
     DEFAULT_STREAM_READ_IDLE_TIMEOUT_SECONDS,
     S3ProHTTPError,
     StreamReadIdleTimeoutError,
     TTSUnexpectedContentError,
+    fish_model_family,
     fish_provider_model,
     normalize_fish_emotion_cues,
     provider_model_name,
@@ -54,6 +57,7 @@ from .fish_audio import (
     synthesize_s3_pro,
 )
 from .live_provider_catalog import get_live_provider, list_live_tts_providers, provider_id_of
+from .voice_extensions import DRAMA_CUES, request_suggestion
 
 
 logger = logging.getLogger(__name__)
@@ -1002,24 +1006,6 @@ def admin_voice_override(policy, text, catalog):
     return result
 
 
-def _finalize_streamed_wav(audio):
-    """Replace a streaming WAV's placeholder lengths with received lengths."""
-    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
-        return audio
-    riff_size = struct.unpack_from("<I", audio, 4)[0]
-    cursor = 12
-    while cursor + 8 <= len(audio):
-        size = struct.unpack_from("<I", audio, cursor + 4)[0]
-        if (audio[cursor:cursor + 4] == b"data" and size in {0xFFFFFF00, 0xFFFFFFFF}
-                and riff_size > len(audio) - 8):
-            finalized = bytearray(audio)
-            struct.pack_into("<I", finalized, 4, len(audio) - 8)
-            struct.pack_into("<I", finalized, cursor + 4, len(audio) - cursor - 8)
-            return bytes(finalized)
-        cursor += 8 + size + (size & 1)
-    return audio
-
-
 def _is_wav(audio):
     return len(audio) >= 12 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"
 
@@ -1030,12 +1016,88 @@ def _is_mp3(audio):
     )
 
 
+_SENTENCE_BOUNDARY = re.compile(
+    LITERAL.pattern + r"|\[[^\]\n]*\]|［[^］\n]*］|<[^>\n]*>|(?P<boundary>……|[。！？])", re.S
+)
+
+
+def _apply_extension_cues(text, cues):
+    """Insert approved cues only outside existing directions and literal spans."""
+    if not cues:
+        return text
+    markers = iter(DRAMA_CUES[cue] for cue in cues)
+    pieces = []
+    start = 0
+    for match in _SENTENCE_BOUNDARY.finditer(text):
+        if not match.lastgroup:
+            continue
+        marker = next(markers, None)
+        if not marker:
+            break
+        pieces.extend((text[start:match.end()], marker))
+        start = match.end()
+    return next(markers, "") + "".join(pieces) + text[start:]
+
+
 def _provider_type(provider):
     """Read a provider's type without assuming the kernel class layout."""
     config = getattr(provider, "provider_config", None)
     if isinstance(config, dict) and config.get("type"):
         return config.get("type")
     return getattr(provider, "provider_type", "")
+
+
+def _prosody_family_for(provider_type, model):
+    from .fish_audio import _is_index_tts
+    if is_breeze(provider_type) or provider_type == 'breezeblue_tts':
+        return 'breeze'
+    if provider_type == 'fishaudio_tts_api':
+        return fish_model_family(model) or 'native'
+    return 'native' if _is_index_tts(provider_type, model) else 'plain'
+
+
+def _prosody_model_family(provider):
+    return _prosody_family_for(_provider_type(provider), provider_model_name(provider))
+
+
+def render_cues_for(family, text, model=""):
+    """Keep engine-native directions and only remove known controls from plain TTS."""
+    from .fish_audio import _BRACKET_TO_S1_CUE, _PAREN_TO_S2_CUE, _PAREN_CUE_RE
+
+    if family in ("native", "breeze"):
+        return text
+
+    def bracket(match):
+        key = match[1].strip().casefold()
+        mood = direction_emotion(key)
+        if family == "plain":
+            if mood or key in _BRACKET_TO_S1_CUE or key in _PAREN_TO_S2_CUE or key in BREEZE_BODY_CUES:
+                return ""
+        elif mood and key not in _BRACKET_TO_S1_CUE:
+            mapped = {"hurt": "sad", "playful": "happy", "gentle": "soft"}.get(mood, mood)
+            return f"[{mapped}]"
+        return match[0]
+
+    def parenthesis(match):
+        key = " ".join(match[1].casefold().split())
+        return "" if key in _PAREN_TO_S2_CUE else match[0]
+
+    def clean(run):
+        if family in ("s3_pro", "drama_3"):
+            return normalize_fish_emotion_cues(run, model or family.replace("_", "-"))
+        run = strip_delivery_tags(run)
+        run = re.sub(r'(?<!\[)[\[［]([^\[\]［］\r\n]{1,64})[\]］](?!\]|\s*\()', bracket, run)
+        if family == "plain":
+            return _PAREN_CUE_RE.sub(parenthesis, run)
+        return normalize_fish_emotion_cues(run, model or ("s2-pro" if family == "s2" else family))
+
+    pieces = []
+    start = 0
+    for literal in LITERAL.finditer(text):
+        pieces.extend((clean(text[start:literal.start()]), literal[0]))
+        start = literal.end()
+    pieces.append(clean(text[start:]))
+    return "".join(pieces)
 
 
 def _audio_format_label(audio):
@@ -1463,7 +1525,10 @@ class NativeVoiceReply:
                      stream_read_idle_timeout_seconds=None,
                      retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS,
                      authorize_retry=None,
-                     failure_report=None):
+                     failure_report=None,
+                     prosody_language="",
+                     prosody_tidy=False,
+                     prosody_shape=None, prosody_controls=False, prosody_extension=None):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -1561,6 +1626,14 @@ class NativeVoiceReply:
             )
             asmr_active = bool(effective_cue is not None and effective_cue.is_asmr)
             speech_lang = detected_speech_language(text) if asmr_active else ""
+            ordinary = not singing and not asmr_active
+            if ordinary and prosody_tidy and base_text:
+                tidied = tidy_speech_node(base_text)
+                if tidied != base_text:
+                    base_text = wrap_authored_speech(
+                        tidied, lang=getattr(text, "lang", ""), cue=getattr(text, "cue", None),
+                    )
+
             # Breeze 的 34 个中文方括号标签必须内联在送引擎的朗读文本里：官方语义下
             # 删掉标签就没有对应的非语言声音（docs/BREEZE_SUPPORT.md §1.3），所以
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
@@ -1621,6 +1694,7 @@ class NativeVoiceReply:
                 max_total_attempts = max(2, len(candidates))
                 chunk_label = "-" if chunk_index is None else f"{int(chunk_index) + 1}/{max(1, int(chunk_count or 1))}"
                 audio = None
+                suggestion = None
                 for same_attempt in range(1, max_same_provider_attempts + 1):
                     if attempts >= max_total_attempts:
                         return None
@@ -1651,7 +1725,26 @@ class NativeVoiceReply:
                                 )
                             else:
                                 fish_model = fish_provider_model(provider) if not singing else ""
-                                spoken = normalize_fish_emotion_cues(render_text, fish_model) if fish_model else render_text
+                                spoken = render_text
+                                if prosody_controls and ordinary:
+                                    spoken = render_cues_for(_prosody_model_family(provider), render_text, fish_model)
+                                elif fish_model:
+                                    spoken = normalize_fish_emotion_cues(render_text, fish_model)
+                                if (ordinary and prosody_extension and prosody_language == "zh"
+                                        and fish_model_family(fish_model) == "drama_3"):
+                                    # Resolve after overrides, cooldowns and failover. Ask once per chunk.
+                                    suggestion = await request_suggestion(
+                                        self.context, language=prosody_language, speech_text=str(spoken),
+                                        provider_model=fish_model, **prosody_extension,
+                                    )
+                                    prosody_extension = None
+                                    remaining = deadline - perf_counter()
+                                    if remaining <= 0:
+                                        return None
+                                if suggestion:
+                                    spoken = _apply_extension_cues(spoken, suggestion["drama_cues"])
+                                if not spoken.strip():
+                                    break
                                 if (
                                     effective_read_idle > 0
                                     and not attempt_extra_params
@@ -1754,6 +1847,8 @@ class NativeVoiceReply:
                             break
                         return None
                 if audio is not None:
+                    if suggestion and suggestion["pitch_factor"] != 1.0 and prosody_shape is not None:
+                        prosody_shape = replace(prosody_shape, pitch=suggestion["pitch_factor"])
                     _clear_tts_provider_cooldown(cand_id, raw_provider)
                     if switched_from_failure or attempt_index > 1 or cooled_skips:
                         elapsed_ms = int((perf_counter() - started) * 1000)
@@ -1794,8 +1889,15 @@ class NativeVoiceReply:
                 )
                 if mimo is not None:
                     logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
-                    audio = await self._synthesize(mimo, base_text, timeout_seconds, allow_data=True)
+                    payload = render_cues_for("plain", base_text) if prosody_controls and ordinary else base_text
+                    if payload.strip():
+                        audio = await self._synthesize(mimo, payload, timeout_seconds, allow_data=True)
             if audio is not None:
+                if ordinary and prosody_shape is not None and not prosody_shape.is_neutral:
+                    # Leave time for returning the original audio before the outer TTS deadline.
+                    remaining = deadline - perf_counter() - 0.1
+                    if remaining > 0:
+                        audio = await shape_or_original(audio, prosody_shape, timeout_s=remaining)
                 if (
                     asmr_active
                     and resolved_asmr_cfg is not None
