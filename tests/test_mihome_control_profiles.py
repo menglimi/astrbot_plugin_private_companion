@@ -83,6 +83,56 @@ class MiHomePowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(status["properties"]["on"], False)
         self.cloud.get_devices_prop.assert_called_once_with([self.target])
 
+    async def test_batch_refresh_keeps_confirmed_channels_across_snapshots_and_partial_failure(self):
+        manager = self.client.data_manager
+        manager.auth_exists.return_value = True
+        manager.load_state.return_value = {}
+        mapping = {"left": "123.s11", "right": "123.s12", "locked": "123", "offline": "456"}
+        config = {"device_map": json.dumps(mapping), "enable_readonly_tool": True,
+                  "control_tool": {"enable": True, "allowed_devices": ["left", "right", "offline"]}}
+        api = MiHomeWebAPI(SimpleNamespace(client=self.client, data_manager=manager, mihome_config=config))
+        api._device_snapshot = [{"did": did, "name": name, "model": "example.switch",
+                                 "isOnline": name != "offline"} for name, did in mapping.items()]
+        right = {**self.target, "siid": 12}
+        self.cloud.get_devices_prop.return_value = [
+            {**right, "code": 0, "value": True}, {**self.target, "code": 0, "value": False},
+        ]
+        self.assertEqual(await api.extension_refresh_states(), {"updated": 2})
+        self.assertCountEqual(self.cloud.get_devices_prop.call_args.args[0], [self.target, right])
+        first = {row["name"]: row.get("power_state") for row in api.extension_snapshot()["devices"]}
+        self.assertIs(first["left"]["on"], False)
+        self.assertIs(first["right"]["on"], True)
+        self.assertIsNone(first["locked"])
+        self.assertIsNone(first["offline"])
+        self.cloud.get_devices_prop.return_value = [{**right, "code": 0, "value": False}]
+        self.assertEqual(await api.extension_refresh_states(), {"updated": 1})
+        second = {row["name"]: row.get("power_state") for row in api.extension_snapshot()["devices"]}
+        self.assertEqual(second["left"], {**first["left"], "stale": True})
+        self.assertIs(second["right"]["on"], False)
+        self.assertFalse(second["right"]["stale"])
+        self.cloud.get_devices_list.assert_not_called()
+        self.cloud.set_devices_prop.assert_not_called()
+        config["enable_readonly_tool"] = False
+        self.assertEqual(await api.extension_refresh_states(), {"updated": 0})
+        self.assertFalse(any("power_state" in row for row in api.extension_snapshot()["devices"]))
+        self.assertEqual(self.cloud.get_devices_prop.call_count, 2)
+
+    async def test_batch_never_guesses_a_missing_did_across_devices(self):
+        self.cloud.get_devices_prop.return_value = [{"code": 0, "siid": 10, "piid": 1, "value": True}]
+        rows = [{"did": did, "model": "example.switch"} for did in ("123", "456")]
+        self.assertEqual(await self.client.refresh_power_states(rows), 0)
+        self.assertEqual(self.client.power_snapshot("123"), {"stale": True})
+        self.assertEqual(self.client.power_snapshot("456"), {"stale": True})
+
+    async def test_batch_distinguishes_unreadable_power_from_a_failed_read(self):
+        self.cloud.get_devices_prop.return_value = []
+        rows = [{"did": did, "model": "example.switch"} for did in ("123.s11", "123.s15")]
+        self.assertEqual(await self.client.refresh_power_states(rows), 0)
+        self.cloud.get_devices_prop.assert_called_once_with([self.target])
+        self.assertEqual(self.client.power_snapshot("123.s11"), {"stale": True})
+        self.assertEqual(self.client.power_snapshot("123.s15"),
+                         {"readable": False, "writable": False, "stale": True})
+
     async def test_pending_write_confirms_only_after_matching_readback(self):
         self.cloud.set_devices_prop.return_value = {"code": 1}
         self.cloud.get_devices_prop.side_effect = [
@@ -92,6 +142,8 @@ class MiHomePowerTests(unittest.IsolatedAsyncioTestCase):
         with patch("asyncio.sleep"):
             self.assertTrue(await self.client.control_power("123.s11", False))
         self.cloud.set_devices_prop.assert_called_once_with({**self.target, "value": False})
+        self.assertIs(self.client.power_snapshot("123.s11")["on"], False)
+        self.assertIsNone(self.client.power_snapshot("123"))
         self.assertEqual(self.cloud.get_devices_prop.call_count, 2)
         for call in self.cloud.get_devices_prop.call_args_list:
             self.assertEqual(call.args, ([self.target],))

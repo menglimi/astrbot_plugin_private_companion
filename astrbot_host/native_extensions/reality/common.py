@@ -74,6 +74,8 @@ class RealityMiHomeExtensionAPI:
             result = await web_api.extension_login_status(payload.get('qr_revision', ''))
         elif action == 'sync_devices':
             result = await web_api.extension_sync_devices()
+        elif action == 'refresh_states':
+            result = await web_api.extension_refresh_states()
         elif action == 'logout':
             result = await web_api.extension_logout()
         elif action == 'save_mappings':

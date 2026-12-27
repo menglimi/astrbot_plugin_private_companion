@@ -343,6 +343,7 @@ class MiHomeWebAPI:
     def __init__(self, plugin: Any):
         self.plugin = plugin
         self._operation_lock = asyncio.Lock()
+        self._power_refresh_lock = asyncio.Lock()
         self._login_start_lock = asyncio.Lock()
         self._login_task: asyncio.Task | None = None
         self._login_qr_url = ""
@@ -409,14 +410,39 @@ class MiHomeWebAPI:
                 await self._finish_account_runtime_reset(login_task)
                 return bool(removed)
 
+    def _power_rows(self, rows: list[dict], settings: dict) -> list[dict]:
+        if not self._config.get("enabled", True) or not settings["enable_readonly_tool"]:
+            return []
+        allowed = set(settings["control_tool"]["allowed_devices"])
+        return [row for row in rows if not row.get("missing_from_cloud")
+                and row.get("model") and allowed.intersection(row["aliases"])]
+
+    async def extension_refresh_states(self) -> dict[str, int]:
+        """在打开的米家管理面板中，只读刷新已授权的开关。"""
+        if self._power_refresh_lock.locked() or self._operation_lock.locked():
+            return {"updated": 0}
+        async with self._power_refresh_lock:
+            if not self._data_manager.auth_exists():
+                return {"updated": 0}
+            rows = self._power_rows(self._cached_device_rows(), self._tool_settings())
+            targets = [row for row in rows if row["online"] is not False]
+            return {"updated": await self._client.refresh_power_states(targets) if targets else 0}
+
     def extension_snapshot(self) -> dict[str, Any]:
         """Return the small, credential-free surface used by companion plugins."""
         state = self._data_manager.load_state()
-        rows = self._cached_device_rows()
+        rows = self._cached_device_rows(state)
+        settings = self._tool_settings()
+        logged_in = bool(self._data_manager.auth_exists())
+        if logged_in:
+            for row in self._power_rows(rows, settings):
+                reading = self._client.power_snapshot(row["did"])
+                if reading is not None:
+                    row["power_state"] = reading
         device_map, category_map, mapping_errors = self._mapping_snapshot()
         return {
             "auth": {
-                "logged_in": bool(self._data_manager.auth_exists()),
+                "logged_in": logged_in,
                 "login_in_progress": bool(
                     self._login_task is not None and not self._login_task.done()
                 ),
@@ -430,7 +456,7 @@ class MiHomeWebAPI:
                 for alias, did in sorted(device_map.items())
             ],
             "categories": list(CATEGORY_OPTIONS),
-            "tool_settings": self._tool_settings(),
+            "tool_settings": settings,
             "mapping_errors": mapping_errors,
             "snapshot_at": self._device_snapshot_at,
         }

@@ -199,6 +199,7 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             async def extension_start_login(self): return {}
             async def extension_login_status(self, qr_revision=""): return {}
             async def extension_sync_devices(self): return {}
+            async def extension_refresh_states(self): return {"updated": 2}
             async def extension_logout(self): return {}
             async def extension_save_mappings(self, mappings): return {}
             async def terminate(self): return None
@@ -223,6 +224,9 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                         "devices": [], "tool_settings": {}, "mappings": [], "snapshot_at": ""}
 
         service.mihome_web_api = FakeMiHome()
+        refreshed = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_refresh_states", "payload": {}})
+        self.assertEqual(refreshed["data"]["result"], {"updated": 2})
         status = await self.call(PREFIX + "/action", body={"extension_id": "reality",
             "action": "mihome_device_status", "payload": {"alias": "desk-lamp"}})
         self.assertEqual(status["status"], "ok", status)
