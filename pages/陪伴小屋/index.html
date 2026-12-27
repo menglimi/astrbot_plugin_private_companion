@@ -141,18 +141,18 @@
   <link rel="stylesheet" href="home-bundle.css?v=f59186e3518cf7bd" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=71c552ed3d049644"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=51c2409edf8e5688"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
-    <script defer src="shell.js?v=98d5ffd1b601"></script>
+    <script defer src="shell.js?v=0309f52588ef"></script>
     <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
     <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
     <script defer src="entrance.js?v=adf699d32cf2"></script>
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=b6f76562ad0e"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=9b3be71dc907"></script>
+    <script defer src="product-page.js?v=81344a827001"></script>
     <script defer src="confirmation-dialog.js?v=9f7f4d0d1fd0"></script>
     <script defer src="entity-picker.js?v=93b94ec85bde"></script>
     <script defer src="home-environment.js?v=c44d84b5f8bb"></script>
@@ -162,7 +162,7 @@
     <!-- 惰性路由分包：静态 src 留在 inert template 中供宿主改写 asset_token，按路由依赖 DAG 按需加载。 -->
     <template data-route-bundle="search"><script src="search-catalog.generated.js?v=ce9bf5c3dc42"></script><script src="search-engine.js?v=e2f0f5391d78"></script><script src="experience-presets.js?v=a2e777c00f80"></script><script src="preset-diff-undo.js?v=97858ae1db38"></script></template>
     <!-- 外壳先挂载，独立管理模块按路由惰性加载并在就绪后补绘。 -->
-    <script defer src="app.js?v=8bbc345105bc"></script>
+    <script defer src="app.js?v=1b5cfa2f506b"></script>
     <script defer src="role-card.js?v=6ac4f8b991b2"></script>
     <script defer src="optional-modules.js?v=10a4989dcce2"></script>
     <script defer src="room-animation.js?v=2547bfe9dff5"></script>
@@ -172,7 +172,7 @@
     <template data-route-bundle="semantic"><script src="semantic-page.js?v=66cd872856d1"></script></template>
     <template data-route-bundle="state"><script src="state-weekly-schedule.js?v=0207759f888c"></script><script src="state-maintenance.js?v=98b891396118"></script><script src="state-contact.js?v=42ea6c4d5ee7"></script><script src="calendar-editor.js?v=57cac712317f"></script><script src="state-editor.js?v=d38c440c3fc3"></script><script src="state-page.js?v=3f246f6eea48"></script></template>
     <template data-route-bundle="expression"><script src="reply-page.js?v=9200a0027b7c"></script><script src="expression-page.js?v=4395c1edac30"></script><script src="understanding-page.js?v=657e148d6933"></script></template>
-    <template data-route-bundle="decision"><script src="laya-control-center.js?v=91ee13d9cd5f"></script><script src="decision-page.js?v=d2fe2d4df362"></script><script src="cep-authorization.js?v=21405da01d0b"></script></template>
+    <template data-route-bundle="decision"><script src="laya-control-center.js?v=91ee13d9cd5f"></script><script src="decision-page.js?v=d2fe2d4df362"></script><script src="cep-authorization.js?v=622c8e5280c3"></script></template>
     <template data-route-bundle="models"><script src="pricing-workbench.js?v=176c6829beaf"></script><script src="quota-workbench.js?v=b544590ace50"></script><script src="models-page.js?v=6b2d322290ec"></script></template>
     <template data-route-bundle="perception"><script src="perception-native-page.js?v=f806c3ecf807"></script><script src="huawei-health-page.js?v=2bcb535fa5c0"></script><script src="weather-source-page.js?v=052277f1c355"></script><script src="perception-overview.js?v=9bda0130e94d"></script><script src="reality-access.js?v=5cd54fe666d8"></script><script src="perception-page.js?v=6f780a1696ea"></script><script src="screen-access.js?v=525fa67c1e87"></script></template>
     <template data-route-bundle="memory"><script src="memory-page.js?v=d0817b147cb7"></script><script src="memory-settings-section.js?v=5bd535b5f575"></script></template>
