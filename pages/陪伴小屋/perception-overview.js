@@ -682,6 +682,36 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (draft.clear_api_key) changes.clear_api_key = true;
     return changes;
   }
+  function balanceSecretPillState({ saved = false, hint = "", draft = "", clear = false, kind = "key" } = {}) {
+    if (clear) return { cls: "is-warn", text: kind === "proxy" ? "⚠ 保存后清除代理" : "⚠ 保存后清除" };
+    if (String(draft || "").trim()) return { cls: "is-pending", text: kind === "proxy" ? "● 待保存新配置 · 点击保存生效" : "● 待保存新密钥 · 点击保存生效" };
+    if (saved) return { cls: "is-saved", text: hint ? `✓ 已保存 · ${hint}` : "✓ 已保存" };
+    return { cls: "is-empty", text: "未配置" };
+  }
+  function balanceSecretPillMarkup(name, opts) {
+    const st = balanceSecretPillState(opts);
+    return `<span class="perception-secret-pill ${st.cls}" data-balance-secret-pill="${esc(name)}">${esc(st.text)}</span>`;
+  }
+  function balanceSecretPlaceholder(saved, hint, emptyText) {
+    if (!saved) return emptyText;
+    return hint ? `已保存（${hint}）· 留空保留` : "已保存；留空保留，输入可更换";
+  }
+  function syncBalanceSecretPill(form, name) {
+    if (!form || !balanceConfig || !balanceDraft) return;
+    const spec = {
+      api_key: { saved: balanceConfig.has_api_key, hint: balanceConfig.api_key_hint || "", draft: balanceDraft.api_key, clear: balanceDraft.clear_api_key, kind: "key" },
+      advanced_api_key: { saved: balanceConfig.has_advanced_api_key, hint: balanceConfig.advanced_api_key_hint || "", draft: balanceDraft.advanced_api_key, clear: balanceDraft.clear_advanced_api_key, kind: "key" },
+      advanced_access_token: { saved: balanceConfig.has_advanced_access_token, hint: balanceConfig.advanced_access_token_hint || "", draft: balanceDraft.advanced_access_token, clear: balanceDraft.clear_advanced_access_token, kind: "key" },
+      advanced_proxy_url: { saved: balanceConfig.has_advanced_proxy_url, hint: balanceConfig.advanced_proxy_url_hint || "", draft: balanceDraft.advanced_proxy_url, clear: balanceDraft.clear_advanced_proxy_url, kind: "proxy" },
+    }[name];
+    if (!spec) return;
+    const pill = form.querySelector?.(`[data-balance-secret-pill="${name}"]`);
+    if (!pill) return;
+    const st = balanceSecretPillState(spec);
+    pill.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+    pill.classList.add(st.cls);
+    pill.textContent = st.text;
+  }
   function balanceConfigMarkup() {
     if (!balanceExpanded) return "";
     if (balanceConfigLoading && !balanceConfig) return '<div id="perception-balance-source" class="perception-balance-config" role="status">正在读取余额数据源…</div>';
@@ -726,9 +756,9 @@ window.CompanionPerceptionOverviewPage = (() => {
         pattern="[1-9][0-9]{0,18}" placeholder="默认使用令牌所属账号" value="${esc(draft.user_id)}" ${busy || draft.clear_configuration ? "disabled" : ""}></label>
       <label class="perception-balance-field"><span>额度单位除数</span><input name="value_divisor" data-balance-field="value_divisor" type="text" inputmode="decimal" autocomplete="off" maxlength="64"
         value="${esc(draft.value_divisor)}" ${busy || draft.clear_configuration ? "disabled" : ""} required></label>
-      <label class="perception-balance-field"><span>NewAPI 管理令牌（nap_）</span><input name="api_key" data-balance-field="api_key" type="password" autocomplete="new-password" maxlength="4096"
-        value="${esc(draft.api_key)}" placeholder="${balanceConfig.has_api_key ? "已保存；留空保留当前令牌，输入新令牌可更换" : "输入带 profile:read 权限的个人访问令牌"}"
-        ${busy || draft.clear_configuration ? "disabled" : ""}></label>
+      <label class="perception-balance-field"><span class="perception-secret-label-row"><span>NewAPI 管理令牌（nap_）</span>${balanceSecretPillMarkup("api_key", { saved: balanceConfig.has_api_key, hint: balanceConfig.api_key_hint || "", draft: draft.api_key, clear: draft.clear_api_key })}</span><input name="api_key" data-balance-field="api_key" type="password" autocomplete="new-password" maxlength="4096"
+        value="${esc(draft.api_key)}" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_api_key, balanceConfig.api_key_hint || "", "输入带 profile:read 权限的个人访问令牌"))}"
+        ${busy || draft.clear_configuration || draft.clear_api_key ? "disabled" : ""}></label>
       <p class="perception-balance-note">查询使用个人访问令牌（需 profile:read），不是模型调用用的 sk- Key。额度按 NewAPI 的 QuotaPerUnit 换算；留空时使用 500000。</p>
       </fieldset>
       <label class="perception-balance-clear perception-balance-mode"><input type="checkbox" name="advanced_enabled" data-balance-field="advanced_enabled" ${draft.advanced_enabled ? "checked" : ""} ${busy || draft.clear_configuration ? "disabled" : ""}><span>启用高级设置</span><small>开启后禁用上方旧表单，只使用下面的独立配置；关闭后恢复旧配置。</small></label>
@@ -740,15 +770,15 @@ window.CompanionPerceptionOverviewPage = (() => {
           ${draft.advanced_provider_id && !(balanceConfig.astrbot_providers || []).some(item => item.id === draft.advanced_provider_id) ? `<option value="${esc(draft.advanced_provider_id)}" selected disabled>${esc(draft.advanced_provider_id)}（已失效，请重新选择）</option>` : ""}
         </select></label><p class="perception-balance-note">仅由后端读取供应商连接配置，不回显或复制 Key；每次查询读取最新配置。多 Key 使用首个非空且可解析的 Key。未设置代理则直连，代理错误不会回退直连。余额接口仍由下方脚本定义，NewAPI 管理令牌不能用模型 API Key 替代。</p>` : `
         <label class="perception-balance-field"><span>基础地址（可选，{{baseUrl}}）</span><input name="advanced_base_url" data-balance-field="advanced_base_url" type="url" maxlength="2048" placeholder="https://provider.example.com" value="${esc(draft.advanced_base_url)}"></label>
-        <label class="perception-balance-field"><span>API Key（{{apiKey}}）</span><input name="advanced_api_key" data-balance-field="advanced_api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="${balanceConfig.has_advanced_api_key ? "已保存；留空保留，输入可更换" : "按接口需要填写"}" value="${esc(draft.advanced_api_key)}"></label>
+        <label class="perception-balance-field"><span class="perception-secret-label-row"><span>API Key（{{apiKey}}）</span>${balanceSecretPillMarkup("advanced_api_key", { saved: balanceConfig.has_advanced_api_key, hint: balanceConfig.advanced_api_key_hint || "", draft: draft.advanced_api_key, clear: draft.clear_advanced_api_key })}</span><input name="advanced_api_key" data-balance-field="advanced_api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_api_key, balanceConfig.advanced_api_key_hint || "", "按接口需要填写"))}" value="${esc(draft.advanced_api_key)}"${draft.clear_advanced_api_key ? " disabled" : ""}></label>
         <label class="perception-balance-clear"><input name="clear_advanced_api_key" data-balance-field="clear_advanced_api_key" type="checkbox" ${draft.clear_advanced_api_key ? "checked" : ""}><span>清除已保存的高级 API Key</span></label>`}
-        <label class="perception-balance-field"><span>NewAPI 访问令牌（{{accessToken}}）</span><input name="advanced_access_token" data-balance-field="advanced_access_token" type="password" autocomplete="new-password" maxlength="4096" placeholder="${balanceConfig.has_advanced_access_token ? "已保存；留空保留，输入可更换" : "使用 newapi 预设时填写"}" value="${esc(draft.advanced_access_token)}"></label>
+        <label class="perception-balance-field"><span class="perception-secret-label-row"><span>NewAPI 访问令牌（{{accessToken}}）</span>${balanceSecretPillMarkup("advanced_access_token", { saved: balanceConfig.has_advanced_access_token, hint: balanceConfig.advanced_access_token_hint || "", draft: draft.advanced_access_token, clear: draft.clear_advanced_access_token })}</span><input name="advanced_access_token" data-balance-field="advanced_access_token" type="password" autocomplete="new-password" maxlength="4096" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_access_token, balanceConfig.advanced_access_token_hint || "", "使用 newapi 预设时填写"))}" value="${esc(draft.advanced_access_token)}"${draft.clear_advanced_access_token ? " disabled" : ""}></label>
         <label class="perception-balance-field"><span>NewAPI 用户 ID（{{userId}}）</span><input name="advanced_user_id" data-balance-field="advanced_user_id" type="text" inputmode="numeric" maxlength="19" placeholder="使用 newapi 预设时填写" value="${esc(draft.advanced_user_id)}"></label>
         <label class="perception-balance-clear"><input name="clear_advanced_access_token" data-balance-field="clear_advanced_access_token" type="checkbox" ${draft.clear_advanced_access_token ? "checked" : ""}><span>清除已保存的 NewAPI 访问令牌</span></label>
         <div class="perception-balance-presets"><label class="perception-balance-field"><span>内置预设模板</span><select name="advanced_preset" data-balance-preset>${[["generic","通用"],["newapi","newapi"],["sub2api","sub2api"]].map(([value,label]) => `<option value="${value}" ${balancePreset === value ? "selected" : ""}>${label}</option>`).join("")}</select></label><button type="button" data-balance-load-preset>载入</button><button type="button" data-balance-restore-default>恢复默认</button></div>
         <label class="perception-balance-field perception-balance-script"><span>请求与提取脚本</span><textarea name="advanced_script" data-balance-field="advanced_script" rows="16" maxlength="16384" spellcheck="false">${esc(draft.advanced_script)}</textarea></label>
         <p class="perception-balance-note">使用 ({ request: {...}, extractor: function(response) {...} })；支持 ES2020 语法，返回单个对象。request 支持 url、method、headers、字符串 body；{{baseUrl}}、{{apiKey}}、{{accessToken}}、{{userId}} 在脚本字符串中安全展开，支持随后调用 .replace() 等字符串方法。返回字段：isValid、invalidMessage、remaining、unit、planName、total、used、extra。金额为最终值，不再使用旧除数；缺少 remaining 时可由 total - used 计算。异步函数、多账户数组及脚本内联网不受支持。请用变量填写密钥，不要写入脚本。</p>
-        ${!draft.advanced_from_astrbot ? `<label class="perception-balance-field"><span>专用代理（可选）</span><input name="advanced_proxy_url" data-balance-field="advanced_proxy_url" type="password" autocomplete="new-password" maxlength="2048" placeholder="${balanceConfig.has_advanced_proxy_url ? "已保存；留空保留，输入可更换" : "http://host:port 或 socks5://user:password@host:port"}" value="${esc(draft.advanced_proxy_url)}"></label>
+        ${!draft.advanced_from_astrbot ? `<label class="perception-balance-field"><span class="perception-secret-label-row"><span>专用代理（可选）</span>${balanceSecretPillMarkup("advanced_proxy_url", { saved: balanceConfig.has_advanced_proxy_url, hint: balanceConfig.advanced_proxy_url_hint || "", draft: draft.advanced_proxy_url, clear: draft.clear_advanced_proxy_url, kind: "proxy" })}</span><input name="advanced_proxy_url" data-balance-field="advanced_proxy_url" type="password" autocomplete="new-password" maxlength="2048" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_proxy_url, balanceConfig.advanced_proxy_url_hint || "", "http://host:port 或 socks5://user:password@host:port"))}" value="${esc(draft.advanced_proxy_url)}"${draft.clear_advanced_proxy_url ? " disabled" : ""}></label>
         <label class="perception-balance-clear"><input name="clear_advanced_proxy_url" data-balance-field="clear_advanced_proxy_url" type="checkbox" ${draft.clear_advanced_proxy_url ? "checked" : ""}><span>清除已保存的专用代理，改为直连</span></label>` : ""}
       </fieldset>` : ""}
       ${balanceConfig.source === "plugin" ? `<label class="perception-balance-clear"><input type="checkbox" name="clear_configuration" data-balance-field="clear_configuration" ${draft.clear_configuration ? "checked" : ""} ${busy ? "disabled" : ""}><span>移除本页保存的数据源</span><small>移除后会继续使用插件环境配置（如果已设置）。</small></label>` : ""}
@@ -2305,6 +2335,19 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (hadDraftObservation) clearBalanceResult();
     else rememberBalanceCache();
     const form = field.closest?.("[data-balance-form]");
+    if (["api_key", "advanced_api_key", "advanced_access_token", "advanced_proxy_url"].includes(name)) {
+      if (String(balanceDraft[name] || "").trim()) balanceDraft["clear_" + name] = false;
+      syncBalanceSecretPill(form, name);
+    } else if (["clear_api_key", "clear_advanced_api_key", "clear_advanced_access_token", "clear_advanced_proxy_url"].includes(name)) {
+      const targetName = name.slice(6);
+      const targetInput = form?.querySelector?.(`[name="${targetName}"]`);
+      if (balanceDraft[name]) {
+        balanceDraft[targetName] = "";
+        if (targetInput) targetInput.value = "";
+      }
+      if (targetInput) targetInput.disabled = Boolean(balanceDraft[name]);
+      syncBalanceSecretPill(form, targetName);
+    }
     const result = form?.querySelector("[data-balance-test-result]");
     if (result && hadDraftObservation) result.hidden = true;
     const test = form?.querySelector("[data-balance-test]");

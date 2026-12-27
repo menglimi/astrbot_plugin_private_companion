@@ -21,6 +21,7 @@ from typing import Any, Iterable
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
+from ..secret_mask import mask_proxy_url, mask_secret
 from .pricing import DEFAULT_FALLBACK_USD_CNY, MAX_USD_CNY, MIN_USD_CNY
 
 QUOTA_SCHEMA_VERSION = 1
@@ -581,10 +582,12 @@ class QuotaStationSpec:
             "base_url": self.base_url,
             "allow_http": self.allow_http,
             "has_token": bool(self.auth_token),
+            "token_hint": mask_secret(self.auth_token),
             "user_id": self.user_id,
             "user_id_header": self.user_id_header,
             "custom_script": self.custom_script,
             "has_proxy": bool(self.proxy_url),
+            "proxy_hint": mask_proxy_url(self.proxy_url),
             "display_type": self.display_type,
             "quota_per_unit": self.quota_per_unit,
             "fiat_currency": self.fiat_currency,
