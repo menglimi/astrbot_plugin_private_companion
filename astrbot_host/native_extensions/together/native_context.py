@@ -41,21 +41,43 @@ def canonical_private_session_id(platform: str, session_id: str, native_scope_id
 def private_memory_session_context(resolved, binding, query: str = "") -> dict[str, str]:
     """Build exact private-chat session context from verified V2 room binding."""
     scope = resolved.context.scope
-    platform = str(getattr(scope, "platform", "") or getattr(binding, "platform", "") or "").strip()
+    platform_id = str(getattr(scope, "platform", "") or getattr(binding, "platform", "") or "").strip()
     raw_session = str(getattr(scope, "session_id", "") or getattr(binding, "session_id", "") or "").strip()
     native_user_id = str(getattr(scope, "native_scope_id", "") or "").strip()
-    bot_id = str(getattr(scope, "account_id", "") or getattr(binding, "account_id", "")
-                 or getattr(scope, "bot_id", "") or getattr(binding, "bot_id", "") or "").strip()
+    mem_identity: dict = {}
+    session_obj = getattr(resolved, "session", None)
+    resolver = getattr(session_obj, "_memory_push_identity", None)
+    if callable(resolver):
+        try:
+            resolved_id = resolver(resolved.context)
+            if isinstance(resolved_id, dict):
+                mem_identity = resolved_id
+        except Exception:
+            mem_identity = {}
+    adapter_platform = str(mem_identity.get("adapter_platform_name") or "").strip()
+    platform = adapter_platform or platform_id
+    bot_id = str(
+        mem_identity.get("runtime_self_id")
+        or mem_identity.get("owner_bot_id")
+        or getattr(scope, "account_id", "")
+        or getattr(binding, "account_id", "")
+        or getattr(scope, "bot_id", "")
+        or getattr(binding, "bot_id", "")
+        or ""
+    ).strip()
     persona_id = str(getattr(binding, "persona_id", "") or "").strip()
-    return {
+    result = {
         "scope": "private",
-        "session_id": canonical_private_session_id(platform, raw_session, native_user_id),
+        "session_id": canonical_private_session_id(platform_id, raw_session, native_user_id),
         "platform": platform,
         "user_id": native_user_id or raw_session,
         "bot_id": bot_id,
         "persona_id": persona_id,
         "message_text": str(query or "").strip()[:1000],
     }
+    if platform_id and platform and platform_id != platform:
+        result["platform_instance_id"] = platform_id
+    return result
 
 
 @dataclass(frozen=True)

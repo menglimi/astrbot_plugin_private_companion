@@ -100,8 +100,25 @@ async def read_external_memory_summary(controller, context) -> dict[str, Any]:
         if capability is None:
             return _unavailable("unavailable", provider, display_name, "v2_capability_denied")
         session_id = f"{scope.platform}:FriendMessage:{scope.session_id}"
-        requester = create_context(capability, bot_id=scope.bot_id or "", scope="private",
-                                   platform=scope.platform, user_id=scope.native_scope_id,
+        mem_identity = {}
+        session_obj = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+        resolver = getattr(session_obj, "_memory_push_identity", None)
+        if callable(resolver):
+            try:
+                resolved_id = resolver(context)
+                if isinstance(resolved_id, Mapping):
+                    mem_identity = resolved_id
+            except Exception:
+                mem_identity = {}
+        req_bot_id = str(
+            mem_identity.get("runtime_self_id")
+            or mem_identity.get("owner_bot_id")
+            or scope.bot_id
+            or ""
+        ).strip()
+        req_platform = str(mem_identity.get("adapter_platform_name") or scope.platform or "").strip()
+        requester = create_context(capability, bot_id=req_bot_id, scope="private",
+                                   platform=req_platform, user_id=scope.native_scope_id,
                                    session_id=session_id)
         if requester is None:
             return _unavailable("unavailable", provider, display_name, "private_context_unavailable")
