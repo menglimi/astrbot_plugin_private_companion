@@ -1631,9 +1631,43 @@ class ReactionLibrary:
         if len(need_review_indices) < 2:
             return None
 
+        def _compress_sticker_thumb(raw_mime: str, raw_b64: str, max_raw_bytes: int) -> tuple[str, str]:
+            """Fit a sticker review thumbnail inside Laya's 512 KiB HTTP ceiling."""
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=False)
+            except Exception:
+                return raw_mime, raw_b64
+            if len(raw_bytes) <= max_raw_bytes or _PILImage is None:
+                return raw_mime, raw_b64
+            try:
+                with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
+                    frame = opened.convert("RGBA")
+                    canvas = _PILImage.new("RGB", frame.size, (255, 255, 255))
+                    canvas.paste(frame, mask=frame.split()[3])
+                best_bytes: bytes | None = None
+                for max_edge in (320, 256, 192, 144):
+                    scaled = canvas.copy()
+                    scaled.thumbnail((max_edge, max_edge))
+                    for quality in (78, 62, 48):
+                        buf = io.BytesIO()
+                        scaled.save(buf, format="JPEG", quality=quality, optimize=True)
+                        encoded = buf.getvalue()
+                        best_bytes = encoded
+                        if len(encoded) <= max_raw_bytes:
+                            return "image/jpeg", base64.b64encode(encoded).decode("ascii")
+                if best_bytes is not None and len(best_bytes) < len(raw_bytes):
+                    return "image/jpeg", base64.b64encode(best_bytes).decode("ascii")
+            except Exception:
+                pass
+            return raw_mime, raw_b64
+
         def _prepare_batch_images_sync():
             prepared_imgs: list[dict] = []
             meta_sections: list[str] = []
+            # Keep every candidate <= 48 KiB raw and the whole batch <= 200 KiB raw
+            # (~267 KiB base64) so JSON envelope + state + questions always stay well
+            # below Laya's 512 KiB HTTP request body limit.
+            per_image_budget = min(48 * 1024, (200 * 1024) // max(1, len(need_review_indices)))
             for slot, idx in enumerate(need_review_indices):
                 _cand, item, _sec = batch[idx]
                 captured = self.captured(item)
@@ -1649,6 +1683,7 @@ class ReactionLibrary:
                     mime = header[5:].strip() or "image/png"
                 if not b64:
                     raise ValueError("missing sticker image data")
+                mime, b64 = _compress_sticker_thumb(mime, b64, per_image_budget)
                 prepared_imgs.append({
                     "type": "image",
                     "mime_type": mime,

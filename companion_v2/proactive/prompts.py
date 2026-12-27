@@ -426,30 +426,55 @@ VOICE_INSTRUCTION = (
     "中文直接朗读 text，不要另写 voice_text；外语配音才给 voice_text，且外语 voice_text 只能表达正文里已有的意思。自然口语，不要写 Markdown、链接或舞台说明。"
 )
 
+VOICE_ALWAYS_INSTRUCTION = (
+    "主动语音已启用且当前角色处于「总是语音」模式：本条消息请附带语音（在 send JSON 中输出 voice_intent:true）。"
+    "中文直接朗读 text，不要另写 voice_text；外语配音请同时给出自然口语的 voice_text，且外语 voice_text 只能表达正文里已有的意思。自然口语，不要写 Markdown、链接或舞台说明。"
+)
+
 _NON_VOICE_PROACTIVE_PURPOSES = frozenset({"news", "environment", "screen"})
+_FOREGROUND_VOICE_TAG_RE = re.compile(r"</?\s*(?:pc_tts|pc_voice|pc_instr)\b[^>]*>", re.IGNORECASE)
+_PROACTIVE_VOICE_EXTRA_MAX_CHARS = 240
 
 
 def _compact_proactive_voice_extra(raw_extra: str) -> str:
-    """Keep brief single-line tone hints while pruning multi-line foreground TTS tag walls."""
+    """Keep concise single/multi-line voice guidance while pruning giant foreground XML tag walls."""
     text = str(raw_extra or "").strip()
-    if not text or len(text) > 80 or "\n" in text:
+    if not text:
         return ""
-    if "<" in text or ">" in text or "[" in text or "]" in text:
+    # Giant foreground TTS markup walls (e.g. >300 chars containing <pc_tts>/<pc_instr> rules)
+    # target foreground inline XML authoring rather than proactive JSON voice_text.
+    if len(text) > 300 and _FOREGROUND_VOICE_TAG_RE.search(text):
         return ""
-    return text
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = _FOREGROUND_VOICE_TAG_RE.sub("", raw_line).strip()
+        if line:
+            cleaned_lines.append(line)
+    if not cleaned_lines:
+        return ""
+    joined = "；".join(cleaned_lines)
+    if len(joined) > _PROACTIVE_VOICE_EXTRA_MAX_CHARS:
+        joined = joined[:_PROACTIVE_VOICE_EXTRA_MAX_CHARS].rstrip("；;，, ")
+    return joined
 
 
-def voice_instruction(policy, maximum):
+def voice_instruction(policy, maximum, *, always_voice: bool | None = None):
     language = {"zh": "中文", "ja": "日语", "en": "英语"}.get(
         getattr(policy, "language", "zh"), "中文")
+    use_always = (
+        bool(always_voice)
+        if always_voice is not None
+        else getattr(policy, "trigger_mode", None) == "always"
+    )
+    base = VOICE_ALWAYS_INSTRUCTION if use_always else VOICE_INSTRUCTION
     if language == "中文":
         instruction = (
-            VOICE_INSTRUCTION
+            base
             + f"本轮直接朗读 text（约 {maximum} 字内可口播的中文，不会按字数截断）。"
         )
     else:
         instruction = (
-            VOICE_INSTRUCTION
+            base
             + f"本轮 voice_text 使用自然{language}（约 {maximum} 字，不会按字数截断），外语只放 voice_text。"
         )
     extra = _compact_proactive_voice_extra(getattr(policy, "extra_prompt", ""))
@@ -747,8 +772,11 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         OFFICIAL_ALERT_INSTRUCTION if official_alert else "",
         REACTION_INSTRUCTION if reactions_available else "",
         overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
-        voice_instruction(getattr(job, "voice_policy", None),
-            preferences.values["voice_action_max_chars"]) if effective_voice_available else "",
+        voice_instruction(
+            getattr(job, "voice_policy", None),
+            preferences.values["voice_action_max_chars"],
+            always_voice=bool(getattr(job, "voice_reply_always", False)),
+        ) if effective_voice_available else "",
         POKE_INSTRUCTION if poke_available else "",
         MEMORY_INSTRUCTION if memory_materials else "",
         EXPRESSION_STYLE_INSTRUCTION if expression_materials else "",
