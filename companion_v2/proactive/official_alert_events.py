@@ -62,13 +62,9 @@ class OfficialAlertContactEvents:
             return None
         settings, _ = self.role_state.settings(context)
         location = configured_weather_location(settings["planning_weather_location"])
-        if location is None:
-            return None
-        # QWeather's alert endpoint is coordinate-based; older migrated locations
-        # often have no explicit alert_area even though the credential and city are
-        # valid. Keep the location itself as the match key instead of silently
-        # disabling the whole warning lane.
-        return (location, digest(location))
+        # 覆盖硬门按 alert_area（目标镇街）核对原文覆盖证据；只有城市没有镇街时
+        # 每轮轮询都会被判 source_coverage 丢弃，因此这类位置不进入预警轮询。
+        return (location, digest(location)) if location is not None and location.alert_area else None
 
     def select(self, context, preferences, at):
         if self.port is None or self.retry_at.get(context.key, at) > at:
