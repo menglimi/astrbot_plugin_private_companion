@@ -838,13 +838,18 @@ class MiHomeWebAPI:
         if not home_care["enable"] or not home_care["routines"]:
             return {"ran": 0}
         current = now or datetime.now()
-        clock = current.strftime("%H:%M")
+        current_minutes = current.hour * 60 + current.minute
         today = current.strftime("%Y-%m-%d")
         ran = 0
         for routine in home_care["routines"]:
             if not routine["enabled"] or current.weekday() not in routine["days"]:
                 continue
-            if routine["time"] != clock:
+            try:
+                hour_str, minute_str = str(routine["time"]).split(":", 1)
+                scheduled_minutes = int(hour_str) * 60 + int(minute_str)
+            except (ValueError, TypeError):
+                continue
+            if not 0 <= current_minutes - scheduled_minutes <= 2:
                 continue
             marker = f"{routine['id']}:{today}"
             if any(run.get("marker") == marker for run in home_care["runs"]):

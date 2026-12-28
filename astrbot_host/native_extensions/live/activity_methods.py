@@ -1606,12 +1606,10 @@ class LiveActivityMethods:
             if lock is not None:
                 async with lock:
                     changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                    if changed:
-                        self._save_private_companion(plugin)
             else:
                 changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                if changed:
-                    self._save_private_companion(plugin)
+            if changed:
+                await self._flush_private_companion(plugin)
         except Exception as e:
             logger.debug(f'[B站直播] 写入 V2 直播小结失败: {e}')
             setattr(self, flag_name, False)
@@ -1688,6 +1686,28 @@ class LiveActivityMethods:
             saver = getattr(plugin, '_save_data_sync', None)
         if callable(saver):
             saver()
+
+    async def _flush_private_companion(self, plugin: Any) -> None:
+        store = getattr(self, '_live_state_store', None)
+        flush_async = getattr(store, 'flush_async', None)
+        if callable(flush_async):
+            if hasattr(store, '_dirty'):
+                store._dirty = True
+            await flush_async()
+            return
+        saver = getattr(store, 'save', None)
+        if callable(saver):
+            try:
+                await asyncio.to_thread(saver, force=True)
+            except TypeError:
+                await asyncio.to_thread(saver)
+            return
+        fallback = getattr(plugin, '_save_data_sync', None)
+        if callable(fallback):
+            try:
+                await asyncio.to_thread(fallback, force=True)
+            except TypeError:
+                await asyncio.to_thread(fallback)
 
     def _inject_vts_command_fallback_instruction(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """避免 VTS 命令未路由时，模型编造跨平台操作指引。"""

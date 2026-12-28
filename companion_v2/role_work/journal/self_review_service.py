@@ -166,6 +166,49 @@ class SelfReviewService:
         except (TypeError, ValueError):
             return False
 
+    def _invalidate_pin_cache(self, context_key=None):
+        """Evict Layer-2 self_review pins in memory and persisted SQLite metadata."""
+        pin_cache = getattr(self.app, "_daily_pin_cache", None)
+        invalidate = getattr(pin_cache, "invalidate", None)
+        if callable(invalidate):
+            try:
+                invalidate(role_key=context_key, section="self_review")
+            except TypeError:
+                invalidate(role_key=context_key)
+            return
+        host_invalidate = getattr(self.app, "invalidate_daily_pin_cache", None)
+        if callable(host_invalidate):
+            try:
+                host_invalidate(context_key=context_key, section="self_review")
+            except TypeError:
+                host_invalidate(context_key=context_key)
+            return
+        self._delete_persisted_pin_rows(role_key=context_key, section="self_review")
+
+    def _delete_persisted_pin_rows(self, *, role_key=None, section="self_review"):
+        if self.runtime is None or not callable(getattr(self.runtime, "transaction", None)):
+            return
+        prefixes = ("daily_pin_snapshot:v1:", "daily_pin.v1:")
+        with self.runtime.transaction() as connection:
+            for prefix in prefixes:
+                rows = connection.execute(
+                    "SELECT key, value FROM runtime_metadata WHERE key GLOB ?",
+                    (prefix + "*",),
+                ).fetchall()
+                for row in rows:
+                    row_key = row["key"] if hasattr(row, "keys") else row[0]
+                    raw_val = row["value"] if hasattr(row, "keys") else row[1]
+                    try:
+                        doc = json.loads(raw_val) if isinstance(raw_val, str) else None
+                    except (TypeError, ValueError):
+                        doc = None
+                    if not isinstance(doc, dict):
+                        continue
+                    rk = str(doc.get("role_key") or "")
+                    sec = str(doc.get("section") or "")
+                    if (role_key is None or rk == role_key) and (section is None or sec == section):
+                        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (row_key,))
+
     @outcome
     def set_enabled(self, *, enabled):
         if type(enabled) is not bool:
@@ -386,6 +429,7 @@ class SelfReviewService:
             await self.guard(context, job["instruction"])
 
             def _commit_review_sync():
+                has_auto_accepted = False
                 with self.runtime.transaction() as connection:
                     run.validate()
                     run.begin_effect()
@@ -402,6 +446,8 @@ class SelfReviewService:
                         if item.kind == "no_change":
                             continue
                         automatic = item.kind in AUTO_APPLY_KINDS
+                        if automatic:
+                            has_auto_accepted = True
                         state = "accepted" if automatic else "pending"
                         decided_at = at if automatic else None
                         decided_by = AUTO_ACTOR if automatic else None
@@ -421,6 +467,15 @@ class SelfReviewService:
                         next_state=OperationState.COMPLETED, observed_at=now))
                     self.committed.add(run.task.task_id)
                     run.record_operation(run.task.task_id)
+                if has_auto_accepted:
+                    try:
+                        self._invalidate_pin_cache(context_key=context.key)
+                    except Exception:
+                        logger.warning(
+                            "[CompanionV2] 自我复盘自动采纳后失效每日锚定缓存失败 context=%s",
+                            context.key,
+                            exc_info=True,
+                        )
                 return run_id
 
             run_id = await asyncio.to_thread(_commit_review_sync)
