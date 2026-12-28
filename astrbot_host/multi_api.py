@@ -48,6 +48,7 @@ from .tuning_api import TuningWebAPI
 from .soul_api import SoulWebAPI, PREFIX as SOUL_PREFIX
 from .works_api import WorksWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
+from .token_cache_api import TokenCacheWebAPI
 from .soul_sandbox_api import SoulSandboxWebAPI
 from .context_editor_api import ContextEditorWebAPI
 from .display_names import display_names
@@ -381,6 +382,7 @@ class MultiHostWebAPI:
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
         routes += DeliveryAuditWebAPI(self.controller).routes()
+        routes += TokenCacheWebAPI(self.controller).routes()
         routes += SoulSandboxWebAPI(self.controller).routes()
         routes += ContextEditorWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.

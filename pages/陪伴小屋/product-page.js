@@ -120,6 +120,9 @@ window.CompanionProduct = (() => {
     /* 投递状态审计账本错误码中文化。 */
     delivery_audit_request_invalid:"投递审计筛选参数无效，请重置条件后再试。",
     delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。",
+    /* Token 与缓存诊断仪表盘错误码中文化。 */
+    token_cache_request_invalid:"Token 与缓存查询参数无效，请切换时间范围后重试。",
+    token_cache_unavailable:"Token 与缓存遥测服务暂不可用，请稍后刷新重试。",
     /* 灵性提示词对比沙盒错误码中文化。 */
     soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
     soul_sandbox_history_unavailable:"请从插件已管理的窗口里选择一条对话。",

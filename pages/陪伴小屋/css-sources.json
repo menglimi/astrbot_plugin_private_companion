@@ -61,6 +61,7 @@
   "auto-scroll-loader.css",
   "brand-icon.css",
   "delivery-audit-panel.css",
+  "token-cache-panel.css",
   "soul-sandbox-panel.css",
   "soul-panel.css",
   "context-editor-panel.css",

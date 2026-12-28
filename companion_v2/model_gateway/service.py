@@ -949,7 +949,10 @@ class LocalModelGateway:
                 await asyncio.to_thread(_reserve_and_dispatch)
                 begin_round = None
 
+                captured_sig = [None]
+
                 def record_cache_signature(signature):
+                    captured_sig[0] = signature
                     self.ledger.record_cache_signature(run, call_id, provider.binding, signature)
 
                 prefix_committed = False
@@ -1087,18 +1090,77 @@ class LocalModelGateway:
 
                 def _settle_and_recheck(call_identifier=call_id, binding=provider.binding, resp=response,
                                         elapsed_ms=(perf_counter() - started) * 1000):
-                    known = self.ledger.settle(call_identifier, binding, resp, observed_at=self.tasks.now(),
+                    settled_at = self.tasks.now()
+                    known = self.ledger.settle(call_identifier, binding, resp, observed_at=settled_at,
                                                latency_ms=elapsed_ms)
+                    discarded = False
                     try:
                         with self.runtime.read_snapshot():
                             before_dispatch()
                     except TaskError:
+                        discarded = True
                         now_at = self.tasks.now()
                         self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
                                             observed_at=now_at)
                         if is_background and not known:
                             self.ledger.release(call_identifier, reason=RELEASE_WITHOUT_USAGE, observed_at=now_at)
                         raise
+                    finally:
+                        try:
+                            data_root = getattr(self.runtime, "data_root", None) or getattr(self.runtime, "_data_root", None)
+                            if data_root is not None:
+                                from companion_v2.telemetry.token_cache_telemetry import (
+                                    normalize_task_kind,
+                                    record_directory_event,
+                                )
+                                sig_obj = captured_sig[0]
+                                sig_dict = sig_obj.to_record() if hasattr(sig_obj, "to_record") else (sig_obj if isinstance(sig_obj, dict) else None)
+                                task_spec = getattr(run.task, "spec", None)
+                                task_ctx = getattr(task_spec, "context", None) or getattr(run.task, "context", None)
+                                raw_kind = str(
+                                    getattr(task_spec, "kind", None)
+                                    or plan.audit.get("profile", {}).get("kind", "")
+                                    or "background"
+                                )
+                                norm_kind = normalize_task_kind(raw_kind)
+                                base_sk = str(getattr(task_ctx, "key", None) or run.task.task_id)
+                                isolated_sk = base_sk if norm_kind == "main_chat" else f"gw:{norm_kind}:{base_sk}"
+                                pid = str(getattr(binding, "provider", "") or "")
+                                provider_cfg = getattr(provider, "config", None)
+                                cfg_model = (
+                                    str(provider_cfg.get("model") or provider_cfg.get("model_id") or "")
+                                    if isinstance(provider_cfg, dict)
+                                    else ""
+                                )
+                                mid = str(
+                                    getattr(provider_envelope, "model_override", None)
+                                    or getattr(provider, "model", "")
+                                    or cfg_model
+                                    or ""
+                                ).strip()
+                                if not mid and "/" in pid:
+                                    mid = pid.rsplit("/", 1)[1].strip()
+                                if not mid and pid:
+                                    mid = pid
+                                orig_req = getattr(provider_envelope, "original", None)
+                                record_directory_event(
+                                    data_root,
+                                    usage=getattr(resp, "usage", None),
+                                    fingerprints=sig_dict,
+                                    session_key=isolated_sk,
+                                    provider_id=pid,
+                                    model_id=mid,
+                                    task_kind=raw_kind,
+                                    prompt_cache_key_present=bool(
+                                        getattr(provider_envelope, "cache_key", None)
+                                        or getattr(orig_req, "prefix_cache_key", "")
+                                    ),
+                                    latency_ms=int(round(elapsed_ms)),
+                                    status="ok" if (not discarded and getattr(resp, "status", "") == "generated") else "error",
+                                    timestamp=settled_at,
+                                )
+                        except Exception:
+                            pass
                     return known
 
                 usage_known = await asyncio.to_thread(_settle_and_recheck)

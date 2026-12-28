@@ -46,6 +46,7 @@ from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
+from .token_cache_api import TokenCacheWebAPI
 from .soul_sandbox_api import SoulSandboxWebAPI
 from .context_editor_api import ContextEditorWebAPI
 from .soul_api import SoulWebAPI
@@ -204,6 +205,7 @@ class StagingWebAPI:
             all_routes += StorageWebAPI(self.controller).routes()
             all_routes += TuningWebAPI(self.controller).routes()
             all_routes += DeliveryAuditWebAPI(self.controller).routes()
+            all_routes += TokenCacheWebAPI(self.controller).routes()
             all_routes += SoulSandboxWebAPI(self.controller).routes()
             all_routes += ContextEditorWebAPI(self.controller).routes()
             all_routes += SoulWebAPI(self.controller).routes()
