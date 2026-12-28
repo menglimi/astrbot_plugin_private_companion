@@ -49,6 +49,21 @@ def _encoded(value):
     return base64.urlsafe_b64encode(raw).rstrip(b"=")
 
 
+def is_problem_json_response(response) -> bool:
+    """Return True when an HTTP response carries RFC 7807 ``application/problem+json``."""
+    raw = getattr(response, "content_type", None)
+    if raw is None:
+        return False
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("latin-1", "ignore")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        text = str(raw)
+    media_type = text.split(";", 1)[0].strip().lower()
+    return media_type == "application/problem+json"
+
+
 def read_credentials(config=None):
     """Return the configured field values, or ``None`` when QWeather is unused."""
     settings = config.get("weather", {}) if isinstance(config, dict) else {}

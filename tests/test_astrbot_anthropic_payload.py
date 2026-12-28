@@ -206,3 +206,84 @@ class BackgroundTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
         messages = [{'role': 'user', 'content': 'input'}]
         payload = await _anthropic_payload(NS(), messages, 'model', 512)
         self.assertNotIn('system', payload)
+
+    async def test_cadence_local_provider_and_proactive_cadence_emit_structured_schemas(self):
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+        from astrbot_host.core_reply_cadence import _invoke_local_provider
+        from companion_v2.conversation.passive_cadence import POSTURES
+        from companion_v2.proactive.service import ProactiveContacts
+
+        seen = []
+
+        class FakeProvider:
+            maximum_output_tokens = 128
+            capabilities = ('text',)
+
+            async def generate(self, envelope):
+                seen.append(envelope.original)
+                return NS(draft=NS(text='{"posture":"casual_banter"}'))
+
+        base_req = self.request()
+        native_ctx = NS(
+            scope=base_req.event.scope,
+            actor=NS(principal=base_req.event.principal),
+            role_binding=base_req.role_binding,
+            key='ctx-key',
+        )
+        out = await _invoke_local_provider(
+            FakeProvider(), native_ctx, user_prompt='hi', model='claude-haiku',
+            at=datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(out, '{"posture":"casual_banter"}')
+        cadence_schema = json.loads(seen[0].response_schema_json)
+        self.assertEqual(cadence_schema['required'], ['posture'])
+        self.assertEqual(cadence_schema['properties']['posture']['enum'], sorted(POSTURES))
+
+        # Proactive cadence stages emit distinct, prompt-aligned structured schemas.
+        captured = {}
+
+        class FakeRouter:
+            profiles = {'proactive.judge': object()}
+
+            def selected_route(self, ctx, kind, req, *, at):
+                stage_name = req.context.materials[0].purpose
+                captured[stage_name] = json.loads(req.response_schema_json)
+                if stage_name == 'cadence_posture':
+                    reply_text = '{"posture":"warm_checkin"}'
+                elif stage_name == 'cadence_polish':
+                    reply_text = '{"text":"晚安，早点睡。"}'
+                else:
+                    reply_text = '{"verdict":"natural_human"}'
+                return ('p1', 'm1', [NS(binding=NS(provider='p1'), model='m1', capabilities=(),
+                                         generate=AsyncMock(return_value=NS(status='generated', draft=NS(text=reply_text))))])
+
+        svc = object.__new__(ProactiveContacts)
+        svc.gateway = NS(router=FakeRouter())
+        svc.runtime = None
+        svc.tasks = None
+        job = NS(request_hash='rh', role_instruction='role', context=native_ctx)
+        now = datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc)
+
+        res_posture = await svc._call_routed_cadence_llm(
+            job, stage='posture', instruction='choose',
+            payload={'allowed_postures': ['warm_checkin', 'brief_ping']}, at=now,
+        )
+        self.assertEqual(res_posture, '{"posture":"warm_checkin"}')
+        self.assertEqual(captured['cadence_posture']['required'], ['posture'])
+        self.assertEqual(captured['cadence_posture']['properties']['posture']['enum'], ['warm_checkin', 'brief_ping'])
+
+        res_polish = await svc._call_routed_cadence_llm(
+            job, stage='polish', instruction='polish', payload={'draft': 'hello'}, at=now,
+        )
+        self.assertEqual(res_polish, '{"text":"晚安，早点睡。"}')
+        self.assertEqual(captured['cadence_polish']['required'], ['text'])
+        self.assertEqual(set(captured['cadence_polish']['properties']), {'text'})
+
+        res_screen = await svc._call_routed_cadence_llm(
+            job, stage='screen_and_polish', instruction='check', payload={'draft': 'hello'}, at=now,
+        )
+        self.assertEqual(res_screen, '{"verdict":"natural_human"}')
+        self.assertEqual(captured['cadence_screen_and_polish']['required'], ['verdict'])
+        self.assertEqual(captured['cadence_screen_and_polish']['properties']['verdict']['enum'], ['natural_human', 'ai_formulaic'])
+        self.assertIn('text', captured['cadence_screen_and_polish']['properties'])

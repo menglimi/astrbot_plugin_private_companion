@@ -217,8 +217,11 @@ def _prepare_push_fields(
         or sanitize_memory_push_name(resolved.get("bot_name"))
     )
 
-    if resolved_runtime_self_id or meta_runtime_self_id:
-        metadata["runtime_self_id"] = owner_bot_id
+    runtime_self_id = resolved_runtime_self_id or meta_runtime_self_id
+    if runtime_self_id:
+        metadata["runtime_self_id"] = runtime_self_id
+    else:
+        metadata.pop("runtime_self_id", None)
     if owner_bot_id:
         metadata["owner_bot_id"] = owner_bot_id
         metadata["bot_id"] = owner_bot_id

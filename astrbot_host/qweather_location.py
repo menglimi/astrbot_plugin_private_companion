@@ -5,7 +5,8 @@ import math
 
 from companion_v2.agenda.planning_config import WeatherLocation
 
-from .qweather_credentials import MAX_RESPONSE_BYTES, RESPONSE_LANGUAGE
+from .qweather_credentials import (MAX_RESPONSE_BYTES, RESPONSE_LANGUAGE,
+                                   is_problem_json_response)
 
 
 ENDPOINT = "/geo/v2/city/lookup"
@@ -42,7 +43,7 @@ async def resolve_qweather_location(session, location, credentials, at):
     url = f"https://{credentials.host}{ENDPOINT}"
     async with session.get(url, params=params, headers=credentials.headers(at),
                            allow_redirects=False) as response:
-        if (response.status != 200 or getattr(response, "content_type", "") == "application/problem+json"
+        if (response.status != 200 or is_problem_json_response(response)
                 or response.content_length is not None
                 and response.content_length > MAX_RESPONSE_BYTES):
             raise ValueError("QWeather location lookup is unavailable")

@@ -20,7 +20,8 @@ from companion_v2.agenda.planning_config import WeatherLocation
 from companion_v2.proactive.external_materials import parse_weather_response
 
 from .qweather_credentials import (MAX_RESPONSE_BYTES, RESPONSE_LANGUAGE,
-                                   credentials_from_environment)
+                                   credentials_from_environment,
+                                   is_problem_json_response)
 from .qweather_location import resolve_qweather_location
 
 
@@ -179,7 +180,7 @@ class QWeatherWeatherPort:
             params = {"lang": RESPONSE_LANGUAGE}
             async with session.get(url, params=params, headers=self._credentials.headers(at),
                                   allow_redirects=False) as response:
-                if (response.status != 200 or getattr(response, "content_type", "") == "application/problem+json"
+                if (response.status != 200 or is_problem_json_response(response)
                         or response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES):
                     raise ValueError("QWeather weather response is unavailable")
                 raw = await response.content.read(MAX_RESPONSE_BYTES + 1)

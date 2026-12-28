@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import inspect
+import json
 import logging
 from time import perf_counter
 from types import SimpleNamespace
@@ -499,6 +500,12 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         LLM_POSTURE_SYSTEM_PROMPT,
         context.role_binding,
         output_format="role_expression_review",
+        response_schema_json=json.dumps({
+            "type": "object",
+            "required": ["posture"],
+            "additionalProperties": False,
+            "properties": {"posture": {"type": "string", "enum": sorted(POSTURES)}},
+        }),
     )
     live_fence = build_live_aux_fence(
         runtime=getattr(application, "runtime", None),

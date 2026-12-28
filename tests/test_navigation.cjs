@@ -928,6 +928,38 @@ test("retrying a failed calendar bundle opens the same furniture", async () => {
   assert.match(h.panel.innerHTML, /data-state-initial-feature="planning"/);
 });
 
+test("retrying a failed non-calendar furniture route retries the active furniture", async () => {
+  const h = harness();
+  h.run(`areRouteAssetsReady=()=>Boolean(window.ready);
+    ensureRouteAssets=()=>Promise.reject(new Error("wardrobe bundle unavailable"));`);
+
+  assert.equal(await h.run("chooseFurniture('wardrobe')"), false);
+  assert.equal(h.window.CompanionShell.furniture, "wardrobe");
+  assert.match(h.panel.innerHTML, /页面模块加载失败/);
+  h.run("ensureRouteAssets=async()=>{window.ready=true;}");
+  assert.equal(await h.run("retryCurrentRoute()"), true);
+  assert.equal(h.window.CompanionShell.furniture, "wardrobe");
+  assert.doesNotMatch(h.panel.innerHTML, /页面模块加载失败/);
+});
+
+test("retrying a failed expression/platform route preserves the platform subtab", async () => {
+  const h = harness();
+  h.run(`areRouteAssetsReady=()=>Boolean(window.ready);
+    ensureRouteAssets=()=>Promise.reject(new Error("expression bundle unavailable"));`);
+
+  assert.equal(await h.run("navigate('manage', 'expression', 'platform')"), false);
+  assert.equal(h.run("expressionModule"), "expression-platform");
+  assert.equal(h.window.location.hash, "#manage/expression/platform");
+  assert.match(h.panel.innerHTML, /页面模块加载失败/);
+  const rendersBeforeRetry = h.renders.length;
+  h.run("ensureRouteAssets=async()=>{window.ready=true;}");
+  assert.equal(await h.run("retryCurrentRoute()"), true);
+  assert.equal(h.run("expressionModule"), "expression-platform");
+  assert.equal(h.window.location.hash, "#manage/expression/platform");
+  assert.ok(h.renders.length > rendersBeforeRetry);
+  assert.equal(h.renders.at(-1), "#manage/expression/platform");
+});
+
 test("a blocked navigation or late calendar load cannot replace another panel", async () => {
   const h = harness();
   h.run(`pageLeaveDecision=()=>false;

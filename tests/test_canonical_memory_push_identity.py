@@ -397,6 +397,67 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         self.assertEqual(res_def["persona_id"], "default")
         self.assertNotIn("bot_name", res_def)
 
+    async def test_resolved_runtime_self_id_precedence_and_dirty_metadata_cleanup(self):
+        ctx = _make_context(platform="我的电报实例", bot_id="bot-0123456789abcdef0123456789abcdef", account_id="我的电报实例")
+        plugin = object()
+        native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write_cb(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write_cb, handles_model_memory=True)
+
+        # Host-resolved runtime_self_id retains precedence over caller-supplied metadata.
+        port_resolved = memory_push_provider(
+            native,
+            identity_resolver=lambda _c: {
+                "runtime_self_id": "resolved_host_self_id",
+                "owner_bot_id": "resolved_host_self_id",
+                "adapter_platform_name": "telegram",
+            },
+        )
+        rec_resolved = MemoryPushRecord(
+            memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", "resolved-precedence"),
+            content="我主动说过：晚上好。",
+            kind=PUSH_PROACTIVE_MESSAGE,
+            scope="private",
+            session_id="我的电报实例:FriendMessage:200",
+            platform="我的电报实例",
+            metadata=(("runtime_self_id", "caller_meta_self_id"),),
+            context=ctx,
+        )
+        self.assertEqual(await port_resolved.push(rec_resolved), rec_resolved.memory_id)
+        written = writes[-1]
+        self.assertEqual(written["metadata"]["runtime_self_id"], "resolved_host_self_id")
+        self.assertEqual(written["metadata"]["owner_bot_id"], "resolved_host_self_id")
+        self.assertEqual(written["metadata"]["bot_id"], "resolved_host_self_id")
+        self.assertEqual(written["subject"]["id"], "resolved_host_self_id")
+
+        # Empty, whitespace, sentinel, or V2-derived metadata["runtime_self_id"] must be popped
+        # when no concrete runtime_self_id is available.
+        port_empty = memory_push_provider(
+            native,
+            identity_resolver=lambda _c: {"adapter_platform_name": "telegram"},
+        )
+        for dirty in ("", "   ", "self", "bot", "bot-0123456789abcdef0123456789abcdef"):
+            with self.subTest(dirty=dirty):
+                rec_dirty = MemoryPushRecord(
+                    memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", f"dirty-{dirty}"),
+                    content="我主动说过：晚安。",
+                    kind=PUSH_PROACTIVE_MESSAGE,
+                    scope="private",
+                    session_id="我的电报实例:FriendMessage:200",
+                    platform="我的电报实例",
+                    metadata=(("runtime_self_id", dirty),),
+                    context=ctx,
+                )
+                self.assertEqual(await port_empty.push(rec_dirty), rec_dirty.memory_id)
+                self.assertNotIn("runtime_self_id", writes[-1]["metadata"])
+
 
 if __name__ == "__main__":
     unittest.main()
