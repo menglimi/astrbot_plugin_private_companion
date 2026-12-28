@@ -38,7 +38,8 @@ _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}
 _PRIVATE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", re.I | re.S)
 _BEARER = re.compile(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}", re.I)
 _BEARER_BROAD = re.compile(r"(?i)\bBearer\s+\S+")
-_URL = re.compile(r"((?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^:/\s]+:)([^@/\s]+)(@)", re.I)
+_AUTH_BASIC = re.compile(r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*)basic[ \t]+[A-Za-z0-9._~+/=-]{4,}")
+_URL = re.compile(r"((?:https?|ftp|socks5h?|socks4a?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^:/\s]+:)([^@/\s]+)(@)", re.I)
 _URL_QUERY_SECRET = re.compile(
     r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|secret|auth|signature|sig)=)([^&\s\"'<>]+)"
 )
@@ -142,6 +143,7 @@ def redact_text(value):
     value = _SERVICE_TOKEN.sub(REDACTED, value)
     value = _JWT.sub(REDACTED, value)
     value = _BEARER.sub("Bearer " + REDACTED, value)
+    value = _AUTH_BASIC.sub(lambda m: m[1] + REDACTED, value)
     value = _URL.sub(lambda m: m[1] + REDACTED + m[3], value)
     value = _URL_QUERY_SECRET.sub(lambda m: m[1] + REDACTED, value)
     value = _ASSIGN_STRICT.sub(_format_redacted_assignment, value)
@@ -176,6 +178,7 @@ def redact_secret_text(value, *, api_key: str = "", placeholder: str = "<hidden>
     cleaned = _PRIVATE.sub(placeholder, cleaned)
     cleaned = _URL.sub(lambda m: m[1] + placeholder + m[3], cleaned)
     cleaned = _URL_QUERY_SECRET.sub(lambda m: m[1] + placeholder, cleaned)
+    cleaned = _AUTH_BASIC.sub(lambda m: m[1] + placeholder, cleaned)
     cleaned = _BEARER_BROAD.sub(f"Bearer {placeholder}", cleaned)
     cleaned = _TOKEN.sub(placeholder, cleaned)
     cleaned = _SHORT_KEY_TOKEN.sub(placeholder, cleaned)
