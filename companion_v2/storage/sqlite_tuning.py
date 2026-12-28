@@ -15,7 +15,7 @@ _GIB = 1024 * 1024 * 1024
 _MIB = 1024 * 1024
 LOW_MEMORY_THRESHOLD_BYTES = int(2.5 * _GIB)
 HIGH_MEMORY_THRESHOLD_BYTES = 6 * _GIB
-ULTRA_MEMORY_THRESHOLD_BYTES = 14 * _GIB
+ULTRA_MEMORY_THRESHOLD_BYTES = 12 * _GIB
 VALID_SYNCHRONOUS_MODES = frozenset(("NORMAL", "FULL"))
 # Linux cgroup v1 reports an effectively unlimited sentinel near 2^63 - 4096.
 _CGROUP_UNLIMITED_THRESHOLD = 1 << 60
@@ -244,7 +244,7 @@ def tuning_profile(
             sidecar_mmap_size=_MEDIUM_MEMORY_PROFILE.sidecar_mmap_size,
             journal_size_limit=_MEDIUM_MEMORY_PROFILE.journal_size_limit,
         )
-    if total_memory_bytes < ULTRA_MEMORY_THRESHOLD_BYTES:
+    if total_memory_bytes <= ULTRA_MEMORY_THRESHOLD_BYTES:
         pool_size = min(10, max(6, cpus))
         if pool_size == _HIGH_MEMORY_PROFILE.reader_pool_size:
             return _HIGH_MEMORY_PROFILE

@@ -201,7 +201,7 @@ class NativeGroupBridge(NativePrivateBridge):
         # extra is explicitly present.
         native_for_raw = {"image": "Image", "reply": "Reply", "forward": "Forward",
                           "record": "Record", "video": "Video", "file": "File"}
-        if any(kind not in {"text", "at", "face", "mface", *native_for_raw} for kind in raw_kinds):
+        if any(kind not in {"text", "at", "face", "mface", "json", "ark", *native_for_raw} for kind in raw_kinds):
             raise TaskError("host_group_media_unsupported", "group component type is unavailable")
         if any(
             native_for_raw[kind] not in native_kinds
@@ -216,8 +216,8 @@ class NativeGroupBridge(NativePrivateBridge):
         # remain strict, as they cannot prove which native media was sent.
         media_only_allowed = (
             bool(raw_kinds) and raw_kinds.issubset(
-                {"image", "record", "video", "file", "reply", "forward"})) or (
-            segments is None and any(kind in {"Image", "Record", "Video", "File", "Reply", "Forward", "Node", "Nodes"}
+                {"image", "record", "video", "file", "reply", "forward", "json", "ark"})) or (
+            segments is None and any(kind in {"Image", "Record", "Video", "File", "Reply", "Forward", "Node", "Nodes", "Json", "Ark"}
                                      for kind in native_kinds))
         forward_summary = ""
         extra_getter = getattr(event, "get_extra", None)
@@ -296,8 +296,13 @@ class NativeGroupBridge(NativePrivateBridge):
                     text.append("\n[文件附件，正文尚未读取]\n")
                 elif kind in ("face", "mface"):
                     # A sticker carries a feeling, not an attachment. Count it as
-                    # the member's message so the turn stays a normal reply.
-                    text.append("[表情]")
+                    # the member's message and preserve its QQ Face ID/label so
+                    # the LLM clearly sees a real emoji reaction rather than empty text.
+                    from .group_mentions import format_qq_face_marker
+                    text.append(format_qq_face_marker(data))
+                    has_text = True
+                elif kind in ("json", "ark"):
+                    text.append("[分享卡片]")
                     has_text = True
                 else:
                     text.append("\n[消息组件不可用]\n")
@@ -320,7 +325,11 @@ class NativeGroupBridge(NativePrivateBridge):
                 except (TaskError, ValueError, TypeError):
                     text.append("[提及不可用]")
             elif kind in ("Face", "Mface"):
-                text.append("[表情]")
+                from .group_mentions import format_qq_face_marker
+                text.append(format_qq_face_marker(part))
+                has_text = True
+            elif kind in ("Json", "Ark"):
+                text.append("[分享卡片]")
                 has_text = True
             elif kind in ("Image", "Reply", "Forward", "Node", "Nodes", "Record", "Video", "File"):
                 if kind == "Record" and stt_text:
@@ -403,7 +412,7 @@ class NativeGroupBridge(NativePrivateBridge):
         if (not isinstance(original_parts, list) or not 1 <= len(original_parts) <= 128
                 or any(not isinstance(part, Mapping) or not isinstance(part.get("data"), Mapping)
                        or part.get("type") not in ("text", "at", "face", "mface", "image", "reply",
-                                                   "forward", "record", "video", "file")
+                                                   "forward", "record", "video", "file", "json", "ark")
                        for part in original_parts)):
             raise TaskError("host_group_media_unsupported", "original group components need their own source adapter")
         try:
@@ -551,7 +560,8 @@ class NativeGroupBridge(NativePrivateBridge):
                 elif kind in ("Face", "Mface"):
                     # Sticker/emoji: an emotional expression with no payload. It
                     # must not reject the whole group turn as unreadable media.
-                    text_parts.append("[表情]")
+                    from .group_mentions import format_qq_face_marker
+                    text_parts.append(format_qq_face_marker(part))
                 else:
                     raise TaskError("host_group_media_unsupported", "this group component needs its own source adapter")
             if original_parts is not None:

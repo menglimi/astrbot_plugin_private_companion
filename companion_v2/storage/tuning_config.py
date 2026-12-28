@@ -97,7 +97,7 @@ PROFILE_CATALOG: tuple[TuningProfileMeta, ...] = (
         label="高性能流畅",
         badge="极速响应",
         summary="尽量将热数据与索引留在内存与系统缓存中，提升并发能力，追求最低延迟。",
-        recommended_for="16 GB+ 大内存 + 固态硬盘 / 多群高并发",
+        recommended_for="12 GB 以上大内存 + 固态硬盘 / 多群高并发",
         preview_cache="主库 128 MB · 大内存映射",
         preview_concurrency="6–8 查库 · 5 后台 · 4 语音",
         preview_disk="常规写盘 · 30 ms 合并",
@@ -143,6 +143,11 @@ TUNING_GROUPS: tuple[TuningGroupMeta, ...] = (
         title="归档与清理",
         description="控制运行明细的保留天数，配合数据库瘦身保持主库苗条。",
     ),
+    TuningGroupMeta(
+        id="context_media",
+        title="视觉与上下文预算",
+        description="控制陪伴自托管群聊潜水历史深度与增量上下文注入预算。",
+    ),
 )
 
 
@@ -153,7 +158,7 @@ class TuningFieldSpec:
     key: str
     group: str
     label: str
-    kind: str  # "int" or "enum"
+    kind: str  # "int", "enum", or "bool"
     unit: str = ""
     minimum: int | None = None
     maximum: int | None = None
@@ -325,6 +330,41 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         effect_hint="超过天数的调用明细在瘦身时归档到冷库（每日统计完整保留）。调小：主库更苗条；调大：保留更久明细便于排查。",
         aliases=("遥测保留", "明细保留", "冷归档天数", "telemetry_ttl_days"),
     ),
+    TuningFieldSpec(
+        key="group_lurking_history_enabled",
+        group="context_media",
+        label="启用自托管群聊潜水历史",
+        kind="bool",
+        hot_reload=True,
+        effect_hint="默认关闭（🌿 经典原味兼容多平台现有习惯）。开启后由陪伴自托管 SQLite 持久化群聊潜水记录，重启不丢并增量注入；兼容 OneBot/Telegram/Discord/webridge/WebChat，无消息 ID 或引用的平台自动优雅降级为纯文本与标准附件。",
+        aliases=("自托管群历史", "群聊潜水历史", "群潜水持久化", "group_lurking_history_enabled"),
+    ),
+    TuningFieldSpec(
+        key="group_lurking_persist_max_messages",
+        group="context_media",
+        label="持久化最大消息数量",
+        kind="int",
+        unit="条",
+        minimum=50,
+        maximum=10000,
+        step=50,
+        hot_reload=True,
+        effect_hint="每个群在本地数据库最多持久化保留多少条历史消息（供重启恢复与旧消息引用回查，范围 50–10000 条）。调大：可追溯更早群聊；调小：更省磁盘。",
+        aliases=("持久化最大消息数量", "群聊持久化条数", "潜水保留条数", "group_lurking_persist_max_messages"),
+    ),
+    TuningFieldSpec(
+        key="group_lurking_inject_max_messages",
+        group="context_media",
+        label="注入上下文最大消息数量",
+        kind="int",
+        unit="条",
+        minimum=16,
+        maximum=2000,
+        step=10,
+        hot_reload=True,
+        effect_hint="仅增量注入自机器人上次发言之后的新群消息上限（范围 16–2000 条；例如来了 5 条只注入 5 条，隔夜 500 条截取最新上限条，无隐藏字数截断）。",
+        aliases=("注入上下文最大消息数量", "群聊注入条数", "潜水注入上限", "group_lurking_inject_max_messages"),
+    ),
 )
 
 TUNING_FIELD_BY_KEY: dict[str, TuningFieldSpec] = {spec.key: spec for spec in TUNING_FIELDS}
@@ -342,6 +382,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "background_slots": 2,
         "tts_max_concurrency": 1,
         "telemetry_ttl_days": 7,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 300,
+        "group_lurking_inject_max_messages": 120,
     },
     "balanced": {
         "cache_size_mb": 32,
@@ -355,6 +398,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "background_slots": 3,
         "tts_max_concurrency": 3,
         "telemetry_ttl_days": 14,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 700,
+        "group_lurking_inject_max_messages": 300,
     },
     "turbo": {
         "cache_size_mb": 128,
@@ -368,6 +414,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "background_slots": 5,
         "tts_max_concurrency": 4,
         "telemetry_ttl_days": 30,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 2500,
+        "group_lurking_inject_max_messages": 600,
     },
     "compat": {
         "cache_size_mb": 16,
@@ -381,6 +430,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "background_slots": 2,
         "tts_max_concurrency": 2,
         "telemetry_ttl_days": 14,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 500,
+        "group_lurking_inject_max_messages": 200,
     },
 }
 
@@ -527,7 +579,7 @@ def detect_hardware_profile(
         if effective_mem < LOW_MEMORY_THRESHOLD_BYTES:
             recommended = "eco"
             reason = f"识别到可用内存约 {gib:.1f} GB{cgroup_note}、{cpus} 核，推荐「省内存轻量化」以防内存紧张。"
-        elif effective_mem < ULTRA_MEMORY_THRESHOLD_BYTES:
+        elif effective_mem <= ULTRA_MEMORY_THRESHOLD_BYTES:
             recommended = "balanced"
             reason = f"识别到可用内存约 {gib:.1f} GB{cgroup_note}、{cpus} 核，推荐「平衡推荐」兼顾速度与内存占用。"
         else:
@@ -548,6 +600,10 @@ def detect_hardware_profile(
 
 
 def _validate_override_value(spec: TuningFieldSpec, raw: Any) -> Any:
+    if spec.kind == "bool":
+        if type(raw) is not bool:
+            raise ValueError(f"boolean required for {spec.key}")
+        return raw
     if spec.kind == "enum":
         if type(raw) is not str:
             raise ValueError(f"invalid value for {spec.key}")
@@ -628,6 +684,9 @@ def _baseline_for_profile(
             "background_slots": base_extras["background_slots"],
             "tts_max_concurrency": base_extras["tts_max_concurrency"],
             "telemetry_ttl_days": base_extras["telemetry_ttl_days"],
+            "group_lurking_history_enabled": base_extras["group_lurking_history_enabled"],
+            "group_lurking_persist_max_messages": base_extras["group_lurking_persist_max_messages"],
+            "group_lurking_inject_max_messages": base_extras["group_lurking_inject_max_messages"],
         }
         return resolved, baseline, auto_sql
 
@@ -811,3 +870,27 @@ def active_write_batch_window_ms(*, default: int = 50) -> int:
         return default
     value = plan.values.get("write_batch_window_ms")
     return value if isinstance(value, int) and 0 <= value <= 500 else default
+
+
+def active_group_lurking_history_enabled(*, default: bool = False) -> bool:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_history_enabled")
+    return value if type(value) is bool else default
+
+
+def active_group_lurking_persist_max_messages(*, default: int = 700) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_persist_max_messages")
+    return value if type(value) is int and 50 <= value <= 10000 else default
+
+
+def active_group_lurking_inject_max_messages(*, default: int = 300) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_inject_max_messages")
+    return value if type(value) is int and 16 <= value <= 2000 else default

@@ -51,16 +51,31 @@ def _dispatch(state, work):
 
 def _extract_sent_text(message) -> str:
     """Extract concise plain text from an outbound message for group ``[我]`` transcript history."""
+    from companion_v2.conversation.group_lurking_buffer import sanitize_bot_lurking_text
+
     if isinstance(message, str):
-        return " ".join(message.split()).strip()[:160]
+        return " ".join(sanitize_bot_lurking_text(message).split()).strip()[:160]
     chain = getattr(message, "chain", None)
     if not isinstance(chain, (list, tuple)):
         return ""
     parts = []
     for item in chain:
+        raw_kind = getattr(item, "type", None)
+        kind = getattr(raw_kind, "value", raw_kind)
+        if kind is not None:
+            if str(kind) not in ("Plain", "text"):
+                continue
+        else:
+            cls_name = type(item).__name__
+            if cls_name in ("Record", "Audio", "Image", "Video", "File", "Face", "Mface", "At", "Reply"):
+                continue
+            if hasattr(item, "file") and not isinstance(item, str) and cls_name != "Plain":
+                continue
         text = getattr(item, "text", None)
         if isinstance(text, str) and text.strip():
-            parts.append(text.strip())
+            cleaned = sanitize_bot_lurking_text(text)
+            if cleaned:
+                parts.append(cleaned)
     return " ".join(" ".join(parts).split()).strip()[:160]
 
 

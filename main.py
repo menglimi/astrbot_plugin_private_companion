@@ -5461,11 +5461,30 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        # Community coexistence: strip overlapping AstrBot built-in group_icl
+        # <system_reminder> in Zone C after extracting any unique [Image: ...] captions.
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
+        if isinstance(prepared_req, dict) and prepared_req.get("channel") == "group":
+            try:
+                app_ref = getattr(getattr(self.staging, "session", None), "application", None)
+                ctx_ref = prepared_req.get("context")
+                dedupe_enabled = False
+                if app_ref is not None and ctx_ref is not None:
+                    from companion_v2.conversation.participation import group_participation_settings
+                    gp_vals = await asyncio.to_thread(group_participation_settings, app_ref.runtime, ctx_ref)
+                    dedupe_enabled = bool(
+                        gp_vals.get("group_lurking_history_enabled", False)
+                        and gp_vals.get("group_lurking_dedupe_host_icl", True)
+                    )
+                if dedupe_enabled:
+                    from .astrbot_host.group_lurking_runtime import dedupe_host_group_icl_parts
+                    dedupe_host_group_icl_parts(req, application=app_ref, context=ctx_ref, enabled=True)
+            except Exception:
+                pass
         # Only expose trailing <pc_meta> boundary:"push"|"harassment" on private
         # turns when anti-harassment is actually enabled AND the speaker is not
         # an exempt admin / AuthorizationTier.CORE owner.
-        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
         if isinstance(prepared_req, dict) and prepared_req.get("channel") == "private":
             raw_sys = getattr(req, "system_prompt", None)
             if isinstance(raw_sys, str) and "boundary" in raw_sys:

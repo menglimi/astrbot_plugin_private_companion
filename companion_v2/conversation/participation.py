@@ -91,6 +91,10 @@ CONFIG_DEFAULTS = {
     "group_repeat_interrupt_cooldown_minutes": 5,
     "group_repeat_window_seconds": 120,
     "group_context_max_age_hours": 12,
+    "group_lurking_history_enabled": False,
+    "group_lurking_persist_max_messages": 700,
+    "group_lurking_inject_max_messages": 300,
+    "group_lurking_dedupe_host_icl": True,
     "enable_group_behavior_learning": True,
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
@@ -108,7 +112,9 @@ CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_repeat_laya_confidence_threshold": (0.30, 0.95),
                  "group_repeat_interrupt_cooldown_minutes": (0, 60),
                  "group_repeat_window_seconds": (10, 600),
-                 "group_context_max_age_hours": (1, 168)}
+                 "group_context_max_age_hours": (1, 168),
+                 "group_lurking_persist_max_messages": (50, 10000),
+                 "group_lurking_inject_max_messages": (16, 2000)}
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
 CONFIG_INTERRUPT_MODE = "group_repeat_interrupt_mode"
 CONFIG_INTERRUPT_PROVIDER_ID = "group_repeat_interrupt_provider_id"
@@ -138,6 +144,11 @@ GROUP_REPEAT_INTERRUPT_MEDIA_STRATEGIES = ("image_only", "mixed", "text_then_ima
 GROUP_REPEAT_DECISION_ENGINES = ("probability", "auto_jev", "laya_only")
 GROUP_REPEAT_IMAGE_SOURCES = ("upload", "sticker", "manual")
 SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
+_TUNING_LINKED_KEYS = frozenset({
+    "group_lurking_history_enabled",
+    "group_lurking_persist_max_messages",
+    "group_lurking_inject_max_messages",
+})
 MAX_INTERRUPT_TEXT = 80
 MAX_INTERRUPT_LINES = 20
 MAX_INTERRUPT_TEXT_TOTAL = 1600
@@ -525,11 +536,28 @@ def group_participation_settings(runtime, context):
     Read through the owner directly, exactly like the memory episode settings:
     the values are bounded reference material for one group turn, and the
     registered definitions are what the configuration surface validates.
+    Untouched default fields seamlessly inherit smart defaults from the active
+    5-tier performance tuning plan while 100% honoring explicit user overrides.
     """
+    from companion_v2.storage.tuning_config import active_performance_plan
+
     target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
                           context.role_binding.role, context.scope)
     snapshot = GroupParticipationConfigurationOwner(runtime).read(target, configuration_fields())
-    settings = {key.removeprefix(CONFIG_GROUP + "."): item.value for key, item in snapshot.fields.items()}
+    plan = active_performance_plan()
+    plan_values = plan.values if plan is not None else None
+    settings = {}
+    for key, item in snapshot.fields.items():
+        short_key = key.removeprefix(CONFIG_GROUP + ".")
+        val = item.value
+        if (
+            not item.explicit
+            and short_key in _TUNING_LINKED_KEYS
+            and isinstance(plan_values, dict)
+            and short_key in plan_values
+        ):
+            val = plan_values[short_key]
+        settings[short_key] = val
     for name in CONFIG_SWITCHES:
         if type(settings[name]) is not bool:
             raise ConfigurationError("group_participation_configuration", "group participation switches must be boolean")
@@ -773,19 +801,23 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None,
+                      reply_ids=(), speaker_name="", speaker_role="", components=None, media_refs=(),
+                      message_id=""):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
         quiet or could not prepare an optional attachment.  V2 used to defer
         this fold until ``_record`` after a generation turn, which meant a
         failed reply made the group invisible to the next turn.  This method is
-        intentionally model-free and send-free: it only writes the bounded
-        observation records that are enabled for this group window.
+        intentionally model-free and send-free: it persists lossless lurking
+        messages to SQLite when enabled (including media-only turns) and writes
+        bounded observation records enabled for this group window.
         """
         if context.scope.kind is not ScopeKind.GROUP:
             return False
-        text = clean_group_text(text)
+        raw_text = str(text or "")
+        cleaned_text = clean_group_text(raw_text)
         if type(speaker_id) is not str or not speaker_id.strip():
             return False
         if not isinstance(received_at, datetime) or received_at.tzinfo is None:
@@ -794,11 +826,29 @@ class GroupParticipation:
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return False
-        self.admission.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
+        try:
+            settings = group_participation_settings(self.runtime, context)
+        except Exception:
+            settings = dict(CONFIG_DEFAULTS)
+        self.admission.observe(
+            context,
+            text=raw_text if (components or media_refs) else cleaned_text,
+            speaker_id=speaker_id,
+            received_at=received_at,
+            event_id=event_id,
+            reply_ids=reply_ids,
+            speaker_name=speaker_name,
+            speaker_role=speaker_role,
+            components=components,
+            media_refs=media_refs,
+            message_id=message_id,
+            persist_max_messages=settings.get("group_lurking_persist_max_messages", 700),
+            persist_lurking=bool(settings.get("group_lurking_history_enabled", False)),
+        )
+        text = cleaned_text
         if not text:
             return False  # media-only messages break the burst, without becoming expression evidence
         try:
-            settings = group_participation_settings(self.runtime, context)
             self.behavior.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
             item = history_items(({
                 "type": "group_member_message",
@@ -816,7 +866,10 @@ class GroupParticipation:
                 for kind, document in records.items():
                     self.records.write(connection, owner_key(context), kind, document)
             return True
-        except Exception:
+        except Exception as error:
+            from companion_v2.storage.runtime import StorageWriterBusyError
+            if isinstance(error, StorageWriterBusyError):
+                raise
             # Observation is an additive reference. A malformed optional setting
             # or a transient metadata write must never reject the authenticated
             # group route or change the reply decision.

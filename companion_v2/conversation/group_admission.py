@@ -5,10 +5,13 @@ from datetime import timedelta
 import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
+from companion_v2.storage.group_lurking_schema import TABLE as LURKING_TABLE
+from companion_v2.storage.runtime import StorageWriterBusyError
 from .group_observation import parse_moment
 from .group_timing import clean_group_text, repeat_burst, repeat_signature
 from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
+from .group_lurking_buffer import DEFAULT_PERSIST_MAX_MESSAGES, GroupLurkingBuffer
 from .group_view_rhythm import GroupRhythmLedger, resolve_talk_value
 from .reply_settings import group_continuation_settings, group_wakeup_settings
 from .reset import batch_current, boundary
@@ -59,6 +62,7 @@ class GroupReplyAdmission:
         self._live_core_events = {}
         self._pending_rhythm_wakes = {}
         self.rhythm = GroupRhythmLedger()
+        self.lurking_buffer = GroupLurkingBuffer(self.runtime)
 
     def note_rhythm_wake(self, context, *, reason: str, at, ttl_seconds: float = 120.0) -> bool:
         """Record a bounded silent_view / wait_recheck wake pulse for this group."""
@@ -115,7 +119,7 @@ class GroupReplyAdmission:
         return (scope.installation_id, scope.platform, scope.bot_id, scope.account_id, scope.native_scope_id,
                 scope.session_id, context.role_binding.role, getattr(context.role_binding, "revision", 0))
 
-    def reset_window(self, window):
+    def reset_window(self, window, *, reset_at: str = ""):
         route = (window.installation_id, window.platform, window.bot_id, window.account_id,
                  window.native_scope_id, window.session_id)
         for key in tuple(self.observations):
@@ -137,6 +141,10 @@ class GroupReplyAdmission:
         for rkey in tuple(self._pending_rhythm_wakes):
             if rkey.startswith(prefix):
                 self._pending_rhythm_wakes.pop(rkey, None)
+        try:
+            self.lurking_buffer.reset_window(window, reset_at=reset_at)
+        except Exception:
+            pass
 
     def note_live_core_turn(self, context, event_id, *, active):
         if not isinstance(event_id, str) or not event_id:
@@ -200,7 +208,43 @@ class GroupReplyAdmission:
         key = [context.key, reason, event_id or [stamp(at), text]]
         return int(digest(key)[:16], 16) / (1 << 64) < probability
 
-    def observe(self, context, *, text, speaker_id, received_at, event_id=None):
+    def _lurking_settings(self, context, settings=None) -> tuple[bool, int]:
+        cfg = settings if isinstance(settings, dict) else {}
+        if "group_lurking_history_enabled" not in cfg or "group_lurking_persist_max_messages" not in cfg:
+            try:
+                from .participation import group_participation_settings
+                resolved = group_participation_settings(self.runtime, context)
+                if isinstance(resolved, dict):
+                    merged = dict(resolved)
+                    merged.update(cfg)
+                    cfg = merged
+            except Exception:
+                pass
+        enabled = bool(cfg.get("group_lurking_history_enabled", False))
+        raw_max = cfg.get("group_lurking_persist_max_messages", DEFAULT_PERSIST_MAX_MESSAGES)
+        persist_max = (
+            int(raw_max)
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool)
+            else DEFAULT_PERSIST_MAX_MESSAGES
+        )
+        return enabled, persist_max
+
+    def withdraw_observation(self, recall):
+        try:
+            if not self.lurking_buffer._schema_ready:
+                row = self.runtime.read_one(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+                    (LURKING_TABLE,),
+                )
+                if row is None:
+                    return
+            self.lurking_buffer.withdraw_message(recall)
+        except Exception:
+            pass
+
+    def observe(self, context, *, text, speaker_id, received_at, event_id=None, reply_ids=(),
+                speaker_name="", speaker_role="", components=None, media_refs=(), message_id="",
+                persist_max_messages=None, persist_lurking=False):
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return
@@ -211,6 +255,8 @@ class GroupReplyAdmission:
             self.observations[key] = deque(maxlen=MAX_OBSERVATIONS)
         item = {"kind": "member", "speaker_id": speaker_id,
                 "received_at": stamp(received_at), "text": clean_group_text(text)}
+        if speaker_name:
+            item["speaker_name"] = speaker_name
         if event_id is not None:
             item["event_id"] = event_id
         if item not in self.observations[key]:
@@ -219,6 +265,31 @@ class GroupReplyAdmission:
                 self._rhythm_key(context),
                 timestamp=received_at.timestamp(),
             )
+        if persist_lurking:
+            try:
+                reply_to = str(reply_ids[0]) if reply_ids else ""
+                self.lurking_buffer.record_member_message(
+                    context,
+                    event_id=event_id,
+                    message_id=message_id or (event_id or ""),
+                    speaker_id=speaker_id,
+                    speaker_name=speaker_name,
+                    speaker_role=speaker_role,
+                    text=str(text or ""),
+                    reply_to_id=reply_to,
+                    components=components,
+                    media_refs=media_refs,
+                    received_at=received_at,
+                    persist_max_messages=(
+                        int(persist_max_messages)
+                        if isinstance(persist_max_messages, int) and not isinstance(persist_max_messages, bool)
+                        else DEFAULT_PERSIST_MAX_MESSAGES
+                    ),
+                )
+            except StorageWriterBusyError:
+                raise
+            except Exception:
+                pass
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
@@ -556,6 +627,21 @@ class GroupReplyAdmission:
             elif stage == "completed" and saved["state"] != "completed":
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
+        if stage == "send_returned":
+            try:
+                lurking_enabled, persist_max = self._lurking_settings(context, settings=settings)
+                if lurking_enabled:
+                    bot_msg_id = str(platform_ids[0]).strip() if platform_ids else ""
+                    self.lurking_buffer.record_bot_reply(
+                        context,
+                        event_id=str(event_id or ""),
+                        message_id=bot_msg_id,
+                        text=str(text or "") if isinstance(text, str) else "",
+                        received_at=at,
+                        persist_max_messages=persist_max,
+                    )
+            except Exception:
+                pass
         if rhythm_record is not None:
             try:
                 from . import group_topic_gate
@@ -604,7 +690,24 @@ class GroupReplyAdmission:
         """Return this authorized window's bounded observations and native sends."""
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         reset = boundary(self.runtime, context.scope)
-        items = [dict(item) for item in self.observations.get(self._key(context), ())
+        key = self._key(context)
+        if key not in self.observations:
+            try:
+                lurking_enabled, _ = self._lurking_settings(context)
+                if lurking_enabled:
+                    warmed = self.lurking_buffer.load_recent_for_admission(
+                        context,
+                        at=at,
+                        limit=MAX_OBSERVATIONS,
+                        max_age_hours=max_age_hours,
+                    )
+                    if warmed:
+                        if len(self.observations) >= MAX_GROUPS:
+                            self.observations.pop(next(iter(self.observations)))
+                        self.observations[key] = deque(warmed[-MAX_OBSERVATIONS:], maxlen=MAX_OBSERVATIONS)
+            except Exception:
+                pass
+        items = [dict(item) for item in self.observations.get(key, ())
                  if (when := parse_moment(item.get("received_at"))) is not None
                  and 0 <= (at - when).total_seconds() <= max_age_hours * 3600
                  and (reset is None or stamp(when) > reset["reset_at"])]

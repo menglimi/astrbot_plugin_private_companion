@@ -35,6 +35,16 @@ class GroupFaceCaptureTests(unittest.TestCase):
     def test_raw_face_only_message_is_captured_as_an_expression(self):
         text = NativeGroupBridge._text_only_parts(
             mapping_event({"type": "face", "data": {"id": "13"}}), ROUTE)
+        self.assertIn("[QQ表情:呲牙#13]", text)
+
+    def test_raw_unknown_face_id_preserves_numeric_id(self):
+        text = NativeGroupBridge._text_only_parts(
+            mapping_event({"type": "face", "data": {"id": "478"}}), ROUTE)
+        self.assertIn("[QQ表情:478]", text)
+
+    def test_raw_face_without_id_or_label_falls_back_to_generic_marker(self):
+        text = NativeGroupBridge._text_only_parts(
+            mapping_event({"type": "face", "data": {}}), ROUTE)
         self.assertIn("[表情]", text)
 
     def test_raw_face_alongside_text_keeps_both(self):
@@ -42,17 +52,17 @@ class GroupFaceCaptureTests(unittest.TestCase):
             mapping_event({"type": "text", "data": {"text": "哈哈"}},
                           {"type": "face", "data": {"id": "13"}}), ROUTE)
         self.assertIn("哈哈", text)
-        self.assertIn("[表情]", text)
+        self.assertIn("[QQ表情:呲牙#13]", text)
 
     def test_native_face_only_message_is_captured_as_an_expression(self):
         text = NativeGroupBridge._text_only_parts(
             native_event(NS(type="Face", id="13")), ROUTE)
-        self.assertIn("[表情]", text)
+        self.assertIn("[QQ表情:呲牙#13]", text)
 
     def test_native_market_face_is_captured_as_an_expression(self):
         text = NativeGroupBridge._text_only_parts(
-            native_event(NS(type="Mface", id="1")), ROUTE)
-        self.assertIn("[表情]", text)
+            native_event(NS(type="Mface", id="1", summary="[开心]")), ROUTE)
+        self.assertIn("[QQ表情:开心#1]", text)
 
     def test_raw_sticker_image_is_captured_as_an_expression(self):
         text = NativeGroupBridge._text_only_parts(
