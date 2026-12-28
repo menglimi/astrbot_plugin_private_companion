@@ -16,6 +16,38 @@ VERSION = "conversation.group_context.v1"
 MAX_ITEMS = 16
 MAX_BYTES = 16384
 SCAN_LIMIT = 64
+GROUP_EAVESDROP_NON_RECIPIENT_HEADER = "【群聊旁听插话视角】"
+
+
+def build_group_eavesdrop_non_recipient_framing(
+    *,
+    channel: str,
+    enabled: bool,
+    is_directly_addressed: bool,
+    speaker_label: str = "",
+    talking_to: str = "",
+) -> str:
+    """Build concise Zone C non-recipient framing strictly for unmentioned group interjections.
+
+    Zero KV-Cache prefix impact: intended exclusively for Zone C ephemeral user-side
+    injection. Never emits on private chats, direct ``@bot`` mentions, or quoted
+    replies to the bot.
+    """
+    if not enabled or str(channel or "").strip().lower() != "group" or is_directly_addressed:
+        return ""
+    speaker = " ".join(str(speaker_label or "").split()).strip()[:48] or "群友"
+    target_hint = " ".join(str(talking_to or "").split()).strip()[:80]
+    relation = (
+        f"（对话对象：{target_hint}）"
+        if target_hint and "-> 你" not in target_hint and "->你" not in target_hint
+        else ""
+    )
+    return (
+        f"{GROUP_EAVESDROP_NON_RECIPIENT_HEADER}"
+        f"本轮触发消息是「{speaker}」在群里面向大家或他人说的话{relation}，并不是直接@你或在问你/针对你。"
+        "你只是顺耳听见后自然凑过来搭句茬：可以按角色性格随口吐槽、接梗、附和或轻声点评，"
+        "但不要把这句话当成对你的直接提问、挑衅或指责，也不必替自己解释辩解。"
+    )
 INSTRUCTION = (
     "当前是群聊，面向本群像熟人一样自然接话；current_group_speaker 标明本轮发言账号，group_conversation_history 保留各自账号与原时间，不同 speaker_id 代表不同成员，同名账号按 ID 区分，不串人、不把前人话头安到当前发言者身上。"
     "附件占位仅代表存在，以本轮实际可见的原图、音频与已展开正文为依据，缺材料时坦率随口问清。"

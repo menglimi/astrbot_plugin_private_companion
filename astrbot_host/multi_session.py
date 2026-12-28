@@ -2265,6 +2265,13 @@ class MultiHostSession:
                     wakeup = group_wakeup_settings(settings)
                     semantic_review = None
                     question = None
+                    interjection_runtime = (
+                        participation.interjection_runtime_policy(
+                            context, values=values, settings=settings, at=captured.at,
+                        )
+                        if hasattr(participation, "interjection_runtime_policy")
+                        else {}
+                    )
                     if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
                             and reason in ("", "question") and not continuation["limit_reached"]
                             and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))):
@@ -2294,6 +2301,7 @@ class MultiHostSession:
                                         "question_threshold": threshold,
                                         "interjection_enabled": values["enable_group_interjection"],
                                         "gray_zone_review": True,
+                                        **interjection_runtime,
                                     },
                                 },
                             }, application=self.application, at=captured.at)
@@ -2394,7 +2402,7 @@ class MultiHostSession:
                         and steering_runtime is not None
                         and steering_runtime.has_active_turn(steering_session_key)
                     ):
-                        from .core_reply_steering import format_steering_event_text
+                        from .core_reply_steering import extract_steering_attachments, format_steering_event_text
                         steer_mentioned_others = facts.get("mentioned_other_ids", ())
                         steer_display_names = (
                             cached_group_people(self.application, context, member_ids=steer_mentioned_others)[0]
@@ -2418,6 +2426,8 @@ class MultiHostSession:
                             explicit_mention_bot=bool(facts.get("mentioned")),
                             channel="group",
                             mentioned_other_ids=steer_mentioned_others,
+                            incoming_attachments=extract_steering_attachments(event),
+                            reply_snapshot=reply_snapshot,
                         )
                         if decision.interrupted:
                             steering_decision = {
@@ -2438,6 +2448,7 @@ class MultiHostSession:
                             "interjection_enabled": wakeup["group_wakeup_enabled"] and values["enable_group_interjection"],
                             "interest_probability": wakeup["group_wakeup_interest_probability"],
                             "cooldown_seconds": wakeup["group_wakeup_cooldown_seconds"],
+                            **interjection_runtime,
                             **({"mention_force_reply_enabled": True}
                                if values["mention_force_reply_enabled"] else {}),
                         },
@@ -2843,10 +2854,13 @@ class MultiHostSession:
                     else None
                 )
                 from .core_reply_steering import (
+                    apply_steered_merged_attachments_to_event,
                     apply_steered_merged_text_to_event,
                     apply_steering_intent_floor,
+                    extract_steering_attachments,
                     format_steering_event_text,
                 )
+                current_steering_attachments = extract_steering_attachments(event)
                 steering_initial_text = (
                     format_steering_event_text(
                         event,
@@ -2876,6 +2890,8 @@ class MultiHostSession:
                             explicit_mention_bot=bool((group_admission or {}).get("mentioned")),
                             channel="group" if is_group_scope else "private",
                             mentioned_other_ids=current_mentioned_other_ids,
+                            incoming_attachments=current_steering_attachments,
+                            reply_snapshot=getattr(plan, "reply_settings_snapshot", None) if plan is not None else None,
                         )
                         if steer_decision.interrupted:
                             pending_rerun = steering_runtime.consume_pending_rerun(
@@ -2899,6 +2915,21 @@ class MultiHostSession:
                                 update_group_text=is_group_scope,
                             )
                             apply_steered_merged_text_to_event(event, steering_merged_text)
+                        merged_added = apply_steered_merged_attachments_to_event(
+                            event,
+                            steering_handle.merged_attachments,
+                            source_events=steering_handle.merged_attachment_sources,
+                        )
+                        if (
+                            is_group_scope
+                            and isinstance(group_trigger, dict)
+                            and any(
+                                getattr(getattr(att, "type", None), "value", getattr(att, "type", None)) == "Image"
+                                or type(att).__name__ == "Image"
+                                for att in (*steering_handle.merged_attachments, *merged_added)
+                            )
+                        ):
+                            group_trigger["has_image"] = True
                     else:
                         steering_handle = steering_runtime.begin_turn(
                             steering_session_key,
@@ -2912,6 +2943,7 @@ class MultiHostSession:
                             initial_mentioned=bool((group_admission or {}).get("mentioned")),
                             primary_quote_anchor_id=captured.event_id,
                             initial_mentioned_other_ids=current_mentioned_other_ids,
+                            initial_attachments=current_steering_attachments,
                             enabled=steering_enabled,
                             tool_executor=tool_executor,
                         )
@@ -2971,8 +3003,9 @@ class MultiHostSession:
                     try:
                         from companion_v2.conversation.segmentation import SegmentationPolicy
                         from companion_v2.conversation.reply_settings import (
-                            GROUP, OUTBOUND_DEFAULTS, PRIVATE_TOOL_DEFAULTS, PRIVATE_TOOL_PROFILES,
-                            VOICE_FIELDS, outbound_settings, private_tool_groups_set,
+                            GROUP, GROUP_RHYTHM_DEFAULTS, OUTBOUND_DEFAULTS, PRIVATE_TOOL_DEFAULTS,
+                            PRIVATE_TOOL_PROFILES, VOICE_FIELDS, group_rhythm_settings,
+                            outbound_settings, private_tool_groups_set,
                             voice_policy as parse_voice_policy,
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
@@ -2986,6 +3019,14 @@ class MultiHostSession:
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
                                                  for name in OUTPUT_TEXT_FIELDS
                                                  if GROUP + "." + name in snapshot.values}
+                        rhythm_raw = {
+                            name: snapshot.values.get(GROUP + "." + name, default)
+                            for name, default in GROUP_RHYTHM_DEFAULTS.items()
+                        }
+                        try:
+                            presentation_settings.update(group_rhythm_settings(rhythm_raw))
+                        except Exception:
+                            presentation_settings.update(GROUP_RHYTHM_DEFAULTS)
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
                         group_tool_profile = profile if profile in ("lean", "standard", "full") else "full"
                         raw_private_profile = snapshot.values.get(
@@ -3556,6 +3597,8 @@ class MultiHostSession:
                         "steering_rerun": True,
                         "steering_merged_text": steering_merged_text,
                         "steering_interrupt_count": steering_handle.interrupt_count,
+                        **({"steering_merged_attachments": tuple(steering_handle.merged_attachments)}
+                           if steering_handle.merged_attachments else {}),
                         **({"steering_quote_anchor_id": steering_handle.primary_quote_anchor_id}
                            if steering_handle.primary_quote_anchor_id else {}),
                         "steering_initial_was_banter": steering_handle.initial_was_banter,
@@ -3813,6 +3856,43 @@ class MultiHostSession:
         except Exception as error:
             logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
             return None
+    def _resolve_inflight_burst_settings(self, context, snapshot=None) -> tuple[bool, float]:
+        from companion_v2.conversation.reply_settings import (
+            GROUP,
+            INFLIGHT_BURST_DEFAULTS,
+            inflight_burst_settings,
+        )
+
+        active_snapshot = snapshot
+        if active_snapshot is None and context is not None:
+            reply_settings_svc = getattr(getattr(self, "application", None), "reply_settings", None)
+            if reply_settings_svc is not None and callable(getattr(reply_settings_svc, "snapshot", None)):
+                try:
+                    active_snapshot = reply_settings_svc.snapshot(context.actor, context, self.now())
+                except Exception as error:
+                    logger.debug(
+                        "[CompanionV2] 在途合并窗口设置暂不可读，使用默认值 error_type=%s",
+                        type(error).__name__,
+                    )
+        values = getattr(active_snapshot, "values", None)
+        if not isinstance(values, Mapping):
+            return (
+                bool(INFLIGHT_BURST_DEFAULTS["inflight_same_sender_burst_merge_enabled"]),
+                float(INFLIGHT_BURST_DEFAULTS["inflight_same_sender_burst_window_seconds"]),
+            )
+        raw = {
+            name: values.get(GROUP + "." + name, default)
+            for name, default in INFLIGHT_BURST_DEFAULTS.items()
+        }
+        try:
+            normalized = inflight_burst_settings(raw)
+        except Exception:
+            normalized = dict(INFLIGHT_BURST_DEFAULTS)
+        return (
+            bool(normalized["inflight_same_sender_burst_merge_enabled"]),
+            float(normalized["inflight_same_sender_burst_window_seconds"]),
+        )
+
     def try_steer_inflight_turn(
         self,
         event,
@@ -3825,9 +3905,19 @@ class MultiHostSession:
         explicit_mention_bot: bool = False,
         channel: str = "",
         mentioned_other_ids=(),
+        same_sender_burst_merge_enabled: bool | None = None,
+        same_sender_burst_window_seconds: float | None = None,
+        incoming_attachments=(),
+        reply_snapshot=None,
     ):
         """Attempt pre-first-token steering against an active turn in this session."""
-        from .core_reply_steering import SteeringBlockReason, SteeringDecision
+        from .core_reply_steering import (
+            DEFAULT_INFLIGHT_BURST_MERGE_ENABLED,
+            SAME_SENDER_BURST_MERGE_WINDOW_SECONDS,
+            SteeringBlockReason,
+            SteeringDecision,
+            extract_steering_attachments,
+        )
         coordinator = getattr(self, "reply_steering", None)
         if coordinator is None:
             return SteeringDecision(
@@ -3850,6 +3940,17 @@ class MultiHostSession:
                     block_reason=SteeringBlockReason.SUPERSEDED,
                     defer_to_next_turn=False,
                 )
+        burst_enabled = same_sender_burst_merge_enabled
+        burst_window = same_sender_burst_window_seconds
+        if (burst_enabled is None or burst_window is None) and (context is not None or reply_snapshot is not None):
+            resolved_enabled, resolved_window = self._resolve_inflight_burst_settings(
+                context, snapshot=reply_snapshot,
+            )
+            if burst_enabled is None:
+                burst_enabled = resolved_enabled
+            if burst_window is None:
+                burst_window = resolved_window
+        effective_attachments = incoming_attachments if incoming_attachments else extract_steering_attachments(event)
         return coordinator.try_interrupt(
             key,
             sender_id=speaker_id,
@@ -3859,6 +3960,13 @@ class MultiHostSession:
             event=event,
             tool_executor=getattr(self.application, "_core_reply_tool_executor", None),
             mentioned_other_ids=mentioned_other_ids,
+            same_sender_burst_merge_enabled=bool(
+                DEFAULT_INFLIGHT_BURST_MERGE_ENABLED if burst_enabled is None else burst_enabled
+            ),
+            same_sender_burst_window_seconds=float(
+                SAME_SENDER_BURST_MERGE_WINDOW_SECONDS if burst_window is None else burst_window
+            ),
+            incoming_attachments=effective_attachments,
         )
 
     def _resolve_group_talk_value(self, settings, snapshot=None):

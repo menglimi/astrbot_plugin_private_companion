@@ -677,6 +677,8 @@ def decision_questions(facts, enabled_fields):
         )
         action["criteria"]["interject"] = "插话：作为群友自然顺口接一句或吐槽，不端架子、不强行总结。"
         action["criteria"]["silent"] = "旁听：没必要接话、话题与己无关或别人聊得正热闹，安静看屏。"
+    if policy.get("dynamic_decay_enabled") is True and policy.get("interjection_enabled") is not False:
+        questions["reply_now"] = deepcopy(GROUP_REPLY_NOW_QUESTION["reply_now"])
     if policy.get("gray_zone_review"):
         action["instructions"] += (
             "这是接近规则阈值的候选。用本群最近谁对谁说过什么来理解指代；"
@@ -788,7 +790,8 @@ def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None =
         if policy:
             model["group_participation_policy"] = {key: policy[key] for key in (
                 "question_enabled", "interjection_enabled", "mention_force_reply_enabled",
-                "question_threshold", "cooldown_seconds", "peer_framing_enabled") if key in policy}
+                "question_threshold", "cooldown_seconds", "peer_framing_enabled",
+                "dynamic_decay_enabled", "style_preset", "reply_now_threshold") if key in policy}
         if policy.get("peer_framing_enabled") is True:
             persona_summary = str(facts.get("persona_summary") or "").strip()[:300]
             if persona_summary:
@@ -1466,4 +1469,61 @@ def render_post_gen_still_fits_state(
         "new_group_messages": recent,
     }
     return json.dumps({"facts": facts, "decision_fields": ["still_fits"]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+GROUP_REPLY_NOW_QUESTION = {
+    "reply_now": {
+        "type": "choice",
+        "instructions": (
+            "作为这个群里熟悉的普通成员（而非客服助手），结合最近群聊氛围、话题趣味、角色性格和近期参与频次，"
+            "判断此刻顺口接一句吐槽、接梗或轻度共情是否自然得体。"
+            "别人在 1v1 专聊、话题已收尾或刚插过多次话时选 stay_silent；真正有梗、有共鸣或顺口搭话很自然时选 reply_now。"
+        ),
+        "criteria": {
+            "reply_now": "作为熟悉群友此刻顺口接一句、吐槽或轻度共情很自然，不抢戏也不突兀。",
+            "stay_silent": "话题与己无关、别人在 1v1 互聊、话题已结束或近期发言够多了，安静旁听更自然。",
+        },
+    }
+}
+
+
+def group_reply_now_question() -> dict:
+    return deepcopy(GROUP_REPLY_NOW_QUESTION)
+
+
+def render_group_reply_now_state(
+    current_text: str,
+    *,
+    talking_to: str = "",
+    recent_group_messages=(),
+    recent_initiations_count: int = 0,
+    style_preset: str = "tsundere_restrained",
+    persona_summary: str = "",
+    context_limits: Mapping[str, Any] | None = None,
+) -> str:
+    """Render bounded group context for Laya ``reply_now`` naturalness scoring."""
+    msg_limit = _ctx_limit_int(context_limits, "group_messages", 12)
+    msg_chars = _ctx_limit_int(context_limits, "group_msg_chars", 240)
+    recent = []
+    for item in (recent_group_messages or ())[-msg_limit:]:
+        if isinstance(item, Mapping):
+            speaker = str(item.get("display_name") or item.get("speaker") or item.get("speaker_id") or "")[:32]
+            text = str(item.get("text") or "")[:msg_chars]
+            if text:
+                recent.append(f"{speaker}: {text}" if speaker else text)
+        elif isinstance(item, str) and item.strip():
+            recent.append(item.strip()[:msg_chars])
+    facts: dict[str, Any] = {
+        "scope_kind": "group",
+        "user_text": str(current_text or "")[:800],
+        "recent_initiations_count": max(0, int(recent_initiations_count or 0)),
+        "style_preset": str(style_preset or "tsundere_restrained")[:32],
+        "recent_group_messages": recent,
+    }
+    if str(talking_to or "").strip():
+        facts["talking_to"] = str(talking_to).strip()[:120]
+    if str(persona_summary or "").strip():
+        facts["persona_summary"] = str(persona_summary).strip()[:300]
+    return json.dumps({"facts": facts, "decision_fields": ["reply_now"]},
                       ensure_ascii=False, separators=(",", ":"))

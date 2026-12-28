@@ -1938,7 +1938,20 @@ def _decision_from_result(document: dict, enabled_fields=None) -> LayaDecision:
     # Laya's calibrated action probability is transport metadata, not a new
     # decision field. Prefer `answer_confidence`; the strict SystemOne wire
     # contract may retain only the full `probabilities` map for choice answers.
-    return replace(decision, action_confidence=_action_answer_confidence(answers.get("action")))
+    extra_kwargs: dict[str, Any] = {"action_confidence": _action_answer_confidence(answers.get("action"))}
+    raw_reply_now = answers.get("reply_now")
+    rn_choice = _extract_choice_value(raw_reply_now)
+    if rn_choice in ("reply_now", "stay_silent"):
+        extra_kwargs["reply_now"] = rn_choice
+        rn_conf: float | None = None
+        if isinstance(raw_reply_now, dict):
+            probs = raw_reply_now.get("probabilities")
+            if isinstance(probs, dict) and "reply_now" in probs:
+                rn_conf = _real_probability(probs.get("reply_now"))
+        if rn_conf is None and rn_choice == "reply_now":
+            rn_conf = _action_answer_confidence(raw_reply_now)
+        extra_kwargs["reply_now_confidence"] = rn_conf
+    return replace(decision, **extra_kwargs)
 
 
 _FLOAT32_PROB_EDGE_EPS = 1e-4

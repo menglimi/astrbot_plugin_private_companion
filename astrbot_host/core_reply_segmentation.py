@@ -67,6 +67,7 @@ from .core_reply_presentation import (
 from .core_reply_steering import (
     SteeringInterruptedError,
     claim_steering_first_bubble,
+    evaluate_post_gen_freshness_gate,
     get_steering_handle,
     is_steering_aborted,
     iter_stream_with_steering,
@@ -1165,6 +1166,173 @@ async def _part_pacing(event, core, state, part):
     yield
 
 
+def _is_group_turn_directly_addressed(prepared: Mapping[str, Any] | None) -> bool:
+    if not isinstance(prepared, Mapping):
+        return True
+    trigger = prepared.get("group_trigger")
+    if isinstance(trigger, Mapping):
+        if trigger.get("mentioned") or trigger.get("quoted_bot") or trigger.get("native_wakeup"):
+            return True
+    admission = prepared.get("group_admission")
+    if isinstance(admission, Mapping):
+        reason = str(admission.get("reason") or "").strip().lower()
+        if reason in {"mention", "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}:
+            return True
+    return False
+
+
+def _collect_new_group_messages_for_freshness(event, prepared: Mapping[str, Any], core: Mapping[str, Any]) -> tuple[list[Any], float]:
+    """Collect live new human group messages arrived since turn start + generation elapsed seconds."""
+    import time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    from .core_reply_outbound import (
+        GROUP_INBOUND_MONOTONIC_EXTRA,
+        GROUP_INBOUND_SEQ_EXTRA,
+        _group_scroll_key,
+        group_scroll_distance_tracker,
+    )
+
+    explicit_new = core.get("_post_gen_new_group_messages") or prepared.get("freshness_new_messages")
+    new_msgs: list[Any] = list(explicit_new) if isinstance(explicit_new, (list, tuple)) else []
+    getter = getattr(event, "get_extra", None)
+    inbound_seq = (
+        prepared.get("group_inbound_seq")
+        if type(prepared.get("group_inbound_seq")) is int
+        else (getter(GROUP_INBOUND_SEQ_EXTRA) if callable(getter) else None)
+    )
+    if not new_msgs and type(inbound_seq) is int and inbound_seq > 0:
+        scroll_key = _group_scroll_key(event, prepared)
+        if scroll_key:
+            new_msgs = group_scroll_distance_tracker().new_human_messages_since(
+                scroll_key,
+                inbound_seq=inbound_seq,
+                limit=8,
+            )
+
+    explicit_elapsed = core.get("_post_gen_elapsed_seconds")
+    if isinstance(explicit_elapsed, (int, float)) and not isinstance(explicit_elapsed, bool):
+        elapsed = max(0.0, float(explicit_elapsed))
+    else:
+        started_mono = core.get("_turn_started_monotonic")
+        if not isinstance(started_mono, (int, float)):
+            started_mono = getter(GROUP_INBOUND_MONOTONIC_EXTRA) if callable(getter) else None
+        if isinstance(started_mono, (int, float)):
+            elapsed = max(0.0, _time.monotonic() - float(started_mono))
+        else:
+            native = prepared.get("native_input")
+            received_at = getattr(native, "at", None)
+            if isinstance(received_at, _dt) and received_at.tzinfo is not None:
+                elapsed = max(0.0, (_dt.now(_tz.utc) - received_at).total_seconds())
+            else:
+                elapsed = 0.0
+    return new_msgs, elapsed
+
+
+def _resolve_freshness_laya_evaluator(prepared: Mapping[str, Any], core: Mapping[str, Any]):
+    evaluator = core.get("_freshness_laya_evaluator") or prepared.get("freshness_laya_evaluator")
+    if callable(evaluator):
+        return evaluator
+    decision_service = prepared.get("_laya_bundle_service")
+    app = core.get("application") or prepared.get("application")
+    if decision_service is None and app is not None:
+        decision_service = getattr(app, "decision", None)
+    if decision_service is None and app is not None:
+        tools = getattr(app, "tools", None)
+        decision_service = getattr(tools, "decision", None)
+    if decision_service is None and app is not None:
+        resolver = getattr(app, "laya_decision_resolver", None)
+        if callable(resolver):
+            try:
+                decision_service = resolver(prepared.get("context"))
+            except Exception:
+                decision_service = None
+    if decision_service is not None:
+        classify_fn = getattr(decision_service, "classify_questions", None)
+        if callable(classify_fn):
+            async def _classify_freshness(state_json: str, questions: dict[str, Any]):
+                return await classify_fn(
+                    state_json,
+                    questions,
+                    logical_source="post_gen_freshness_gate",
+                )
+
+            _classify_freshness._laya_service = decision_service  # type: ignore[attr-defined]
+            return _classify_freshness
+    return None
+
+
+async def run_post_gen_freshness_gate_for_event(
+    event,
+    draft_reply: str,
+    *,
+    core: dict[str, Any] | None = None,
+    prepared: Mapping[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+) -> bool:
+    """Run ``evaluate_post_gen_freshness_gate`` pre-TTS & pre-bubble-1; return True to keep sending.
+
+    When the gate rejects a stale draft, marks ``silent_suppressed=True``, cancels any
+    pending voice prefetch, and ensures 0 text AND 0 voice are emitted.
+    """
+    active_core = core if isinstance(core, dict) else (
+        event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    )
+    if not isinstance(active_core, dict):
+        return True
+    if active_core.get("_post_gen_freshness_checked"):
+        return not bool(active_core.get("post_gen_freshness_discarded"))
+    active_prepared = prepared if isinstance(prepared, Mapping) else active_core.get("prepared")
+    if not isinstance(active_prepared, Mapping) or active_prepared.get("channel") != "group":
+        return True
+    pres = active_prepared.get("presentation_settings")
+    pres = pres if isinstance(pres, Mapping) else {}
+    enabled = bool(pres.get("group_post_gen_freshness_gate_enabled", False))
+    if not enabled or _is_group_turn_directly_addressed(active_prepared):
+        return True
+    seg_state = state if isinstance(state, dict) else (
+        active_core.get("_reply_segmentation") or active_core.get("_group_segmentation")
+    )
+    first_emitted = bool(isinstance(seg_state, Mapping) and int(seg_state.get("sent") or 0) > 0)
+    new_msgs, elapsed = _collect_new_group_messages_for_freshness(event, active_prepared, active_core)
+    evaluator = _resolve_freshness_laya_evaluator(active_prepared, active_core)
+    trigger_text = str(
+        active_prepared.get("text")
+        or getattr(active_prepared.get("native_input"), "text", "")
+        or getattr(event, "message_str", "")
+        or ""
+    )
+    decision = await evaluate_post_gen_freshness_gate(
+        draft_reply=draft_reply,
+        new_group_messages=new_msgs,
+        generation_elapsed_seconds=elapsed,
+        enabled=True,
+        scope_kind="group",
+        first_bubble_emitted=first_emitted,
+        trigger_text=trigger_text,
+        laya_evaluator=evaluator,
+        state=active_core,
+    )
+    active_core["_post_gen_freshness_checked"] = True
+    active_core["_post_gen_freshness_decision"] = decision
+    if not decision.keep:
+        active_core["silent_suppressed"] = True
+        active_core["post_gen_freshness_discarded"] = True
+        if isinstance(seg_state, dict):
+            seg_state["stopped"] = True
+        try:
+            await cancel_core_voice_segment_prefetch(active_core)
+        except Exception:
+            pass
+        logger.info(
+            "[CompanionV2] 群聊发前时效新鲜度复核丢弃过时草稿 reason=%s new_msgs=%d elapsed=%.1fs",
+            decision.reason,
+            len(new_msgs),
+            elapsed,
+        )
+        return False
+    return True
+
+
 async def _send_part(event, state, part, args=(), kwargs=None):
     from .core_reply import private_reply_interrupted
 
@@ -1173,6 +1341,11 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         if core.get("silent_suppressed"):
             state["stopped"] = True
         return None
+    if int(state.get("sent") or 0) == 0:
+        draft_text = part if isinstance(part, str) else sent_core_text(part)
+        if not await run_post_gen_freshness_gate_for_event(event, draft_text, core=core, state=state):
+            state["stopped"] = True
+            return None
     try:
         from .core_reply import _message_has_media
         async with _part_pacing(event, core, state, part):
@@ -1344,6 +1517,19 @@ def core_stream_requires_buffering(event):
         from .core_reply_reaction_delivery import reaction_delivery_mode
         if reaction_delivery_mode(reaction) == "separate_before":
             return True
+    # Unmentioned group first-bubble pre-TTS buffer: hold draft until freshness gate
+    # & voluntary silence checks complete so stale/silent drafts emit 0 text AND 0 voice.
+    # Mentioned/quoted replies bypass buffering for snappy low-TTFB responsiveness.
+    pres = prepared.get("presentation_settings")
+    pres = pres if isinstance(pres, Mapping) else {}
+    from companion_v2.conversation.group_view_rhythm import should_buffer_unmentioned_group_first_bubble
+    if should_buffer_unmentioned_group_first_bubble(
+        channel=str(prepared.get("channel") or ""),
+        freshness_gate_enabled=bool(pres.get("group_post_gen_freshness_gate_enabled", False)),
+        voluntary_silence_enabled=bool(pres.get("group_voluntary_silence_enabled", False)),
+        is_directly_addressed=_is_group_turn_directly_addressed(prepared),
+    ):
+        return True
     return False
 
 
@@ -2060,6 +2246,15 @@ async def send_managed_core_stream(event, generator):
                 ),
             )
             if buffered is None:
+                return None
+            # Run post-generation freshness gate BEFORE TTS extraction & bubble sending
+            # so stale drafts emit 0 text AND 0 voice (zero wasted TTS calls!).
+            buffered_draft_text = sent_core_text(buffered)
+            if not await run_post_gen_freshness_gate_for_event(
+                event, buffered_draft_text, core=core, prepared=prepared, state=state
+            ):
+                if state is not None:
+                    state["stopped"] = True
                 return None
             buffered = capture_core_voice_message(event, buffered)
             voice_policy = prepared.get("voice_reply_policy")

@@ -135,6 +135,7 @@ PASSIVE_POSTURE_CHOICES = frozenset({
     "brief_ack",
 })
 STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
+GROUP_REPLY_NOW_CHOICES = frozenset({"reply_now", "stay_silent"})
 VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
 MULTIMODAL_GATE_CHOICES = {
     "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,

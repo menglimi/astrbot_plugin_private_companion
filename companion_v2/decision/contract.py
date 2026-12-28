@@ -58,9 +58,13 @@ class LayaDecision:
     # `answer_confidence` (or `probabilities[choice]` on strict SystemOne).
     # Kept outside `document()` so the decision contract remains numeric-free.
     action_confidence: float | None = None
+    # Optional dynamic group interjection naturalness verdict (`reply_now` / `stay_silent`)
+    # plus its calibrated probability mass on `reply_now` (kept outside `document()`).
+    reply_now: str | None = None
+    reply_now_confidence: float | None = None
 
     def document(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "turn_state": self.turn_state,
             "action": self.action,
             "reply_intent": self.reply_intent,
@@ -70,6 +74,9 @@ class LayaDecision:
             "tool_need": self.tool_need,
             "reason_codes": list(self.reason_codes),
         }
+        if self.reply_now is not None:
+            doc["reply_now"] = self.reply_now
+        return doc
 
 
 def _enum(data: dict[str, Any], key: str, values: frozenset[str]) -> str:

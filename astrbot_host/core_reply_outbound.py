@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import logging
 import re
 import time
+from typing import Any
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
@@ -34,7 +35,7 @@ from companion_v2.expression.sticker_aesthetic_gate import (
     filter_aesthetically_aligned_borrowed_stickers,
 )
 from companion_v2.foundation.refs import ScopeKind
-from .core_reply import sent_core_text
+from .core_reply import CORE_REPLY_CONTEXT_EXTRA, sent_core_text
 from .core_reply_presentation import CONTROL_TYPES
 
 
@@ -93,23 +94,90 @@ class GroupScrollDistanceTracker:
         self._history_limit = max(16, int(history_limit))
         self._seqs: OrderedDict[str, int] = OrderedDict()
         self._history: dict[str, deque[tuple[int, str, bool]]] = {}
+        self._snippets: dict[str, deque[dict[str, Any]]] = {}
+        self._message_seqs: dict[str, OrderedDict[str, int]] = {}
 
-    def observe_message(self, group_key: str, *, sender_id: str = "", is_bot: bool = False) -> int:
+    def observe_message(
+        self,
+        group_key: str,
+        *,
+        message_id: str = "",
+        sender_id: str = "",
+        is_bot: bool = False,
+        now=None,
+        text: str = "",
+        display_name: str = "",
+    ) -> int:
         key = str(group_key or "").strip()
         if not key:
             return 0
+        mid = str(message_id or "").strip()
+        msg_map = self._message_seqs.get(key)
+        if msg_map is None:
+            msg_map = OrderedDict()
+            self._message_seqs[key] = msg_map
+        if mid and mid in msg_map:
+            return msg_map[mid]
         seq = self._seqs.get(key, 0) + 1
         self._seqs[key] = seq
         self._seqs.move_to_end(key)
+        if mid:
+            msg_map[mid] = seq
+            if len(msg_map) > self._history_limit:
+                msg_map.popitem(last=False)
         history = self._history.get(key)
         if history is None:
             history = deque(maxlen=self._history_limit)
             self._history[key] = history
         history.append((seq, str(sender_id or "").strip(), bool(is_bot)))
+        snippets = self._snippets.get(key)
+        if snippets is None:
+            snippets = deque(maxlen=self._history_limit)
+            self._snippets[key] = snippets
+        clean_text = " ".join(str(text or "").split()).strip()[:240]
+        clean_name = " ".join(str(display_name or "").split()).strip()[:48]
+        ts = time.monotonic() if now is None else now
+        snippets.append(
+            {
+                "seq": seq,
+                "speaker_id": str(sender_id or "").strip(),
+                "display_name": clean_name,
+                "text": clean_text,
+                "is_bot": bool(is_bot),
+                "monotonic_ts": float(ts) if isinstance(ts, (int, float)) else time.monotonic(),
+            }
+        )
         while len(self._seqs) > self._max_groups:
             evicted_key, _ = self._seqs.popitem(last=False)
             self._history.pop(evicted_key, None)
+            self._snippets.pop(evicted_key, None)
+            self._message_seqs.pop(evicted_key, None)
         return seq
+
+    def new_human_messages_since(
+        self,
+        group_key: str,
+        *,
+        inbound_seq: int,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return bounded non-bot messages observed strictly after ``inbound_seq``."""
+        key = str(group_key or "").strip()
+        if not key or inbound_seq <= 0:
+            return []
+        snippets = self._snippets.get(key)
+        if not snippets:
+            return []
+        out = [
+            {
+                "speaker_id": item["speaker_id"],
+                "display_name": item["display_name"] or item["speaker_id"],
+                "text": item["text"],
+            }
+            for item in snippets
+            if item["seq"] > inbound_seq and not item["is_bot"] and item["text"]
+        ]
+        return out[-max(1, int(limit)):]
 
     def current_seq(self, group_key: str) -> int:
         key = str(group_key or "").strip()
@@ -152,9 +220,73 @@ class GroupScrollDistanceTracker:
     def clear(self) -> None:
         self._seqs.clear()
         self._history.clear()
+        self._snippets.clear()
+        self._message_seqs.clear()
 
 
 _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
+
+from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
+
+_SAME_TARGET_REPLY_TRACKER = _SameTargetReplyTracker()
+
+
+def same_target_reply_tracker() -> _SameTargetReplyTracker:
+    """Return the process-wide bounded tracker for same-target anti-repeat reminders."""
+    return _SAME_TARGET_REPLY_TRACKER
+
+
+def record_same_target_reply_confirmed(
+    event,
+    text: str,
+    *,
+    anchor_id: str = "",
+) -> bool:
+    """Record confirmed outbound text for same-target anti-repeat only when opted in.
+
+    Aggregates multi-bubble replies sent for the same ``(scope_key, target_id)``
+    within the turn instead of overwriting earlier bubbles with only the last one.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    prepared = core.get("prepared") if isinstance(core, Mapping) else None
+    if not isinstance(prepared, Mapping):
+        return False
+    outbound = prepared.get("outbound_settings")
+    pres = prepared.get("presentation_settings")
+    enabled = bool(
+        (isinstance(outbound, Mapping) and outbound.get("same_target_antirepeat_enabled") is True)
+        or (isinstance(pres, Mapping) and pres.get("same_target_antirepeat_enabled") is True)
+    )
+    if not enabled:
+        return False
+    pending_anchor = core.get("_same_target_pending_anchor") if isinstance(core, Mapping) else None
+    scope_key = ""
+    target_id = str(anchor_id or "").strip()
+    if isinstance(pending_anchor, tuple) and len(pending_anchor) == 2:
+        scope_key = str(pending_anchor[0] or "").strip()
+        if not target_id:
+            target_id = str(pending_anchor[1] or "").strip()
+    if not scope_key:
+        scope_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+    if not target_id:
+        target_id = str(prepared.get("event_id") or "").strip()
+    if not (scope_key and target_id):
+        return False
+    aggregated = cleaned
+    if isinstance(core, dict):
+        sent_by_target = core.setdefault("_same_target_sent_bubbles", {})
+        if isinstance(sent_by_target, dict):
+            key = (scope_key, target_id)
+            parts = sent_by_target.setdefault(key, [])
+            if isinstance(parts, list):
+                parts.append(cleaned)
+                aggregated = " ".join(parts)
+    _SAME_TARGET_REPLY_TRACKER.record(scope_key, target_id, aggregated)
+    return True
 
 
 def group_scroll_distance_tracker() -> GroupScrollDistanceTracker:
@@ -184,7 +316,23 @@ def observe_group_arrival(event, context, message_id, received_at):
         return
     sender_id = str(event.get_sender_id() or "").strip()
     is_bot = sender_id == str(context.scope.account_id)
-    seq = _GROUP_SCROLL_TRACKER.observe_message(key, sender_id=sender_id, is_bot=is_bot)
+    raw_text = str(getattr(event, "message_str", "") or "").strip()
+    sender_name = ""
+    name_getter = getattr(event, "get_sender_name", None)
+    if callable(name_getter):
+        try:
+            sender_name = str(name_getter() or "").strip()
+        except Exception:
+            sender_name = ""
+    seq = _GROUP_SCROLL_TRACKER.observe_message(
+        key,
+        message_id=str(message_id),
+        sender_id=sender_id,
+        is_bot=is_bot,
+        now=received_at,
+        text=raw_text,
+        display_name=sender_name,
+    )
     event.set_extra(GROUP_SCROLL_KEY_EXTRA, key)
     event.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq)
     event.set_extra(
@@ -211,7 +359,11 @@ def _group_scroll_key(event, prepared):
 def observe_group_send(event, state, message_id):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
-        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared), is_bot=True)
+        _GROUP_SCROLL_TRACKER.observe_message(
+            _group_scroll_key(event, prepared),
+            message_id=str(message_id),
+            is_bot=True,
+        )
 
 
 def _has_intervening_other_speaker(event, prepared, *, target_sender_id: str = "") -> bool:
@@ -991,14 +1143,58 @@ def prepare_core_reply_outbound_message(
         ):
             clarity_forced_quote = anchor_id
 
+    private_burst_quote = ""
+    if (
+        not forced_media_quote
+        and not (native_quote or (plan.quote if plan else ""))
+        and prepared.get("channel") == "private"
+        and settings.get("private_burst_probabilistic_quote_enabled") is True
+        and anchor_id
+        and text.strip()
+        and is_first_for_route
+        and not has_behavior_plan
+    ):
+        from companion_v2.conversation.group_view_rhythm import should_attach_private_burst_quote
+
+        debounced_inputs = prepared.get("debounced_inputs")
+        explicit_burst = prepared.get("private_burst_count")
+        burst_count = (
+            int(explicit_burst)
+            if type(explicit_burst) is int and explicit_burst >= 1
+            else (len(debounced_inputs) if isinstance(debounced_inputs, (list, tuple)) and len(debounced_inputs) >= 1 else 1)
+        )
+        priv_distance = (
+            int(prepared["private_target_distance"])
+            if type(prepared.get("private_target_distance")) is int and prepared["private_target_distance"] >= 0
+            else (max(0, burst_count - 1) if burst_count >= 2 else 0)
+        )
+        priv_seed = str(prepared.get("quote_seed_key") or f"priv:{prepared.get('event_id', '')}:{anchor_id}")
+        attach_priv, _priv_prob = should_attach_private_burst_quote(
+            seed_key=priv_seed,
+            target_id=anchor_id,
+            previous_burst=burst_count,
+            target_distance=priv_distance,
+            reply_chars=len("".join(text.split())),
+            prev_was_self=bool(prepared.get("prev_private_message_was_self", False)),
+            elapsed_seconds=float(latency_seconds or 0.0),
+        )
+        if attach_priv:
+            private_burst_quote = anchor_id
+
     quote_id = (
         native_quote
         or (plan.quote if plan else "")
         or forced_media_quote
         or adaptive_quote
         or clarity_forced_quote
+        or private_burst_quote
     )
     output = list(chain)
+
+    if anchor_id and text.strip() and settings.get("same_target_antirepeat_enabled") is True and isinstance(core, dict):
+        scope_id_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+        if scope_id_key:
+            core["_same_target_pending_anchor"] = (scope_id_key, anchor_id)
 
     # Optional bundled image+text delivery: if an auto_send image was deferred
     # to coalesce with the first visible text segment, attach it here cleanly.

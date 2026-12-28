@@ -63,13 +63,37 @@ window.CompanionExperiencePresets = (() => {
     { value: 2, label: "保守 2 次/天（旧默认）" },
     { value: 4, label: "适中 4 次/天" },
     { value: 6, label: "自然 6 次/天（推荐）" },
-    { value: 10, label: "活跃 10 次/天" },
+    { value: 10, label: "傲娇克制 10 次/天（软上限）" },
+    { value: 18, label: "自然群友 18 次/天" },
+    { value: 32, label: "活跃接梗 32 次/天" },
   ]);
   const INTERJECT_INTERVAL_OPTIONS = Object.freeze([
     { value: 180, label: "180 分钟（旧默认）" },
     { value: 60, label: "60 分钟（温和）" },
     { value: 45, label: "45 分钟（推荐）" },
+    { value: 18, label: "18 分钟（傲娇克制基准）" },
     { value: 20, label: "20 分钟（活跃群）" },
+    { value: 8, label: "8 分钟（高频热群）" },
+  ]);
+  const INTERJECT_STYLE_PRESET_OPTIONS = Object.freeze([
+    { value: "tsundere_restrained", label: "傲娇高冷克制档（推荐 · ~10次/天 · 18分钟动态衰减）" },
+    { value: "natural_peer", label: "自然群友档（~18次/天 · 8分钟动态衰减）" },
+    { value: "lively_peer", label: "活跃接梗档（~32次/天 · 3分钟动态衰减）" },
+    { value: "classic", label: "经典静态（旧默认）" },
+    { value: "custom", label: "自定义（按自由参数生效）" },
+  ]);
+  const INFLIGHT_BURST_WINDOW_OPTIONS = Object.freeze([
+    { value: 6, label: "6 秒（快速收口）" },
+    { value: 10, label: "10 秒（推荐）" },
+    { value: 15, label: "15 秒（宽容思考）" },
+    { value: 25, label: "25 秒（慢打字）" },
+    { value: 45, label: "45 秒（超长补图）" },
+  ]);
+  const REPLY_NOW_THRESHOLD_OPTIONS = Object.freeze([
+    { value: 0.45, label: "0.45（较积极）" },
+    { value: 0.58, label: "0.58（均衡标准）" },
+    { value: 0.62, label: "0.62（傲娇克制推荐）" },
+    { value: 0.72, label: "0.72（高度克制）" },
   ]);
   const REPEAT_INTERRUPT_MODE_OPTIONS = Object.freeze([
     { value: "hybrid", label: "混合模式（推荐 · 人设即兴 + 预热池零延迟兜底）" },
@@ -231,6 +255,18 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true,
         aliases: ["群友视角", "同辈视角", "Laya同辈视角", "去审题感", "peer_framing"],
         note: "让 Laya 以同群群友而非后台客服的视角理解上下文与接话时机。" }),
+    field(REPLY, "group_eavesdrop_non_recipient_framing_enabled", "群聊非点名旁听防误认护栏（Zone C）", true, false,
+      { tier: "advanced", groupOnly: true,
+        aliases: ["非点名旁听护栏", "群聊防误认", "似是而非", "防自证", "旁听非收件人"],
+        note: "仅在未点名主动群聊插话时注明原句是对群友说的而非质问你，自然接梗吐槽而不防御自证；零前缀缓存影响。" }),
+    field(REPLY, "inflight_same_sender_burst_merge_enabled", "10 秒同发送者在途连发取消合并", true, false,
+      { tier: "advanced",
+        aliases: ["同发送者在途合并", "10秒连发合并", "在途取消合并", "连发补图合并"],
+        note: "首条文字与语音发出前，同一人连续补发文字或图片时取消旧草稿并合并为一轮完整回应，告别分叉连回。" }),
+    field(REPLY, "same_target_antirepeat_enabled", "同对象二次跟进防复读提醒（Zone C）", true, false,
+      { tier: "advanced",
+        aliases: ["同对象防复读", "二次跟进防复读", "防复读提醒"],
+        note: "短时间再次回应同一人时提醒顺着新信息推进、避免复读刚说过的话，零前缀缓存影响。" }),
     field(REPLY, "passive_cadence_opener_diversity_enabled", "日常回复开场句式自然去重", true, false,
       { tier: "advanced", requires: ["passive_cadence_enabled"],
         aliases: ["开场去重", "防固定开头", "开场句式多样性", "句式去重", "opener_diversity"],
@@ -315,6 +351,15 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用话题联想幅度。" }),
     extra(REPLY, "group_attention_anchor_policy", "群聊话题回扣策略（覆盖）", "balanced",
       { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用收束方式。" }),
+    extra(REPLY, "inflight_same_sender_burst_window_seconds", "同发送者在途连发合并窗口（秒）", 10,
+      { tier: "expert", choices: INFLIGHT_BURST_WINDOW_OPTIONS,
+        requires: ["inflight_same_sender_burst_merge_enabled"],
+        aliases: ["连发合并窗口", "在途合并秒数", "10秒连发窗口"],
+        note: "允许取消未发草稿并合并同发送者补充的时间窗口（0–60 秒，默认 10 秒）。" }),
+    extra(REPLY, "private_burst_probabilistic_quote_enabled", "私聊多条连发概率引用定位", true,
+      { tier: "advanced", privateOnly: true, requires: ["reply_quote_enabled"],
+        aliases: ["私聊连发引用", "概率引用定位", "私聊多条连发概率引用"],
+        note: "私聊对方连发多条消息时，回应较早那一条按概率自动附上引用定位；单问单答几乎不打扰。" }),
     extra(REPLY, "group_air_guard_enabled", "群聊空气护栏", true, { tier: "advanced", groupOnly: true }),
     extra(REPLY, "reply_quote_group_enabled", "群聊内启用引用", true,
       { tier: "advanced", groupOnly: true, requires: ["reply_quote_enabled"] }),
@@ -345,6 +390,21 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true,
         aliases: ["新鲜度复核", "时效复核", "生成后复核", "still_fits", "防过时回复"],
         note: "长回复生成完毕发出前再次确认原话题是否已被刷走，避免硬发一句已过时的旧答。" }),
+    extra(GROUP_PART, "group_interject_style_preset", "群聊主动插话风格档位（傲娇高冷克制档）", "tsundere_restrained",
+      { tier: "advanced", groupOnly: true, choices: INTERJECT_STYLE_PRESET_OPTIONS,
+        requires: ["enable_group_interjection"],
+        aliases: ["主动插话风格档位", "傲娇高冷克制档", "tsundere_restrained", "群聊插话预设", "group_interject_style_preset"],
+        note: "默认经典静态兼容旧配置；推荐「傲娇高冷克制档」（约 10 次/天软上限 + 18 分钟基准冷却 + 动态衰减 + reply_now 自然度门槛）。" }),
+    extra(GROUP_PART, "group_interject_dynamic_decay_enabled", "群聊主动插话动态衰减冷却", true,
+      { tier: "advanced", groupOnly: true,
+        requires: ["enable_group_interjection"],
+        aliases: ["动态衰减冷却", "插话动态衰减", "软上限", "dynamic_decay", "group_interject_dynamic_decay_enabled"],
+        note: "按近期插话频次指数拉长冷却并在超过软上限后平滑抬高自然度门槛，告别死板硬锁死。" }),
+    extra(GROUP_PART, "group_interject_reply_now_threshold", "群聊此刻插话自然度门槛（reply_now）", 0.62,
+      { tier: "expert", groupOnly: true, choices: REPLY_NOW_THRESHOLD_OPTIONS,
+        requires: ["enable_group_interjection"],
+        aliases: ["此刻插话自然度门槛", "reply_now", "Laya 插话自然度", "group_interject_reply_now_threshold"],
+        note: "Laya 评估当前这句是否适合此刻自然插话的门槛（0.15–0.95，傲娇克制档推荐 0.62）。" }),
     extra(GROUP_PART, "group_interject_max_daily", "群聊每日主动插话额度", 6,
       { tier: "advanced", groupOnly: true, choices: INTERJECT_DAILY_OPTIONS,
         requires: ["enable_group_interjection"],
@@ -1040,6 +1100,13 @@ window.CompanionExperiencePresets = (() => {
       balanced: "自然收束（聊完轻巧拉回）",
       loose: "随性延展（顺着新话头聊开）",
     }),
+    group_interject_style_preset: Object.freeze({
+      classic: "经典静态（旧默认）",
+      tsundere_restrained: "傲娇高冷克制档",
+      natural_peer: "自然群友",
+      lively_peer: "活跃接梗",
+      custom: "自定义",
+    }),
     private_debounce_semantic_mode: Object.freeze({
       off: "关闭",
       onnx: "本地 ONNX 语义防抖",
@@ -1305,6 +1372,12 @@ window.CompanionExperiencePresets = (() => {
     }
     if (fieldName === "group_interject_min_interval_minutes" && Number.isFinite(value)) {
       return Number(value) === 0 ? "0 分钟（不限间隔）" : `${value} 分钟`;
+    }
+    if (fieldName === "inflight_same_sender_burst_window_seconds" && Number.isFinite(value)) {
+      return Number(value) === 0 ? "0 秒（关闭窗口）" : `${value} 秒`;
+    }
+    if (fieldName === "group_interject_reply_now_threshold" && Number.isFinite(value)) {
+      return Number(value).toFixed(2);
     }
     if ((fieldName === "tool_rate_limit_per_min" || fieldName === "group_rate_limit_per_min") && Number.isFinite(value)) {
       return Number(value) === 0 ? "0（不限频）" : `${value} 次/分`;

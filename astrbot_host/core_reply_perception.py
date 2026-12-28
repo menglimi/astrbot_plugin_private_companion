@@ -3292,7 +3292,14 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             request.extra_user_content_parts = parts
         except Exception:
             return
-    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+    from companion_v2.conversation.group_context import GROUP_EAVESDROP_NON_RECIPIENT_HEADER
+
+    previous_prefixes = (
+        _CONTEXT_PREFIX,
+        _SCENE_PREFIX,
+        "【本轮情绪底色】",
+        GROUP_EAVESDROP_NON_RECIPIENT_HEADER,
+    )
     parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
     details = {}
@@ -3672,6 +3679,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     )
 
     perception_parts: dict[str, str] = {}
+    addressee_line = _format_group_addressee_framing(prepared)
+    if addressee_line:
+        perception_parts["group_addressee"] = addressee_line
     wire_details = details
     delta_metrics: dict[str, Any] = {}
     text = ""
@@ -3727,9 +3737,6 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 ) if wire_details else ""
             except (TypeError, ValueError):
                 text = ""
-        addressee_line = _format_group_addressee_framing(prepared)
-        if addressee_line:
-            perception_parts["group_addressee"] = addressee_line
         if text:
             perception_parts["scene" if use_scene else "context"] = text
             state["_perception_background_injected"] = bool(details.get("companion_background"))
@@ -3738,10 +3745,6 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
 
-    if "group_addressee" not in perception_parts:
-        addressee_line = _format_group_addressee_framing(prepared)
-        if addressee_line:
-            perception_parts["group_addressee"] = addressee_line
     # Zone C ephemeral <companion_scene> block (CEP v2 external states / activity leases /
     # afterglows + active mobile life signals). Zero bytes when idle; never mutates system_prompt.
     scene_payload: dict[str, Any] = {}
@@ -3760,9 +3763,37 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             scene_text = ""
         if scene_text:
             perception_parts["external_scene"] = scene_text
-    addressee_line = _format_group_addressee_framing(prepared)
-    if addressee_line:
-        perception_parts["group_addressee"] = addressee_line
+    # Zone C group-eavesdropping non-recipient framing (0 KV-Cache prefix drift):
+    # Strictly ONLY when unmentioned proactive group interjection — NEVER on @bot or quoted replies.
+    pres_settings = prepared.get("presentation_settings")
+    pres_settings = pres_settings if isinstance(pres_settings, Mapping) else {}
+    if prepared.get("channel") == "group" and pres_settings.get("group_eavesdrop_non_recipient_framing_enabled") is True:
+        from companion_v2.conversation.group_context import build_group_eavesdrop_non_recipient_framing
+
+        trigger = prepared.get("group_trigger") if isinstance(prepared.get("group_trigger"), Mapping) else {}
+        admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+        adm_reason = str(admission.get("reason") or "").strip().lower()
+        is_direct = bool(
+            trigger.get("mentioned")
+            or trigger.get("quoted_bot")
+            or trigger.get("native_wakeup")
+            or adm_reason in {"mention", "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        )
+        speaker_label = str(
+            prepared.get("speaker_display_name")
+            or getattr(event, "get_sender_name", lambda: "")()
+            or getattr(getattr(original, "principal", None), "native_account_id", "")
+            or ""
+        ).strip()
+        eavesdrop_line = build_group_eavesdrop_non_recipient_framing(
+            channel="group",
+            enabled=True,
+            is_directly_addressed=is_direct,
+            speaker_label=speaker_label,
+            talking_to=str(prepared.get("talking_to") or ""),
+        )
+        if eavesdrop_line:
+            perception_parts["group_eavesdrop_non_recipient"] = eavesdrop_line
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():

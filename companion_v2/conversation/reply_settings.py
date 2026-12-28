@@ -133,8 +133,16 @@ GROUP_RHYTHM_DEFAULTS = {
     "group_auto_quote_policy": "auto",
     "group_zone_c_temporal_elision_enabled": False,
     "group_laya_peer_framing_enabled": False,
+    "group_eavesdrop_non_recipient_framing_enabled": False,
     "group_voluntary_silence_enabled": False,
     "group_post_gen_freshness_gate_enabled": False,
+}
+INFLIGHT_BURST_DEFAULTS = {
+    "inflight_same_sender_burst_merge_enabled": False,
+    "inflight_same_sender_burst_window_seconds": 10,
+}
+INFLIGHT_BURST_LIMITS = {
+    "inflight_same_sender_burst_window_seconds": (0, 60),
 }
 
 # Role-level (with optional window override) private-chat tool manifest.
@@ -188,10 +196,14 @@ THINKING_MONOLOGUE_DEFAULTS = {"first_person_thinking_monologue_enabled": True}
 OUTBOUND_DEFAULTS = {"component_order": "[]", "reply_quote_enabled": False,
                      "reply_quote_group_enabled": True, "reply_quote_first_part_only": True,
                      "reply_quote_skip_chars": 0, "reply_quote_policy": DEFAULT_REPLY_QUOTE_POLICY,
-                     "reply_mention_speaker_enabled": False}
+                     "reply_mention_speaker_enabled": False,
+                     "private_burst_probabilistic_quote_enabled": False,
+                     "same_target_antirepeat_enabled": False}
 OUTBOUND_LIMITS = {"reply_quote_skip_chars": (0, 120)}
 OUTBOUND_BOOLEAN_FIELDS = ("reply_quote_enabled", "reply_quote_group_enabled",
-                           "reply_quote_first_part_only", "reply_mention_speaker_enabled")
+                           "reply_quote_first_part_only", "reply_mention_speaker_enabled",
+                           "private_burst_probabilistic_quote_enabled",
+                           "same_target_antirepeat_enabled")
 FORWARD_DEFAULTS = {"forward_message_adaptation_enabled": True}
 SPACING_DEFAULTS = {"part_gap_mode": "log", "part_gap_min_ms": 1500,
                     "part_gap_max_ms": 3500, "part_gap_log_base": 2.1}
@@ -332,6 +344,7 @@ def group_rhythm_settings(values):
         "group_natural_view_without_laya_enabled",
         "group_zone_c_temporal_elision_enabled",
         "group_laya_peer_framing_enabled",
+        "group_eavesdrop_non_recipient_framing_enabled",
         "group_voluntary_silence_enabled",
         "group_post_gen_freshness_gate_enabled",
     ):
@@ -341,6 +354,18 @@ def group_rhythm_settings(values):
     if type(quote_policy) is not str or quote_policy.strip().lower() not in GROUP_AUTO_QUOTE_POLICIES:
         raise ConfigurationError("reply_configuration_invalid", "invalid group auto quote policy")
     settings["group_auto_quote_policy"] = quote_policy.strip().lower()
+    return settings
+
+
+def inflight_burst_settings(values):
+    """Validate 10s (0..60s wide) same-sender in-flight burst cancel & merge settings."""
+    settings = {key: values.get(key, default) for key, default in INFLIGHT_BURST_DEFAULTS.items()}
+    if type(settings["inflight_same_sender_burst_merge_enabled"]) is not bool:
+        raise ConfigurationError("reply_configuration_invalid", "invalid inflight_same_sender_burst_merge_enabled")
+    low, high = INFLIGHT_BURST_LIMITS["inflight_same_sender_burst_window_seconds"]
+    win = settings["inflight_same_sender_burst_window_seconds"]
+    if type(win) is not int or not low <= win <= high:
+        raise ConfigurationError("reply_configuration_invalid", "invalid inflight_same_sender_burst_window_seconds")
     return settings
 
 
@@ -599,6 +624,7 @@ def validate(values):
     multimodal_gate = set(MULTIMODAL_GATE_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
     group_rhythm = set(GROUP_RHYTHM_DEFAULTS)
+    inflight_burst = set(INFLIGHT_BURST_DEFAULTS)
     passive_cadence = set(PASSIVE_CADENCE_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
@@ -606,7 +632,7 @@ def validate(values):
     if (not legacy_required <= provided
             or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
             - wakeup - safety - silence - prompt_diet - thinking_monologue - presentation - outbound - forward - captions - image_narration
-            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - passive_cadence
+            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - inflight_burst - passive_cadence
             or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
@@ -658,6 +684,7 @@ def validate(values):
         private_debounce_settings(values)
         group_wakeup_settings(values)
         group_rhythm_settings(values)
+        inflight_burst_settings(values)
         group_safety_settings(values)
         silence_settings(values)
         prompt_diet_settings(values)
@@ -725,6 +752,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
     defaults.update(GROUP_RHYTHM_DEFAULTS)
+    defaults.update(INFLIGHT_BURST_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     defaults.update(PASSIVE_CADENCE_DEFAULTS)
     defaults.update(PROMPT_DIET_DEFAULTS)
@@ -741,6 +769,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               **PROSODY_LIMITS,
               "reply_diagnostic_limit": (10, 300),
               **PRIVATE_TOOL_LIMITS,
+              **INFLIGHT_BURST_LIMITS,
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
     limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1),

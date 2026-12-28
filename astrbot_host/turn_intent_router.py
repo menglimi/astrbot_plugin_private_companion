@@ -397,6 +397,9 @@ def _extract_bundled_group_decision(
         "action_confidence": decision.action_confidence,
         "from_turn_bundle": True,
     }
+    if decision.reply_now_confidence is not None:
+        response["reply_now_confidence"] = decision.reply_now_confidence
+        response["confidences"] = {"reply_now": decision.reply_now_confidence}
     if confidence_gate is not None:
         response["confidence_gate"] = confidence_gate
         if confidence_gate.get("status") == "below_threshold":

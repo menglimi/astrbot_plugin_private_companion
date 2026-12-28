@@ -35,6 +35,7 @@ from companion_v2.conversation.passive_cadence import (
     POSTURES,
     PassiveCadenceSettings,
     build_llm_posture_prompt,
+    build_same_target_antirepeat_cue,
     compose_cadence_cue,
     detect_passive_cadence_streaks,
     parse_llm_posture_response,
@@ -779,6 +780,34 @@ async def prefetch_core_reply_passive_cadence_io(
     }
 
 
+def _apply_same_target_antirepeat_note(
+    event: Any,
+    prepared: Mapping[str, Any],
+    notes: dict[str, Any],
+    event_id: Any,
+) -> None:
+    """Apply Zone C same-target anti-repeat cue without mutating state during read-only prefetch."""
+    pres_map = prepared.get("presentation_settings")
+    outbound_map = prepared.get("outbound_settings")
+    antirepeat_on = bool(
+        (isinstance(pres_map, Mapping) and pres_map.get("same_target_antirepeat_enabled") is True)
+        or (isinstance(outbound_map, Mapping) and outbound_map.get("same_target_antirepeat_enabled") is True)
+    )
+    if antirepeat_on and event_id:
+        from .core_reply_outbound import _group_scroll_key, same_target_reply_tracker
+
+        scope_id_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+        prev_for_target = same_target_reply_tracker().lookup(scope_id_key, str(event_id))
+        if prev_for_target:
+            notes["same_target_antirepeat"] = build_same_target_antirepeat_cue(
+                prev_for_target, target_message_id=str(event_id),
+            )
+        else:
+            notes["same_target_antirepeat"] = ""
+    else:
+        notes.pop("same_target_antirepeat", None)
+
+
 async def prepare_core_reply_passive_cadence(
     event: Any,
     req: Any = None,
@@ -819,6 +848,9 @@ async def prepare_core_reply_passive_cadence(
         return cached
 
     if isinstance(prefetched, dict):
+        native_pf = prepared.get("native_input")
+        event_id_pf = prepared.get("event_id") or getattr(native_pf, "event_id", None)
+        _apply_same_target_antirepeat_note(event, prepared, notes, event_id_pf)
         result = prefetched
         cue = result.get("cue")
         notes["passive_cadence"] = str(cue or "")
@@ -836,6 +868,7 @@ async def prepare_core_reply_passive_cadence(
     group_admission = prepared.get("group_admission") or {}
     if prepared.get("channel") == "group" and group_admission.get("reason") == "repeat":
         notes["passive_cadence"] = ""
+        notes.pop("same_target_antirepeat", None)
         result = {
             "status": "skipped", "reason": "group_repeat",
             "triggered": False, "cue": None, "engine": "auto_jev",
@@ -852,6 +885,7 @@ async def prepare_core_reply_passive_cadence(
         at = now() if callable(now) else datetime.now(timezone.utc)
     channel = "group" if prepared.get("channel") == "group" else "private"
     event_id = prepared.get("event_id") or getattr(native, "event_id", None)
+    _apply_same_target_antirepeat_note(event, prepared, notes, event_id)
     current_user_text = _resolve_current_user_text(event, prepared, req)
 
     def _load_sync():
