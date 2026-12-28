@@ -263,7 +263,9 @@ def is_auth_failure_code(code) -> bool:
 
 def redact_secret_text(text, *, limit=160) -> str:
     """Return one bounded single-line string with cookie/key/g_tk tokens redacted."""
-    cleaned = _REDACT_PAIR_RE.sub(r"\1=***", str(text or ""))
+    from companion_v2.sources.privacy import redact_secret_text as _redact_credentials
+    cleaned = _redact_credentials(str(text or ""))
+    cleaned = _REDACT_PAIR_RE.sub(r"\1=***", cleaned)
     cleaned = _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
     cleaned = _REDACT_JSON_NUM_RE.sub(r'\1\2\1: "***"', cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()[:limit]
