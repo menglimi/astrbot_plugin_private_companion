@@ -37,7 +37,9 @@ class _NoCurrentAlert:
 NO_CURRENT_ALERT = _NoCurrentAlert()
 
 
-def attribution_suffix(attributions):
+def attribution_suffix(attributions, provider="qweather"):
+    if provider == "nmc":
+        return "\n\n来源：中国气象局 " + NMC_SOURCE_URL + "\n" + "\n".join(attributions)
     return "\n\n来源：和风天气 " + SOURCE_URL + "\n" + "\n".join(attributions)
 
 

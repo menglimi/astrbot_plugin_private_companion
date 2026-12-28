@@ -3465,7 +3465,7 @@ class ProactiveContacts:
                 if (type(attributions) is not list or not attributions
                         or any(type(item) is not str or not item for item in attributions)):
                     raise TaskError("contact_official_alert_invalid", "official alert attribution is unavailable")
-                suffix = attribution_suffix(attributions)
+                suffix = attribution_suffix(attributions, alert_material.get("provider") or "qweather")
             else:
                 suffix = ""
             provenance = None
