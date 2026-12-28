@@ -3578,6 +3578,7 @@
     getCatalog: () => backendCatalog,
     getCatalogSource: () => catalogSource,
     collectSettings,
+    canonicalSettingPath,
     pluginConfigLocation,
     pluginConfigCanonicalOwner,
     BUILTIN_MODEL_TASKS,
