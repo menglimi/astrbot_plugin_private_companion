@@ -2267,6 +2267,12 @@ class SetupWebAPI:
                 "summary": f"已接入外部记忆插件〈{memory_companion.get('external_name') or '外部记忆插件'}〉",
                 "fix_step": "knowledge",
             }
+        elif mc_state == "third_party_unmanaged":
+            memory_check = {
+                "id": "memory", "label": "长期记忆搭档", "status": "ok",
+                "summary": f"已检测到第三方记忆插件〈{memory_companion.get('external_name') or '第三方记忆插件'}〉接管，长期记忆由它提供",
+                "fix_step": "knowledge",
+            }
         elif mc_state == "disabled":
             memory_check = {
                 "id": "memory", "label": "长期记忆搭档", "status": "warn",

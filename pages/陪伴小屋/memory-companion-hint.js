@@ -43,7 +43,7 @@ window.CompanionMemoryCompanionHint = (() => {
 
   function normalize(raw) {
     if (!raw || typeof raw !== "object") return null;
-    const state = ["connected", "disabled", "bridge_disabled", "missing", "external_other"].includes(raw.state)
+    const state = ["connected", "disabled", "bridge_disabled", "missing", "external_other", "third_party_unmanaged"].includes(raw.state)
       ? raw.state : "missing";
     return {
       state,
@@ -140,6 +140,15 @@ window.CompanionMemoryCompanionHint = (() => {
         badge: "外部接管",
         title: `已接入外部记忆插件〈${name}〉`,
         body: "当前模型侧长期记忆由外部记忆插件提供，本插件事实库继续在后台保留本地事实记录。",
+      };
+    }
+    if (info.state === "third_party_unmanaged") {
+      const name = info.external_name || "第三方记忆插件";
+      return {
+        tone: "ok",
+        badge: "第三方接管",
+        title: `已检测到第三方记忆插件〈${name}〉接管`,
+        body: `当前模型侧长期记忆由第三方记忆插件〈${name}〉提供，本插件轻量内置记忆继续在后台保留本地事实记录，无需再安装「${info.display_name}」。`,
       };
     }
     if (info.state === "disabled") {
@@ -326,6 +335,8 @@ window.CompanionMemoryCompanionHint = (() => {
             ? "已检测到「我会牢牢记住你」成功接通！"
             : resolved.state === "external_other"
             ? `已接入外部记忆插件〈${resolved.external_name || "外部记忆插件"}〉！`
+            : resolved.state === "third_party_unmanaged"
+            ? `已检测到第三方记忆插件〈${resolved.external_name || "第三方记忆插件"}〉接管！`
             : resolved.state === "disabled"
             ? "检测到插件已安装但尚未启用，请到 AstrBot 插件管理启用后再测。"
             : resolved.state === "bridge_disabled"
