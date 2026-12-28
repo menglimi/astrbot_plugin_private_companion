@@ -31,8 +31,19 @@ class Mp4FastPathProbe:
     has_video_stts: bool = False
 
 
-def invalid(code="host_video_invalid"):
-    raise TaskError(code, "video container is incomplete, unsupported or outside its declared media budget")
+_DEFAULT_INVALID_MESSAGES = {
+    "host_video_invalid": "video container structure is incomplete or malformed",
+    "host_video_format_unsupported": "video container format or codec is unsupported",
+    "host_video_external_reference": "video container contains external data references",
+    "host_video_limit": "video exceeds its declared media budget",
+    "host_video_decoder_unavailable": "video decoder is unavailable or timed out",
+    "host_video_incomplete": "video stream could not be decoded completely",
+}
+
+
+def invalid(code="host_video_invalid", message=None):
+    detail = message or _DEFAULT_INVALID_MESSAGES.get(code) or _DEFAULT_INVALID_MESSAGES["host_video_invalid"]
+    raise TaskError(code, detail)
 
 
 @dataclass(frozen=True)
@@ -82,8 +93,10 @@ def entries(data, box, width, *, maximum=MAX_DECODE_FRAMES):
     if box.end - box.start < 8 or data[box.start:box.start + 4] != b"\0\0\0\0":
         invalid()
     count = u32(data, box.start + 4, box.end)
-    if not 1 <= count <= maximum or box.start + 8 + count * width != box.end:
+    if count < 1 or box.start + 8 + count * width != box.end:
         invalid()
+    if count > maximum:
+        invalid("host_video_limit", "video sample table exceeds configured entry limit")
     return [data[i:i + width] for i in range(box.start + 8, box.end, width)]
 
 
@@ -172,26 +185,36 @@ def inspect_container(
         invalid("host_video_format_unsupported")
     reference, = struct.unpack_from(">H", data, description.start + 6)
     width, height = struct.unpack_from(">HH", data, description.start + 24)
-    if not 1 <= reference <= ref_count or not all(1 <= v <= 4096 for v in (width, height)):
-        invalid("host_video_limit")
+    if not 1 <= reference <= ref_count:
+        invalid("host_video_invalid", "video sample description has invalid data reference index")
+    if width < 1 or height < 1:
+        invalid("host_video_invalid", "video track declares non-positive dimensions")
+    if width > 4096 or height > 4096:
+        invalid("host_video_limit", "video resolution exceeds supported limit")
     mdhd = child(data, mdia, b"mdhd")
     version = data[mdhd.start] if mdhd.start < mdhd.end else -1
-    if version not in (0, 1):
+    if version not in (0, 1) or mdhd.end - mdhd.start < (24 if version == 0 else 36):
         invalid()
     timescale = u32(data, mdhd.start + (12 if version == 0 else 20), mdhd.end)
     if not timescale:
         invalid()
     stts = entries(data, child(data, table, b"stts"), 8, maximum=table_max)
     times = [struct.unpack(">II", row) for row in stts]
+    if any(n == 0 for n, _ in times):
+        invalid("host_video_invalid", "video stts table contains zero-sample entry")
     count = sum(n for n, _ in times)
+    # ISO/IEC 14496-12 allows zero-delta stts entries (common for trailing EOS
+    # frames or duplicate VFR timestamps) as long as total track ticks stay positive.
     ticks = sum(n * duration for n, duration in times)
+    if count < 1 or ticks < 1:
+        invalid("host_video_invalid", "video track has no positive sample duration")
     duration_ms = (ticks * 1000 + timescale - 1) // timescale
-    if (any(n == 0 or duration == 0 for n, duration in times)
-            or not 1 <= count <= table_max
-            or not 1 <= duration_ms <= duration_limit):
-        invalid("host_video_limit")
+    if duration_ms > duration_limit:
+        invalid("host_video_limit", "video duration exceeds configured limit")
+    if count > table_max:
+        invalid("host_video_limit", "video sample count exceeds container table limit")
     if enforce_decode_budget and (count > frame_limit or width * height * count > pixel_limit):
-        invalid("host_video_limit")
+        invalid("host_video_limit", "video frame or pixel count exceeds decode budget")
     stsz = child(data, table, b"stsz")
     if stsz.end - stsz.start < 12 or data[stsz.start:stsz.start + 4] != b"\0\0\0\0":
         invalid()
@@ -308,14 +331,16 @@ def probe_mp4_fast_path_info(data: bytes) -> Mp4FastPathProbe:
             try:
                 mdhd = child(data, mdia, b"mdhd")
                 version = data[mdhd.start] if mdhd.start < mdhd.end else -1
-                if version in (0, 1):
+                if version in (0, 1) and mdhd.end - mdhd.start >= (24 if version == 0 else 36):
                     timescale = u32(data, mdhd.start + (12 if version == 0 else 20), mdhd.end)
                     if timescale:
                         stts = entries(data, child(data, stbl, b"stts"), 8, maximum=MAX_CONTAINER_TABLE_CEILING)
-                        ticks = sum(n * dur for n, dur in (struct.unpack(">II", row) for row in stts))
-                        if ticks > 0:
-                            duration_s = ticks / timescale
-                            has_video_stts = True
+                        times = [struct.unpack(">II", row) for row in stts]
+                        if all(n > 0 for n, _ in times):
+                            ticks = sum(n * dur for n, dur in times)
+                            if ticks > 0:
+                                duration_s = ticks / timescale
+                                has_video_stts = True
             except Exception:
                 pass
             break

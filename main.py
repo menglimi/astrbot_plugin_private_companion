@@ -4830,10 +4830,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )).mark_as_temp())
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
-                    neutralize_video_placeholder(
-                        placeholder_obj.part,
-                        f"[视频 {label} 超出配置限制未发送：{outcome.error_reason}]",
-                    )
+                    err_code = getattr(outcome, "error_code", "")
+                    if err_code == "host_video_limit" or (
+                        not err_code
+                        and any(token in outcome.error_reason for token in ("超过上限", "预算", "超限"))
+                    ):
+                        rejected_note = f"[视频 {label} 超出配置限制未发送：{outcome.error_reason}]"
+                    else:
+                        rejected_note = f"[视频 {label} 容器校验未通过，未发送：{outcome.error_reason}]"
+                    neutralize_video_placeholder(placeholder_obj.part, rejected_note)
                 continue
 
             decoded_video = None
