@@ -87,6 +87,13 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(len(saved.draft.materials), 1)
         self.assertIn(saved.draft.materials[0], materials)
         self.assertGreater(len(self.called), 2)
+        for call in self.called[:-2]:
+            request = call.original
+            data = json.loads(next(m.payload for m in request.context.materials if m.purpose == "material_candidates"))
+            schema = json.loads(request.response_schema_json)
+            self.assertEqual(schema["properties"]["material_ids"]["maxItems"], max(1, min(8, len(data) // 2)))
+        final_selection = json.loads(self.called[-2].original.response_schema_json)
+        self.assertEqual(final_selection["properties"]["material_ids"]["maxItems"], 64)
 
     async def test_unknown_batch_selection_blocks_retry_and_is_reported_unknown(self):
         await self.setup_triggers()
@@ -157,7 +164,14 @@ class JournalTriggerTests(JournalTriggerFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(tuple(item.material_id for item in saved.draft.materials), tuple(chosen))
         self.assertEqual([ref.lineage_id for ref in saved.draft.activities], ["item-064", "item-000"])
         self.assertEqual(len(self.called), 2)
-        self.assertEqual([item.original.output_format for item in self.called], ["journal_selection", "journal"])
+        selection, writing = (item.original for item in self.called)
+        self.assertEqual((selection.output_format, writing.output_format), ("journal_selection", "journal"))
+        self.assertEqual((selection.response_format, writing.response_format), ("text", "text"))
+        schema = json.loads(selection.response_schema_json)
+        self.assertEqual(schema["required"], ["material_ids"])
+        self.assertEqual(schema["properties"]["material_ids"],
+                         {"type": "array", "items": {"type": "string"}, "maxItems": 64, "uniqueItems": True})
+        self.assertNotIn("material_ids", json.loads(writing.response_schema_json)["properties"])
         self.assertEqual(self.sent, [])
 
     async def test_invalid_selection_fails_without_fallback_body_or_implicit_retry(self):

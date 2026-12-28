@@ -768,6 +768,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                           PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                           context.role_binding, output_format="proactive_contact",
                           response_format="json_object",
+                          response_schema_json=json.dumps(contact_schema(official_alert=official_alert)),
                           user_instruction=variable_instruction)
 
 
@@ -998,6 +999,42 @@ _PROACTIVE_OPTIONAL_TEXT_FIELDS = (
     "reaction_intent", "image_prompt", "voice_text", "image_subject_mode", "skip_reason",
     "coverage", "coverage_quote",
 )
+
+
+_SELF_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "in_character": {"type": "boolean"},
+        "intrusive_risk": {"type": "string", "enum": sorted(SELF_CHECK_RISKS)},
+        "send_decision": {"type": "string", "enum": sorted(SELF_CHECK_DECISIONS)},
+        "reason": {"type": "string", "maxLength": 240},
+    },
+    "required": ["in_character", "intrusive_risk", "send_decision", "reason"],
+    "additionalProperties": False,
+}
+
+
+def contact_schema(*, plan=False, staged_write=False, official_alert=False):
+    properties = {
+        "decision": {"type": "string", "enum": ["send", "skip"]},
+        "decision_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "skip_reason": {"type": "string", "enum": sorted(SKIP_REASONS)},
+    }
+    required = [] if staged_write else ["decision", "decision_confidence"]
+    if plan:
+        properties["angle"] = {"type": "string"}
+        for key in ("facts", "avoid"):
+            properties[key] = {"type": "array", "items": {"type": "string"}, "maxItems": 6}
+    else:
+        required.append("text")
+        allowed = set(_allowed_contact_fields(official_alert=official_alert or None, staged_write=staged_write))
+        if staged_write and not official_alert:
+            allowed.difference_update({"coverage", "coverage_quote"})
+        properties["self_check"] = _SELF_CHECK_SCHEMA
+        properties["image_subject_mode"] = {"type": "string", "enum": list(PROACTIVE_IMAGE_SUBJECT_MODES)}
+        properties.update({key: {"type": "boolean"} for key in _PROACTIVE_BOOL_FIELDS})
+        properties = {key: properties.get(key, {"type": "string"}) for key in sorted(allowed)}
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
 
 
 def _allowed_contact_fields(*, official_alert=None, staged_write=False):

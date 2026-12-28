@@ -64,8 +64,39 @@ def object_output(text):
     return value
 
 
-_DRAFT_REQUIRED_FIELDS = frozenset({"body", "form", "recall", "afterglow"})
+def _object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False}
+
+
+_DRAFT_SCHEMA = _object_schema({
+    "body": {"type": "string"},
+    "form": {"type": "string"},
+    "recall": {"type": "null"},
+    "afterglow": {"type": "string", "enum": [""]},
+})
+_DRAFT_REQUIRED_FIELDS = frozenset(_DRAFT_SCHEMA["required"])
 _DRAFT_ALLOWED_FIELDS = _DRAFT_REQUIRED_FIELDS | frozenset({"derivatives"})
+_MAX_DREAM_FRAGMENTS = 32
+_FRAGMENT_SCHEMA = _object_schema({
+    "text": {"type": "string"},
+    "material_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+})
+DERIVATIVES_SCHEMA = _object_schema({
+    "summary": {"type": "string"},
+    "dream_fragments": {"type": "array", "maxItems": _MAX_DREAM_FRAGMENTS, "items": _FRAGMENT_SCHEMA},
+    "continuity": {"type": "string"},
+})
+
+
+def draft_schema(kind, *, inline_derivatives=False):
+    properties = dict(_DRAFT_SCHEMA["properties"])
+    if kind is JournalKind.DREAM:
+        properties.update(recall={"type": "string", "enum": [item.value for item in DreamRecall]},
+                          afterglow={"type": "string"})
+    if inline_derivatives:
+        properties["derivatives"] = DERIVATIVES_SCHEMA
+    return {**_DRAFT_SCHEMA, "properties": properties}
 
 
 def draft_with_inline_derivatives(text, job):
@@ -103,7 +134,7 @@ def parse_derivatives_value(value, parent):
     if not isinstance(value, dict) or set(value) != {"summary", "dream_fragments", "continuity"}:
         raise ValueError("derived result must contain only its material fields")
     fragments = value["dream_fragments"]
-    if not isinstance(fragments, list) or len(fragments) > 32:
+    if not isinstance(fragments, list) or len(fragments) > _MAX_DREAM_FRAGMENTS:
         raise ValueError("derived fragments are not a bounded list")
     texts, origins = [], []
     known = {item.material_id for item in parent.draft.materials}

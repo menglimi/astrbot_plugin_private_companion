@@ -767,6 +767,7 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             calendar_job=cal_job,
         )
         self.assertEqual(rejected, ())
+        sanitize_location_enums(state_obj)
         self.assertEqual((state_obj["room_category"], state_obj["outing_kind"]), ("cafe", "cafe"))
         self.assertEqual((changes[0]["room_category"], changes[0]["outing_kind"]), ("cafe", "cafe"))
 

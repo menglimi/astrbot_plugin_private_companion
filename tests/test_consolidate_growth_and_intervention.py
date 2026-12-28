@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.agenda.planning import KIND as PLANNING_KIND, planning_profile
+from companion_v2.agenda.planning_output import planning_schema_hint
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.foundation.refs import AudienceRef
@@ -475,6 +476,16 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         self.assertEqual(len(seen_requests), 1)
         req = seen_requests[0]
         self.assertEqual(req.output_format, "role_state")
+        self.assertEqual(req.response_format, "json_object")
+        self.assertEqual(json.loads(req.response_schema_json), {
+            "type": "object",
+            "required": ["state", "calendar_changes"],
+            "additionalProperties": False,
+            "properties": {
+                "state": app.state_maintenance._STATE_RESPONSE_SCHEMA,
+                "calendar_changes": planning_schema_hint("intervention")["properties"]["changes"],
+            },
+        })
         self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.user_instruction)
         purposes = {m.purpose for m in req.context.materials}
         self.assertIn("maintenance_basis", purposes)
@@ -523,6 +534,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             )
         self.assertEqual([item["state"] for item in outcomes], ["succeeded"])
         self.assertEqual(len(rechecked), 2)
+        self.assertEqual(app.calendar_planning.results[context.key]["saved"], 0)
 
     async def test_combined_degradation_falls_back_sequentially_state_then_calendar(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()
@@ -558,9 +570,13 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             raise AssertionError(f"unexpected format {fmt}")
 
         self.model_behavior = model
-        outcomes = await execute_both_interventions(
-            app, context, instruction, "both-req-fallback", expected_input_epoch=0,
-        )
+        discard = app.gateway.ledger.discard
+        with patch.object(app.gateway.ledger, "discard", wraps=discard) as discard_spy:
+            outcomes = await execute_both_interventions(
+                app, context, instruction, "both-req-fallback", expected_input_epoch=0,
+            )
+        self.assertEqual(discard_spy.call_count, 1)
+        self.assertTrue(discard_spy.call_args.args[0])
 
         self.assertEqual(call_order, ["combined", "state", "calendar"])
         self.assertEqual([item["state"] for item in outcomes], ["succeeded", "succeeded"])
@@ -615,6 +631,11 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
             with self.assertRaises(TaskError) as err:
                 parse_combined_intervention_output(bad, calendar_job={})
             self.assertEqual(err.exception.code, "combined_intervention_output_invalid")
+
+    def test_combined_state_normalization_is_owned_by_state_maintenance(self):
+        with self.assertRaises(TypeError):
+            parse_combined_intervention_output('{"state": {}, "calendar_changes": []}',
+                                               calendar_job={}, normalize_state=False)
 
     def test_sequential_fallback_never_amplifies_provider_outage_or_unknown_usage(self):
         from companion_v2.role_work.combined_intervention import _should_fallback_sequential

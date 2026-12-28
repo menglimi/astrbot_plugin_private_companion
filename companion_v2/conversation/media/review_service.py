@@ -261,6 +261,15 @@ class GroupImageReviewService:
             job["role_instruction"],
             SealedForegroundContext(materials, (), ()),
             prompt, context.role_binding, output_format="image_review",
+            response_schema_json=json.dumps({
+                "type": "object",
+                "required": ["label", "confidence"],
+                "additionalProperties": False,
+                "properties": {
+                    "label": {"type": "string", "enum": ["safe", "adult_nsfw", "disallowed", "uncertain"]},
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+            }),
             images=images)
 
     async def _one(self, session, request, context):

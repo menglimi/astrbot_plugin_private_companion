@@ -22,13 +22,11 @@ from companion_v2.agenda.planning_inputs import validate as validate_calendar_jo
 from companion_v2.agenda.planning_output import (
     INTERVENTION_INSTRUCTION as CALENDAR_INTERVENTION_INSTRUCTION,
     parse_intervention,
+    planning_schema_hint,
 )
 from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.execution.models import TaskError, digest, encode_prompt
-from companion_v2.role_work.state.model_wire import (
-    LOCATION_ENUM_FORMAT_HINT,
-    sanitize_location_enums,
-)
+from companion_v2.role_work.state.model_wire import LOCATION_ENUM_FORMAT_HINT
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +57,18 @@ COMBINED_INTERVENTION_INSTRUCTION = (
     "确保状态与日程完全一致；不得修改 user_report、commitment、他人日程、权限或人格。\n"
     + CALENDAR_INTERVENTION_INSTRUCTION
 )
+
+
+def combined_intervention_schema(state_schema: dict) -> dict:
+    return {
+        "type": "object",
+        "required": ["state", "calendar_changes"],
+        "additionalProperties": False,
+        "properties": {
+            "state": state_schema,
+            "calendar_changes": planning_schema_hint("intervention")["properties"]["changes"],
+        },
+    }
 
 
 def _decode_json_object(raw_text: str):
@@ -134,7 +144,6 @@ def parse_combined_intervention_output(raw_text: str, *, calendar_job):
             "combined_intervention_output_invalid",
             "combined intervention output must provide state object and calendar_changes list",
         )
-    sanitize_location_enums(data["state"])
     calendar_items, calendar_rejected = parse_intervention({"changes": data["calendar_changes"]}, calendar_job)
     return data["state"], calendar_items, calendar_rejected
 
@@ -281,6 +290,7 @@ __all__ = [
     "FALLBACK_DEGRADATION_CODES",
     "apply_combined_calendar_changes",
     "combined_calendar_material",
+    "combined_intervention_schema",
     "execute_both_interventions",
     "parse_combined_intervention_output",
     "prepare_combined_calendar_job",

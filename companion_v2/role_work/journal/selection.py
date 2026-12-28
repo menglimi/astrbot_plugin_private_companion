@@ -78,8 +78,12 @@ def selection_request(job, *, prompt_overrides=None):
         instruction = "\n".join(parts) + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
     else:
         instruction = COMMON + SELECT + f"\n本轮最多选 {limit} 条；为后续写作保留最值得记的一小部分。"
+    schema = {"type": "object", "required": ["material_ids"], "additionalProperties": False,
+              "properties": {"material_ids": {"type": "array", "items": {"type": "string"},
+                                              "maxItems": limit, "uniqueItems": True}}}
     request = PromptRequest(job.event, job.role_instruction, SealedForegroundContext(values, (), ()),
-                            instruction, job.context.role_binding, output_format="journal_selection")
+                            instruction, job.context.role_binding, output_format="journal_selection",
+                            response_schema_json=json.dumps(schema))
     from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
     from .models import JournalKind
     channel = PrefixChannel.JOURNAL_DIARY if job.target.key.kind is JournalKind.DIARY else PrefixChannel.JOURNAL_DREAM

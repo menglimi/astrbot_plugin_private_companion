@@ -386,10 +386,43 @@ class GrowthProgressService:
         if skills:
             prompt += ("\n角色自定义技能域：" + "、".join(skills)
                        + "。进展说明优先结合匹配的技能域表述；未匹配时保持原判。")
+        progress_schema = (
+            {
+                "type": "object",
+                "required": ["matches"],
+                "additionalProperties": False,
+                "properties": {
+                    "matches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["operation_id", "growth_id", "progress_note"],
+                            "additionalProperties": False,
+                            "properties": {
+                                "operation_id": {"type": "string"},
+                                "growth_id": {"type": "string"},
+                                "progress_note": {"type": "string", "minLength": 1, "maxLength": 8192},
+                            },
+                        },
+                    },
+                },
+            }
+            if batch_mode
+            else {
+                "type": "object",
+                "required": ["growth_id", "progress_note"],
+                "additionalProperties": False,
+                "properties": {
+                    "growth_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "progress_note": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 8192}, {"type": "null"}]},
+                },
+            }
+        )
         request = PromptRequest(BackgroundPromptTrigger(trigger_ref, context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "completed_receipt_and_growth", encode(material)),), (), ()),
-            prompt, context.role_binding, output_format="role_growth_progress")
+            prompt, context.role_binding, output_format="role_growth_progress",
+            response_schema_json=json.dumps(progress_schema))
         completion = await self.gateway.generate(run, request)
         try:
             if completion.draft is None:

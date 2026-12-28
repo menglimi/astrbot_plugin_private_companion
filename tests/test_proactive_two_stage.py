@@ -8,6 +8,8 @@ from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.execution.models import TERMINAL
 from companion_v2.model_gateway.routing import configuration_fields
+from companion_v2.proactive.prompts import (PROACTIVE_IMAGE_SUBJECT_MODES, SELF_CHECK_DECISIONS,
+                                            SELF_CHECK_RISKS, contact_schema, extract_proactive_self_check)
 from companion_v2.proactive.service import persona_judge_profile, plan_profile
 from companion_v2.proactive.staged_prompts import _compact_materials
 from tests.contact_schedule_support import ContactScheduleFixture
@@ -51,6 +53,20 @@ class TwoStageContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
             "SELECT state FROM execution_tasks WHERE task_id = ?", (first_delivery["task_id"],))[0] in TERMINAL)
         self.assertEqual([call.original.output_format for call in self.called],
                          ["proactive_plan", "proactive_contact"])
+        for call in self.called:
+            self.assertEqual(call.original.response_format, "json_object")
+            schema = json.loads(call.original.response_schema_json)
+            self.assertEqual(schema["type"], "object")
+            self.assertNotIn("oneOf", schema)
+            self.assertNotIn("anyOf", schema)
+        self.assertEqual(json.loads(self.called[0].original.response_schema_json)["properties"]["facts"]["type"], "array")
+        write_schema = json.loads(self.called[1].original.response_schema_json)
+        self.assertEqual(write_schema["properties"]["text"]["type"], "string")
+        self.assertNotIn("coverage", write_schema["properties"])
+        self.assertNotIn("coverage_quote", write_schema["properties"])
+        self.assertEqual(write_schema["properties"]["image_subject_mode"]["enum"], list(PROACTIVE_IMAGE_SUBJECT_MODES))
+        self.assertEqual(set(write_schema["properties"]["self_check"]["required"]),
+                         {"in_character", "intrusive_risk", "send_decision", "reason"})
         self.assertIn("contact_brief", [item.purpose for item in self.called[1].original.context.materials])
         self.assertEqual(self.called[0].original.instruction, self.called[1].original.instruction)
         self.assertIn("新回合", self.called[1].original.user_instruction)
@@ -232,6 +248,45 @@ class TwoStageJudgedContactTests(ContactScheduleFixture, unittest.IsolatedAsynci
                         if item.purpose == "contact_evidence"]
             self.assertIn({"role": "user", "text": "输入 event-1"}, evidence)
         self.assertIn("说话人和指代", self.contact_calls()[-1].original.user_instruction)
+
+
+class ContactSchemaContractTests(unittest.TestCase):
+    def test_contact_schema_self_check_and_alert_fields_match_parser_contract(self):
+        normal_staged = contact_schema(staged_write=True, official_alert=False)
+        alert_staged = contact_schema(staged_write=True, official_alert=True)
+        normal_single = contact_schema(staged_write=False, official_alert=False)
+        alert_single = contact_schema(staged_write=False, official_alert=True)
+
+        for schema in (normal_staged, normal_single):
+            self.assertNotIn("coverage", schema["properties"])
+            self.assertNotIn("coverage_quote", schema["properties"])
+        for schema in (alert_staged, alert_single):
+            self.assertIn("coverage", schema["properties"])
+            self.assertIn("coverage_quote", schema["properties"])
+
+        for schema in (normal_staged, alert_staged, normal_single, alert_single):
+            self.assertEqual(schema["properties"]["image_subject_mode"], {
+                "type": "string",
+                "enum": list(PROACTIVE_IMAGE_SUBJECT_MODES),
+            })
+            self_check = schema["properties"]["self_check"]
+            self.assertEqual(self_check["type"], "object")
+            self.assertFalse(self_check["additionalProperties"])
+            self.assertEqual(set(self_check["required"]),
+                             {"in_character", "intrusive_risk", "send_decision", "reason"})
+            self.assertEqual(self_check["properties"]["in_character"], {"type": "boolean"})
+            self.assertEqual(set(self_check["properties"]["intrusive_risk"]["enum"]), SELF_CHECK_RISKS)
+            self.assertEqual(set(self_check["properties"]["send_decision"]["enum"]), SELF_CHECK_DECISIONS)
+            self.assertEqual(self_check["properties"]["reason"]["type"], "string")
+            sample = {
+                "self_check": {
+                    "in_character": True,
+                    "intrusive_risk": "low",
+                    "send_decision": "send",
+                    "reason": "ok",
+                }
+            }
+            self.assertIsNotNone(extract_proactive_self_check(sample))
 
 
 if __name__ == "__main__":

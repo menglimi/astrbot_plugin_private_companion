@@ -51,20 +51,28 @@ def expression_review_profile(provider, *, max_output_tokens=2048, contact=False
                            max_output_tokens=max_output_tokens, timeout_seconds=REVIEW_PROVIDER_TIMEOUT_SECONDS)
 
 
-def reviewed_text(raw, original, claims, protected_statements=()):
+def _review_result(raw, original, claims, protected_statements):
     try:
         value = json.loads(raw)
     except (TypeError, ValueError):
-        return original
+        return None
     if (type(value) is not dict or set(value) != {"decision", "text"}
             or value["decision"] not in ("unchanged", "rewrite") or type(value["text"]) is not str):
-        return original
+        return None
     text = value["text"].strip()
-    if (value["decision"] == "unchanged" or not text or len(text) > min(65536, max(256, len(original) * 2))
+    if value["decision"] == "unchanged":
+        return original
+    if not text:
+        return None
+    if (len(text) > min(65536, max(256, len(original) * 2))
             or any(statement in original and statement not in text for statement in (
                 *(claim.statement for claim in claims), *protected_statements))):
         return original
     return text
+
+
+def reviewed_text(raw, original, claims, protected_statements=()):
+    return _review_result(raw, original, claims, protected_statements) or original
 
 
 class ExpressionDraftReview:
@@ -184,7 +192,12 @@ class ExpressionDraftReview:
         request = PromptRequest(BackgroundPromptTrigger(digest([run.task.task_id, "review"]),
             context.actor.principal, context.scope, self.tasks.now()), job["request"].role_instruction,
             SealedForegroundContext((PromptMaterial(OWNER, "expression_review_input", encode_prompt(material)),), (), ()),
-            PROMPT, context.role_binding, output_format="role_expression_review")
+            PROMPT, context.role_binding, output_format="role_expression_review",
+            response_schema_json=json.dumps({
+                "type": "object", "required": ["decision", "text"], "additionalProperties": False,
+                "properties": {"decision": {"type": "string", "enum": ["unchanged", "rewrite"]},
+                               "text": {"type": "string"}},
+            }))
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
         request = apply_background_zone_prefix(
             request,
@@ -198,8 +211,10 @@ class ExpressionDraftReview:
             require(self.validate(run.task.spec, self.tasks.now()))
             if completion.draft is None:
                 return TaskResult("failed", result_ref=job["batch_id"])
-            self.results[run.task.task_id] = reviewed_text(completion.draft.text, draft.text, draft.claims,
-                                                          job["protected_statements"])
+            reviewed = _review_result(completion.draft.text, draft.text, draft.claims, job["protected_statements"])
+            if reviewed is None:
+                return TaskResult("failed", result_ref=job["batch_id"])
+            self.results[run.task.task_id] = reviewed
             succeeded = True
             return TaskResult("succeeded", result_ref=job["batch_id"])
         finally:

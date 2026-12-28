@@ -22,8 +22,9 @@ from companion_v2.execution.runner import RunResult
 from companion_v2.expression import learning
 from companion_v2.expression.configuration import (GROUP, PRIVATE_GROUP, private_target_for,
     read_settings, target_for)
-from companion_v2.expression.review import (ExpressionDraftReview, REVIEW_BUDGET_SECONDS,
-    REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_WAIT_SECONDS, expression_review_profile, reviewed_text)
+from companion_v2.expression.review import (CIRCUIT_FAILURE_THRESHOLD, ExpressionDraftReview,
+    REVIEW_BUDGET_SECONDS, REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_WAIT_SECONDS, _review_result,
+    expression_review_profile, reviewed_text)
 from companion_v2.expression.sharing import build_pack
 from companion_v2.expression.style_management import ExpressionStyleManagement
 from companion_v2.expression.style_service import expression_learning_profile
@@ -426,6 +427,60 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
             await self.reply(host)
         self.assertEqual(app.state, "running")
 
+    async def test_empty_review_keeps_original_and_counts_failure_until_valid_unchanged(self):
+        from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+
+        host = await self.start()
+        review = host.application.expression_draft_review
+        rule = PromptMaterial("role.expression", "expression_style_rule", json.dumps(RULE))
+        request = SimpleNamespace(role_instruction="原角色人格提示", context=SealedForegroundContext((rule,), (), ()))
+        draft = SimpleNamespace(text=ORIGINAL, claims=())
+        spec = SimpleNamespace(context=self.selected_context(), request_ref="review-batch", kind="conversation.reply")
+        for count, raw in [(1, "{}"), (2, '{"decision":"rewrite","text":""}'),
+                           (0, '{"decision":"unchanged","text":""}')]:
+            async def model(envelope):
+                return answered(raw)
+            self.model_behavior = model
+            parent = SimpleNamespace(task=SimpleNamespace(task_id=f"parent-{count}", spec=spec), validate=lambda: None)
+            self.assertEqual(await review.review(parent, request, draft), ORIGINAL)
+            self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), count)
+
+    async def test_guardrail_fallback_does_not_trip_circuit_or_discard_ledger(self):
+        from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+
+        host = await self.start()
+        review = host.application.expression_draft_review
+        rule = PromptMaterial("role.expression", "expression_style_rule", json.dumps(RULE))
+        request = SimpleNamespace(role_instruction="原角色人格提示", context=SealedForegroundContext((rule,), (), ()))
+        claim = DraftClaim("question", ClaimKind.QUESTION, "明天 8 点见面？")
+        original = "嗯嗯，明天 8 点见面？"
+        draft = SimpleNamespace(text=original, claims=(claim,))
+        spec = SimpleNamespace(context=self.selected_context(), request_ref="review-guardrail", kind="conversation.reply")
+        discarded = []
+        original_discard = host.application.gateway.ledger.discard
+
+        def track_discard(call_id):
+            discarded.append(call_id)
+            return original_discard(call_id)
+
+        raw_replies = [
+            json.dumps({"decision": "rewrite", "text": "明天 9 点见面？"}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "好呀，" + "超长复述" * 200}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "不见不散。"}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "改天再约。"}, ensure_ascii=False),
+        ]
+        self.assertGreaterEqual(len(raw_replies), CIRCUIT_FAILURE_THRESHOLD)
+        with patch.object(host.application.gateway.ledger, "discard", side_effect=track_discard):
+            for idx, raw in enumerate(raw_replies):
+                async def model(envelope, payload=raw):
+                    return answered(payload)
+                self.model_behavior = model
+                parent = SimpleNamespace(task=SimpleNamespace(task_id=f"guardrail-{idx}", spec=spec), validate=lambda: None)
+                self.assertEqual(await review.review(parent, request, draft), original)
+                self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), 0)
+                self.assertFalse(review._circuit_is_open("role.expression.review", host.application.tasks.now()))
+        self.assertEqual(discarded, [])
+
     async def test_unsuccessful_review_result_keeps_original(self):
         host = await self.start()
         app = host.application
@@ -453,6 +508,11 @@ class ExpressionReviewContractTests(unittest.TestCase):
         self.assertEqual(reviewed_text(rewrite, original, (), (original,)), original)
         safe = json.dumps({"decision": "rewrite", "text": "好呀，明天 8 点见面？"}, ensure_ascii=False)
         self.assertEqual(reviewed_text(safe, draft, (claim,)), "好呀，明天 8 点见面？")
+        self.assertIsNone(_review_result("{}", draft, (claim,), ()))
+        self.assertIsNone(_review_result('{"decision":"rewrite","text":""}', draft, (claim,), ()))
+        self.assertEqual(_review_result(rewrite, original, (), (original,)), original)
+        too_long = json.dumps({"decision": "rewrite", "text": original + "很长" * 200}, ensure_ascii=False)
+        self.assertEqual(_review_result(too_long, original, (), ()), original)
 
     def test_every_review_budget_derives_from_one_ceiling(self):
         self.assertLess(REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_BUDGET_SECONDS)

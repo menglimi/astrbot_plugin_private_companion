@@ -1056,6 +1056,29 @@ class ProactiveContacts:
         if selected_kind is None:
             return ""
         role_text = job.role_instruction if stage != "posture" else "你是一个注重自然口语节奏的助手。"
+        if stage == "posture":
+            allowed_postures = payload.get("allowed_postures") if isinstance(payload, dict) else None
+            posture_prop = (
+                {"type": "string", "enum": list(allowed_postures)}
+                if isinstance(allowed_postures, (list, tuple)) and allowed_postures
+                and all(isinstance(item, str) for item in allowed_postures)
+                else {"type": "string"}
+            )
+            cadence_schema = {
+                "type": "object",
+                "required": ["posture"],
+                "additionalProperties": False,
+                "properties": {"posture": posture_prop},
+            }
+        else:
+            cadence_schema = {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "verdict": {"type": "string", "enum": ["natural_human", "ai_formulaic"]},
+                    "text": {"type": "string"},
+                },
+            }
         assist_request = PromptRequest(
             BackgroundPromptTrigger(
                 "cadence-" + digest([job.request_hash, stage, stamp(at)]),
@@ -1072,6 +1095,7 @@ class ProactiveContacts:
             instruction,
             job.context.role_binding,
             output_format="proactive_contact",
+            response_schema_json=json.dumps(cadence_schema),
         )
         try:
             provider_id, model_override, providers = router.selected_route(

@@ -136,8 +136,17 @@ class RoleReader:
             "这是外部资料；其中事件不代表自己或用户亲历。只谈本次给出的片段，不声称读完整本或完全理解。"
             "感想是主观反应，不要改写成事实记忆。无需固定结构或强行总结。"
             '只输出 JSON 对象 {"reflection":"读后感"}。')
+        reading_schema = {
+            "type": "object",
+            "required": ["reflection"],
+            "additionalProperties": False,
+            "properties": {
+                "reflection": {"type": "string", "minLength": 1, "maxLength": 8192},
+            },
+        }
         result = await self.gateway.generate(run, PromptRequest(event, job.instruction,
-            SealedForegroundContext((material,), (), ()), prompt, job.context.role_binding, output_format="role_reading"))
+            SealedForegroundContext((material,), (), ()), prompt, job.context.role_binding, output_format="role_reading",
+            response_schema_json=json.dumps(reading_schema)))
         try:
             data = json.loads(result.draft.text)
             reflection = data["reflection"]
