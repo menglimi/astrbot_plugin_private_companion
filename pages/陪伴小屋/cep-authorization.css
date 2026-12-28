@@ -31,6 +31,7 @@
   gap:var(--sp-3);
   align-items:stretch;
 }
+.cep-toolbar[hidden]{display:none}
 .cep-toolbar-actions{
   justify-content:flex-end;
   gap:var(--sp-2);
@@ -51,6 +52,11 @@
   background:var(--t-warn-quiet);
   color:var(--t-warn-ink);
 }
+.cep-summary.is-muted{
+  border-color:var(--t-line);
+  background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+}
 .cep-intro,.cep-message,.cep-footer span,.cep-detail>span,.cep-section-desc{
   color:var(--t-text-soft);
   font-size:var(--fs-tiny);
@@ -63,6 +69,13 @@
   border:1px solid var(--t-line);
   border-radius:var(--r-sm);
   background:var(--t-surface-soft);
+}
+.cep-message[data-empty-window="true"]{
+  padding:var(--sp-3) var(--sp-4);
+  border-style:dashed;
+  border-color:var(--t-line-firm);
+  border-radius:var(--r-md);
+  color:var(--t-text-soft);
 }
 .cep-message[data-tone=ok]{
   border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));

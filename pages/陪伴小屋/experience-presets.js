@@ -2374,6 +2374,7 @@ window.CompanionExperiencePresets = (() => {
         ${fold("blocked", "需要切换或配置", diff.blockedRows)}
         ${safeguards}
         ${links}
+        ${featured ? '<div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="dialog" hidden></div>' : ""}
         ${ecosystem}
         ${diff.includesTrueSleep ? `<div class="qs-exp-sleep-note" data-exp-sleep>${ICON_MOON}<span>选择「真睡到醒再补看」后，角色会在醒来时再处理睡眠期间的私聊。</span></div>` : ""}
         ${diff.hints.length ? `<details class="qs-exp-fold" data-exp-fold="hints"><summary>生效条件<span>${diff.hints.length} 条</span></summary>
@@ -2571,6 +2572,7 @@ window.CompanionExperiencePresets = (() => {
       const finish = result => {
         for (const id of copyTimers) clearTimeout(id);
         copyTimers.clear();
+        window.CompanionCepSlotRenderer?.unmountSlot?.(one('[data-cep-contrib-slot="smart_upgrade"]'));
         if (dialog.open) dialog.close();
         dialog.remove();
         if (opener?.isConnected) opener.focus({ preventScroll: true });
@@ -2656,6 +2658,11 @@ window.CompanionExperiencePresets = (() => {
         const query = one("[data-exp-filter]")?.value || "";
         const scroll = one(".qs-exp-dialog-body")?.scrollTop || 0;
         const opened = all("[data-exp-fold][open]").map(node => node.dataset.expFold);
+        if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+          dialog.querySelectorAll?.("[data-cep-contrib-slot]")?.forEach(slotEl => {
+            window.CompanionCepSlotRenderer.unmountSlot(slotEl);
+          });
+        }
         dialog.innerHTML = experienceDiffDialogMarkup(preset, diff, {
           routes: live.routes, writeLayer: live.writeLayer, selectedKeys: selected,
           optionalSelections: choices, shadowKeys,
@@ -2665,6 +2672,7 @@ window.CompanionExperiencePresets = (() => {
         if (input) input.value = query;
         filter(query);
         update();
+        hydrateDynamicSlots(dialog);
         const body = one(".qs-exp-dialog-body");
         if (body) body.scrollTop = scroll;
       };
@@ -2685,6 +2693,7 @@ window.CompanionExperiencePresets = (() => {
         }
       });
       dialog.addEventListener("change", event => {
+        if (event.target?.closest?.("[data-cep-contrib-slot]")) return;
         if (busy) return;
         if (!retry) setStatus("");
         const box = event.target;
@@ -3025,6 +3034,7 @@ window.CompanionExperiencePresets = (() => {
         </header>
         <div class="exp-hero-grid">${cards}</div>
         ${undoBar}
+        <div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="hero" hidden></div>
       </section>`;
     }
 
@@ -3103,43 +3113,88 @@ window.CompanionExperiencePresets = (() => {
     </section>`;
   }
 
+  function hydrateDynamicSlots(container, options = {}) {
+    if (!container?.querySelectorAll) return;
+    if (typeof window === "undefined" || typeof window.CompanionCepSlotRenderer?.mountSlot !== "function") return;
+    const hosts = container.querySelectorAll('[data-cep-contrib-slot="smart_upgrade"]');
+    for (const slotHost of hosts) {
+      void window.CompanionCepSlotRenderer.mountSlot(slotHost, "smart_upgrade", {
+        onToast: showGlobalToast,
+        ...options,
+      });
+    }
+  }
+
   // A live status response can arrive between pointerdown and click, or while
   // Space is held. Replacing the button then discards the pending activation.
   const deferredHosts = new WeakSet();
-  function refreshHost(host) {
+  function refreshHost(host, { hydrate = true } = {}) {
     const variant = host.dataset?.experiencePresetsHost;
     if (!variant || host.isConnected === false || deferredHosts.has(host)) return false;
-    const button = host.querySelector?.("button:active, button[data-experience-preset]:focus");
-    if (button) {
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotBusy = Boolean(slotRenderer?.isSlotBusy?.(host));
+    const activeControl = host.querySelector?.(
+      'button:active, button[data-experience-preset]:focus, [data-cep-contrib-slot="smart_upgrade"] :focus'
+    );
+    if (slotBusy || activeControl) {
       deferredHosts.add(host);
       const resume = () => {
         deferredHosts.delete(host);
-        refreshHost(host);
+        refreshHost(host, { hydrate });
       };
-      if (button.matches("button[data-experience-preset]:focus")) {
-        button.addEventListener("blur", () => requestAnimationFrame(resume), {once: true});
+      if (slotBusy && typeof slotRenderer?.whenSlotIdle === "function") {
+        slotRenderer.whenSlotIdle(host, resume);
+      } else if (activeControl && activeControl.matches('button[data-experience-preset]:focus, [data-cep-contrib-slot="smart_upgrade"] :focus')) {
+        activeControl.addEventListener("blur", () => requestAnimationFrame(resume), {once: true});
       } else {
         requestAnimationFrame(resume);
       }
       return false;
     }
-    host.outerHTML = renderCard({variant, surface: host.dataset.expSurface || ""});
+    if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+      for (const oldSlot of host.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]') || []) {
+        window.CompanionCepSlotRenderer.unmountSlot(oldSlot);
+      }
+    }
+    const html = renderCard({variant, surface: host.dataset.expSurface || ""});
+    let newHost = null;
+    if (typeof document !== "undefined" && typeof document.createElement === "function" && typeof host.replaceWith === "function") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const candidate = tpl.content?.firstElementChild || null;
+      if (candidate) {
+        host.replaceWith(candidate);
+        newHost = candidate;
+      }
+    }
+    if (!newHost) {
+      const prevSibling = host.previousElementSibling;
+      const parent = host.parentElement;
+      host.outerHTML = html;
+      newHost = prevSibling ? prevSibling.nextElementSibling : (parent?.firstElementChild || null);
+    }
+    if (hydrate && newHost) hydrateDynamicSlots(newHost);
     return true;
   }
 
   function syncHost(container) {
     if (!container?.querySelectorAll) return false;
-    const hosts = container.querySelectorAll("[data-experience-presets-host]");
+    const hosts = Array.from(container.querySelectorAll("[data-experience-presets-host]"));
     if (!hosts.length) return false;
     let updated = false;
-    for (const host of hosts) if (refreshHost(host)) updated = true;
+    for (const host of hosts) {
+      if (refreshHost(host, { hydrate: true })) {
+        updated = true;
+      }
+    }
     return updated;
   }
 
   function showGlobalToast(message) {
     if (!message || typeof document === "undefined") return;
-    if (typeof window !== "undefined" && typeof window.toast === "function") {
-      window.toast(message);
+    const showToast = typeof window !== "undefined" ? (window.CompanionToast || window.toast) : null;
+    if (typeof showToast === "function") {
+      showToast(message);
       return;
     }
     const toastEl = document.getElementById?.("toast");
@@ -3260,6 +3315,7 @@ window.CompanionExperiencePresets = (() => {
     getLastExperienceUndo,
     renderCard,
     syncHost,
+    hydrateDynamicSlots,
     handleActionClick,
     subscribe,
     searchEntries,

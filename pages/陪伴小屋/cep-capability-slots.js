@@ -1323,6 +1323,7 @@
       panels: snapshot.panels.map(p => ({ ...p })),
       services: snapshot.services.map(s => ({ ...s })),
     }),
+    getPanels: () => snapshot.panels.map(p => ({ ...p })),
     getServices: () => snapshot.services.map(s => ({ ...s })),
     _resetForTest: resetForTest,
   });
