@@ -49,6 +49,7 @@ from companion_v2.conversation.voice_reply import (
     with_minimal_persona_mode,
     wrap_authored_speech,
 )
+from .audio.qq_voice import is_qq_voice_platform, normalize_qq_voice_base64
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
 from companion_v2.conversation.voice_markup import (
@@ -1331,6 +1332,24 @@ def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: st
         return Record(file=file_value, text=chunk)
 
 
+async def _qq_voice_ready(event, file_value: str) -> str:
+    """Normalize outbound voice to the 24 kHz mono WAV QQ SILK decodes cleanly.
+
+    Only QQ-style platforms are touched; every other platform, and any conversion
+    failure, returns the original payload untouched.
+    """
+    getter = getattr(event, "get_platform_name", None)
+    platform = ""
+    if callable(getter):
+        try:
+            platform = str(getter() or "")
+        except Exception:
+            platform = ""
+    if not is_qq_voice_platform(platform):
+        return file_value
+    return await normalize_qq_voice_base64(file_value)
+
+
 def _format_tts_failure_summary(failure_report: Mapping[str, Any] | None) -> str:
     """Build a concise redacted summary from NativeVoiceReply.render failure_report."""
     if not isinstance(failure_report, Mapping) or not failure_report:
@@ -1502,6 +1521,8 @@ async def _render_chunk(
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
     else:
+        if getattr(policy, "qq_voice_normalize", False):
+            file_value = await _qq_voice_ready(event, file_value)
         record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:

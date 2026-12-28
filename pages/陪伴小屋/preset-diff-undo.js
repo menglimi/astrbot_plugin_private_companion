@@ -143,6 +143,7 @@
     voice_asmr_ear_motion: Object.freeze({ label: "ASMR 双耳声像方位", kind: "enum" }),
     voice_asmr_qq_stereo_mode: Object.freeze({ label: "QQ 端双耳发送方式", kind: "enum" }),
     voice_asmr_room_tone: Object.freeze({ label: "静室氛围微底噪", kind: "enum" }),
+    voice_qq_voice_normalize: Object.freeze({ label: "QQ 语音条规格对齐", kind: "bool" }),
     voice_prosody_enabled: Object.freeze({ label: "口语节奏与声学微调", kind: "bool" }),
     voice_prosody_extension_id: Object.freeze({ label: "语音扩展插件 ID", kind: "text" }),
     voice_prosody_rhythm: Object.freeze({ label: "口语节奏提示", kind: "bool" }),
