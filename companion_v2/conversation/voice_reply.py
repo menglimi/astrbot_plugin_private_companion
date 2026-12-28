@@ -421,6 +421,8 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
+    # QQ 语音条规格对齐（默认关闭：关闭时不产生任何额外转码、不改变现有行为）。
+    qq_voice_normalize: bool = False
     # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
     drift_bridge_mode: str = "persona_llm"
     group_ambient_max_stale_seconds: int = 55
@@ -445,6 +447,8 @@ class VoiceReplyPolicy:
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
             raise ValueError("voice reply asmr switch must be boolean")
+        if type(self.qq_voice_normalize) is not bool:
+            object.__setattr__(self, "qq_voice_normalize", False)
         prosody_defaults = {"prosody_enabled": False, "prosody_rhythm": True, "prosody_tidy": True,
                             "prosody_shape_enabled": False, "prosody_emotion_shape": True}
         for name, default in prosody_defaults.items():
