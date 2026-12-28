@@ -171,7 +171,7 @@ class OfficialAlertContactEvents:
     def _record(self, context, row, opportunity):
         alert = json.loads(row["alert_json"])
         attributions = json.loads(row["attributions_json"])
-        provider = getattr(self.port, "provider", "qweather")
+        provider = getattr(self.port, "provider", "qweather") or "qweather"
         source_url = NMC_SOURCE_URL if provider == "nmc" else SOURCE_URL
         meaning = NMC_MEANING if provider == "nmc" else MEANING
         body = {"event": "role_location_official_weather_alert", "provider": provider,
