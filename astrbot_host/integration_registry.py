@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import logging
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -3756,7 +3757,7 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
         )
 
     # CEP v2: companion.extension-artifact.v1
-    def _resolve_native_image_store(self, application: Any):
+    def _resolve_native_image_owner_and_store(self, application: Any):
         candidates = []
         native_ext = getattr(self.controller, "native_extensions", None)
         if native_ext is not None:
@@ -3776,11 +3777,87 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
                     continue
                 if svc is None:
                     continue
+                provider = getattr(svc, "companion_v2_native", None)
+                if callable(provider):
+                    svc = provider()
                 owner = getattr(svc, "owner", None) or svc
                 store = getattr(owner, "store", None) or getattr(svc, "store", None)
                 if store is not None and callable(getattr(store, "artifact", None)):
-                    return store
-        return None
+                    return owner, store
+        return None, None
+
+    def _resolve_native_image_owner(self, application: Any):
+        owner, _store = self._resolve_native_image_owner_and_store(application)
+        return owner
+
+    def _resolve_native_image_store(self, application: Any):
+        _owner, store = self._resolve_native_image_owner_and_store(application)
+        return store
+
+    async def submit_extension_image(
+        self, payload, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.submit(payload)
+
+    async def get_extension_image_status(
+        self, *, request_id: str, attempt: int, extension_id: str, extension_token: str,
+        authorization_version: str, user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.status(request_id, attempt)
+
+    def list_extension_image_routes(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        """Read-only redacted image route catalog for CEP extensions (delegates to CEP v2.5 discovery)."""
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return job.routes()
+
+    def list_extension_artifacts(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str, limit: int = 32,
+    ) -> dict[str, Any]:
+        """Only finished generated images with verified receipts for this window, newest first."""
+        from .extension_images import generated_artifact, native_scope
+        from .native_extensions.image_native.types import NativeImageError
+
+        def denied(code):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": code, "reason": code}
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            return denied("invalid_limit")
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id)
+        resolved, error = self._resolve_cep_v2_target(**auth)
+        if not resolved:
+            return denied(error)
+        store = self._resolve_native_image_store(resolved["application"])
+        if not callable(getattr(store, "completed_artifacts", None)):
+            return denied("artifact_store_unavailable")
+        try:
+            rows = store.completed_artifacts(native_scope(resolved["context"]),
+                                             origin_key=resolved["window_id"], limit=limit)
+            items = [generated_artifact(row, resolved) for row in rows]
+        except NativeImageError as exc:
+            return denied(exc.code or "artifact_receipt_invalid")
+        except (sqlite3.Error, OSError):
+            return denied("artifact_store_unavailable")
+        except (ValueError, KeyError, TypeError):
+            return denied("artifact_receipt_invalid")
+        _, error = self._resolve_cep_v2_target(**auth)
+        if error:
+            return denied(error)
+        return {"ok": True, "schema": self.artifact_read_api_version, "artifacts": items}
 
     role_activity_api_version = "companion.role_activities.v1"
 
@@ -5400,6 +5477,10 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
                 "record_external_afterglow",
                 "recent_external_afterglows",
                 "read_extension_artifact",
+                "list_extension_artifacts",
+                "submit_extension_image",
+                "get_extension_image_status",
+                "list_extension_image_routes",
                 "get_device_context",
                 "submit_proactive_signal",
                 "register_proactive_ability",
