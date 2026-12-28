@@ -139,7 +139,7 @@ def _apply_budget(payload, *, max_items, max_chars):
     for list_key in ("recent_group_activity", "cross_group_activity"):
         if list_key in trimmed and isinstance(trimmed[list_key], list):
             if len(trimmed[list_key]) > max_items:
-                trimmed[list_key] = trimmed[list_key][:max_items]
+                trimmed[list_key] = trimmed[list_key][-max_items:] if max_items > 0 else []
             if not trimmed[list_key]:
                 trimmed.pop(list_key, None)
     if not trimmed:
@@ -149,7 +149,7 @@ def _apply_budget(payload, *, max_items, max_chars):
         for list_key in ("recent_group_activity", "cross_group_activity", "recent_together_activity"):
             items = trimmed.get(list_key)
             if isinstance(items, list) and items:
-                items.pop()
+                items.pop(0)
                 if not items:
                     trimmed.pop(list_key, None)
                 shrunk = True
@@ -178,7 +178,7 @@ class ConversationAwarenessContext:
         if item_limit == 0 or char_limit == 0:
             return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": None}
         payload = self.service.snapshot(context, at, current_text=current_text, input_at=input_at)
-        if payload is not None and (item_limit < MAX_ITEMS or char_limit < MAX_PAYLOAD_CHARS):
+        if payload is not None:
             payload = _apply_budget(payload, max_items=item_limit, max_chars=char_limit)
         return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": payload}
 
