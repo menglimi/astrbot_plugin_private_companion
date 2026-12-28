@@ -531,6 +531,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
+            proactive_images.read_proactive_image = self.read_proactive_image
         # The real V2 application always exposes ``tasks.identity``.  Keep
         # registry attachment tolerant of a lightweight host fixture (or a
         # partially constructed application) and defer the Screen consumer
@@ -783,6 +784,27 @@ class NativeExtensionRegistry(AstrBotToolPort):
 
         return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID, load_content=load_content)
 
+    def read_proactive_image(self, spec, operation_id, receipt_ref, *, contact_id=None, load_content=True):
+        if spec.kind not in {"proactive.compose", "proactive.judge"}:
+            raise TaskError("proactive_image_invalid", "the task is not a proactive image request")
+        if spec.kind == "proactive.judge":
+            idem_key = getattr(spec, "idempotency_key", None)
+            if type(idem_key) is not str or not idem_key.strip():
+                raise TaskError("proactive_image_invalid", "proactive judge task lacks idempotency key")
+            expected_invocation_id = idem_key
+        else:
+            expected_invocation_id = "contact-" + digest(spec.task_id)
+        if contact_id is not None and contact_id != expected_invocation_id:
+            raise TaskError("proactive_image_invalid", "proactive contact binding mismatch")
+        return self._read_background_image(
+            spec,
+            operation_id,
+            receipt_ref,
+            "proactive-image",
+            invocation_id=expected_invocation_id,
+            load_content=load_content,
+        )
+
     def read_work_cover_image(self, spec, operation_id, receipt_ref):
         from companion_v2.conversation.content.cover_generator import CALL_ID, KIND
 
@@ -790,14 +812,14 @@ class NativeExtensionRegistry(AstrBotToolPort):
             raise TaskError("work_cover_invalid", "the task is not a work cover request")
         return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID)
 
-    def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, load_content=True):
+    def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, invocation_id=None, load_content=True):
         for declaration, lease in self._entries.values():
             if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             read = getattr(lease.port, "read_background_original", None)
             if callable(read):
                 return read(json.loads(encode(spec.context)), origin_key=spec.context.key,
-                            task_id=spec.task_id, invocation_id=spec.request_ref, call_id=call_id,
+                            task_id=spec.task_id, invocation_id=invocation_id or spec.request_ref, call_id=call_id,
                             operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
         return None
 

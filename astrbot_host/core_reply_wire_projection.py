@@ -22,6 +22,7 @@ from contextlib import aclosing
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass, replace
 import hashlib
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -2587,6 +2588,23 @@ def _pin_read_tool_result_on_runner(runner: Any) -> None:
                 pass
 
 
+def _callable_accepts_provider_kwarg(fn: Any) -> bool:
+    """Return True when *fn* accepts a ``provider`` keyword or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "provider" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def install_core_reply_wire_projection(
     event: Any,
     run_context: Any,
@@ -2772,6 +2790,9 @@ def install_core_reply_wire_projection(
     if callable(sanitizer):
         had_local = "_sanitize_contexts_for_provider" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_sanitize_contexts_for_provider")
+        resolver = getattr(runner, "_func_tool_for_provider", None)
+        tool_had_local = "_func_tool_for_provider" in getattr(runner, "__dict__", {})
+        tool_old_local = getattr(runner, "__dict__", {}).get("_func_tool_for_provider")
 
         def projected_sanitize(contexts, *args, **kwargs):
             projected, stats = project_wire_messages(
@@ -2793,7 +2814,32 @@ def install_core_reply_wire_projection(
             _record_projection_stats(event, stats)
             return sanitizer(projected, *args, **kwargs)
 
+        tool_wrapper = None
+        if callable(resolver):
+            accepts_provider_kwarg = _callable_accepts_provider_kwarg(resolver)
+
+            def projected_func_tool_for_anthropic(*args, **kwargs):
+                provider_arg = kwargs.get("provider") if "provider" in kwargs else (args[0] if args else None)
+                provider = _projection_provider(runner, provider_arg)
+                call_kwargs = kwargs if accepts_provider_kwarg else {k: v for k, v in kwargs.items() if k != "provider"}
+                func_tool = resolver(*args, **call_kwargs)
+                return _project_anthropic_tools({"func_tool": func_tool}, provider)["func_tool"]
+
+            tool_wrapper = projected_func_tool_for_anthropic
+
         setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
+        if tool_wrapper is not None:
+            try:
+                setattr(runner, "_func_tool_for_provider", tool_wrapper)
+            except Exception:
+                if had_local:
+                    setattr(runner, "_sanitize_contexts_for_provider", old_local)
+                else:
+                    try:
+                        delattr(runner, "_sanitize_contexts_for_provider")
+                    except Exception:
+                        pass
+                raise
         state = {
             "runner": runner,
             "run_context": run_context,
@@ -2801,6 +2847,16 @@ def install_core_reply_wire_projection(
             "had_local": had_local,
             "old_local": old_local,
             "wrapper": projected_sanitize,
+            "extra_methods": (
+                [{
+                    "method": "_func_tool_for_provider",
+                    "had_local": tool_had_local,
+                    "old_local": tool_old_local,
+                    "wrapper": tool_wrapper,
+                }]
+                if tool_wrapper is not None
+                else []
+            ),
             "invocations": 0,
             "changed_invocations": 0,
             "last_stats": WireProjectionStats(),
@@ -2829,16 +2885,17 @@ def restore_core_reply_wire_projection(event: Any, run_context: Any = None) -> N
     if run_context is not None and state.get("run_context") is not run_context:
         return
     runner = state.get("runner")
-    method = state.get("method")
-    wrapper = state.get("wrapper")
-    if runner is not None and isinstance(method, str) and getattr(runner, method, None) is wrapper:
-        try:
-            if state.get("had_local"):
-                setattr(runner, method, state.get("old_local"))
-            else:
-                delattr(runner, method)
-        except Exception:
-            pass
+    for entry in (state, *(state.get("extra_methods") or ())):
+        method = entry.get("method")
+        wrapper = entry.get("wrapper")
+        if runner is not None and isinstance(method, str) and getattr(runner, method, None) is wrapper:
+            try:
+                if entry.get("had_local"):
+                    setattr(runner, method, entry.get("old_local"))
+                else:
+                    delattr(runner, method)
+            except Exception:
+                pass
     setter = getattr(event, "set_extra", None)
     if callable(setter):
         try:

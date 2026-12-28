@@ -1,15 +1,56 @@
 """Project settled QQ Zone life-post images from their original role tasks."""
 
+from dataclasses import dataclass
+import hashlib
 import json
+import re
 import sqlite3
 
 from companion_v2.execution.models import TaskError, TaskSpec, digest
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.qzone.life_images import INVOCATION_PREFIX, KIND, TASK_PREFIX
-from .models import ImageDescriptor
+from .models import ImageDescriptor, MIME_TYPES
 
 
+MAX_QZONE_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_QZONE_IMAGE_EDGE = 16384
+MAX_QZONE_IMAGE_PIXELS = 40_000_000
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TASKS = "SELECT * FROM execution_tasks WHERE kind = 'qzone.life_image' AND state = 'succeeded'"
+
+
+@dataclass(frozen=True)
+class QzoneLifeImageDescriptor:
+    """Static single-frame descriptor when a settled QZone life image exceeds the 5 MiB chat cap."""
+
+    position: int
+    mime_type: str
+    width: int
+    height: int
+    byte_count: int
+    content_hash: str
+
+    def __post_init__(self):
+        if (
+            type(self.position) is not int
+            or not 0 <= self.position < 128
+            or self.mime_type not in MIME_TYPES
+            or any(type(v) is not int or not 1 <= v <= MAX_QZONE_IMAGE_EDGE for v in (self.width, self.height))
+            or self.width * self.height > MAX_QZONE_IMAGE_PIXELS
+            or type(self.byte_count) is not int
+            or not 0 < self.byte_count <= MAX_QZONE_IMAGE_BYTES
+            or type(self.content_hash) is not str
+            or not _HEX64_RE.fullmatch(self.content_hash)
+        ):
+            raise TaskError("image_manifest_invalid", "qzone life image manifest exceeds safe bounds")
+
+    @property
+    def rendered_count(self):
+        return 1
+
+    @property
+    def retained_bytes(self):
+        return self.byte_count
 
 
 def _verified_task(context, row):
@@ -51,8 +92,31 @@ def _item(owner, context, row, *, load_content=True):
         if result is None:
             return None
         metadata, content = result
-        descriptor = ImageDescriptor(0, metadata["media_type"], metadata["width"], metadata["height"],
-                                     metadata["size_bytes"], metadata["sha256"])
+        if (
+            not isinstance(metadata, dict)
+            or type(metadata.get("frame_count")) is not int
+            or metadata.get("frame_count") != 1
+        ):
+            return None
+        if load_content and (
+            type(content) is not bytes
+            or type(metadata.get("size_bytes")) is not int
+            or len(content) != metadata.get("size_bytes")
+            or hashlib.sha256(content).hexdigest() != metadata.get("sha256")
+        ):
+            return None
+        try:
+            descriptor = ImageDescriptor(0, metadata["media_type"], metadata["width"], metadata["height"],
+                                         metadata["size_bytes"], metadata["sha256"])
+        except TaskError:
+            descriptor = QzoneLifeImageDescriptor(
+                0,
+                metadata["media_type"],
+                metadata["width"],
+                metadata["height"],
+                metadata["size_bytes"],
+                metadata["sha256"],
+            )
         return GeneratedAlbumImage(
             "generated-image:" + spec.request_ref + ":0", row["created_at"],
             KIND, descriptor, content, origin_kind="qzone", origin_scope_id="")

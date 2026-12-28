@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
+import hashlib
 import logging
 
+from companion_v2.conversation.media.models import fit_static_image_bytes
 from companion_v2.execution.models import (
     Lane,
     ProviderBinding,
@@ -20,7 +23,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.qzone.images import PublishImage
+from companion_v2.qzone.images import MAX_IMAGE_BYTES as QZONE_MAX_IMAGE_BYTES, MIME_FORMATS as QZONE_MIME_FORMATS, PublishImage
 from companion_v2.references.models import ReferenceRole
 from companion_v2.references.prompt_authoring import author_scene_image_prompt, detect_image_prompt_mode
 
@@ -237,12 +240,22 @@ class QzoneLifeImageGenerator:
             invocation_id=spec.request_ref,
             call_id=CALL_ID,
         )
-        if result.state != "succeeded" or not result.images:
-            if result.effect == "not_committed" and result.receipt_ref:
+        image = None
+        if result.state == "succeeded" and result.images:
+            captured = result.images[0]
+            image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
+        elif (
+            result.state == "succeeded"
+            and result.effect == "committed"
+            and result.error_code == "host_image_limit"
+            and result.operation_id
+            and result.receipt_ref
+        ):
+            image = await asyncio.to_thread(self._recover_original, spec, result)
+        if image is None:
+            if result.state != "succeeded" and result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
-        captured = result.images[0]
-        image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
         with self.runtime.transaction():
             run.validate()
             run.record_operation(result.operation_id)
@@ -254,6 +267,47 @@ class QzoneLifeImageGenerator:
             operation_id=result.operation_id,
             receipt_ref=result.receipt_ref,
         )
+
+    def _recover_original(self, spec, result):
+        read_original = getattr(self.port, "read_qzone_life_image", None)
+        if not callable(read_original):
+            return None
+        try:
+            original = read_original(spec, result.operation_id, result.receipt_ref)
+        except TaskError:
+            raise
+        except Exception:
+            return None
+        if not isinstance(original, tuple) or len(original) != 2:
+            return None
+        metadata, raw = original
+        if (
+            not isinstance(metadata, dict)
+            or type(raw) is not bytes
+            or not raw
+            or metadata.get("operation_id") != result.operation_id
+            or type(metadata.get("frame_count")) is not int
+            or metadata.get("frame_count") != 1
+            or metadata.get("sha256") != hashlib.sha256(raw).hexdigest()
+        ):
+            raise TaskError("qzone_image_invalid", "qzone life image does not match its static receipt")
+        media_type = metadata.get("media_type")
+        width = metadata.get("width")
+        height = metadata.get("height")
+        if type(media_type) is not str or type(width) is not int or type(height) is not int:
+            raise TaskError("qzone_image_invalid", "qzone life image metadata is incomplete")
+        fitted_raw, fitted_mime, _w, _h, _hsh = fit_static_image_bytes(
+            raw,
+            media_type,
+            width,
+            height,
+            max_bytes=QZONE_MAX_IMAGE_BYTES,
+            max_edge=16384,
+            max_pixels=40_000_000,
+            allowed_mimes=frozenset(QZONE_MIME_FORMATS),
+            error_code="qzone_image_invalid",
+        )
+        return PublishImage.read(fitted_raw, mime_type=fitted_mime)
 
     @property
     def active_handles(self):
