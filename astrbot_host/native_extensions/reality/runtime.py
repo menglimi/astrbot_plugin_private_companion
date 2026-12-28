@@ -110,7 +110,7 @@ class RealityRuntime(NativeService, RealitySettingsMethods, RealitySpeechMethods
                 self._create_lifecycle_background_task(self._migration_loop(), label='legacy-migration')
 
     async def _care_loop(self) -> None:
-        """Observe devices for the care layer; phase 1 records impulses, never acts."""
+        """Poll the care layer and run due home_care routines every 300 seconds."""
         while True:
             try:
                 if self.mihome_web_api is not None:
@@ -119,6 +119,13 @@ class RealityRuntime(NativeService, RealitySettingsMethods, RealitySpeechMethods
                 raise
             except Exception as exc:
                 logger.warning('[RealityCompanion] 在意轮询失败: %s', _single_line(exc, 160))
+            try:
+                if self.mihome_web_api is not None:
+                    await self.mihome_web_api.extension_home_care_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning('[RealityCompanion] 到点照料轮询失败: %s', _single_line(exc, 160))
             await asyncio.sleep(300)
 
     async def _set_official_reminders_paused(self, paused):
