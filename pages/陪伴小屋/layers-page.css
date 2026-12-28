@@ -415,3 +415,12 @@
   background:var(--t-accent-quiet);
 }
 .role-context-layers-link svg{width:13px;height:13px}
+@media (max-width:760px),(pointer:coarse){
+  .role-context-layers-link{
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    min-height:44px;
+    padding:var(--sp-2) var(--sp-3);
+  }
+}

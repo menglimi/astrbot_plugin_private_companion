@@ -3445,6 +3445,7 @@
                 nativeExtension: { id: ext.id, field: item.path, inline: false },
               };
           const extExtraAliases = NATIVE_EXT_EXTRA_ALIASES[`${ext.id}.${item.path}`] || [];
+          const catalogAliases = Array.isArray(item.aliases) ? item.aliases : [];
           entries.push({
             group: `native_ext.${ext.id}`,
             groupTitle: `原生扩展 · ${extName}`,
@@ -3453,7 +3454,7 @@
             field: item.path,
             label: item.label || item.path,
             help: item.hint || `${extName}扩展设置项`,
-            aliases: [extName, ext.id, `${ext.id}.${item.path}`, item.group_title, ...extExtraAliases].filter(Boolean),
+            aliases: [...new Set([extName, ext.id, `${ext.id}.${item.path}`, item.group_title, ...catalogAliases, ...extExtraAliases].filter(Boolean))],
             location,
           });
         }

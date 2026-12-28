@@ -43,7 +43,7 @@ window.CompanionMemoryCompanionHint = (() => {
 
   function normalize(raw) {
     if (!raw || typeof raw !== "object") return null;
-    const state = ["connected", "disabled", "bridge_disabled", "missing", "external_other"].includes(raw.state)
+    const state = ["connected", "disabled", "bridge_disabled", "missing", "external_other", "third_party_unmanaged"].includes(raw.state)
       ? raw.state : "missing";
     return {
       state,
@@ -142,6 +142,15 @@ window.CompanionMemoryCompanionHint = (() => {
         body: "当前模型侧长期记忆由外部记忆插件提供，本插件事实库继续在后台保留本地事实记录。",
       };
     }
+    if (info.state === "third_party_unmanaged") {
+      const name = info.external_name || "第三方记忆插件";
+      return {
+        tone: "warn",
+        badge: "第三方并行未托管",
+        title: `检测到第三方记忆插件〈${name}〉并行运行`,
+        body: `当前〈${name}〉已启用但未切换托管归属（owner=self），本插件内置记忆仍在并行注入。无需再安装「${info.display_name}」，建议在「事实与经历 → 整理策略」将记忆归属模式设为 external_passthrough（交由外部记忆插件接管），避免双重召回与工具冲突。`,
+      };
+    }
     if (info.state === "disabled") {
       return {
         tone: "warn",
@@ -179,7 +188,9 @@ window.CompanionMemoryCompanionHint = (() => {
     const meta = copyInfo(info);
     const guideLabel = info.state === "disabled" ? "查看启用步骤"
       : info.state === "bridge_disabled" ? "查看桥接说明"
+      : info.state === "third_party_unmanaged" ? "查看托管指引"
       : "查看安装指南";
+    const showGuideBtn = needsAttention(info) || info.state === "third_party_unmanaged";
     return `<section class="mc-hint-card is-${meta.tone}${compact ? " is-compact" : ""}" data-mc-hint-card data-mc-hint-context="${esc(context)}" data-mc-hint-state="${esc(info.state)}" aria-label="长期记忆搭档状态">
       <div class="mc-hint-head">
         <span class="mc-hint-badge">${esc(meta.badge)}</span>
@@ -187,7 +198,7 @@ window.CompanionMemoryCompanionHint = (() => {
       </div>
       <p class="mc-hint-body">${esc(meta.body)}</p>
       <div class="mc-hint-actions">
-        ${needsAttention(info) ? `<button type="button" class="button small primary" data-mc-hint-action="open-guide">${esc(guideLabel)}</button>` : ""}
+        ${showGuideBtn ? `<button type="button" class="button small primary" data-mc-hint-action="open-guide">${esc(guideLabel)}</button>` : ""}
         <button type="button" class="button small" data-mc-hint-action="recheck">重新检测</button>
         ${allowDismiss && needsAttention(info) ? `<button type="button" class="button small ghost" data-mc-hint-action="dismiss-session">稍后提醒</button>
           <button type="button" class="button small ghost" data-mc-hint-action="dismiss-permanent">不再提示</button>` : ""}
@@ -224,6 +235,48 @@ window.CompanionMemoryCompanionHint = (() => {
   function renderDialogBody(status) {
     const info = normalize(status) || normalize({state: "missing"});
     const meta = copyInfo(info);
+    if (info.state === "third_party_unmanaged") {
+      const extName = info.external_name || "第三方记忆插件";
+      const steps = [
+        "打开陪伴小屋左侧「<strong>事实与经历 → 整理策略</strong>」。",
+        `找到「<strong>记忆归属模式</strong>」（<code>memory.ownership_mode</code>），选择「<strong>交由外部记忆插件接管（<code>external_passthrough</code>）</strong>」并保存。`,
+        "保存后回到本页点击「<strong>重新检测</strong>」，状态将自动切换为「外部接管」，避免与第三方记忆插件双重召回或工具冲突。",
+      ];
+      return `<div class="mc-dialog-surface">
+        <header class="mc-dialog-head">
+          <div>
+            <span class="mc-hint-badge is-${meta.tone}">${esc(meta.badge)}</span>
+            <h3 id="mcHintDialogTitle">第三方记忆插件〈${esc(extName)}〉并行托管说明</h3>
+          </div>
+          <button type="button" class="button small" data-mc-dialog-action="close" aria-label="关闭弹窗">关闭</button>
+        </header>
+        <p class="mc-dialog-lead">${esc(meta.body)}</p>
+        <div class="mc-dialog-compare">
+          <div>
+            <h4>当前状态：并行未托管（owner = self）</h4>
+            <ul>
+              <li>已检测到〈${esc(extName)}〉启用，但尚未接管 V2 记忆归属</li>
+              <li>本插件内置记忆仍在向模型注入上下文与工具</li>
+              <li>无需再安装「${esc(info.display_name)}」</li>
+            </ul>
+          </div>
+          <div class="is-recommended">
+            <h4>推荐：切换为 external_passthrough</h4>
+            <ul>
+              <li>在「事实与经历 → 整理策略」切换记忆归属模式</li>
+              <li>V2 自动让出模型侧记忆，避免双重召回与冲突</li>
+              <li>本地事实库仅在后台安静留档基础记录</li>
+            </ul>
+          </div>
+        </div>
+        <ol class="mc-dialog-steps">${steps.map(item => `<li>${item}</li>`).join("")}</ol>
+        <p class="mc-dialog-status" data-mc-dialog-status role="status" aria-live="polite"></p>
+        <footer class="mc-dialog-actions">
+          <button type="button" class="button primary" data-mc-dialog-action="recheck">我已切换归属模式，重新检测</button>
+          <button type="button" class="button" data-mc-dialog-action="close">稍后再看</button>
+        </footer>
+      </div>`;
+    }
     const steps = info.state === "disabled" ? [
       "打开 AstrBot 管理面板左侧「插件管理」。",
       `找到「${esc(info.display_name)}」（<code>${esc(info.plugin_id)}</code>），点击开启启用开关。`,
@@ -326,6 +379,8 @@ window.CompanionMemoryCompanionHint = (() => {
             ? "已检测到「我会牢牢记住你」成功接通！"
             : resolved.state === "external_other"
             ? `已接入外部记忆插件〈${resolved.external_name || "外部记忆插件"}〉！`
+            : resolved.state === "third_party_unmanaged"
+            ? `检测到第三方记忆插件〈${resolved.external_name || "第三方记忆插件"}〉仍在并行运行，请在「事实与经历 → 整理策略」设为 external_passthrough 后再测。`
             : resolved.state === "disabled"
             ? "检测到插件已安装但尚未启用，请到 AstrBot 插件管理启用后再测。"
             : resolved.state === "bridge_disabled"

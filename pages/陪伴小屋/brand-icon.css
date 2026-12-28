@@ -75,6 +75,14 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   outline: 2px solid var(--t-focus);
   outline-offset: 2px;
 }
+@media (max-width: 760px), (pointer: coarse) {
+  #homeShell .rail-brand .brand-symbol {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 
 /* 外观与设置页：左上角图标设置行 */
 .ap-brand-row {

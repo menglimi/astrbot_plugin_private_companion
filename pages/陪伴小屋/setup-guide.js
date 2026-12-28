@@ -734,6 +734,11 @@ window.CompanionSetup = (() => {
         context,
       });
     }
+    if (info.state === "third_party_unmanaged") {
+      const name = info.external_name || "第三方记忆插件";
+      const summary = `检测到第三方记忆插件〈${name}〉并行运行；当前内置记忆仍在注入，无需安装「${info.display_name || "我会牢牢记住你"}」，请在「事实与经历 → 整理策略」将记忆归属模式设为 external_passthrough。`;
+      return `<section class="mc-hint-card is-warn" data-mc-hint-card data-mc-hint-state="${escape(info.state)}"><div class="mc-hint-head"><strong class="mc-hint-title">检测到第三方记忆插件并行未托管</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
+    }
     const connected = info.state === "connected" || info.state === "external_other";
     const summary = connected
       ? `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`
@@ -1287,7 +1292,7 @@ window.CompanionSetup = (() => {
       <button type="button" class="button small" data-setup-open-block="${escape(item.id)}">展开设置</button>
     </li>`).join("");
     const mcInfo = memoryCompanionStatus();
-    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled"].includes(mcInfo.state)
+    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled", "third_party_unmanaged"].includes(mcInfo.state)
       ? memoryCompanionCardMarkup("setup-ready")
       : "";
     const accepting = Boolean(state?.host?.accepting);
@@ -1576,13 +1581,7 @@ window.CompanionSetup = (() => {
     const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
     const current = profileState?.[target];
     if (!current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) throw new Error("当前草稿或配置版本已变化，请重新读取后生成。");
-    const changes = {};
-    for (const name of profileSelected) {
-      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
-      if (!String(value).trim()) continue;
-      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
-      changes[name] = value;
-    }
+    const changes = buildProfileChanges(target, current);
     if (!Object.keys(changes).length) throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : "所选字段已有内容；打开“覆盖已有字段”后再保存。");
     const post = token => api("POST", "/profile/save", {target, operation_key: operationKey("setup-profile"),
       edit_token: token, changes});
@@ -1600,7 +1599,42 @@ window.CompanionSetup = (() => {
     }
     profileState = await api("GET", "/profile");
     profileSelected = new Set();
+    for (const name of Object.keys(changes)) delete profileFieldDrafts[name];
     notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
+  }
+
+  /* 「保存所选…」和「已完成这部分 / 重新确认完成」共用的写入清单：勾选且非空、未被「已有内容
+     且未打开覆盖」拦下的字段。 */
+  function buildProfileChanges(target, current) {
+    const changes = {};
+    for (const name of profileSelected) {
+      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
+      if (!String(value).trim()) continue;
+      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
+      changes[name] = value;
+    }
+    return changes;
+  }
+  /* 第 3、4 步点击「已完成这部分 / 重新确认完成」前，核对当前草稿：
+     与 saveProfileDraft() 共用同一份 changes 口径（buildProfileChanges）。
+     - changes 有内容且与已保存档案不同：先写入再记录完成；
+     - 若没有任何可写字段（!Object.keys(changes).length）且用户亲手改过已保存字段却未打开覆盖：
+       与 saveProfileDraft() 保持完全一致的阻塞提示；
+     - 没有草稿、草稿未勾选字段、或草稿与已保存内容完全一致：不额外写入，只记录进度。 */
+  function pendingProfileSave() {
+    const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
+    const current = profileState?.[target];
+    if (profileState?.read_only || !current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) return null;
+    const changes = buildProfileChanges(target, current);
+    const changed = Object.entries(changes).some(([name, value]) =>
+      String(current.settings?.[name] ?? "") !== String(value));
+    const blocked = !Object.keys(changes).length && !profileOverwrite && Object.entries(profileFieldDrafts || {}).some(([name, value]) => {
+      if (!profileSelected.has(name) || !String(value ?? "").trim()) return false;
+      const saved = String(current.settings?.[name] ?? "");
+      if (!saved.trim()) return false;
+      return String(value) !== saved && String(value) !== String(profileDraft.fields[name] ?? "");
+    });
+    return {changes, changed, blocked};
   }
 
   async function saveModelTask(kind) {
@@ -1845,6 +1879,7 @@ window.CompanionSetup = (() => {
     notice = "";
     render();
     try {
+      let preservedActionNotice = "";
       if (action === "confirm-binding") {
         const result = await api("POST", "/binding/confirm", {});
         await refreshDirectoryQuietly();
@@ -1911,6 +1946,14 @@ window.CompanionSetup = (() => {
           if (saved?.init_deferred) {
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
             return;
+          }
+        }
+        if (action === "complete-step" && ["knowledge", "relationships"].includes(step)) {
+          const pending = pendingProfileSave();
+          if (pending?.blocked) throw new Error("所选字段已有内容；打开“覆盖已有字段”后再保存。");
+          if (pending?.changed) {
+            await saveProfileDraft();
+            preservedActionNotice = notice;
           }
         }
         if (action === "complete-step" && STEP_EDITORS[step]) {
@@ -1995,7 +2038,8 @@ window.CompanionSetup = (() => {
         fallbackModelTouched = false;
         visionModelDraft = "";
         visionModelTouched = false;
-        if (result.ready && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        if (preservedActionNotice) notice = preservedActionNotice;
+        else if (result.ready && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
         await loadStepData(result);
         render();
         if (result?.proactive_test?.state === "started") void watchProactive();
@@ -2175,6 +2219,15 @@ window.CompanionSetup = (() => {
         if (disabled) saveBtn.setAttribute?.("disabled", "");
         else saveBtn.removeAttribute?.("disabled");
       }
+      return;
+    }
+    if (event.target.dataset?.profileField) {
+      profileFieldDrafts[event.target.dataset.profileField] = event.target.value;
+      return;
+    }
+    if (event.target.dataset?.profileSupplement !== undefined) {
+      const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
+      profileSupplement[target] = event.target.value;
       return;
     }
   }

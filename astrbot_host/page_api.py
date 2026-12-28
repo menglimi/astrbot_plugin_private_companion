@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
-from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
+from companion_v2.adapters.astrbot.memory_owner import resolve_session_memory_companion_status
 from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
@@ -487,17 +487,22 @@ class PageWebAPI:
             if getattr(controller, "_terminated", False):
                 raise TaskError("staging_host_terminated", "plugin is stopped")
             session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            ownership = None
-            if session is not None and getattr(session, "application", None) is not None:
-                try:
-                    ownership = session.application.memory.context.ownership()
-                except Exception:
-                    ownership = None
-            status = await asyncio.to_thread(
-                read_memory_companion_status,
-                getattr(controller, "context", None),
-                ownership=ownership,
-            )
+
+            def _read_memory_companion_status():
+                role_context = None
+                if session is not None:
+                    if not getattr(controller, "_multi_host", False):
+                        role_context = getattr(getattr(session, "profile", None), "target", None)
+                    else:
+                        from .setup_api import resolve_readonly_health_context
+                        role_context = resolve_readonly_health_context(controller, session, {})
+                return resolve_session_memory_companion_status(
+                    getattr(controller, "context", None),
+                    session=session,
+                    role_context=role_context,
+                )
+
+            status = await asyncio.to_thread(_read_memory_companion_status)
             dismissed = False
             try:
                 username = getattr(request, "username", None)
