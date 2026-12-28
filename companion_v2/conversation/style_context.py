@@ -25,20 +25,29 @@ from companion_v2.expression import rule_details
 from companion_v2.expression.clean_source import AUTO_TRIAL_DECIDED_BY, TRIAL_HABIT_SOFT_WEIGHT
 from companion_v2.expression.style_evidence import evidence_snapshot
 from companion_v2.expression.style_vector_index import (
+    DEFAULT_CENTROID_SMOOTHING_WEIGHT,
     DEFAULT_STYLE_MIN_SIMILARITY,
     DEFAULT_STYLE_MMR_LAMBDA,
     DEFAULT_STYLE_TOP_K,
     STYLE_AVOID_MULTIPLIER,
     STYLE_PREFER_MULTIPLIER,
     StyleRuleDescriptor,
+    blend_intent_query_vectors,
     rotation_penalty_factor,
     rule_index_text,
 )
 from companion_v2.expression.window_scope import handles_allowed
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, ScopeRef
 
 from .foreground import ContextContribution, ContributionState
-from .scope_family import group_identity_key, same_stable_group_scope, scope_family_keys
+from .scope_family import (
+    group_identity_key,
+    group_scope_keys,
+    private_scope_keys,
+    same_stable_group_scope,
+    scope_family_keys,
+)
+from .sharing_group import SharingGroupStore
 
 
 SNAPSHOT_VERSION = "conversation.expression-style-context.v2"
@@ -98,6 +107,33 @@ class ConversationExpressionStyleContext:
                     else "expression_style_context_unavailable"}
         return {**snapshot, "references": references, "truncated": truncated}
 
+    def _known_group_candidates(self, context) -> tuple[tuple[str, str, str], ...]:
+        """Discover concrete known group scopes for this installation/bot/role (wildcard support)."""
+        scope = context.scope
+        role = context.role_binding.role
+        seen: set[tuple[str, str, str]] = set()
+        candidates: list[tuple[str, str, str]] = []
+        try:
+            from .scope_family import _windows
+
+            filter_sql = """json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                AND json_extract(context_json, '$.role_binding.scope.account_id') = ?
+                AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                AND json_extract(context_json, '$.audience.scope.kind') = 'group'"""
+            params = (scope.installation_id, scope.bot_id, scope.account_id, role.subject_id)
+            for candidate in _windows(self.runtime, filter_sql, params):
+                c_scope = candidate.scope
+                if c_scope.kind is not ScopeKind.GROUP:
+                    continue
+                key = (c_scope.platform, ScopeKind.GROUP.value, c_scope.native_scope_id)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(key)
+        except Exception as error:
+            logger.debug("V2 sharing group wildcard discovery skipped: %s", type(error).__name__)
+        return tuple(candidates)
+
     def _family(self, context):
         """Every scope digest whose rules this conversation may read.
 
@@ -106,8 +142,66 @@ class ConversationExpressionStyleContext:
         wrote under; a private participant likewise owns their own windows and
         never another participant's. The review page resolves the same family,
         so both agree on what is usable.
+        When an operator configures a unified ``SharingGroup`` (「相通组」) with
+        ``expression`` sharing enabled, typed peer scope digests from that group
+        are unioned cleanly (preserving ``(platform, scope_kind)`` and rejecting
+        wildcards on private windows).
         """
-        return scope_family_keys(self.runtime, context)
+        keys = scope_family_keys(self.runtime, context)
+        try:
+            store = SharingGroupStore(self.runtime)
+            registry = store.load()
+            if registry.groups:
+                scope = context.scope
+                role = context.role_binding.role
+                candidate_scopes = (
+                    self._known_group_candidates(context)
+                    if registry.has_wildcard_group_sharing(
+                        platform=scope.platform,
+                        scope_kind=scope.kind.value,
+                        scope_id=scope.native_scope_id,
+                        capability="expression",
+                    )
+                    else ()
+                )
+                peers = registry.peer_descriptors(
+                    platform=scope.platform,
+                    scope_kind=scope.kind.value,
+                    scope_id=scope.native_scope_id,
+                    capability="expression",
+                    candidate_scopes=candidate_scopes,
+                )
+                if peers:
+                    merged = set(keys)
+                    for peer in peers:
+                        peer_platform = scope.platform if peer.platform == "*" else peer.platform
+                        peer_kind = ScopeKind.PRIVATE if peer.scope_kind == "private" else ScopeKind.GROUP
+                        if scope.bot_id and scope.account_id:
+                            peer_scope = ScopeRef(
+                                scope.installation_id,
+                                peer_platform,
+                                peer_kind,
+                                peer.scope_id,
+                                scope.bot_id,
+                                scope.account_id,
+                                peer.scope_id,
+                                peer.scope_id,
+                            )
+                        else:
+                            peer_scope = ScopeRef(
+                                scope.installation_id,
+                                peer_platform,
+                                peer_kind,
+                                peer.scope_id,
+                            )
+                        if peer_kind is ScopeKind.GROUP:
+                            merged.update(group_scope_keys(self.runtime, peer_scope, role))
+                        else:
+                            merged.update(private_scope_keys(self.runtime, peer_scope, role))
+                    return tuple(merged)
+        except Exception as error:
+            logger.warning("V2 expression sharing group lookup degraded: %s", type(error).__name__)
+        return keys
 
     def _owns_rule_scope(self, scope_key, context, memo=None):
         """Whether a self-contained rule's window is this conversation's rule.
@@ -794,17 +888,35 @@ def select_semantic_style_contributions(
     laya_selected_ids=None,
     mmr_enabled=True,
     mmr_lambda=DEFAULT_STYLE_MMR_LAMBDA,
+    expression_intent=None,
+    intent_query_vector=None,
+    centroid_weight=DEFAULT_CENTROID_SMOOTHING_WEIGHT,
 ):
-    """Select expression style rules via semantic vector cosine * rotation decay with fail-empty.
-
-    1. Filters candidate-pool contributions by ``style_decision`` (if present).
-    2. Ranks surviving rules against ``query_vector`` via ``vector_index`` using
-       ``cosine * rotation_penalty_factor`` with strict fail-empty below ``min_similarity``.
-    3. Optionally narrows the Top-K semantic candidates using ``laya_selected_ids``.
-    4. Caps output at ``max_rules`` (default 2) and updates the summary contribution.
-    """
-    if not contributions or vector_index is None or query_vector is None:
+    """Select expression style rules via centroid-smoothed semantic cosine * rotation decay."""
+    if not contributions or vector_index is None or (query_vector is None and intent_query_vector is None):
         return (), ()
+    effective_query_vector = (
+        blend_intent_query_vectors(query_vector, intent_query_vector)
+        if intent_query_vector is not None
+        else query_vector
+    )
+    effective_style_decision = dict(style_decision) if isinstance(style_decision, dict) else None
+    if expression_intent is not None:
+        intent_prefer = getattr(expression_intent, "prefer", None)
+        intent_avoid = getattr(expression_intent, "avoid", None)
+        if isinstance(expression_intent, dict):
+            intent_prefer = expression_intent.get("prefer")
+            intent_avoid = expression_intent.get("avoid")
+        if intent_prefer or intent_avoid:
+            effective_style_decision = dict(effective_style_decision or {})
+            if intent_prefer:
+                existing_p = effective_style_decision.get("prefer") or ()
+                prev_p = [existing_p] if isinstance(existing_p, str) else list(existing_p)
+                effective_style_decision["prefer"] = list(dict.fromkeys((*prev_p, *intent_prefer)))
+            if intent_avoid:
+                existing_a = effective_style_decision.get("avoid") or ()
+                prev_a = [existing_a] if isinstance(existing_a, str) else list(existing_a)
+                effective_style_decision["avoid"] = list(dict.fromkeys((*prev_a, *intent_avoid)))
     summary = None
     non_rule = []
     rules_by_id = {}
@@ -828,7 +940,7 @@ def select_semantic_style_contributions(
         signal_id = payload.get("signal_id")
         if isinstance(signal_id, str) and signal_id:
             rules_by_id[signal_id] = item
-            soft_weights[signal_id] = compute_style_soft_weight(payload, applicability, style_decision)
+            soft_weights[signal_id] = compute_style_soft_weight(payload, applicability, effective_style_decision)
     if not rules_by_id:
         if summary is not None and summary.state is not ContributionState.READY:
             return (summary, *non_rule), ()
@@ -845,7 +957,7 @@ def select_semantic_style_contributions(
 
     ranked = vector_index.rank_candidates(
         owner_key,
-        query_vector,
+        effective_query_vector,
         rotation_penalties=penalties,
         soft_weights=soft_weights,
         allowed_signal_ids=frozenset(rules_by_id),
@@ -853,6 +965,7 @@ def select_semantic_style_contributions(
         min_similarity=min_similarity,
         mmr_enabled=bool(mmr_enabled),
         mmr_lambda=mmr_lambda,
+        centroid_weight=centroid_weight,
     )
     if not ranked:
         # Strict Fail-Empty: never inject irrelevant style rules when nothing clears min_similarity.

@@ -956,11 +956,52 @@ class ReactionLibrary:
                                           frames=frames, enabled=enabled)
             if fp is not None:
                 self.store.upsert_reaction_fingerprint(owner, created_item["id"], fp, updated_at=now)
+            if enabled and collection_source in ("private_capture", "group_capture"):
+                max_active = int(cfg.get("reactions_max_active_limit", 0) or 0)
+                if max_active > 0:
+                    grace_days = int(cfg.get("reactions_eviction_grace_days", 14) or 0)
+                    from .reaction_eviction import enforce_reaction_library_capacity
+
+                    enforce_reaction_library_capacity(
+                        self.store,
+                        owner,
+                        max_active=max_active,
+                        now=now,
+                        grace_days=grace_days,
+                        exclude_ids=(created_item["id"],),
+                    )
             return created_item, True
         except TaskError as error:
             if error.code != "semantic_conflict":
                 raise
             return self.store.get(owner, "reaction", identifier), False
+
+    def set_locked(self, owner, item_id, *, locked: bool):
+        """Lock or unlock a favorite reaction sticker against capacity soft-eviction."""
+        return self.store.set_reaction_locked(owner, item_id, locked=bool(locked), now=self._now_timestamp())
+
+    def is_locked(self, owner, item_id) -> bool:
+        return self.store.is_reaction_locked(owner, item_id)
+
+    def restore_archived(self, owner, item_id):
+        """Restore a soft-archived reaction sticker back to enabled state."""
+        return self.store.restore_archived_reaction(owner, item_id, now=self._now_timestamp())
+
+    def enforce_capacity(self, owner, *, max_active: int | None = None, grace_days: int | None = None, exclude_ids=()):
+        """Enforce sticker library soft-eviction cap while protecting locked favorites."""
+        from .reaction_eviction import enforce_reaction_library_capacity
+
+        cfg = self.store.settings()
+        cap = int(cfg.get("reactions_max_active_limit", 0) or 0) if max_active is None else int(max_active)
+        grace = int(cfg.get("reactions_eviction_grace_days", 14) or 0) if grace_days is None else int(grace_days)
+        return enforce_reaction_library_capacity(
+            self.store,
+            owner,
+            max_active=cap,
+            now=self._now_timestamp(),
+            grace_days=grace,
+            exclude_ids=exclude_ids,
+        )
 
     def captured(self, item):
         descriptor = image_descriptor(item["payload"]["descriptor"])

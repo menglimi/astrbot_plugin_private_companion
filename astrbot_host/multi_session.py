@@ -3004,9 +3004,9 @@ class MultiHostSession:
                         from companion_v2.conversation.segmentation import SegmentationPolicy
                         from companion_v2.conversation.reply_settings import (
                             GROUP, GROUP_RHYTHM_DEFAULTS, OUTBOUND_DEFAULTS, PRIVATE_TOOL_DEFAULTS,
-                            PRIVATE_TOOL_PROFILES, VOICE_FIELDS, group_rhythm_settings,
-                            outbound_settings, private_tool_groups_set,
-                            voice_policy as parse_voice_policy,
+                            PRIVATE_TOOL_PROFILES, RICH_SEND_DEFAULTS, VOICE_FIELDS,
+                            group_rhythm_settings, outbound_settings, private_tool_groups_set,
+                            rich_send_settings, voice_policy as parse_voice_policy,
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
                         from dataclasses import fields
@@ -3027,6 +3027,14 @@ class MultiHostSession:
                             presentation_settings.update(group_rhythm_settings(rhythm_raw))
                         except Exception:
                             presentation_settings.update(GROUP_RHYTHM_DEFAULTS)
+                        rich_send_raw = {
+                            name: snapshot.values.get(GROUP + "." + name, default)
+                            for name, default in RICH_SEND_DEFAULTS.items()
+                        }
+                        try:
+                            presentation_settings.update(rich_send_settings(rich_send_raw))
+                        except Exception:
+                            presentation_settings.update(RICH_SEND_DEFAULTS)
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
                         group_tool_profile = profile if profile in ("lean", "standard", "full") else "full"
                         raw_private_profile = snapshot.values.get(
@@ -3091,6 +3099,9 @@ class MultiHostSession:
                         captured_outbound_settings["image_position"] = snapshot.values.get(
                             GROUP + ".image_position", "after_text")
                         captured_outbound_settings["group_auto_quote_policy"] = self._resolve_group_auto_quote_policy(snapshot)
+                        captured_outbound_settings["rich_send_orchestrator_enabled"] = bool(
+                            presentation_settings.get("rich_send_orchestrator_enabled", False)
+                        )
                         captured_group_talk_value = self._resolve_group_talk_value(
                             {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()},
                             snapshot,

@@ -4660,6 +4660,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
+            try:
+                from .astrbot_host.core_reply_outbound import start_core_reply_rich_send_orchestrator
+                start_core_reply_rich_send_orchestrator(event, req, application=application)
+            except Exception as error:
+                logger.debug("[CompanionV2] 并行富媒体编排器启动跳过 error_type=%s", type(error).__name__)
             if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event):
                 try:
                     await application.proactive.record_foreground_prefix(

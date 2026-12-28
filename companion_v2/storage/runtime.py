@@ -20,6 +20,7 @@ import time
 from typing import Iterator
 
 from .sqlite_tuning import SqliteTuningProfile, active_sqlite_tuning_profile, tuning_profile
+from .wal_probe import apply_safe_journal_mode
 from .read_cache import RevisionReadCache
 from .tuning_config import active_write_batch_window_ms
 from .write_batcher import WriteBehindBatcher
@@ -1237,7 +1238,12 @@ class StorageRuntime:
             return None
         try:
             row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            return tuple(int(value) for value in row) if row is not None else None
+            if row is None:
+                return None
+            parsed = tuple(int(value) for value in row)
+            if len(parsed) >= 3 and (parsed[1] < 0 or parsed[2] < 0):
+                return None
+            return parsed
         except sqlite3.Error:
             return None
 
@@ -1646,9 +1652,11 @@ class StorageRuntime:
             if (time.monotonic() - self._last_optimize_at) >= self.OPTIMIZE_INTERVAL_SECONDS:
                 self._run_pragma_optimize(checkpoint)
             row = checkpoint.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            result = tuple(int(value) for value in row)
+            result = tuple(int(value) for value in row) if row is not None else (0, -1, -1)
             if (
-                result[0] == 0
+                len(result) >= 3
+                and result[0] == 0
+                and result[1] >= 0
                 and result[2] == result[1]
                 and self._wal_file_size() > self._wal_truncate_threshold()
                 and self._active_readers == 0
@@ -2087,7 +2095,11 @@ class StorageRuntime:
             if is_new_db:
                 connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA journal_mode = WAL")
+            self._wal_probe_result = apply_safe_journal_mode(
+                connection,
+                db_path=self._database_path,
+                requested_mode=self._tuning_profile.effective_journal_mode(),
+            )
             connection.execute(f"PRAGMA synchronous = {self._tuning_profile.effective_synchronous()}")
             connection.execute("PRAGMA busy_timeout = 5000")
             connection.execute("PRAGMA wal_autocheckpoint = 0")

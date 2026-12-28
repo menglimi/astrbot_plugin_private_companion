@@ -50,6 +50,8 @@ DEFAULT_STYLE_MIN_SIMILARITY = 0.52
 DEFAULT_STYLE_TOP_K = 6
 DEFAULT_STYLE_FINAL_LIMIT = 2
 DEFAULT_STYLE_MMR_LAMBDA = 0.72
+DEFAULT_CENTROID_SMOOTHING_WEIGHT = 0.125
+DEFAULT_INTENT_BLEND_WEIGHT = 0.65
 STYLE_PREFER_MULTIPLIER = 1.18
 STYLE_AVOID_MULTIPLIER = 0.55
 MAX_INDEXED_OWNERS = 128
@@ -95,6 +97,8 @@ class _OwnerVectorBucket:
     matrix: Any  # numpy.ndarray[float32] | tuple[tuple[float, ...], ...]
     probe_texts: tuple[str, ...] = ()
     probe_vectors: tuple[tuple[float, ...], ...] = ()
+    cluster_ids: tuple[int, ...] = ()
+    centroids: Any = ()  # numpy.ndarray[float32] | tuple[tuple[float, ...], ...]
 
 
 def _encode_float32_matrix(matrix: Any, rows: int, dim: int) -> str:
@@ -162,6 +166,124 @@ def build_query_text(current_text: str, recent_turns: Sequence[str] = (), *, max
             pieces.append(cleaned_current)
     joined = "\n".join(pieces).strip()
     return joined[-max_chars:] if len(joined) > max_chars else joined
+
+
+def build_intent_aware_query_text(
+    current_text: str,
+    *,
+    expression_intent: Any = None,
+    recent_turns: Sequence[str] = (),
+    max_chars: int = 560,
+) -> str:
+    """Compose an expression-intent-steered semantic query string (zero extra LLM calls)."""
+    intent_text = ""
+    if expression_intent is not None:
+        to_query = getattr(expression_intent, "to_query_text", None)
+        if callable(to_query):
+            intent_text = str(to_query() or "").strip()
+        elif isinstance(expression_intent, Mapping):
+            parts = [
+                f"{k}: {v}"
+                for k, v in expression_intent.items()
+                if k in ("reply_act", "tone", "scene", "focus", "intent_key") and str(v or "").strip()
+            ]
+            intent_text = " | ".join(parts)
+        elif isinstance(expression_intent, str):
+            intent_text = expression_intent.strip()
+    utterance = build_query_text(current_text, recent_turns, max_chars=max(120, max_chars - 160))
+    if not intent_text:
+        return utterance
+    if not utterance:
+        return intent_text[:max_chars]
+    combined = f"{intent_text}\n{utterance}"
+    return combined[:max_chars]
+
+
+def blend_intent_query_vectors(
+    utterance_vector: Sequence[float] | None,
+    intent_vector: Sequence[float] | None,
+    *,
+    intent_weight: float = DEFAULT_INTENT_BLEND_WEIGHT,
+) -> tuple[float, ...] | None:
+    """L2-normalized convex blend of utterance and structured expression_intent vectors."""
+    if utterance_vector is None and intent_vector is None:
+        return None
+    if intent_vector is None:
+        return _coerce_unit_vector(utterance_vector)  # type: ignore[arg-type]
+    if utterance_vector is None:
+        return _coerce_unit_vector(intent_vector)
+    u = _coerce_unit_vector(utterance_vector)
+    i = _coerce_unit_vector(intent_vector)
+    if len(u) != len(i):
+        return i
+    w = min(1.0, max(0.0, float(intent_weight)))
+    blended = [(1.0 - w) * a + w * b for a, b in zip(u, i)]
+    return normalize_unit_vector(blended)
+
+
+def _compute_spherical_centroids(matrix: Any, rows: int, dim: int) -> tuple[tuple[int, ...], Any]:
+    """Deterministic lightweight spherical micro-clustering for centroid smoothing.
+
+    Uses evenly-spaced initial seeds + 3 cosine-assignment refinement iterations
+    in O(N * K * D) (< 1 ms for typical adopted rule pools of <= 512 rules).
+    """
+    if rows <= 0 or dim <= 0:
+        return (), ()
+    k = min(8, max(1, rows // 4)) if rows >= 4 else 1
+
+    if _np is not None and isinstance(matrix, _np.ndarray):
+        mat = _np.asarray(matrix, dtype=_np.float32)
+        if k == 1:
+            mean = mat.mean(axis=0)
+            norm = float(_np.linalg.norm(mean))
+            centroid = (mean / norm) if norm > 1e-8 else mat[0]
+            return tuple([0] * rows), centroid.reshape((1, dim)).astype(_np.float32)
+        seed_indices = [min(rows - 1, (idx * rows) // k) for idx in range(k)]
+        centroids = mat[seed_indices].copy()
+        assignments = _np.zeros(rows, dtype=_np.int32)
+        for _ in range(3):
+            sims = mat @ centroids.T
+            assignments = _np.argmax(sims, axis=1)
+            for c_idx in range(k):
+                members = mat[assignments == c_idx]
+                if len(members) > 0:
+                    mean = members.mean(axis=0)
+                    norm = float(_np.linalg.norm(mean))
+                    if norm > 1e-8:
+                        centroids[c_idx] = mean / norm
+        return tuple(int(c) for c in assignments.tolist()), centroids.astype(_np.float32)
+
+    # Pure-Python fallback
+    vecs = tuple(tuple(float(x) for x in row) for row in matrix)
+    if k == 1:
+        acc = [sum(vec[d] for vec in vecs) / rows for d in range(dim)]
+        try:
+            centroid = normalize_unit_vector(acc)
+        except ValueError:
+            centroid = vecs[0]
+        return tuple([0] * rows), (centroid,)
+    seed_indices = [min(rows - 1, (idx * rows) // k) for idx in range(k)]
+    centroids_list = [vecs[idx] for idx in seed_indices]
+    assign_list = [0] * rows
+    for _ in range(3):
+        for r_idx, vec in enumerate(vecs):
+            best_c = 0
+            best_s = -2.0
+            for c_idx, c_vec in enumerate(centroids_list):
+                s = sum(a * b for a, b in zip(vec, c_vec))
+                if s > best_s:
+                    best_s = s
+                    best_c = c_idx
+            assign_list[r_idx] = best_c
+        for c_idx in range(k):
+            group = [vecs[r_idx] for r_idx, cid in enumerate(assign_list) if cid == c_idx]
+            if group:
+                acc = [sum(v[d] for v in group) / len(group) for d in range(dim)]
+                try:
+                    centroids_list[c_idx] = normalize_unit_vector(acc)
+                except ValueError:
+                    pass
+    return tuple(assign_list), tuple(centroids_list)
 
 
 def rules_version_fingerprint(
@@ -390,6 +512,7 @@ class StyleVectorIndex:
             except Exception:
                 pass
         probe_count = min(len(raw_probe_texts), len(raw_probe_vecs))
+        cluster_ids, centroids = _compute_spherical_centroids(matrix, len(signal_ids), dim)
         bucket = _OwnerVectorBucket(
             fingerprint=fp,
             binding=binding,
@@ -399,6 +522,8 @@ class StyleVectorIndex:
             matrix=matrix,
             probe_texts=raw_probe_texts[:probe_count],
             probe_vectors=tuple(raw_probe_vecs[:probe_count]),
+            cluster_ids=cluster_ids,
+            centroids=centroids,
         )
         key = str(owner_key)
         with self._lock:
@@ -538,15 +663,19 @@ class StyleVectorIndex:
         else:
             step = max(1, (len(filtered) - 1) // (DRIFT_PROBE_COUNT - 1))
             probe_indices = [min(len(filtered) - 1, idx * step) for idx in range(DRIFT_PROBE_COUNT)]
+        built_matrix = _build_matrix(unit_vecs)
+        cluster_ids, centroids = _compute_spherical_centroids(built_matrix, len(filtered), dim)
         bucket = _OwnerVectorBucket(
             fingerprint=fp,
             binding=str(binding or ""),
             signal_ids=tuple(rule.signal_id for rule in filtered),
             run_ids=tuple(rule.run_id for rule in filtered),
             dimension=dim,
-            matrix=_build_matrix(unit_vecs),
+            matrix=built_matrix,
             probe_texts=tuple(filtered[idx].index_text for idx in probe_indices),
             probe_vectors=tuple(unit_vecs[idx] for idx in probe_indices),
+            cluster_ids=cluster_ids,
+            centroids=centroids,
         )
         key = str(owner_key)
         with self._lock:
@@ -691,8 +820,9 @@ class StyleVectorIndex:
         min_similarity: float = DEFAULT_STYLE_MIN_SIMILARITY,
         mmr_enabled: bool = True,
         mmr_lambda: float = DEFAULT_STYLE_MMR_LAMBDA,
+        centroid_weight: float = DEFAULT_CENTROID_SMOOTHING_WEIGHT,
     ) -> tuple[StyleVectorMatch, ...]:
-        """Rank rules by ``cosine * rotation_factor * soft_weight`` with incremental MMR diversity."""
+        """Rank rules by centroid-smoothed ``cosine * rotation_factor * soft_weight`` with MMR."""
         if query_vector is None or top_k <= 0:
             return ()
         with self._lock:
@@ -709,16 +839,32 @@ class StyleVectorIndex:
         threshold = float(min_similarity)
         if not math.isfinite(threshold):
             threshold = DEFAULT_STYLE_MIN_SIMILARITY
+        cw = float(centroid_weight) if math.isfinite(float(centroid_weight)) else DEFAULT_CENTROID_SMOOTHING_WEIGHT
+        cw = min(0.5, max(0.0, cw))
 
         use_np = _np is not None and isinstance(bucket.matrix, _np.ndarray)
         if use_np:
             q_arr = _np.asarray(q_unit, dtype=_np.float32)
             raw_scores = bucket.matrix @ q_arr
             similarities = [float(value) for value in raw_scores.tolist()]
+            centroid_sims: list[float] | None = None
+            if cw > 0.0 and bucket.cluster_ids and isinstance(bucket.centroids, _np.ndarray) and len(bucket.centroids) > 0:
+                c_scores = (bucket.centroids @ q_arr).tolist()
+                centroid_sims = [float(c_scores[cid]) if 0 <= cid < len(c_scores) else 0.0 for cid in bucket.cluster_ids]
         else:
             similarities = [
                 sum(a * b for a, b in zip(row, q_unit))
                 for row in bucket.matrix
+            ]
+            centroid_sims = None
+            if cw > 0.0 and bucket.cluster_ids and bucket.centroids:
+                c_scores = [sum(a * b for a, b in zip(c_vec, q_unit)) for c_vec in bucket.centroids]
+                centroid_sims = [float(c_scores[cid]) if 0 <= cid < len(c_scores) else 0.0 for cid in bucket.cluster_ids]
+
+        if centroid_sims is not None and len(centroid_sims) == len(similarities):
+            similarities = [
+                ((1.0 - cw) * raw_sim + cw * c_sim)
+                for raw_sim, c_sim in zip(similarities, centroid_sims)
             ]
 
         surviving_indices: list[int] = []

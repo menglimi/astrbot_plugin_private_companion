@@ -1,5 +1,6 @@
 """Apply captured V2 group reply decorations at AstrBot's send boundary."""
 
+import asyncio
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -229,6 +230,196 @@ _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
 from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
 
 _SAME_TARGET_REPLY_TRACKER = _SameTargetReplyTracker()
+
+
+def _extract_rich_send_media_source(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, Mapping):
+        candidates = (
+            entry.get("file_path"),
+            entry.get("path"),
+            entry.get("url"),
+            entry.get("file"),
+        )
+    else:
+        candidates = (
+            getattr(entry, "file_path", ""),
+            getattr(entry, "url", ""),
+            getattr(entry, "path", ""),
+            getattr(entry, "file", ""),
+        )
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _resolve_rich_send_image(ref: str, mapping: Any) -> Image | None:
+    if not isinstance(mapping, Mapping):
+        return None
+    entry = mapping.get(ref)
+    if entry is None:
+        return None
+    if isinstance(entry, Image):
+        return entry
+    path = _extract_rich_send_media_source(entry)
+    if not path:
+        return None
+    if path.startswith(("http://", "https://")):
+        return Image.fromURL(path)
+    return Image.fromFileSystem(path)
+
+
+def _is_rich_send_orchestrator_enabled(prepared: Mapping[str, Any] | None) -> bool:
+    if not isinstance(prepared, Mapping):
+        return False
+    outbound = prepared.get("outbound_settings")
+    if isinstance(outbound, Mapping) and outbound.get("rich_send_orchestrator_enabled") is True:
+        return True
+    pres = prepared.get("presentation_settings")
+    if isinstance(pres, Mapping) and pres.get("rich_send_orchestrator_enabled") is True:
+        return True
+    return False
+
+
+def start_core_reply_rich_send_orchestrator(
+    event,
+    req=None,
+    *,
+    application=None,
+    invoker=None,
+    timeout_seconds: float | None = None,
+):
+    """Launch default-OFF hot-prefix parallel rich-send orchestration without mutating ``req``."""
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if not isinstance(core, dict):
+        return None
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping) or not _is_rich_send_orchestrator_enabled(prepared):
+        return None
+    if core.get("_rich_send_plan") is not None or core.get("_rich_send_plan_task") is not None:
+        return core.get("_rich_send_plan_task")
+
+    from companion_v2.conversation.rich_send_orchestrator import (
+        DEFAULT_RICH_SEND_TIMEOUT_SECONDS,
+        HotPrefixRichSendOrchestrator,
+        HotPrefixSnapshot,
+    )
+
+    alias_map = prepared.get("message_alias_map")
+    alias_meta = prepared.get("message_alias_meta")
+    valid_aliases = tuple(
+        str(k).strip() for k in (alias_map.keys() if isinstance(alias_map, Mapping) else ())
+        if str(k).strip()
+    )
+    member_ids: list[str] = []
+    if isinstance(alias_meta, Mapping):
+        for entry in alias_meta.values():
+            if isinstance(entry, Mapping):
+                sid = str(entry.get("speaker_id") or "").strip()
+                if sid and sid not in member_ids:
+                    member_ids.append(sid)
+    native = prepared.get("native_input")
+    cur_sid = str(getattr(getattr(native, "principal", None), "native_account_id", "") or "").strip()
+    if cur_sid and cur_sid not in member_ids:
+        member_ids.append(cur_sid)
+
+    emoji_map: dict[str, Any] = dict(core.get("_rich_send_emoji_map") or {})
+    if prepared.get("channel") == "group":
+        borrow_key = _group_borrow_scope_key(event, prepared)
+        if borrow_key:
+            try:
+                recent_entries = _GROUP_STICKER_BORROW_BUFFER.recent(borrow_key)
+                for idx, item in enumerate(recent_entries[:8]):
+                    item_source = _extract_rich_send_media_source(item)
+                    if item_source:
+                        ref = f"sticker:borrow_{idx}"
+                        emoji_map.setdefault(ref, item_source)
+            except Exception:
+                pass
+    pic_map: dict[str, Any] = dict(core.get("_rich_send_pic_map") or {})
+    pending_imgs = core.get("_pending_auto_send_images")
+    if isinstance(pending_imgs, list):
+        for idx, img in enumerate(pending_imgs[:8]):
+            pic_map.setdefault(f"tool_result:auto_send:{idx}", img)
+
+    core["_rich_send_emoji_map"] = emoji_map
+    core["_rich_send_pic_map"] = pic_map
+
+    resolved_invoker = (
+        invoker
+        or core.get("_rich_send_invoker")
+        or prepared.get("_rich_send_invoker")
+        or getattr(application, "rich_send_invoker", None)
+    )
+    if not callable(resolved_invoker):
+        return None
+
+    system_prompt = str(getattr(req, "system_prompt", "") or "") if req is not None else ""
+    raw_contexts = getattr(req, "contexts", None) if req is not None else None
+    messages = [
+        {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+        for m in (raw_contexts or ())
+        if isinstance(m, Mapping)
+    ]
+    model_id = str(getattr(req, "model", "") or "") if req is not None else ""
+    snapshot = HotPrefixSnapshot.capture(
+        system_prompt=system_prompt,
+        messages=messages,
+        model_id=model_id,
+    )
+    orchestrator = HotPrefixRichSendOrchestrator(
+        enabled=True,
+        timeout_seconds=DEFAULT_RICH_SEND_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds),
+    )
+
+    async def _run_plan():
+        plan = await orchestrator.plan_parallel(
+            snapshot=snapshot,
+            invoker=resolved_invoker,
+            valid_aliases=valid_aliases,
+            valid_member_ids=tuple(member_ids),
+            valid_emoji_refs=tuple(emoji_map.keys()),
+            valid_pic_refs=tuple(pic_map.keys()),
+        )
+        core["_rich_send_plan"] = plan
+        return plan
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_run_plan(), name="companion-v2:rich-send-orchestrator")
+    core["_rich_send_plan_task"] = task
+    return task
+
+
+async def await_core_reply_rich_send_plan(
+    event,
+    *,
+    core: dict[str, Any] | None = None,
+    timeout_seconds: float = 0.5,
+):
+    """Collect a parallel rich-send plan before bubble 1 (always fails open)."""
+    active_core = core if isinstance(core, dict) else (
+        event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    )
+    if not isinstance(active_core, dict):
+        return None
+    if active_core.get("_rich_send_plan") is not None:
+        return active_core.get("_rich_send_plan")
+    task = active_core.get("_rich_send_plan_task")
+    if task is None:
+        return None
+    try:
+        plan = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.05, float(timeout_seconds)))
+        active_core["_rich_send_plan"] = plan
+        return plan
+    except Exception:
+        return active_core.get("_rich_send_plan")
 
 
 def same_target_reply_tracker() -> _SameTargetReplyTracker:
@@ -1191,6 +1382,92 @@ def prepare_core_reply_outbound_message(
     )
     output = list(chain)
 
+    # Optional hot-prefix parallel rich-send orchestrator consumer (default OFF).
+    rich_plan_before: list[Any] = []
+    rich_plan_after: list[Any] = []
+    rich_plan_placed_media = False
+    consumed_auto_send_indices: set[int] = set()
+    consumed_auto_send_ids: set[int] = set()
+    if isinstance(core, dict) and is_first_for_route and not core.get("_rich_send_plan_applied"):
+        rich_plan = core.get("_rich_send_plan")
+        if rich_plan is None:
+            rich_task = core.get("_rich_send_plan_task")
+            if rich_task is not None and callable(getattr(rich_task, "done", None)) and rich_task.done() and not rich_task.cancelled():
+                try:
+                    rich_plan = rich_task.result()
+                    core["_rich_send_plan"] = rich_plan
+                except Exception:
+                    rich_plan = None
+        if rich_plan is not None:
+            plan_quote_alias = str(getattr(rich_plan, "quote_alias", "") or "").strip()
+            if plan_quote_alias and not quote_id and alias_map:
+                resolved_plan_quote = resolve_short_message_alias(plan_quote_alias, alias_map)
+                if resolved_plan_quote:
+                    quote_id = resolved_plan_quote
+            if getattr(rich_plan, "attach_voice", False) is True:
+                core["_rich_send_attach_voice"] = True
+            emoji_map = core.get("_rich_send_emoji_map")
+            pic_map = core.get("_rich_send_pic_map")
+            placed_pic_refs: set[str] = set()
+
+            def _materialize_rich_nodes(nodes) -> list[Any]:
+                nonlocal rich_plan_placed_media
+                built: list[Any] = []
+                for node in nodes or ():
+                    kind = str(getattr(node, "kind", "") or "").strip().lower()
+                    ref = str(getattr(node, "ref", "") or "").strip()
+                    if kind == "at" and ref:
+                        if not any(isinstance(c, At) and str(getattr(c, "qq", "")) == ref for c in (*output, *built)):
+                            built.append(At(qq=ref))
+                    elif kind == "emoji" and ref:
+                        img = _resolve_rich_send_image(ref, emoji_map)
+                        if img is not None:
+                            built.append(img)
+                            rich_plan_placed_media = True
+                    elif kind == "pic" and ref:
+                        if ref in placed_pic_refs:
+                            continue
+                        img = _resolve_rich_send_image(ref, pic_map)
+                        if img is not None:
+                            built.append(img)
+                            placed_pic_refs.add(ref)
+                            rich_plan_placed_media = True
+                            if ref.startswith("tool_result:auto_send:"):
+                                suffix = ref.removeprefix("tool_result:auto_send:")
+                                if suffix.isdigit():
+                                    consumed_auto_send_indices.add(int(suffix))
+                            consumed_auto_send_ids.add(id(img))
+                            if isinstance(pic_map, Mapping) and ref in pic_map:
+                                consumed_auto_send_ids.add(id(pic_map[ref]))
+                return built
+
+            before_fn = getattr(rich_plan, "before_reply_nodes", None)
+            if callable(before_fn):
+                rich_plan_before = _materialize_rich_nodes(before_fn())
+            after_fn = getattr(rich_plan, "after_reply_nodes", None)
+            if callable(after_fn):
+                rich_plan_after = _materialize_rich_nodes(after_fn())
+            if rich_plan_before:
+                output = [*rich_plan_before, *output]
+            if rich_plan_after:
+                output.extend(rich_plan_after)
+            if consumed_auto_send_indices or consumed_auto_send_ids:
+                pending_imgs = core.get("_pending_auto_send_images")
+                if isinstance(pending_imgs, list) and pending_imgs:
+                    remaining_imgs = [
+                        pending_img
+                        for idx, pending_img in enumerate(pending_imgs)
+                        if idx not in consumed_auto_send_indices
+                        and id(pending_img) not in consumed_auto_send_ids
+                    ]
+                    if len(remaining_imgs) < len(pending_imgs):
+                        core["_pending_auto_send_bundled"] = True
+                    if remaining_imgs:
+                        core["_pending_auto_send_images"] = remaining_imgs
+                    else:
+                        core.pop("_pending_auto_send_images", None)
+            core["_rich_send_plan_applied"] = True
+
     if anchor_id and text.strip() and settings.get("same_target_antirepeat_enabled") is True and isinstance(core, dict):
         scope_id_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
         if scope_id_key:
@@ -1228,7 +1505,7 @@ def prepare_core_reply_outbound_message(
         insert_at = first_text if first_text is not None else 0
         output[insert_at:insert_at] = mention_components
 
-    if not order:
+    if not order and not rich_plan_placed_media:
         images = [component for component in output if isinstance(component, Image)]
         if images and any(isinstance(component, Plain) for component in output):
             output = [component for component in output if not isinstance(component, Image)]

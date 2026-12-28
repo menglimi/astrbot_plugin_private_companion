@@ -17,8 +17,10 @@ import it without creating a configuration-layer cycle.
 """
 
 from dataclasses import dataclass
+import hashlib
+import json
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, Sequence
 
 
 GROUP = "conversation.humanized"
@@ -40,6 +42,18 @@ DEFAULT_ATTENTION_DRIFT_LEVEL: AttentionDriftLevel = "off"
 AttentionAnchorPolicy = Literal["strict", "balanced", "loose"]
 ATTENTION_ANCHOR_POLICIES = frozenset(("strict", "balanced", "loose"))
 DEFAULT_ATTENTION_ANCHOR_POLICY: AttentionAnchorPolicy = "balanced"
+
+AttentionReactionStyle = Literal["off", "reserved", "natural", "lively"]
+ATTENTION_REACTION_STYLES = frozenset(("off", "reserved", "natural", "lively"))
+DEFAULT_ATTENTION_REACTION_STYLE: AttentionReactionStyle = "off"
+
+ZONE_C_MICRO_FACET_HEADER = "【本轮说话微切面】"
+DEFAULT_STYLE_MICRO_FACET_PROBABILITY = 0.15
+DEFAULT_STYLE_MICRO_FACETS: tuple[str, ...] = (
+    "本轮可以比平时稍微简短干脆一点，想到哪句就直说，不必把铺垫写满。",
+    "本轮可以带着一点漫不经心的日常随性，像随手回消息一样轻巧自然。",
+    "本轮可以顺着细节多带半句有画面感的小吐槽或轻声感叹，保持角色原味。",
+)
 GUIDED_PROMPT = "沿用当前人格与关系，结合本轮语境自然回应；像熟悉的真实伙伴那样接住话头、带着当下情绪与生活气息回应，语气、篇幅、结构和表达方式由你自行判断，不必套用固定模板。"
 DEFAULT_PROMPT = """沿用当前人格的用词、性格和关系距离；这些要求只影响表达，不改变事实、来源、权限或本轮任务。
 日常聊天先回应对方此刻最想说的一点，再给出自己的具体反应；需要确认理解时简短核对，平常不要先复述或总结对方的话。可以好奇、打趣、护短、偏心、认真或安静，情绪有来由，也可顺手带出自己刚经历的小事或想法，不把每句话改写成摘要、安慰模板或说明文。
@@ -236,25 +250,38 @@ ATTENTION_ANCHOR_POLICY_INSTRUCTIONS: MappingProxyType[str, str] = MappingProxyT
     "loose": "收束方式（松弛）：纯闲聊时不必刻意总结拉回，可顺着话风自然流淌；若有直接提问仍须先答清。",
 })
 
+ATTENTION_REACTION_STYLE_INSTRUCTIONS: MappingProxyType[str, str] = MappingProxyType({
+    "off": "",
+    "reserved": "起手反应（克制）：闲聊时可先用极短的停顿、轻哼或冷淡短评接住话头，不急着铺陈解释，保持外冷内热的分寸感。",
+    "natural": "起手反应（自然）：闲聊时可先顺口丢出一个短小的语气反应、吐槽或反问接住对方，再自然带出后面的话。",
+    "lively": "起手反应（灵动）：轻松聊起劲时可以先来个俏皮短反应或接梗起手，让对话带着活人聊天的即时起伏感。",
+})
+
 
 @dataclass(frozen=True)
 class AttentionDriftConfig:
-    """Two-axis attention drift (``drift_level`` x ``anchor_policy``) with optional group override."""
+    """Three-axis attention drift (``drift_level`` x ``anchor_policy`` x ``reaction_style``)."""
 
     drift_level: AttentionDriftLevel = DEFAULT_ATTENTION_DRIFT_LEVEL
     anchor_policy: AttentionAnchorPolicy = DEFAULT_ATTENTION_ANCHOR_POLICY
+    reaction_style: AttentionReactionStyle = DEFAULT_ATTENTION_REACTION_STYLE
     group_drift_level: AttentionDriftLevel | None = None
     group_anchor_policy: AttentionAnchorPolicy | None = None
+    group_reaction_style: AttentionReactionStyle | None = None
 
     def __post_init__(self) -> None:
         if self.drift_level not in ATTENTION_DRIFT_LEVELS:
             raise ValueError(f"unsupported attention drift level: {self.drift_level!r}")
         if self.anchor_policy not in ATTENTION_ANCHOR_POLICIES:
             raise ValueError(f"unsupported attention anchor policy: {self.anchor_policy!r}")
+        if self.reaction_style not in ATTENTION_REACTION_STYLES:
+            raise ValueError(f"unsupported attention reaction style: {self.reaction_style!r}")
         if self.group_drift_level is not None and self.group_drift_level not in ATTENTION_DRIFT_LEVELS:
             raise ValueError(f"unsupported group attention drift level: {self.group_drift_level!r}")
         if self.group_anchor_policy is not None and self.group_anchor_policy not in ATTENTION_ANCHOR_POLICIES:
             raise ValueError(f"unsupported group attention anchor policy: {self.group_anchor_policy!r}")
+        if self.group_reaction_style is not None and self.group_reaction_style not in ATTENTION_REACTION_STYLES:
+            raise ValueError(f"unsupported group attention reaction style: {self.group_reaction_style!r}")
 
     def for_scope(self, scope: str = "private") -> tuple[str, str]:
         """Resolve effective ``(drift_level, anchor_policy)`` for ``'group'`` or ``'private'``."""
@@ -267,9 +294,18 @@ class AttentionDriftConfig:
         )
         return level, anchor
 
+    def reaction_for_scope(self, scope: str = "private") -> str:
+        is_group = str(scope or "").strip().lower() == "group"
+        return (
+            self.group_reaction_style
+            if is_group and self.group_reaction_style is not None
+            else self.reaction_style
+        )
+
     def instruction(self, *, scope: str = "private") -> str:
         level, anchor = self.for_scope(scope)
-        return attention_drift_instruction(level, anchor_policy=anchor)
+        reaction = self.reaction_for_scope(scope)
+        return attention_drift_instruction(level, anchor_policy=anchor, reaction_style=reaction)
 
 
 def resolve_attention_drift_policy(level: str | None) -> AttentionDriftPolicy:
@@ -284,31 +320,122 @@ def resolve_attention_anchor_policy(anchor_policy: str | None) -> str:
     return key if key in ATTENTION_ANCHOR_POLICIES else DEFAULT_ATTENTION_ANCHOR_POLICY
 
 
+def resolve_attention_reaction_style(reaction_style: str | None) -> str:
+    """Validate and normalize 3rd drift axis ``reaction_style`` (defaults to ``'off'``)."""
+    key = str(reaction_style or DEFAULT_ATTENTION_REACTION_STYLE).strip().lower()
+    return key if key in ATTENTION_REACTION_STYLES else DEFAULT_ATTENTION_REACTION_STYLE
+
+
 def attention_drift_instruction(
     level: str | None,
     *,
     anchor_policy: str | None = None,
+    reaction_style: str | None = None,
     scope: str = "private",
     group_level: str | None = None,
     group_anchor_policy: str | None = None,
+    group_reaction_style: str | None = None,
 ) -> str:
-    """Return static Zone A instruction for 2-axis attention drift (empty when effective level is ``off``)."""
+    """Return static Zone A instruction for 3-axis attention drift.
+
+    Byte-identical backward compatibility: when both effective ``drift_level``
+    and ``reaction_style`` are ``off``, returns ``""``.
+    """
     is_group = str(scope or "").strip().lower() == "group"
     eff_level = (
         group_level
         if is_group and isinstance(group_level, str) and group_level.strip()
         else level
     )
-    base = resolve_attention_drift_policy(eff_level).instruction()
-    if not base:
-        return ""
-    eff_anchor_raw = (
-        group_anchor_policy
-        if is_group and isinstance(group_anchor_policy, str) and group_anchor_policy.strip()
-        else anchor_policy
+    eff_reaction_raw = (
+        group_reaction_style
+        if is_group and isinstance(group_reaction_style, str) and group_reaction_style.strip()
+        else reaction_style
     )
-    if eff_anchor_raw is None or not str(eff_anchor_raw).strip():
-        return base
-    anchor = resolve_attention_anchor_policy(eff_anchor_raw)
-    anchor_line = ATTENTION_ANCHOR_POLICY_INSTRUCTIONS.get(anchor, "")
-    return f"{base}{anchor_line}" if anchor_line else base
+    eff_reaction = resolve_attention_reaction_style(eff_reaction_raw)
+    reaction_line = ATTENTION_REACTION_STYLE_INSTRUCTIONS.get(eff_reaction, "")
+
+    base = resolve_attention_drift_policy(eff_level).instruction()
+    parts: list[str] = []
+    if base:
+        eff_anchor_raw = (
+            group_anchor_policy
+            if is_group and isinstance(group_anchor_policy, str) and group_anchor_policy.strip()
+            else anchor_policy
+        )
+        if eff_anchor_raw is not None and str(eff_anchor_raw).strip():
+            anchor = resolve_attention_anchor_policy(eff_anchor_raw)
+            anchor_line = ATTENTION_ANCHOR_POLICY_INSTRUCTIONS.get(anchor, "")
+            parts.append(f"{base}{anchor_line}" if anchor_line else base)
+        else:
+            parts.append(base)
+    if reaction_line:
+        parts.append(reaction_line)
+    return "".join(parts)
+
+
+def parse_style_micro_facets(raw: object) -> tuple[str, ...]:
+    """Parse JSON list, newline-delimited text, or sequence custom style micro-facets (bounded)."""
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except (TypeError, ValueError):
+                decoded = None
+            if isinstance(decoded, list):
+                items = [str(item).strip() for item in decoded if str(item).strip()]
+            else:
+                items = [line.strip() for line in stripped.splitlines() if line.strip()]
+        else:
+            items = [line.strip() for line in stripped.splitlines() if line.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        compact = " ".join(item.split())[:160]
+        if compact and compact not in seen:
+            seen.add(compact)
+            cleaned.append(compact)
+        if len(cleaned) >= 12:
+            break
+    return tuple(cleaned)
+
+
+def select_zone_c_style_micro_facet(
+    *,
+    enabled: bool,
+    seed_key: str,
+    probability: float = DEFAULT_STYLE_MICRO_FACET_PROBABILITY,
+    custom_facets: object = None,
+    turn_posture: str = "casual",
+) -> str:
+    """Probabilistically pick one lightweight Zone C style micro-facet (0 KV-Cache drift).
+
+    Skipped automatically on ``distressed``, ``hostile``, or ``serious`` turns so
+    emotional comfort and earnest answers are never disrupted by playful variation.
+    """
+    if not enabled:
+        return ""
+    posture = str(turn_posture or "casual").strip().lower()
+    if posture in {"distressed", "hostile", "serious"}:
+        return ""
+    prob = min(1.0, max(0.0, float(probability or 0.0)))
+    if prob <= 0.0:
+        return ""
+    pool = parse_style_micro_facets(custom_facets) or DEFAULT_STYLE_MICRO_FACETS
+    if not pool:
+        return ""
+    digest_bytes = hashlib.sha256(f"zone-c-micro-facet.v1|{seed_key}".encode("utf-8")).digest()
+    draw = int.from_bytes(digest_bytes[:8], "big") / float(1 << 64)
+    if draw >= prob:
+        return ""
+    idx = int.from_bytes(digest_bytes[8:12], "big") % len(pool)
+    return f"{ZONE_C_MICRO_FACET_HEADER}{pool[idx]}"
