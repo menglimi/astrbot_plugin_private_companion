@@ -10,8 +10,10 @@ from dataclasses import dataclass, replace
 from inspect import isawaitable, signature
 from logging import DEBUG, getLogger
 import json
+import math
 import re
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
@@ -441,12 +443,67 @@ def _auto_filled_equivalent(key, expected, actual):
                  or (_is_concrete_limit(expected) and _is_auto_value(actual))))
 
 
-_CREDENTIAL_KEYS = frozenset(("key",))
+_CREDENTIAL_KEY_ORDER = ("key", "api_key")
+_URL_REFRESH_KEY_ORDER = ("api_base", "base_url")
+_CREDENTIAL_KEYS = frozenset(_CREDENTIAL_KEY_ORDER)
+_TRANSPORT_REFRESH_KEYS = frozenset(("api_base", "base_url", "proxy", "timeout"))
+_HOT_REFRESH_KEYS = _CREDENTIAL_KEYS | _TRANSPORT_REFRESH_KEYS
+_NONEMPTY_URL_REFRESH_KEYS = frozenset(_URL_REFRESH_KEY_ORDER)
 
 
 def _refreshable_credentials(drifted):
     """面板重存 Provider 时只替换凭据，不替换模型和端点。"""
     return bool(drifted) and set(drifted).issubset(_CREDENTIAL_KEYS)
+
+
+def _valid_hot_refresh_value(key, value):
+    """校验热刷新后的凭据或连接参数合法，防止空值/异常类型静默覆盖。"""
+    if key in _NONEMPTY_URL_REFRESH_KEYS:
+        if not isinstance(value, str):
+            return False
+        stripped = value.strip()
+        if not stripped:
+            return False
+        try:
+            parsed = urlsplit(stripped)
+        except ValueError:
+            return False
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+    if key in _CREDENTIAL_KEYS:
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, (list, tuple)):
+            return bool(value) and all(isinstance(item, str) and bool(item.strip()) for item in value)
+        return False
+    if key == "proxy":
+        return value is None or isinstance(value, str)
+    if key == "timeout":
+        if value is None or value == "":
+            return True
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            return math.isfinite(value) and value > 0
+        if isinstance(value, str):
+            try:
+                parsed_timeout = float(value.strip())
+            except ValueError:
+                return False
+            return math.isfinite(parsed_timeout) and parsed_timeout > 0
+        return False
+    return False
+
+
+def _refreshable_provider_keys(drifted, current_config):
+    """同一宿主 Provider 仅更新凭据或端点/传输参数时允许安全热刷新。"""
+    if not drifted or not isinstance(current_config, dict):
+        return False
+    if not set(drifted).issubset(_HOT_REFRESH_KEYS):
+        return False
+    return all(
+        key in current_config and _valid_hot_refresh_value(key, current_config[key])
+        for key in drifted
+    )
 
 
 def provider_class_matches(provider, expected_types):
@@ -608,6 +665,7 @@ class AstrBotTextProvider:
         self.model = (get_model() if callable(get_model) else
                       str(self.config.get("model") or self.config.get("model_id") or ""))
         self.client = getattr(self.native, "client", None)
+        self._native_client = self.client
         self.output_key = self._output_key(self.model, output_parameter, protocol)
         self.parameters = frozenset(getattr(self.native, "default_params", {}))
         self.function_tool_type, self.tool_set_type = function_tool_type, tool_set_type
@@ -762,12 +820,22 @@ class AstrBotTextProvider:
         model_changed = current.get_model() != self.model
         parameters_changed = parameters != self.parameters
         current_config = getattr(current, "provider_config", None)
-        credentials_present = (isinstance(current_config, dict)
-                               and all(key in current_config for key in drifted))
-        if (credentials_present and _refreshable_credentials(drifted)
-                and not model_changed and not parameters_changed):
-            logger.info("[CompanionV2] 宿主 Provider 凭据已刷新，后台任务改用当前凭据 provider=%s",
-                        self.provider_id)
+        refreshed_keys = ()
+        if (not model_changed and not parameters_changed
+                and _refreshable_provider_keys(drifted, current_config)):
+            refreshed_keys = drifted
+            if _refreshable_credentials(drifted):
+                logger.info(
+                    "[CompanionV2] 宿主 Provider 凭据已刷新，后台任务改用当前凭据 provider=%s keys=%s",
+                    self.provider_id,
+                    ",".join(drifted),
+                )
+            else:
+                logger.info(
+                    "[CompanionV2] 宿主 Provider 端点/传输配置已热刷新，后台任务改用当前连接 provider=%s keys=%s",
+                    self.provider_id,
+                    ",".join(drifted),
+                )
             self.config = deepcopy(current_config)
             self.config_hash = digest(self.config)
             drifted = ()
@@ -779,7 +847,35 @@ class AstrBotTextProvider:
             if drifted:
                 detail += " (changed_keys: " + ", ".join(drifted) + ")"
             raise TaskError("host_provider_changed", detail)
-        self.native, self.client = current, getattr(current, "client", None)
+        live_native_client = getattr(current, "client", None)
+        same_native_client = (
+            current is self.native
+            and live_native_client is getattr(self, "_native_client", None)
+        )
+        refreshed_client = self.client if same_native_client else live_native_client
+        if (refreshed_keys and same_native_client and refreshed_client is not None
+                and self.kind in ("openai", "openai_responses")
+                and callable(getattr(refreshed_client, "with_options", None))):
+            options = {}
+            for url_key in _URL_REFRESH_KEY_ORDER:
+                if url_key in refreshed_keys:
+                    options["base_url"] = current_config[url_key].strip()
+                    break
+            for cred_key in _CREDENTIAL_KEY_ORDER:
+                if cred_key in refreshed_keys:
+                    raw_cred = current_config[cred_key]
+                    if isinstance(raw_cred, str):
+                        options["api_key"] = raw_cred.strip()
+                    elif isinstance(raw_cred, (list, tuple)) and raw_cred:
+                        options["api_key"] = raw_cred[0].strip()
+                    break
+            if options:
+                try:
+                    refreshed_client = refreshed_client.with_options(**options)
+                except TypeError:
+                    pass
+        self.native, self.client = current, refreshed_client
+        self._native_client = live_native_client
         # 宿主把“自动”补成具体值之后，把具体值记进快照；以后再变才继续判为漂移。
         for key in AUTO_FILLED_CONFIG_KEYS & set(self.config):
             resolved = current.provider_config.get(key)

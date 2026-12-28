@@ -12,7 +12,9 @@ from unittest.mock import patch
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.kv_prefix_drift_guard import (
     KVPrefixDriftGuard,
+    _BEGIN_DIALOGS_SYSTEM_INSTRUCTION,
     observe_core_request_kv_prefix_drift,
+    verify_agent_begin_system_prefix_invariant,
 )
 
 
@@ -342,6 +344,102 @@ class KVPrefixDriftGuardTests(unittest.TestCase):
         req3 = NS(system_prompt="内部汇报变化\n", func_tool=None)
         asyncio.run(plugin.observe_companion_kv_prefix_drift(internal_event, req3))
         self.assertEqual(len(self._handler.messages), 1)
+
+    def test_agent_begin_allows_deterministic_host_begin_dialogs_instruction(self) -> None:
+        base_prompt = "固定人格设定。\n\n【表达偏好】\n自然口语。\n"
+        prepared = _build_prepared(target_id="win-bd-1")
+        state = {"prepared": prepared}
+        event = _FakeEvent(state)
+        now = datetime(2026, 12, 28, 15, 30, tzinfo=timezone.utc)
+
+        # Case 1: req.contexts carries static begin_dialogs; ToolLoopAgentRunner.reset()
+        # deterministically appends _BEGIN_DIALOGS_SYSTEM_INSTRUCTION to messages[0].
+        req = NS(
+            system_prompt=base_prompt,
+            func_tool=None,
+            contexts=[
+                {"role": "user", "content": "hi", "_is_begin_dialog": True},
+                {"role": "assistant", "content": "hello", "_is_begin_dialog": True},
+            ],
+        )
+        observe_core_request_kv_prefix_drift(self.guard, event, req, now=now)
+
+        run_ctx = NS(
+            messages=[
+                NS(role="system", content=f"{base_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"),
+                NS(role="user", content="hi", _is_begin_dialog=True),
+                NS(role="assistant", content="hello", _is_begin_dialog=True),
+                NS(role="user", content="live message", _is_begin_dialog=False),
+            ]
+        )
+        with self.assertNoLogs("astrbot_host.kv_prefix_drift_guard", level="WARNING"):
+            self.assertTrue(verify_agent_begin_system_prefix_invariant(event, run_ctx))
+
+        # Case 2: begin_dialogs flag only present on run_context.messages (not req.contexts).
+        state2 = {"prepared": prepared}
+        event2 = _FakeEvent(state2)
+        observe_core_request_kv_prefix_drift(
+            self.guard, event2, NS(system_prompt=base_prompt, func_tool=None, contexts=[]), now=now
+        )
+        with self.assertNoLogs("astrbot_host.kv_prefix_drift_guard", level="WARNING"):
+            self.assertTrue(verify_agent_begin_system_prefix_invariant(event2, run_ctx))
+
+        # Case 3: system_prompt already included the tag before on_llm_request.
+        already_framed = f"{base_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+        state3 = {"prepared": prepared}
+        event3 = _FakeEvent(state3)
+        observe_core_request_kv_prefix_drift(
+            self.guard, event3, NS(system_prompt=already_framed, func_tool=None, contexts=[]), now=now
+        )
+        with self.assertNoLogs("astrbot_host.kv_prefix_drift_guard", level="WARNING"):
+            self.assertTrue(verify_agent_begin_system_prefix_invariant(event3, run_ctx))
+
+    def test_agent_begin_still_catches_rogue_mutation_with_or_without_begin_dialogs(self) -> None:
+        base_prompt = "固定人格设定。\n\n【表达偏好】\n自然口语。\n"
+        prepared = _build_prepared(target_id="win-bd-rogue")
+        now = datetime(2026, 12, 28, 15, 35, tzinfo=timezone.utc)
+
+        # 1) Even with begin_dialogs present, ANY extra rogue suffix must still warn.
+        state_bd = {"prepared": prepared}
+        event_bd = _FakeEvent(state_bd)
+        observe_core_request_kv_prefix_drift(
+            self.guard,
+            event_bd,
+            NS(
+                system_prompt=base_prompt,
+                func_tool=None,
+                contexts=[{"role": "user", "content": "hi", "_is_begin_dialog": True}],
+            ),
+            now=now,
+        )
+        rogue_with_bd = NS(
+            messages=[
+                NS(role="system", content=f"{base_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}\nnow=2026-12-28T15:35:00Z"),
+                NS(role="user", content="hi", _is_begin_dialog=True),
+            ]
+        )
+        with self.assertLogs("astrbot_host.kv_prefix_drift_guard", level="WARNING") as captured:
+            self.assertFalse(verify_agent_begin_system_prefix_invariant(event_bd, rogue_with_bd))
+        self.assertTrue(any("越权改写" in line for line in captured.output))
+
+        # 2) Without begin_dialogs, appending even the static block spuriously must still warn.
+        state_no_bd = {"prepared": prepared}
+        event_no_bd = _FakeEvent(state_no_bd)
+        observe_core_request_kv_prefix_drift(
+            self.guard,
+            event_no_bd,
+            NS(system_prompt=base_prompt, func_tool=None, contexts=[]),
+            now=now,
+        )
+        spurious_no_bd = NS(
+            messages=[
+                NS(role="system", content=f"{base_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"),
+                NS(role="user", content="live only", _is_begin_dialog=False),
+            ]
+        )
+        with self.assertLogs("astrbot_host.kv_prefix_drift_guard", level="WARNING") as captured2:
+            self.assertFalse(verify_agent_begin_system_prefix_invariant(event_no_bd, spurious_no_bd))
+        self.assertTrue(any("越权改写" in line for line in captured2.output))
 
 
 if __name__ == "__main__":

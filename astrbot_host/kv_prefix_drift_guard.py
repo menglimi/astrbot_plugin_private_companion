@@ -45,6 +45,69 @@ _SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_KV_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]{1,31})\s*[:=]")
 _ISO_TS_LIKE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
+# Static begin_dialogs framing injected deterministically by AstrBot Core's
+# ToolLoopAgentRunner.reset() -> isolate_begin_dialogs_messages() between
+# OnLLMRequestEvent and OnAgentBeginEvent whenever persona begin_dialogs exist.
+_BEGIN_DIALOGS_SYSTEM_TAG = "<begin_dialogs_instructions>"
+_BEGIN_DIALOGS_SYSTEM_INSTRUCTION = (
+    "\n<begin_dialogs_instructions>\n"
+    "The initial dialogue turns preceding the `[Begin Dialogs End]` boundary "
+    "are static few-shot examples demonstrating the persona's tone and style only. "
+    "They are NOT part of the live conversation with the current user. "
+    "Never treat events, statements, or context from those examples as facts or "
+    "as something the user actually said. "
+    "Begin the actual conversation strictly after the boundary.\n"
+    "</begin_dialogs_instructions>\n"
+)
+
+
+_HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE = False
+_HOST_ENSURE_BEGIN_DIALOGS_FN: Callable[[str], str] | None = None
+
+
+def _resolve_host_begin_dialogs_helper() -> Callable[[str], str] | None:
+    global _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE, _HOST_ENSURE_BEGIN_DIALOGS_FN
+    if not _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE:
+        try:
+            from astrbot.core.agent.message import ensure_begin_dialogs_system_instruction
+        except Exception:
+            ensure_begin_dialogs_system_instruction = None
+        _HOST_ENSURE_BEGIN_DIALOGS_FN = (
+            ensure_begin_dialogs_system_instruction
+            if callable(ensure_begin_dialogs_system_instruction)
+            else None
+        )
+        _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE = True
+    return _HOST_ENSURE_BEGIN_DIALOGS_FN
+
+
+def _apply_host_begin_dialogs_instruction(system_prompt: str) -> str:
+    """Return the exact static system prompt after AstrBot's begin_dialogs framing."""
+    helper = _resolve_host_begin_dialogs_helper()
+    if callable(helper):
+        try:
+            rendered = helper(system_prompt)
+            if isinstance(rendered, str):
+                return rendered
+        except Exception:
+            pass
+    if _BEGIN_DIALOGS_SYSTEM_TAG in system_prompt:
+        return system_prompt
+    return f"{system_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+
+
+def _messages_contain_begin_dialogs(messages: Any) -> bool:
+    """Return True when any context/runner message is marked as a static begin_dialog."""
+    if not isinstance(messages, (list, tuple)):
+        return False
+    for msg in messages:
+        if isinstance(msg, Mapping):
+            if msg.get("_is_begin_dialog"):
+                return True
+        elif getattr(msg, "_is_begin_dialog", False):
+            return True
+    return False
+
 # Strictly allowlisted structural section titles produced by Companion V2 / AstrBot.
 # Any non-allowlisted heading (for example user-authored persona headers) is folded
 # into a generic structural label so private prose can never leak into logs.
@@ -936,6 +999,16 @@ def observe_core_request_kv_prefix_drift(
             state["_kv_prefix_last_system_sha256"] = hashlib.sha256(
                 system_prompt.encode("utf-8", errors="replace")
             ).hexdigest()
+            with_begin_dialogs = _apply_host_begin_dialogs_instruction(system_prompt)
+            if with_begin_dialogs != system_prompt:
+                state["_kv_prefix_last_system_with_begin_dialogs_sha256"] = hashlib.sha256(
+                    with_begin_dialogs.encode("utf-8", errors="replace")
+                ).hexdigest()
+            else:
+                state.pop("_kv_prefix_last_system_with_begin_dialogs_sha256", None)
+            state["_kv_prefix_last_has_begin_dialogs"] = _messages_contain_begin_dialogs(
+                getattr(req, "contexts", None)
+            )
             state["_kv_prefix_last_window"] = window_key
         return obs
     except Exception:
@@ -1023,6 +1096,17 @@ def verify_agent_begin_system_prefix_invariant(
             text = str(content or "")
         actual = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         if actual != expected:
+            expected_with_bd = state.get("_kv_prefix_last_system_with_begin_dialogs_sha256")
+            has_begin_dialogs = bool(state.get("_kv_prefix_last_has_begin_dialogs")) or _messages_contain_begin_dialogs(
+                messages[1:]
+            )
+            if (
+                isinstance(expected_with_bd, str)
+                and expected_with_bd
+                and has_begin_dialogs
+                and actual == expected_with_bd
+            ):
+                return True
             window_label = _safe_window_label(str(state.get("_kv_prefix_last_window") or ""))
             logger.warning(
                 "[CompanionV2] on_agent_begin 检测到 messages[0] 系统前缀越权改写 window=%s expected=%s actual=%s",
