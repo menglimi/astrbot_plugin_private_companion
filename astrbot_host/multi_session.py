@@ -105,6 +105,7 @@ from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids, mentioned_other_account_ids
 from .group_roster import cached_group_people
 from .group_courtesy import GroupCourtesy, hold_reason, require_group_courtesy
+from .audio.qq_voice import wrap_qq_voice_renderer
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
 from .relay_tools import RelayToolPort
 
@@ -865,6 +866,11 @@ class MultiHostSession:
         common = settings.common
         weather_port, weather_alert_port = weather_ports or configured_weather_ports(None)
         self.voice = NativeVoiceReply(native_context).render
+        self._proactive_voice = wrap_qq_voice_renderer(
+            self.voice,
+            should_normalize=self._proactive_qq_voice_normalize_enabled,
+            platform_type_for_context=lambda task_context: self.bridge.platform_name(task_context.scope),
+        )
         self.voice_delivery = VoiceReplyDelivery(runtime, now)
         self.bridge = MultiPrivateBridge(native_context, settings=settings, authority=authority,
             version=native_types.version, event_type=native_types.event, installation_id=runtime.installation_id,
@@ -4376,6 +4382,20 @@ class MultiHostSession:
         self.bridge.client(context.scope)
         return True
 
+    def _proactive_qq_voice_normalize_enabled_sync(self, task_context) -> bool:
+        try:
+            app = getattr(self, "application", None)
+            if app is not None:
+                snapshot = app.reply_settings.snapshot(task_context.actor, task_context, self.now())
+                return bool(snapshot.values.get(GROUP + ".voice_qq_voice_normalize", False))
+        except Exception:
+            pass
+        policy = getattr(getattr(self.settings, "common", None), "voice_reply_policy", None)
+        return bool(getattr(policy, "qq_voice_normalize", False))
+
+    async def _proactive_qq_voice_normalize_enabled(self, task_context) -> bool:
+        return await asyncio.to_thread(self._proactive_qq_voice_normalize_enabled_sync, task_context)
+
     async def send(self, envelope):
         self.application.outbound.private_account_router.authorize_media(envelope)
         # 正式版：不再有"预览/草稿"这一档，也不再需要投递授权——一律真发。
@@ -4388,7 +4408,7 @@ class MultiHostSession:
         sender = sender_type(self.bridge, binding=self.sender_binding, version=self.types.version,
             reverse_api_type=self.types.reverse_api,
             authorize=lambda: self.authorize_group(envelope) if group else self.authorize(envelope.context), now=self.now,
-            voice=self.voice, voice_delivery=self.voice_delivery,
+            voice=self._proactive_voice, voice_delivery=self.voice_delivery,
             reaction_image_format=lambda: self.application.semantics.store.settings()["reactions_image_format"]
                 if self.application.semantics is not None else "image")
         return await sender.send(envelope)

@@ -8,6 +8,7 @@ import json
 import logging
 
 from companion_v2.execution.models import encode_prompt
+from companion_v2.execution.sap_json_repair import parse_json_value_tolerant
 from companion_v2.conversation.foreground import (
     BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext,
 )
@@ -52,10 +53,10 @@ def expression_review_profile(provider, *, max_output_tokens=2048, contact=False
 
 
 def _review_result(raw, original, claims, protected_statements):
-    try:
-        value = json.loads(raw)
-    except (TypeError, ValueError):
+    sap = parse_json_value_tolerant(raw, objects_only=True, allow_truncation_repair=False)
+    if not sap.ok:
         return None
+    value = sap.value
     if (type(value) is not dict or set(value) != {"decision", "text"}
             or value["decision"] not in ("unchanged", "rewrite") or type(value["text"]) is not str):
         return None
@@ -193,6 +194,7 @@ class ExpressionDraftReview:
             context.actor.principal, context.scope, self.tasks.now()), job["request"].role_instruction,
             SealedForegroundContext((PromptMaterial(OWNER, "expression_review_input", encode_prompt(material)),), (), ()),
             PROMPT, context.role_binding, output_format="role_expression_review",
+            response_format="json_object",
             response_schema_json=json.dumps({
                 "type": "object", "required": ["decision", "text"], "additionalProperties": False,
                 "properties": {"decision": {"type": "string", "enum": ["unchanged", "rewrite"]},
