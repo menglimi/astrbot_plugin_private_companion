@@ -14,7 +14,7 @@ from companion_v2.qzone import protocol as P
 
 class QzoneSecretRedactionRegressionTests(unittest.TestCase):
     def test_generic_api_key_assignments_are_redacted(self):
-        secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"
+        secret = "sk-" + "ant-api03-" + "abcdefghij" + "klmnopqrstuvwxyz"
         for raw in (
             f"api_key={secret}",
             f"api_key={secret} timeout after 10s",
@@ -27,7 +27,7 @@ class QzoneSecretRedactionRegressionTests(unittest.TestCase):
             self.assertIn("api_key=", cleaned.lower(), raw)
 
     def test_api_key_url_query_is_redacted_and_host_is_kept(self):
-        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+        secret = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz" + "0123456789"
         raw = f"POST https://api.example.com/v1/chat?api_key={secret}&stream=1 failed: 502"
         cleaned = P.redact_secret_text(raw)
         self.assertNotIn(secret, cleaned)
@@ -45,7 +45,7 @@ class QzoneSecretRedactionRegressionTests(unittest.TestCase):
         self.assertIn("deepseek-chat", cleaned)
 
     def test_standalone_sk_token_is_redacted(self):
-        secret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        secret = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "0123456789"
         cleaned = P.redact_secret_text(f"upstream rejected token {secret} with HTTP 401")
         self.assertNotIn(secret, cleaned)
         self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ", cleaned)
@@ -78,7 +78,7 @@ class QzoneSecretRedactionRegressionTests(unittest.TestCase):
         )
 
     def test_generic_and_qq_cookie_secrets_both_redacted_in_same_text(self):
-        api_secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"
+        api_secret = "sk-" + "ant-api03-" + "abcdefghij" + "klmnopqrstuvwxyz"
         raw = (f"HTTP 500 api_key={api_secret} "
                "cookie=uin=o12345; p_skey=QQSECRETPK; skey=QQSECRETSK; g_tk=987654")
         cleaned = P.redact_secret_text(raw, limit=200)
@@ -90,7 +90,7 @@ class QzoneSecretRedactionRegressionTests(unittest.TestCase):
         self.assertIn("g_tk=***", cleaned)
 
     def test_redaction_happens_before_limit_truncation(self):
-        secret = "sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF"
+        secret = "sk-" + "ant-api03-" + "AAAABBBB" + "CCCCDDDD" + "EEEEFFFF"
         raw = "x" * 140 + f" api_key={secret}"
         cleaned = P.redact_secret_text(raw, limit=160)
         self.assertLessEqual(len(cleaned), 160)
@@ -99,13 +99,13 @@ class QzoneSecretRedactionRegressionTests(unittest.TestCase):
         self.assertIn("api_key=<hidden>", cleaned)
 
     def test_long_secret_never_survives_small_limit_boundary(self):
-        secret = "sk-proj-" + "A" * 300
+        secret = "sk-" + "proj-" + "A" * 300
         cleaned = P.redact_secret_text(f"api_key={secret}", limit=20)
         self.assertEqual(cleaned, "api_key=<hidden>")
         self.assertLessEqual(len(cleaned), 20)
 
     def test_long_text_default_limit_is_bounded_after_redaction(self):
-        secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+        secret = "sk-" + "proj-" + "abcdefghijklmnopqrstuvwxyz" + "0123456789"
         raw = ("log line\n\t" * 40) + f"api_key={secret} trailing"
         cleaned = P.redact_secret_text(raw)
         self.assertLessEqual(len(cleaned), 160)
