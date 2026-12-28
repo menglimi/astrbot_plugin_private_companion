@@ -57,7 +57,7 @@ class PromptAlignmentTests(unittest.TestCase):
     """Foreign translation/bilingual prompts must never contradict themselves."""
 
     def test_foreign_translation_prompt_removes_chinese_tag_contradiction(self):
-        for language, sample_foreign in (("ja", "おやすみ。"), ("en", "Good night.")):
+        for language, sample_foreign in (("ja", "分かった、あとで確認するよ"), ("en", "Got it, I'll check later")):
             with self.subTest(language=language):
                 policy = VoiceReplyPolicy(
                     generation_mode="model_tag",

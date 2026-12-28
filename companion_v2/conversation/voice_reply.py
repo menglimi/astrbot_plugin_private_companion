@@ -560,14 +560,14 @@ class VoiceReplyPolicy:
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"
             example = (
-                "<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                "<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
                 if self.language == "ja"
-                else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+                else "<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下"
             )
             anti_example = (
-                "晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                "知道了，待会儿我看一下<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
                 if self.language == "ja"
-                else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+                else "知道了，待会儿我看一下<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下"
             )
             if self.foreign_text_mode == "translation":
                 extra_guard = "，不在译文后另加无朗读口语" if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"} else ""
@@ -660,10 +660,10 @@ class VoiceReplyPolicy:
                            "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
                 if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
                     prompt += "中文聊天正文都对应相邻的朗读片段，不在译文后另加没有朗读的口语回应；代码和链接可单独保留。"
-                example = ("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
-                           if self.language == "ja" else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                anti_example = ("晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
-                                if self.language == "ja" else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
+                example = ("<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
+                           if self.language == "ja" else "<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下")
+                anti_example = ("知道了，待会儿我看一下<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
+                                if self.language == "ja" else "知道了，待会儿我看一下<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下")
                 prompt += f"格式正例：{example} 反例（禁止）：{anti_example} 示例仅说明格式，内容和语气按当前对话生成。"
             elif self.foreign_text_mode == "bilingual":
                 prompt += ("每个标签后紧接完整、自然的中文译文，不加括号或「翻译：」等标题；"

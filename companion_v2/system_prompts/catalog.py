@@ -57,8 +57,8 @@ _VOICE_RULES_SHARED = (
 
 VOICE_RULES = (
     "标签内就是要朗读、给用户看的那句话：把要说的话直接写进 <pc_tts>…</pc_tts>，标签外不再复述同一句，只写另说的内容。"
-    "正例：<pc_tts>晚安，早点休息呀。</pc_tts>；分段时每段各自包进 <pc_tts>…</pc_tts>。"
-    "反例（禁止）：晚安，早点休息呀。<pc_tts>晚安，早点休息呀。</pc_tts>，或先写完整纯文字再把 <pc_tts> 堆在末尾。"
+    "正例：<pc_tts>知道了，待会儿我看一下。</pc_tts>；分段时每段各自包进 <pc_tts>…</pc_tts>。"
+    "反例（禁止）：知道了，待会儿我看一下。<pc_tts>知道了，待会儿我看一下。</pc_tts>，或先写完整纯文字再把 <pc_tts> 堆在末尾。"
     + _VOICE_RULES_SHARED
 )
 
@@ -74,8 +74,8 @@ VOICE_RULES_FOREIGN_TRANSLATION = (
 
 SLIM_VOICE_RULES = (
     "把要说的话直接写进 <pc_tts>…</pc_tts>（标签内即朗读并展示的那句话，标签外不复述同一句，只写另说的内容；分段时每段各自成对包裹）。"
-    "正例：<pc_tts>晚安，早点休息呀。</pc_tts> "
-    "反例（禁止）：晚安，早点休息呀。<pc_tts>晚安，早点休息呀。</pc_tts>，或把 <pc_tts> 堆在末尾。"
+    "正例：<pc_tts>知道了，待会儿我看一下。</pc_tts> "
+    "反例（禁止）：知道了，待会儿我看一下。<pc_tts>知道了，待会儿我看一下。</pc_tts>，或把 <pc_tts> 堆在末尾。"
 )
 
 SLIM_VOICE_RULES_FOREIGN_TRANSLATION = (

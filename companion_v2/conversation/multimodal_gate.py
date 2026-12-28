@@ -656,6 +656,7 @@ def evaluate_voice_delivery_gate(
     *,
     user_text: str = "",
     reply_text: str = "",
+    speech_text: str = "",
     policy=None,
     primary_mention: bool = False,
     singing: bool = False,
@@ -704,22 +705,43 @@ def evaluate_voice_delivery_gate(
             elapsed_ms=elapsed(),
         )
 
+    reply_clean = str(reply_text or "").strip()
+    speech_clean = str(speech_text or "").strip()
+    effective_reply_for_suppressors = reply_text if reply_clean else speech_text
     tags = detect_suppressor_signals(
         user_text=user_text,
-        reply_text=reply_text,
+        reply_text=effective_reply_for_suppressors,
         turn_intent_bundle=active_bundle,
         prototype_router=prototype_router,
         query_vector=query_vector,
         modality="voice",
     )
+    speech_tags: tuple[str, ...] = ()
+    if authored_spans and speech_clean:
+        speech_tags = detect_suppressor_signals(
+            user_text="",
+            reply_text=speech_text,
+            modality="voice",
+        )
+        if speech_tags:
+            tags = tuple(dict.fromkeys((*tags, *speech_tags)))
     if tags:
         # Preserve explicitly authored spoken spans outside fenced code ONLY when the
         # sole signal is a code block in a model-tagged reply (e.g. prose + short example),
         # while still suppressing stack traces, technical troubleshooting, hostile conflict,
         # and lengthy structured explanations or plain-mode code reading.
-        if authored_spans and set(tags) <= {"code_block", "lengthy_structured_explanation"}:
+        if (
+            authored_spans
+            and not speech_tags
+            and set(tags) <= {"code_block", "lengthy_structured_explanation"}
+        ):
             masked_prose = _normalize_gate_text(mask_markdown_code(reply_text))
-            if masked_prose and not _has_lengthy_structured_explanation(masked_prose):
+            masked_speech = _normalize_gate_text(mask_markdown_code(speech_text)) if speech_text else ""
+            if (
+                (masked_prose or masked_speech)
+                and not _has_lengthy_structured_explanation(masked_prose)
+                and not _has_lengthy_structured_explanation(masked_speech)
+            ):
                 return GateDecision(True, "authored_prose_with_code_example", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
         return GateDecision(
             False,
@@ -742,25 +764,30 @@ def evaluate_voice_delivery_gate(
         )
 
     min_speech_chars = int(getattr(policy, "min_speech_chars", 0) or 0) if policy is not None else 0
-    if (
-        min_speech_chars > 0
-        and getattr(policy, "trigger_mode", "") != "request"
-        and not _is_sleep_aid_or_asmr_protected(
-            reply_text=reply_text,
-            policy=policy,
-            signals=signals,
-            bundle=active_bundle,
-        )
-        and _effective_speech_char_count(reply_text, policy=policy) < min_speech_chars
-    ):
-        return GateDecision(
-            False,
-            "short_reply_below_min_speech_chars",
-            "tier1_rule",
-            resolved_engine,
-            reply_form=reply_form,
-            elapsed_ms=elapsed(),
-        )
+    if min_speech_chars > 0 and getattr(policy, "trigger_mode", "") != "request":
+        effective_chars = _effective_speech_char_count(reply_text, policy=policy)
+        if authored_spans and str(speech_text or "").strip():
+            effective_chars = max(
+                effective_chars,
+                _effective_speech_char_count(speech_text, policy=policy),
+            )
+        if (
+            not _is_sleep_aid_or_asmr_protected(
+                reply_text=effective_reply_for_suppressors,
+                policy=policy,
+                signals=signals,
+                bundle=active_bundle,
+            )
+            and effective_chars < min_speech_chars
+        ):
+            return GateDecision(
+                False,
+                "short_reply_below_min_speech_chars",
+                "tier1_rule",
+                resolved_engine,
+                reply_form=reply_form,
+                elapsed_ms=elapsed(),
+            )
 
     return GateDecision(True, "tier1_pass", "default_allow", resolved_engine, reply_form=reply_form, elapsed_ms=elapsed())
 

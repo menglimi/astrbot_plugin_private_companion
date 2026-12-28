@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import asyncio
 import base64
 import json
 import math
@@ -220,17 +221,88 @@ class StyleVectorIndex:
         self._drift_streaks: dict[str, int] = {}
         # Maps (owner_key, signal_id) -> (consecutive_failures, quarantined_until_ts)
         self._poison: dict[tuple[str, str], tuple[int, float]] = {}
+        self._warming: set[str] = set()
+        self._global_generation: int = 0
+        self._owner_generations: dict[str, int] = {}
+
+    def generation_for(self, owner_key: str) -> tuple[int, int]:
+        """Return the current ``(global, owner)`` invalidation generation pair."""
+        key = str(owner_key)
+        with self._lock:
+            return (self._global_generation, self._owner_generations.get(key, 0))
+
+    def _is_generation_current(
+        self,
+        owner_key: str,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        key = str(owner_key)
+        if expected_generation is not None:
+            current = (self._global_generation, self._owner_generations.get(key, 0))
+            if current != expected_generation:
+                return False
+        if callable(commit_guard):
+            try:
+                if not commit_guard():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _commit_bucket(
+        self,
+        owner_key: str,
+        bucket: _OwnerVectorBucket,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        key = str(owner_key)
+        with self._lock:
+            if not self._is_generation_current(
+                key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            self._buckets[key] = bucket
+            self._buckets.move_to_end(key)
+            self._drift_streaks.pop(key, None)
+            while len(self._buckets) > self._max_owners:
+                self._buckets.popitem(last=False)
+        return True
+
+    def mark_warming(self, owner_key: str) -> None:
+        """Mark an owner's vector index as currently building in the background."""
+        with self._lock:
+            self._warming.add(str(owner_key))
+
+    def unmark_warming(self, owner_key: str) -> None:
+        """Clear the background-warming marker for an owner."""
+        with self._lock:
+            self._warming.discard(str(owner_key))
+
+    def is_warming(self, owner_key: str) -> bool:
+        """Return True while an owner's vector index is actively warming up."""
+        with self._lock:
+            return str(owner_key) in self._warming
 
     def invalidate(self, owner_key: str | None = None) -> None:
         """Invalidate one owner's cached matrix or clear all owners."""
         with self._lock:
             if owner_key is None:
+                self._global_generation += 1
                 self._buckets.clear()
                 self._drift_streaks.clear()
+                self._warming.clear()
             else:
                 key = str(owner_key)
+                self._owner_generations[key] = self._owner_generations.get(key, 0) + 1
                 self._buckets.pop(key, None)
                 self._drift_streaks.pop(key, None)
+                self._warming.discard(key)
 
     def record_embed_failure(self, owner_key: str, signal_id: str, *, now: float | None = None) -> bool:
         """Record an embedding failure for one rule; returns True once quarantined for 24h."""
@@ -360,6 +432,8 @@ class StyleVectorIndex:
         *,
         expected_fingerprint: str | None = None,
         expected_binding: str | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> bool:
         """Restore one owner's float32 matrix atomically if schema/binding/fingerprint match."""
         if not isinstance(payload, Mapping) or payload.get("schema") != "style-vector-index.v1":
@@ -400,14 +474,12 @@ class StyleVectorIndex:
             probe_texts=raw_probe_texts[:probe_count],
             probe_vectors=tuple(raw_probe_vecs[:probe_count]),
         )
-        key = str(owner_key)
-        with self._lock:
-            self._buckets[key] = bucket
-            self._buckets.move_to_end(key)
-            self._drift_streaks.pop(key, None)
-            while len(self._buckets) > self._max_owners:
-                self._buckets.popitem(last=False)
-        return True
+        return self._commit_bucket(
+            owner_key,
+            bucket,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
 
     def save_to_file(self, path: str | Path, owner_key: str) -> bool:
         """Atomically persist one owner's float32 vector index to disk via temp+replace."""
@@ -455,16 +527,37 @@ class StyleVectorIndex:
             expected_binding=expected_binding,
         )
 
-    def save_to_runtime(self, runtime: Any, owner_key: str) -> bool:
+    def save_to_runtime(
+        self,
+        runtime: Any,
+        owner_key: str,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
         """Persist one owner's float32 vector index into SQLite ``runtime_metadata``."""
         if runtime is None:
             return False
-        payload = self.serialize_owner(owner_key)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            payload = self.serialize_owner(owner_key)
         if payload is None:
             return False
         meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         with runtime.transaction() as connection:
+            with self._lock:
+                if not self._is_generation_current(
+                    owner_key,
+                    expected_generation=expected_generation,
+                    commit_guard=commit_guard,
+                ):
+                    return False
             connection.execute(
                 """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
@@ -479,12 +572,17 @@ class StyleVectorIndex:
         *,
         expected_fingerprint: str | None = None,
         expected_binding: str | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> bool:
         """Load one owner's persisted float32 vector index from SQLite ``runtime_metadata``."""
         if runtime is None:
             return False
         meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
-        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        try:
+            row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        except Exception:
+            return False
         if row is None:
             return False
         try:
@@ -496,6 +594,8 @@ class StyleVectorIndex:
             payload,
             expected_fingerprint=expected_fingerprint,
             expected_binding=expected_binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
         )
 
     def has_index(self, owner_key: str, *, expected_fingerprint: str | None = None) -> bool:
@@ -519,6 +619,8 @@ class StyleVectorIndex:
         vectors: Sequence[Sequence[float]],
         *,
         binding: str = "",
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> str:
         """Atomically store precomputed normalized rule vectors for ``owner_key``."""
         filtered = [rule for rule in rules if rule.signal_id and rule.index_text]
@@ -526,7 +628,18 @@ class StyleVectorIndex:
             raise ValueError("rules and vectors length mismatch")
         fp = rules_version_fingerprint(filtered, binding=binding)
         if not filtered:
-            self.invalidate(owner_key)
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
             return fp
         unit_vecs = [_coerce_unit_vector(vec) for vec in vectors]
         dim = len(unit_vecs[0])
@@ -548,14 +661,80 @@ class StyleVectorIndex:
             probe_texts=tuple(filtered[idx].index_text for idx in probe_indices),
             probe_vectors=tuple(unit_vecs[idx] for idx in probe_indices),
         )
-        key = str(owner_key)
-        with self._lock:
-            self._buckets[key] = bucket
-            self._buckets.move_to_end(key)
-            self._drift_streaks.pop(key, None)
-            while len(self._buckets) > self._max_owners:
-                self._buckets.popitem(last=False)
+        self._commit_bucket(
+            owner_key,
+            bucket,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
         return fp
+
+    def try_load_cached(
+        self,
+        owner_key: str,
+        rules: Sequence[StyleRuleDescriptor],
+        *,
+        gateway: Any,
+        provider_id: str = "",
+        runtime: Any = None,
+        now: float | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        """Check in-memory cache or persisted SQLite index without network embedding calls."""
+        if gateway is None:
+            return False
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+        filtered = [
+            rule for rule in rules
+            if rule.signal_id and rule.index_text
+            and not self.is_poison_quarantined(owner_key, rule.signal_id, now=now)
+        ]
+        if not filtered:
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
+            return False
+        try:
+            binding = str(gateway.port.binding(provider_id, "embedding") or "")
+        except Exception:
+            return False
+        fp = rules_version_fingerprint(filtered, binding=binding)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            bucket = self._buckets.get(str(owner_key))
+            if bucket is not None and bucket.fingerprint == fp:
+                return True
+        if runtime is not None and self.load_from_runtime(
+            runtime,
+            owner_key,
+            expected_fingerprint=fp,
+            expected_binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        ):
+            return True
+        return False
 
     async def ensure_indexed(
         self,
@@ -566,59 +745,161 @@ class StyleVectorIndex:
         provider_id: str = "",
         runtime: Any = None,
         now: float | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+        check_runtime_cache: bool = True,
     ) -> bool:
         """Build or refresh the owner's normalized vector matrix if rules changed."""
         if gateway is None:
             return False
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
         filtered = [
             rule for rule in rules
             if rule.signal_id and rule.index_text
             and not self.is_poison_quarantined(owner_key, rule.signal_id, now=now)
         ]
         if not filtered:
-            self.invalidate(owner_key)
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
             return False
         try:
             binding = str(gateway.port.binding(provider_id, "embedding") or "")
         except Exception:
             return False
         fp = rules_version_fingerprint(filtered, binding=binding)
-        if self.has_index(owner_key, expected_fingerprint=fp):
-            return True
-        if runtime is not None and self.load_from_runtime(
-            runtime, owner_key, expected_fingerprint=fp, expected_binding=binding,
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            bucket = self._buckets.get(str(owner_key))
+            if bucket is not None and bucket.fingerprint == fp:
+                return True
+        if check_runtime_cache and runtime is not None and await asyncio.to_thread(
+            self.load_from_runtime,
+            runtime,
+            owner_key,
+            expected_fingerprint=fp,
+            expected_binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
         ):
             return True
         indexed_rules: list[StyleRuleDescriptor] = []
         vectors: list[tuple[float, ...]] = []
+        expected_dim: int | None = None
         for start in range(0, len(filtered), EMBED_BATCH_SIZE):
+            with self._lock:
+                if not self._is_generation_current(
+                    owner_key,
+                    expected_generation=expected_generation,
+                    commit_guard=commit_guard,
+                ):
+                    return False
             batch_rules = filtered[start : start + EMBED_BATCH_SIZE]
             batch_texts = [rule.index_text for rule in batch_rules]
             try:
                 _, batch_vectors = await gateway.embed(owner_key, batch_texts, provider_id=provider_id)
+                if len(batch_vectors) != len(batch_rules):
+                    raise ValueError("embedding_batch_length_mismatch")
+                coerced_batch = [_coerce_unit_vector(vec) for vec in batch_vectors]
+                batch_dim = expected_dim if expected_dim is not None else len(coerced_batch[0])
+                if any(len(vec) != batch_dim for vec in coerced_batch):
+                    raise ValueError("embedding_batch_dimension_mismatch")
+                expected_dim = batch_dim
                 indexed_rules.extend(batch_rules)
-                vectors.extend(batch_vectors)
+                vectors.extend(coerced_batch)
                 for rule in batch_rules:
                     self.clear_poison_state(owner_key, rule.signal_id)
             except Exception:
                 # Isolate poison items individually instead of failing the entire owner index.
                 for rule in batch_rules:
+                    with self._lock:
+                        if not self._is_generation_current(
+                            owner_key,
+                            expected_generation=expected_generation,
+                            commit_guard=commit_guard,
+                        ):
+                            return False
                     try:
                         _, single = await gateway.embed(owner_key, [rule.index_text], provider_id=provider_id)
-                        if single:
-                            indexed_rules.append(rule)
-                            vectors.append(single[0])
-                            self.clear_poison_state(owner_key, rule.signal_id)
+                        if single and len(single) == 1:
+                            coerced_one = _coerce_unit_vector(single[0])
+                            if expected_dim is not None and len(coerced_one) != expected_dim:
+                                self.record_embed_failure(owner_key, rule.signal_id, now=now)
+                            else:
+                                expected_dim = len(coerced_one)
+                                indexed_rules.append(rule)
+                                vectors.append(coerced_one)
+                                self.clear_poison_state(owner_key, rule.signal_id)
+                        else:
+                            self.record_embed_failure(owner_key, rule.signal_id, now=now)
                     except Exception:
                         self.record_embed_failure(owner_key, rule.signal_id, now=now)
         if not indexed_rules:
             return False
-        self.put_vectors(owner_key, indexed_rules, vectors, binding=binding)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+        self.put_vectors(
+            owner_key,
+            indexed_rules,
+            vectors,
+            binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
         if runtime is not None:
+            saved = True
             try:
-                self.save_to_runtime(runtime, owner_key)
+                saved = bool(
+                    await asyncio.to_thread(
+                        self.save_to_runtime,
+                        runtime,
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    )
+                )
             except Exception:
-                pass
+                saved = False
+            if not saved:
+                with self._lock:
+                    if not self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        return False
         return True
 
     @staticmethod

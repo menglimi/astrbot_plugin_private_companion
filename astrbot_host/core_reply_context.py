@@ -2124,6 +2124,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if active_index is not None and hasattr(owner, "catalog")
             else ""
         )
+        semantic_recall_active = _is_semantic_style_recall_active(
+            semantic_owner, active_index, owner_key,
+        )
         if active_index is not None and owner_key and active_index.has_index(owner_key):
             query_vec = style_query_vector
             if query_vec is None and semantic_owner is not None and callable(
@@ -2160,6 +2163,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 if selected_ids:
                     expression_signal_ids.extend(selected_ids)
                 return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+            if semantic_recall_active:
+                # Strict Fail-Empty when semantic recall is enabled/bound but query vector is unavailable.
+                return ""
+        elif semantic_recall_active:
+            # Strict Fail-Empty while semantic style index is warming up or awaiting build:
+            # never fall back to dumping irrelevant blind-rotation rules onto the turn.
+            return ""
 
         if style_decision is not None:
             with validation_batch(runtime, at):
@@ -2299,6 +2309,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
         cross_window_coverage=cross_window_coverage,
     )
+
+
+def _is_semantic_style_recall_active(semantic_owner, active_index, owner_key: str) -> bool:
+    """Return True when semantic style vector recall is active or warming up for ``owner_key``."""
+    if not owner_key or active_index is None:
+        return False
+    if semantic_owner is not None:
+        from companion_v2.expression.semantic_service import _has_active_style_embedding_binding
+
+        return _has_active_style_embedding_binding(semantic_owner)
+    is_warming = getattr(active_index, "is_warming", None)
+    return bool(callable(is_warming) and is_warming(owner_key))
 
 
 async def prepare_live_style_recall(application, context, native_input, *, timeout_seconds: float = 3.0):

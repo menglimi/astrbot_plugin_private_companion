@@ -150,6 +150,14 @@
     "type": "bool",
     "default": false
   },
+  "keep_recent_reasoning_turns": {
+    "description": "保留最近几轮历史思考",
+    "hint": "需开启历史思考裁剪。保留紧邻当前轮次的最近 N 个已完成对话轮次的思考块（0–20，默认 0 全部裁剪以保持最佳前缀 KV 缓存稳定；>0 采用滑动窗口为推理中转通道保留近期思考示例）。",
+    "type": "int",
+    "default": 0,
+    "min": 0,
+    "max": 20
+  },
   "host_fault_notice_enabled": {
     "description": "宿主故障时通知核心管理员",
     "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",

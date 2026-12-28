@@ -2760,6 +2760,13 @@ class PrivateCompanionV2StagingPlugin(Star):
             return prepare_core_reply_outbound_message(
                 event, current, message, segment_index=segment_index)
 
+        def resolve_core_voice_runtime():
+            session = current_session()
+            return {
+                "renderer": getattr(session, "voice", None),
+                "delivery": getattr(session, "voice_delivery", None),
+            }
+
         def submit_core_media(work):
             session = current_session()
             observer = getattr(session, "core_reply_observations", None)
@@ -2781,6 +2788,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_recall_abort": release_followups_on_recall,
             "has_surviving_followups": has_surviving_followups,
             "prepare_send": prepare_core_voice,
+            "voice_runtime_resolver": resolve_core_voice_runtime,
             "media_submit": submit_core_media,
             "application": application,
             "astrbot_context": getattr(self, "context", None),
@@ -5597,6 +5605,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
+        from .astrbot_host.core_reply_history_guard import parse_keep_recent_reasoning_turns
         from .astrbot_host.core_reply_media import parse_layered_image_budget_policy
         from .astrbot_host.core_reply_thinking_recovery import parse_thinking_recovery_policy
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
@@ -5609,6 +5618,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         compaction = parse_runtime_compaction_settings(raw_config, strict=False)
         trim_signed = isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
+        keep_recent_reasoning_turns = (
+            parse_keep_recent_reasoning_turns(raw_config.get("keep_recent_reasoning_turns", 0))
+            if isinstance(raw_config, dict)
+            else 0
+        )
         layered_image_budget = parse_layered_image_budget_policy(raw_config, strict=False)
         thinking_recovery = parse_thinking_recovery_policy(raw_config, strict=False)
         core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -5619,6 +5633,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             run_context,
             trim_historical_reasoning=trim_historical_reasoning,
             trim_signed_historical_reasoning=trim_signed,
+            keep_recent_reasoning_turns=keep_recent_reasoning_turns,
             config=compaction,
             compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
             layered_image_budget=layered_image_budget,
@@ -5627,7 +5642,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
         repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning,
-                                   trim_signed_historical_reasoning=trim_signed)
+                                   trim_signed_historical_reasoning=trim_signed,
+                                   keep_recent_reasoning_turns=keep_recent_reasoning_turns)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):

@@ -1122,7 +1122,7 @@
     if (path === "runtime.pre_first_token_steering_enabled" || (section === "runtime" && field.startsWith("async_subagent_"))) {
       return { group: "host.model_runtime", field };
     }
-    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
       return { group: "host.reasoning_trim", field: path };
     }
     if (path === "media.layered_image_decay_enabled" || path === "media.layered_image_active_max_edge") {
@@ -1158,7 +1158,7 @@
         cottageControl: true,
       };
     }
-    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
       return {
         next: "manage", tab: "maintenance", subtab: "cache",
         root: "#kvCompactionWorkspace",

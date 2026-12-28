@@ -1497,6 +1497,30 @@ def _parse_iso_moment(value):
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+_VOICE_ANNOTATION_LINE_RE = re.compile(
+    r"\r?\n\[语音\][\s\S]*?(?=\r?\n\[(?:\d+张)?图片\]|$)"
+)
+
+
+def _strip_voice_transcript_annotation(text: str) -> str:
+    """Strip appended ``\\n[语音] ...`` voice annotations while preserving voice-only messages."""
+    if not isinstance(text, str):
+        return ""
+    if "[语音]" not in text:
+        return text
+    cleaned = text.strip()
+    stripped = _VOICE_ANNOTATION_LINE_RE.sub("", cleaned).strip()
+    return stripped or cleaned
+
+
+def _normalize_assistant_dedup_text(text: str) -> str:
+    """Normalize an assistant history entry for dedup regardless of trailing ``\\n[语音]`` notes."""
+    if not isinstance(text, str):
+        return ""
+    body = _PROACTIVE_MARKER_RE.sub("", text, count=1)
+    return _normalize_sync_text(_strip_voice_transcript_annotation(body))
+
+
 def _normalize_sync_text(text: str) -> str:
     if not isinstance(text, str):
         return ""
@@ -1900,8 +1924,19 @@ async def eager_append_background_delivery_to_conversation(
             if not isinstance(history, list):
                 return False
             existing_keys = _extract_history_keys(history)
-            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
-            if ("assistant", formatted) in existing_keys or ("assistant", norm_formatted) in existing_norm:
+            existing_norm = set()
+            for role, text in existing_keys:
+                existing_norm.add((role, _normalize_sync_text(text)))
+                if role == "assistant":
+                    dedup = _normalize_assistant_dedup_text(text)
+                    if dedup:
+                        existing_norm.add((role, dedup))
+            dedup_formatted = _normalize_assistant_dedup_text(formatted)
+            if (
+                ("assistant", formatted) in existing_keys
+                or ("assistant", norm_formatted) in existing_norm
+                or (dedup_formatted and ("assistant", dedup_formatted) in existing_norm)
+            ):
                 if runtime is not None:
                     await asyncio.to_thread(
                         _record_native_sync_watermark,
@@ -1912,7 +1947,11 @@ async def eager_append_background_delivery_to_conversation(
             if existing_keys and existing_keys[-1][0] == "assistant":
                 tail_text = existing_keys[-1][1]
                 tail_stripped = _PROACTIVE_MARKER_RE.sub("", tail_text, count=1)
-                if norm_body and _normalize_sync_text(tail_stripped) == norm_body:
+                tail_dedup = _normalize_assistant_dedup_text(tail_text)
+                body_dedup = _normalize_assistant_dedup_text(body)
+                if (norm_body and _normalize_sync_text(tail_stripped) == norm_body) or (
+                    body_dedup and tail_dedup == body_dedup
+                ):
                     if runtime is not None:
                         await asyncio.to_thread(
                             _record_native_sync_watermark,
@@ -2012,7 +2051,13 @@ async def _persist_synced_proactive_entries(
             if history is None:
                 return False
             existing_keys = _extract_history_keys(history)
-            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
+            existing_norm = set()
+            for role, text in existing_keys:
+                existing_norm.add((role, _normalize_sync_text(text)))
+                if role == "assistant":
+                    dedup = _normalize_assistant_dedup_text(text)
+                    if dedup:
+                        existing_norm.add((role, dedup))
             appended = False
             recorded_keys: list[str] = []
             latest_iso: str | None = None
@@ -2025,7 +2070,8 @@ async def _persist_synced_proactive_entries(
                 if delivered_iso and (latest_iso is None or delivered_iso > latest_iso):
                     latest_iso = delivered_iso
                 norm = (role, _normalize_sync_text(text))
-                if (role, text) in existing_keys or norm in existing_norm:
+                dedup = (role, _normalize_assistant_dedup_text(text)) if role == "assistant" else norm
+                if (role, text) in existing_keys or norm in existing_norm or (dedup[1] and dedup in existing_norm):
                     continue
                 if not has_dialogue:
                     history.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
@@ -2033,6 +2079,8 @@ async def _persist_synced_proactive_entries(
                 history.append({"role": role, "content": text})
                 existing_keys.append((role, text))
                 existing_norm.add(norm)
+                if dedup[1]:
+                    existing_norm.add(dedup)
                 appended = True
             if appended:
                 await update_conv(umo, cid, history=history)
@@ -2340,7 +2388,17 @@ def _host_entry_matches_timeline_item(host_entry, item) -> bool:
         entry = _host_contact_entry(item)
         if entry == host_entry or (host_role == entry[0] and host_body == entry[1]):
             return True
-        return host_role == entry[0] and _normalize_sync_text(host_body or host_text) == _normalize_sync_text(entry[1])
+        if host_role != entry[0]:
+            return False
+        raw_host = host_body or host_text
+        if _normalize_sync_text(raw_host) == _normalize_sync_text(entry[1]):
+            return True
+        if host_role == "assistant":
+            dedup_host = _normalize_assistant_dedup_text(raw_host)
+            dedup_entry = _normalize_assistant_dedup_text(entry[1])
+            if dedup_host and dedup_host == dedup_entry:
+                return True
+        return False
     if item.get("speaker") != host_role:
         return False
     item_text = item.get("text")
@@ -2451,10 +2509,14 @@ def _sync_native_contact_history(request, prepared, timeline, *, runtime=None):
             return []
 
     seen = set(host)
-    seen_norm = {
-        (role, _normalize_sync_text(_PROACTIVE_MARKER_RE.sub("", text, count=1) if role == "assistant" else text))
-        for role, text in host
-    }
+    seen_norm = set()
+    for role, text in host:
+        stripped = _PROACTIVE_MARKER_RE.sub("", text, count=1) if role == "assistant" else text
+        seen_norm.add((role, _normalize_sync_text(stripped)))
+        if role == "assistant":
+            dedup = _normalize_assistant_dedup_text(stripped)
+            if dedup:
+                seen_norm.add((role, dedup))
     to_append = []
     appended_records: list[tuple[str, str, str, str]] = []
     for item in before[latest + 1:]:
@@ -2477,11 +2539,22 @@ def _sync_native_contact_history(request, prepared, timeline, *, runtime=None):
         if sync_key in watermark_keys:
             continue
         norm_entry = (entry[0], _normalize_sync_text(entry[1]))
-        if entry not in seen and norm_entry not in seen_norm:
+        dedup_entry = (
+            (entry[0], _normalize_assistant_dedup_text(entry[1]))
+            if entry[0] == "assistant"
+            else norm_entry
+        )
+        if (
+            entry not in seen
+            and norm_entry not in seen_norm
+            and not (dedup_entry[1] and dedup_entry in seen_norm)
+        ):
             to_append.append(entry)
             appended_records.append((sync_key, item_at.astimezone(timezone.utc).isoformat(), entry[0], entry[1]))
             seen.add(entry)
             seen_norm.add(norm_entry)
+            if dedup_entry[1]:
+                seen_norm.add(dedup_entry)
 
     if not to_append:
         return []
