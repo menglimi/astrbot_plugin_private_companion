@@ -2,8 +2,10 @@
 
 import asyncio
 import base64
+import hashlib
 
-from companion_v2.conversation.media.models import ImageDescriptor, PromptImage
+from companion_v2.conversation.content.cover_assets import fit_cover_bytes
+from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, MAX_IMAGE_BYTES, PromptImage
 from companion_v2.conversation.media.output_settings import effective_settings
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.multimodal_gate import (
@@ -24,6 +26,16 @@ from companion_v2.storage.image_payloads import load_image, store_image
 
 
 DIAGNOSTIC_PROMPT = "一张轻松的日常静物插画，靠窗的木桌上有一杯热茶和一本打开的书，柔和的自然光，画面中不出现文字。"
+CALL_ID = "proactive-image"
+
+
+def _fit_proactive_image(raw, metadata):
+    """Re-encode a recovered oversized original inside the chat image budget."""
+    try:
+        return fit_cover_bytes(raw, metadata["media_type"], metadata["width"], metadata["height"],
+                               max_bytes=MAX_IMAGE_BYTES)
+    except TaskError as error:
+        raise TaskError("proactive_image_original_unavailable", "the oversized original could not be fitted") from error
 
 
 class ProactiveImages:
@@ -159,7 +171,7 @@ class ProactiveImages:
                 return {"state": "skipped", "code": "proactive_image_no_visual_subject"}, None
             gen_kwargs = {
                 "invocation_id": contact_id,
-                "call_id": "proactive-image",
+                "call_id": CALL_ID,
                 "on_dispatch": guard,
             }
             if subject_mode is not None:
@@ -175,27 +187,62 @@ class ProactiveImages:
                 except (TypeError, ValueError):
                     pass
             result = await self.port.generate_role_image(run, effective_prompt, identity_ref, **gen_kwargs)
+            if result.state == "succeeded" and result.effect == "committed" and not result.images:
+                recovered = await self._recover_original(run, result)
+                if recovered is not None:
+                    return await self._seal_payload(recovered, contact_id, context, at, effective_prompt,
+                                                    result.source.reference)
             if result.state != "succeeded" or not result.images:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
-                code = ("proactive_image_result_unknown" if result.state == "unknown"
-                        else result.error_code or "proactive_image_generation_failed")
+                if (result.state == "succeeded" and result.effect == "committed"
+                        and not result.images and result.error_code == "host_image_limit"):
+                    # Recovery from the native receipt is unavailable: keep the
+                    # original committed outcome instead of a retryable failure.
+                    code = "host_image_limit"
+                else:
+                    code = ("proactive_image_result_unknown" if result.state == "unknown"
+                            else result.error_code or "proactive_image_generation_failed")
                 return {"state": "unknown" if result.state == "unknown" else "failed", "code": code}, None
-            captured = result.images[0]
-            marker = await asyncio.to_thread(store_image, self.runtime.data_root, captured.content,
-                                             mime_type=captured.descriptor.mime_type)
-            identifier = contact_id + "-generated-image"
-            source = SourceRef(identifier, "conversation.image", context.scope, VersionRef(identifier, 1), at)
-            image = PromptImage(source, result.source.reference, captured.descriptor,
-                                base64.b64encode(captured.content).decode("ascii"))
-            payload = {"manifest": image_manifest(image), "marker": marker.decode("ascii")}
-            if isinstance(effective_prompt, str) and effective_prompt.strip():
-                payload["prompt"] = effective_prompt.strip()
-            return {"state": "passed"}, payload
+            return await self._seal_payload(result.images[0], contact_id, context, at, effective_prompt,
+                                            result.source.reference)
         except TaskError as error:
             return {"state": "failed", "code": error.code}, None
         except (ValueError, OSError):
             return {"state": "failed", "code": "proactive_image_generation_failed"}, None
+
+    async def _recover_original(self, run, result):
+        """Read the verified native original when chat intake refused it as oversized."""
+        if result.error_code != "host_image_limit" or not result.operation_id or not result.receipt_ref:
+            return None
+        reader = self.read_proactive_image if callable(getattr(self, "read_proactive_image", None)) else None
+        if reader is None:
+            return None
+        original = await asyncio.to_thread(reader, run.task.spec, result.operation_id, result.receipt_ref)
+        if original is None:
+            return None
+        metadata, raw = original
+        if (metadata["operation_id"] != result.operation_id or metadata["frame_count"] != 1
+                or metadata["sha256"] != hashlib.sha256(raw).hexdigest()):
+            raise TaskError("proactive_image_original_changed", "proactive image does not match its static receipt")
+        if len(raw) > MAX_IMAGE_BYTES:
+            raw, mime, width, height = await asyncio.to_thread(_fit_proactive_image, raw, metadata)
+        else:
+            raw, mime, width, height = raw, metadata["media_type"], metadata["width"], metadata["height"]
+        descriptor = ImageDescriptor(0, mime, width, height, len(raw), hashlib.sha256(raw).hexdigest())
+        return CapturedImage(descriptor, raw)
+
+    async def _seal_payload(self, captured, contact_id, context, at, effective_prompt, parent):
+        marker = await asyncio.to_thread(store_image, self.runtime.data_root, captured.content,
+                                         mime_type=captured.descriptor.mime_type)
+        identifier = contact_id + "-generated-image"
+        source = SourceRef(identifier, "conversation.image", context.scope, VersionRef(identifier, 1), at)
+        image = PromptImage(source, parent, captured.descriptor,
+                            base64.b64encode(captured.content).decode("ascii"))
+        payload = {"manifest": image_manifest(image), "marker": marker.decode("ascii")}
+        if isinstance(effective_prompt, str) and effective_prompt.strip():
+            payload["prompt"] = effective_prompt.strip()
+        return {"state": "passed"}, payload
 
     async def _character_visuals(self, app, context, at):
         role_profile = {}
