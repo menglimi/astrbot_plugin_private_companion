@@ -421,8 +421,6 @@ class VoiceReplyPolicy:
     asmr_ear_motion: str = "auto"
     asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
     asmr_room_tone: str = "off"
-    # QQ 语音条规格对齐（默认关闭：关闭时不产生任何额外转码、不改变现有行为）。
-    qq_voice_normalize: bool = False
     # 群聊语音漂移衔接方式（persona_llm / minimal / off）、群聊自发语音超时放弃秒数与流式读取空闲超时秒数。
     drift_bridge_mode: str = "persona_llm"
     group_ambient_max_stale_seconds: int = 55
@@ -443,6 +441,8 @@ class VoiceReplyPolicy:
     prosody_en_tempo: float = 1.0
     prosody_en_eq: str = "off"
     prosody_extension_id: str = ""
+    # QQ 语音条规格对齐，默认关闭。
+    qq_voice_normalize: bool = False
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:

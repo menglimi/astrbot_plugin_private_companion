@@ -1347,6 +1347,7 @@ function routeAssetsForDestination(destination){
 function routeAssetsForCurrentState(){
   if(route==='memories')return {bundles:['memory'],styles:true};
   const shell=window.CompanionShell;
+  if(shell?.furniture==='calendar')return routeAssetsForDestination({next:'life',tab:'state'});
   if(shell?.section){
     const subtab=shell.section==='data'?dataPane:'';
     return routeAssetsForDestination({next:'manage',tab:shell.section,subtab});
@@ -1494,7 +1495,7 @@ function ensureRouteAssets(bundles=[],{styles=true}={}){
 function routeLoadingPanelMarkup(section,view){
   const title=section
     ?(manageTabs.find(([tid])=>tid===section)?.[2]||(section==='all'?'全部功能':'配置'))
-    :({state:'状态',diary:'日记与生活',extension:'拓展能力',directory:'家具与能力',observation:'生活观察'})[view]||'页面';
+    :({state:'状态',calendar:'生活挂历',diary:'日记与生活',extension:'拓展能力',directory:'家具与能力',observation:'生活观察'})[view]||'页面';
   const subtitle=section?(manageSubtitles[section]||'正在准备当前分区的模块与样式…'):'正在准备当前页面的模块与样式…';
   const icon=section?({help:'message-circle-question',phone:'smartphone',mobile:'link-2'})[section]||'settings-2':'settings-2';
   return panelHead(title,subtitle,icon,button('回到小屋','data-shell-home'))
@@ -1507,6 +1508,11 @@ function paintRouteLoadError(host,error){
   body.innerHTML=`<div class="empty-state" role="alert"><strong>页面模块加载失败</strong><p>${detail}</p><div class="dialog-actions"><button type="button" class="button primary small" data-route-bundle-retry>重新加载</button><button type="button" class="button small" data-shell-home>回到小屋</button></div></div>`;
   host.hidden=false;
   icons(host);
+}
+function retryCurrentRoute(){
+  if(window.CompanionShell?.furniture==='calendar')return chooseFurniture('calendar');
+  const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:'';
+  return navigate(route,route==='life'?lifeTab:manageTab,currentSubtab,{replace:true,scroll:false});
 }
 function openRoomEditorWhenReady(station=''){
   if(typeof openRoomEditor==='function'){
@@ -2551,12 +2557,12 @@ function paintPanel(){
     discardPerceptionPanelCache({unmount:true});
   }
   const currentNeed=routeAssetsForCurrentState();
-  if(!furniture&&(section||view)&&!areRouteAssetsReady(currentNeed.bundles,currentNeed.styles)){
+  if((section||view||furniture)&&!areRouteAssetsReady(currentNeed.bundles,currentNeed.styles)){
     product.unmountWorkspace?.();
     unmountConfigEditors();
     destroyQzoneAlbumAutoLoader();
     unmountInlineExtensionPanels(host);
-    host.innerHTML=routeLoadingPanelMarkup(section,view);
+    host.innerHTML=routeLoadingPanelMarkup(section,view||furniture);
     host.hidden=false;
     icons(host);
     return;
@@ -3497,6 +3503,17 @@ function chooseFurniture(id){
     route='life';lifeTab='home';lifeWorkspaceTab='archive';
     try{if(location.hash!=='#life')history.pushState(null,'','#life');}catch{}
     renderShell();
+    const needed=routeAssetsForCurrentState();
+    if(areRouteAssetsReady(needed.bundles,needed.styles))return true;
+    return ensureRouteAssets(needed.bundles,{styles:needed.styles}).then(()=>{
+      if(ticket!==navigationIntent||shell.furniture!==id)return false;
+      paintPanel();
+      return true;
+    },error=>{
+      console.warn('[陪伴小屋] 家具页面加载失败',error);
+      if(ticket===navigationIntent&&shell.furniture===id)paintRouteLoadError($('#shellPanel'),error);
+      return false;
+    });
   });
 }
 /* 选配置分区：换下方面板，小屋退到背景（不销毁）。 */
@@ -12100,8 +12117,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.homeSection){goHomeSection(el.dataset.homeSection);return;}
   if(el.dataset.furniture){openFurniture(el.dataset.furniture);return;}
   if(el.dataset.routeBundleRetry!==undefined){
-    const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:'';
-    void navigate(route,route==='life'?lifeTab:manageTab,currentSubtab,{replace:true,scroll:false});
+    void retryCurrentRoute();
     return;
   }
   if(el.dataset.locateFurniture){

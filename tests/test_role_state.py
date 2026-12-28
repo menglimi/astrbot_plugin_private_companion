@@ -704,9 +704,10 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_state_validation_retry_can_backfill_a_partial_response(self):
         _, app, context, _ = await self.ready()
-        app.role_state.write(context, data=state_data(energy=70, hunger="不饿", busy="阅读中"),
+        conditions = [dict(kind="sleep", text="有点失眠", expires_at=None)]
+        app.role_state.write(context, data=state_data(energy=70, hunger="不饿", busy="阅读中", conditions=conditions),
                              expected_revision=0, operation_key="seed")
-        responses = iter(({"energy": "invalid"}, {"energy": 55, "busy": {}}))
+        responses = iter(({"energy": "invalid"}, {"energy": 55, "busy": {}, "conditions": [{}]}))
 
         async def model(_envelope):
             return answered(encode(next(responses)))
@@ -722,6 +723,7 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["values"]["energy"], 55)
         self.assertEqual(state["values"]["hunger"], "不饿")
         self.assertEqual(state["values"]["busy"], "阅读中")
+        self.assertEqual(state["values"]["conditions"], conditions)
 
     async def test_valid_state_fields_can_repeat_or_clear_values(self):
         _, app, context, _ = await self.ready()

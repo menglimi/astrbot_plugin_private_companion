@@ -2671,6 +2671,8 @@ class StateMaintenance:
                     logger.debug("[CompanionV2] 状态维护剔除 %d 条畸形临时状态条件", dropped)
                 if raw_conditions and not cleaned_conditions:
                     supplied.discard("conditions")
+                    if prev is not None and isinstance(prev.get("conditions"), list):
+                        cleaned_conditions = copy.deepcopy(prev["conditions"])
                 data["conditions"] = cleaned_conditions
             else:
                 supplied.discard("conditions")

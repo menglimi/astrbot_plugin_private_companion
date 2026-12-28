@@ -384,7 +384,7 @@ def _nullable(schema: dict) -> dict:
 def _shared_plan_metadata_properties() -> dict:
     return {
         "presence": _nullable({"type": "string", "maxLength": 8}),
-        "interruptibility": _nullable({"type": "string", "enum": list(INTERRUPTIBILITIES)}),
+        "interruptibility": _nullable({"type": "string", "enum": sorted(INTERRUPTIBILITIES)}),
         "activity_kind": _nullable({"type": "string", "enum": list(ACTIVITY_KINDS)}),
         "room_category": _nullable({"type": "string", "enum": sorted(ROOM_CATEGORIES)}),
         "outing_kind": _nullable({"type": "string", "enum": sorted(OUTING_KINDS)}),

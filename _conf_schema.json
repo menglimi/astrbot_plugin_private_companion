@@ -1,4 +1,4 @@
-﻿{
+{
   "performance": {
     "description": "性能调优",
     "hint": "由陪伴小屋「资料与维护 → 性能调优」管理的数据库与运行期性能档位。若在低配置浏览器中希望关闭首页 3D 小屋渲染，可直接在陪伴小屋内随时切换，无需重载插件。",
@@ -1087,7 +1087,7 @@
         "description": "QQ 语音条规格对齐",
         "type": "bool",
         "default": false,
-        "hint": "开启后，发往 QQ 的语音条会先统一转成 24 kHz 单声道 16-bit PCM WAV，也就是 QQ 客户端 SILK 解码的固定规格。TTS 供应商给出的 44.1 kHz / 48 kHz 或双声道音频，到 SILK 编码那一步会变调、发闷，听起来像电音；开启本项可消除这一环。关闭时不产生任何额外转码，行为与现在完全一致。只影响 QQ 类语音条平台（aiocqhttp / OneBot / NapCat / QQ 官方），其他平台不受影响。"
+        "hint": "当 QQ 语音条变调或发闷时，可开启此项，用 FFmpeg 将高采样率或双声道音频转为 24 kHz 单声道 16-bit PCM WAV。已符合规格的 WAV、SILK 和立体声文件直接发送，转码失败时沿用原音频。"
       },
       "drift_bridge_mode": {
         "description": "群聊语音插楼衔接方式",
