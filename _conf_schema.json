@@ -1450,7 +1450,9 @@
         "description": "插件每日硬预算费用上限（microUSD）",
         "hint": "仅在启用插件每日硬预算时生效；这不是模型服务商的账户余额。",
         "type": "int",
-        "default": 100000000
+        "default": 100000000,
+        "min": 0,
+        "max": 1000000000000
       },
       "enable_daily_token_soft_limit": {
         "description": "每日 Token 软限额默认开关",

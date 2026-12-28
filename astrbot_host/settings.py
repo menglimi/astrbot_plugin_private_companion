@@ -711,7 +711,7 @@ class HostSettings:
             raise HostControlError("staging_settings_invalid", str(error)) from error
 
         budget_tokens = _integer(runtime.get("budget_tokens", 1_000_000), minimum=1, maximum=10**12)
-        budget_cost = _integer(runtime.get("budget_cost_microusd", 100_000_000), minimum=0, maximum=10**15)
+        budget_cost = _integer(runtime.get("budget_cost_microusd", 100_000_000), minimum=0, maximum=10**12)
         amount = Amount(budget_tokens, budget_cost)
         soft_kinds = tuple(kind.strip() for kind in
                            _text(runtime.get("daily_token_soft_deferred_kinds", "")).replace(",", "\n").split("\n")
