@@ -108,23 +108,33 @@ class LiveStateStore:
         if not isinstance(nested, dict):
             return 0
         removed = 0
-        for bucket_name in ("viewer_observations", "viewer_activity"):
-            bucket = nested.get(bucket_name)
-            if not isinstance(bucket, dict) or not bucket:
+        # Twitch (and any other per-platform writer) stores the same viewer
+        # buckets under ``platforms.<name>``; prune every platform's copy too.
+        containers = [nested]
+        platforms = nested.get("platforms")
+        if isinstance(platforms, dict):
+            containers.extend(item for item in platforms.values() if isinstance(item, dict))
+        for container in containers:
+            for bucket_name in ("viewer_observations", "viewer_activity"):
+                removed += self._prune_viewer_bucket(container, bucket_name, cutoff)
+        return removed
+
+    @staticmethod
+    def _prune_viewer_bucket(container: dict[str, Any], bucket_name: str, cutoff: float) -> int:
+        bucket = container.get(bucket_name)
+        if not isinstance(bucket, dict) or not bucket:
+            return 0
+        removed = 0
+        for key, entry in list(bucket.items()):
+            if not isinstance(entry, dict):
                 continue
-            stale_keys = []
-            for key, entry in bucket.items():
-                if not isinstance(entry, dict):
-                    continue
-                ts = None
-                for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
-                    raw = entry.get(field)
-                    if type(raw) in (int, float) and raw > 0:
-                        ts = float(raw)
-                        break
-                if ts is not None and ts < cutoff:
-                    stale_keys.append(key)
-            for key in stale_keys:
+            ts = None
+            for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
+                raw = entry.get(field)
+                if type(raw) in (int, float) and raw > 0:
+                    ts = float(raw)
+                    break
+            if ts is not None and ts < cutoff:
                 bucket.pop(key, None)
                 removed += 1
         return removed
