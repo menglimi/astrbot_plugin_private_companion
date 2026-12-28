@@ -769,8 +769,12 @@ class SoulWebAPI:
             data = _parse_json_body(raw)
             target_id = str(data.get("target_id", "") or "").strip()
             role_id = str(data.get("role_id", "") or "").strip()
-            force = bool(data.get("force", False))
-            use_llm = bool(data.get("use_llm", True))
+            force = data.get("force", False)
+            if type(force) is not bool:
+                raise ValueError("force must be a JSON boolean")
+            use_llm = data.get("use_llm", True)
+            if type(use_llm) is not bool:
+                raise ValueError("use_llm must be a JSON boolean")
             expected_edit_token = _require_edit_token(data.get("edit_token"))
 
             def _prepare():
