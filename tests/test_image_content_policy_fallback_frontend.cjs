@@ -53,6 +53,7 @@ test("models-page renders, edits, tracks dirty state and saves content_policy_fa
           enabled: true,
           backend: "auto",
           content_policy_fallback: false,
+          timeout_failover: false,
           endpoints: [{
             id: "ep-1",
             name: "主力模型",
@@ -139,9 +140,12 @@ test("models-page renders, edits, tracks dirty state and saves content_policy_fa
   assert.match(mountedHtml, /data-img-config-field="content_policy_fallback"/);
   assert.match(mountedHtml, /内容审核退回时自动切换异构备用路线/);
   assert.doesNotMatch(mountedHtml, /data-img-config-field="content_policy_fallback" checked/);
+  assert.match(mountedHtml, /data-img-config-field="timeout_failover"/);
+  assert.match(mountedHtml, /超时自动切换备用线路/);
+  assert.doesNotMatch(mountedHtml, /data-img-config-field="timeout_failover" checked/);
   assert.equal(page.isDirty(), false);
 
-  // Toggle switch ON
+  // Toggle switches ON
   const toggleTarget = {
     type: "checkbox",
     checked: true,
@@ -149,6 +153,15 @@ test("models-page renders, edits, tracks dirty state and saves content_policy_fa
     matches: sel => sel === "[data-img-config-field]",
   };
   listeners.get("change")({type: "change", target: toggleTarget});
+  listeners.get("change")({
+    type: "change",
+    target: {
+      type: "checkbox",
+      checked: true,
+      dataset: {imgConfigField: "timeout_failover"},
+      matches: sel => sel === "[data-img-config-field]",
+    },
+  });
   await settle();
 
   assert.equal(page.isDirty(), true);
@@ -156,7 +169,12 @@ test("models-page renders, edits, tracks dirty state and saves content_policy_fa
     Array.from(page.changedFields()).includes("生图模型 · 内容审核退回时自动切换异构备用路线"),
     `unexpected changedFields: ${JSON.stringify(page.changedFields())}`,
   );
+  assert.ok(
+    Array.from(page.changedFields()).includes("生图模型 · 超时自动切换备用线路"),
+    `unexpected changedFields: ${JSON.stringify(page.changedFields())}`,
+  );
   assert.match(mountedHtml, /data-img-config-field="content_policy_fallback" checked/);
+  assert.match(mountedHtml, /data-img-config-field="timeout_failover" checked/);
 
   // Save and verify payload
   listeners.get("click")({target: {closest: sel => sel === "[data-img-config-save]" ? {} : null}});
@@ -164,6 +182,7 @@ test("models-page renders, edits, tracks dirty state and saves content_policy_fa
 
   assert.equal(savedPayloads.length, 1);
   assert.equal(savedPayloads[0].changes.content_policy_fallback, true);
+  assert.equal(savedPayloads[0].changes.timeout_failover, true);
   assert.equal(page.isDirty(), false);
 
   // Verify models-page search registry entry
@@ -198,5 +217,14 @@ test("search-engine cold-start index recalls content_policy_fallback on Chinese 
     assert.equal(top.location.tab, "models");
     assert.equal(top.location.modelsTab, "image");
     assert.match(top.location.selector, /data-img-config-field="content_policy_fallback"/);
+  }
+  for (const query of ["超时自动切换备用线路", "生图超时切源", "timeout_failover"]) {
+    const hits = engine.search(index, query, {limit: 5});
+    assert.ok(hits.length > 0, `expected search hits for ${query}`);
+    const top = hits[0].item;
+    assert.equal(top.field, "timeout_failover", `expected top hit for ${query}, got ${top.field}`);
+    assert.equal(top.location.tab, "models");
+    assert.equal(top.location.modelsTab, "image");
+    assert.match(top.location.selector, /data-img-config-field="timeout_failover"/);
   }
 });

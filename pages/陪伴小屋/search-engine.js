@@ -3061,6 +3061,24 @@
         },
       },
       {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_routing",
+        sectionTitle: "生图容灾与审核回退",
+        field: "timeout_failover",
+        label: "超时自动切换备用线路",
+        help: "极少数上游超时可能已扣费，默认关闭；开启后将冷却超时端点并自动切下一条不同备用线路。",
+        aliases: [
+          "超时自动切换", "超时自动切换备用线路", "生图超时切源", "超时容灾",
+          "timeout_failover", "native_v2.output.timeout_failover",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="timeout_failover"], [data-img-timeout-failover-card]',
+        },
+      },
+      {
         group: "album.retention",
         groupTitle: "产出 · 相册保留与存储清理",
         section: "retention",

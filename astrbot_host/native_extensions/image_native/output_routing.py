@@ -677,6 +677,71 @@ def _diagnostic(config, status: int, reason: str, detail: str, retry_after: str 
             "scope": scope}
 
 
+_SAFE_FAILURE_REASON_MAP = {
+    "timeout": "timeout",
+    "task_timeout": "timeout",
+    "nai_generation_timed_out": "timeout",
+    "gateway_unavailable": "gateway_unavailable",
+    "connect_error": "connect_error",
+    "upload_transport_error": "connect_error",
+    "rate_limited": "rate_limited",
+    "content_policy": "content_policy",
+    "transport_error": "transport_error",
+    "poll_transport_error": "transport_error",
+    "download_transport_error": "transport_error",
+    "server_error": "server_error",
+    "nai_plugin_unavailable": "nai_plugin_unavailable",
+}
+
+
+def _is_timeout_diagnostic(diag: object) -> bool:
+    """Return True when one diagnostic entry records a timeout failure."""
+    if not isinstance(diag, dict):
+        return False
+    reason = str(diag.get("reason") or "").strip().lower()
+    detail = str(diag.get("detail") or "").strip().lower()
+    error_type = str(diag.get("error_type") or "").strip().lower()
+    if reason in {"timeout", "task_timeout", "nai_generation_timed_out"}:
+        return True
+    if reason in {"transport_error", "poll_transport_error", "download_transport_error"}:
+        return "timeout" in detail or "timeout" in error_type
+    return "timeout" in error_type
+
+
+def _is_timeout_failure(exc: BaseException) -> bool:
+    """Return True when *exc* represents an upstream image timeout."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc.__cause__, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, NativeImageError):
+        if exc.code == "nai_generation_timed_out":
+            return True
+        if any(_is_timeout_diagnostic(item) for item in (exc.diagnostics or ())):
+            return True
+    return False
+
+
+def safe_image_failure_reason(diagnostics, *, fallback_code: str = "") -> str:
+    """Return a bounded, secret-free failure reason token derived from diagnostics."""
+    items = [item for item in (diagnostics or ()) if isinstance(item, dict)]
+    if fallback_code == "nai_generation_timed_out" or any(_is_timeout_diagnostic(item) for item in items):
+        return "timeout"
+    for item in reversed(items):
+        scope = str(item.get("scope") or "").strip().lower()
+        if scope == SCOPE_CONTENT:
+            return "content_policy"
+        if scope == SCOPE_RATE:
+            return "rate_limited"
+        if scope == SCOPE_ACCOUNT:
+            return "account_rejected"
+        reason = str(item.get("reason") or "").strip().lower()
+        mapped = _SAFE_FAILURE_REASON_MAP.get(reason)
+        if mapped:
+            return mapped
+    return str(fallback_code or "")
+
+
 def _unconfirmed_image_response(config, *, status, content_type, raw, url, reason,
                                 payload=None, entries=None):
     """Keep redacted structure evidence when a successful HTTP body has no usable image."""
@@ -2191,9 +2256,13 @@ class OutputRoutingBackend:
         account_rejected = False
         extension_request = bool(invocation.envelope.get("extension_request"))
         content_policy_fallback = self.config.get("content_policy_fallback") is True
+        timeout_failover = self.config.get("timeout_failover") is True
         blocked_accounts: set[tuple[str, ...]] = set()
         blocked_content_families: set[str] = set()
         attempted_accounts: set[tuple[str, ...]] = set()
+        timed_out_routes: set[str] = set()
+        timed_out_endpoints: set[str] = set()
+        had_timeout_failover = False
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
@@ -2220,6 +2289,9 @@ class OutputRoutingBackend:
             preferred_route=(preferred_route or None),
         )
         for route_id, backend in route_entries:
+            ep_key = self._endpoint_cooldown_key(route_id, backend)
+            if route_id in timed_out_routes or (ep_key and ep_key in timed_out_endpoints):
+                continue
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -2326,16 +2398,17 @@ class OutputRoutingBackend:
                             rejected = True
                             continue
                         raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
-                                               unconfirmed=False)
+                                               unconfirmed=had_timeout_failover)
                     if scope == SCOPE_ACCOUNT:
                         account_rejected = True
                         blocked_accounts.add(route_account)
                         rejected = True
                         continue
                     raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
-                                           unconfirmed=False)
+                                           unconfirmed=had_timeout_failover)
                 if not failure.switchable:
-                    raise NativeImageError(failure.code, diagnostics=diagnostics, unconfirmed=False)
+                    raise NativeImageError(failure.code, diagnostics=diagnostics,
+                                           unconfirmed=had_timeout_failover)
                 if failure.kind == REJECTED_REQUEST:
                     request_invalid = True
                     continue
@@ -2374,13 +2447,31 @@ class OutputRoutingBackend:
                     rejected = True
                     continue
                 if dispatched:
+                    if _is_timeout_failure(exc):
+                        if ep_key:
+                            self._record_gateway_cooldown(ep_key)
+                        if timeout_failover:
+                            timed_out_routes.add(route_id)
+                            if ep_key:
+                                timed_out_endpoints.add(ep_key)
+                            if isinstance(exc, NativeImageError) and exc.diagnostics:
+                                diagnostics.extend(
+                                    dict(item) for item in exc.diagnostics if isinstance(item, dict)
+                                )
+                            else:
+                                diagnostics.append(_diagnostic(
+                                    _backend_config(backend), 0, "transport_error", type(exc).__name__,
+                                    scope=SCOPE_UNCONFIRMED,
+                                ))
+                            had_timeout_failover = True
+                            continue
                     # A transport failure after the fence is never retried: the
                     # provider may already have executed and billed the request.
                     if diagnostics and isinstance(exc, NativeImageError):
                         raise NativeImageError(
                             exc.code,
                             diagnostics=tuple(diagnostics) + tuple(exc.diagnostics),
-                            unconfirmed=exc.unconfirmed,
+                            unconfirmed=exc.unconfirmed or had_timeout_failover,
                         ) from None
                     raise
                 if isinstance(exc, NativeImageError) and exc.code in ABORTING_CODES:
@@ -2413,6 +2504,9 @@ class OutputRoutingBackend:
                                 failure_stage="prepare", retryable=False)
                 diagnostics.append(diag)
                 rejected = True
+        if had_timeout_failover:
+            raise NativeImageError("backend_result_unconfirmed", diagnostics=diagnostics,
+                                   unconfirmed=True)
         if request_invalid:
             raise NativeImageError("backend_request_invalid", diagnostics=diagnostics,
                                    unconfirmed=False)
