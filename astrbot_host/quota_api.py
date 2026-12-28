@@ -19,6 +19,15 @@ from .service_balance import configured_balance_port, propagate_balance_port
 MAX_BODY_BYTES = 65_536
 
 
+def _strict_bool(body: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in body:
+        return default
+    value = body[key]
+    if type(value) is not bool:
+        raise QuotaSettingsError("quota_request_invalid", f"{key} 必须是布尔值")
+    return value
+
+
 def _parse_json_body(raw: bytes, *, limit: int = MAX_BODY_BYTES) -> dict[str, Any]:
     if len(raw) > limit:
         raise ValueError("request body too large")
@@ -126,11 +135,12 @@ class QuotaWebEndpoints:
             allowed = {"base_url", "astrbot_provider_id", "allow_http", "proxy_url"}
             if set(body) - allowed:
                 raise QuotaSettingsError("quota_request_invalid", "站点探测请求包含不支持的字段")
+            allow_http = _strict_bool(body, "allow_http", False)
             service, _runtime = self._service(session)
             result = await service.detect(
                 base_url=str(body.get("base_url") or ""),
                 astrbot_provider_id=str(body.get("astrbot_provider_id") or ""),
-                allow_http=bool(body.get("allow_http", False)),
+                allow_http=allow_http,
                 proxy_url=str(body.get("proxy_url") or ""),
                 session=session,
             )
@@ -172,6 +182,7 @@ class QuotaWebEndpoints:
             }
             if set(body) - allowed:
                 raise QuotaSettingsError("quota_request_invalid", "登录换取令牌请求包含不支持的字段")
+            allow_http = _strict_bool(body, "allow_http", False)
             service, _runtime = self._service(session)
             result = await service.exchange_token(
                 base_url=str(body.get("base_url") or ""),
@@ -179,7 +190,7 @@ class QuotaWebEndpoints:
                 username=str(body.get("username") or ""),
                 password=str(body.get("password") or ""),
                 user_id_header=str(body.get("user_id_header") or "New-Api-User"),
-                allow_http=bool(body.get("allow_http", False)),
+                allow_http=allow_http,
                 proxy_url=str(body.get("proxy_url") or ""),
                 session=session,
             )
@@ -197,6 +208,7 @@ class QuotaWebEndpoints:
             body = _parse_json_body(await request.body(), limit=MAX_BODY_BYTES)
             if set(body) - {"edit_token", "station", "probe_after_save"} or "edit_token" not in body or "station" not in body:
                 raise QuotaSettingsError("quota_request_invalid", "保存站点请求缺少 edit_token 或 station 字段")
+            probe_after_save = _strict_bool(body, "probe_after_save", True)
             service, runtime = self._service(session)
             spec, _stations, _awareness, _token = await asyncio.to_thread(
                 service.upsert_station,
@@ -205,7 +217,7 @@ class QuotaWebEndpoints:
             )
             service.invalidate_upstream_logs(spec.id)
             self._sync_live_balance_port(runtime)
-            if body.get("probe_after_save", True) and spec.enabled:
+            if probe_after_save and spec.enabled:
                 try:
                     await asyncio.wait_for(service.refresh_station(spec.id, session=session), timeout=12.0)
                 except Exception:
@@ -318,9 +330,9 @@ class QuotaWebEndpoints:
             body = _parse_json_body(await request.body(), limit=4096)
             if set(body) - {"station_id", "force"}:
                 raise QuotaSettingsError("quota_request_invalid", "刷新请求包含不支持的字段")
+            force = _strict_bool(body, "force", True)
             service, runtime = self._service(session)
             sid = str(body.get("station_id") or "").strip()
-            force = bool(body.get("force", True))
             if sid:
                 await service.refresh_station(sid, session=session)
             else:

@@ -48,15 +48,18 @@ AUTH_MARKERS = ("code=-3000", "请先登录", "未登录", "login", "cookie", "p
 AUTH_HTTP_STATUSES = frozenset({401, 403})
 AUTH_FAILURE_CODES = frozenset({"-3000", "-3001", "-4009"})
 _REDACT_PAIR_RE = re.compile(
-    r"(?i)\b(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"
-    r"|clientkey|superkey|csrf_token|cookies?)\s*=\s*[^\s;,\"']+"
+    r"""(?i)\b(?P<key>p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"""
+    r"""|clientkey|superkey|csrf_token|cookies?)\s*=\s*"""
+    r"""(?P<value>"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s;,"'\\}\])&]+)"""
 )
 _REDACT_JSON_RE = re.compile(
-    r'(?i)(["\'])(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key'
-    r'|clientkey|superkey|csrf_token|cookies?)\1\s*:\s*(["\'])[^"\']*\3'
+    r"""(?i)(["'])(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"""
+    r"""|clientkey|superkey|csrf_token|cookies?)\1\s*:\s*"""
+    r"""(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*')"""
 )
 _REDACT_JSON_NUM_RE = re.compile(
-    r'(?i)(["\'])(g_tk|gtk|bkn|csrf_token)\1\s*:\s*[0-9]+'
+    r"""(?i)(["'])(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"""
+    r"""|clientkey|superkey|csrf_token|cookies?)\1\s*:\s*-?[0-9]+"""
 )
 MAX_FEED_TEXT = 400
 MAX_COMMENT_CHARS = 120
@@ -261,11 +264,28 @@ def is_auth_failure_code(code) -> bool:
     return str(code).strip() in AUTH_FAILURE_CODES
 
 
+def _redact_qzone_pair(match: re.Match[str]) -> str:
+    raw = match.group("value")
+    if len(raw) >= 2 and raw[0] in ('"', "'") and raw[-1] == raw[0]:
+        return f"{match.group('key')}={raw[0]}***{raw[0]}"
+    return f"{match.group('key')}=***"
+
+
 def redact_secret_text(text, *, limit=160) -> str:
-    """Return one bounded single-line string with cookie/key/g_tk tokens redacted."""
-    cleaned = _REDACT_PAIR_RE.sub(r"\1=***", str(text or ""))
-    cleaned = _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
-    cleaned = _REDACT_JSON_NUM_RE.sub(r'\1\2\1: "***"', cleaned)
+    """Return one bounded single-line string with cookie/key/g_tk and generic secrets redacted."""
+    from companion_v2.sources.privacy import _redact_plain_secret_text, redact_structured_secret_text
+
+    def _leaf(segment: str) -> str:
+        cleaned = _REDACT_PAIR_RE.sub(_redact_qzone_pair, segment)
+        cleaned = _REDACT_JSON_RE.sub(r"\1\2\1: \1***\1", cleaned)
+        cleaned = _REDACT_JSON_NUM_RE.sub(r"\1\2\1: \1***\1", cleaned)
+        return _redact_plain_secret_text(cleaned, placeholder="***", preserve_quotes=True)
+
+    cleaned = redact_structured_secret_text(
+        str(text or ""),
+        placeholder="***",
+        leaf_redactor=_leaf,
+    )
     return re.sub(r"\s+", " ", cleaned).strip()[:limit]
 
 
