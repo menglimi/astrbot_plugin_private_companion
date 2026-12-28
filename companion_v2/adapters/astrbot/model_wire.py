@@ -251,16 +251,42 @@ def build_wire(envelope, *, model_name=""):
         user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if use_shared_prefix:
             from companion_v2.proactive.cache_sharing import (
+                MAX_PERSONA_EXAMPLE_TURNS,
                 PROACTIVE_SESSION_START_ANCHOR,
+                build_begin_dialogs_boundary_turns,
+                insert_begin_dialogs_system_instruction,
                 normalize_multi_turn_messages,
+                strip_begin_dialogs_boundary_turns,
             )
 
-            messages = [{"role": "system", "content": request.shared_system_prefix}]
+            system_prefix = request.shared_system_prefix
+            example_turns = strip_begin_dialogs_boundary_turns(
+                normalize_multi_turn_messages(
+                    getattr(request, "persona_examples", ()),
+                    max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+                )
+            )
+            # Keep synthetic persona examples structurally separated from real chat history:
+            # drop any dangling unpaired trailing user example so it never fuses into
+            # multi_turn_history[0] or the trailing proactive user prompt.
+            while example_turns and example_turns[-1][0] == "user":
+                example_turns = example_turns[:-1]
+            if example_turns:
+                system_prefix = insert_begin_dialogs_system_instruction(system_prefix)
+            messages = [{"role": "system", "content": system_prefix}]
             normalized_turns = normalize_multi_turn_messages(request.multi_turn_history)
-            if normalized_turns and normalized_turns[0][0] == "assistant":
-                messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
-            for turn_role, turn_text in normalized_turns:
-                messages.append({"role": turn_role, "content": turn_text})
+            if example_turns:
+                if example_turns[0][0] == "assistant":
+                    messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
+                for turn_role, turn_text in example_turns:
+                    messages.append({"role": turn_role, "content": turn_text})
+                for boundary_role, boundary_text in build_begin_dialogs_boundary_turns(example_turns):
+                    messages.append({"role": boundary_role, "content": boundary_text})
+            if normalized_turns:
+                if normalized_turns[0][0] == "assistant" and messages[-1]["role"] in ("system", "assistant"):
+                    messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
+                for turn_role, turn_text in normalized_turns:
+                    messages.append({"role": turn_role, "content": turn_text})
             if messages[-1]["role"] == "user":
                 messages[-1] = {
                     "role": "user",

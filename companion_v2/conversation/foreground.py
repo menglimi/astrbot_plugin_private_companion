@@ -312,9 +312,10 @@ class PromptRequest:
     # Per-round guidance carried in the user message so the system prompt prefix
     # stays byte-identical across turns and maximizes provider prompt caching.
     user_instruction: str = ""
-    # Optional sanitized pure foreground role prefix + strictly alternating
+    # Optional sanitized pure foreground role prefix + persona examples + strictly alternating
     # multi-turn dialogue for opt-in cache-sharing proactive tasks.
     shared_system_prefix: str | None = None
+    persona_examples: tuple[tuple[str, str], ...] = ()
     multi_turn_history: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -334,6 +335,15 @@ class PromptRequest:
                 raise ReferenceValidationError("shared system prefix must be bounded nonempty text")
             if self.output_format == "conversation":
                 raise ReferenceValidationError("shared system prefix is only supported for background tasks")
+        if (type(self.persona_examples) is not tuple
+                or len(self.persona_examples) > 64
+                or any(
+                    type(turn) is not tuple or len(turn) != 2
+                    or turn[0] not in ("user", "assistant")
+                    or type(turn[1]) is not str or not turn[1].strip() or len(turn[1]) > 16384
+                    for turn in self.persona_examples
+                )):
+            raise ReferenceValidationError("persona_examples must contain bounded user/assistant text turns")
         if (type(self.multi_turn_history) is not tuple
                 or len(self.multi_turn_history) > 32
                 or any(

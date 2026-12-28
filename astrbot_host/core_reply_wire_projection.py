@@ -81,6 +81,13 @@ from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
     strip_pc_instructions,
 )
+from companion_v2.proactive.cache_sharing import (
+    BEGIN_DIALOGS_BOUNDARY_USER_CONTENT,
+    build_begin_dialogs_boundary_messages,
+    ends_with_begin_dialogs_boundary,
+    insert_begin_dialogs_system_instruction,
+    is_begin_dialogs_boundary_message,
+)
 from .core_reply_history_guard import (
     _copy_with,
     _current_turn_start,
@@ -184,6 +191,7 @@ class WireProjectionStats:
     warm_summary_promoted: bool = False
     warm_compaction_scheduled: bool = False
     submitted_images_evicted: int = 0
+    begin_dialogs_boundary_inserted: int = 0
 
     @property
     def changed(self) -> bool:
@@ -206,6 +214,7 @@ class WireProjectionStats:
             or self.banter_prompt_blocks_stripped
             or self.warm_summary_promoted
             or self.submitted_images_evicted
+            or self.begin_dialogs_boundary_inserted
         )
 
 
@@ -1077,17 +1086,44 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
             projected["tool_calls"] = calls_out
     if _value(message, "_turn_continuation", False):
         projected["_turn_continuation"] = True
+    if _value(message, "_is_begin_dialog", False):
+        projected["_is_begin_dialog"] = True
+    if _value(message, "_no_save", False):
+        projected["_no_save"] = True
     if isinstance(message, Mapping) and message.get("_pc_compaction_summary") is True:
         projected["_pc_compaction_summary"] = True
     return projected
 
 
-def _completed_region_bounds(
-    messages: list[Any],
+def _is_leading_begin_dialog_message(
+    message: Any,
     *,
-    current_prompt: Any = None,
-) -> tuple[int, int]:
-    """Return ``(leading_system_end, completed_end)`` protecting system prompts and the active turn."""
+    prev_message: Any = None,
+) -> bool:
+    """Return True when a leading message belongs to static persona ``begin_dialogs`` or its boundary."""
+    role = str(_value(message, "role") or "").strip().lower()
+    if role not in ("user", "assistant"):
+        return False
+    if _value(message, "tool_calls") or _value(message, "function_call"):
+        return False
+    if is_compaction_summary_message(_to_compaction_dict(message)):
+        return False
+    if _value(message, "_is_begin_dialog", False):
+        return True
+    if is_begin_dialogs_boundary_message(message, prev_message=prev_message):
+        return True
+    if _value(message, "_no_save", False):
+        content = _value(message, "content")
+        if not isinstance(content, str):
+            return False
+        if _value(message, "_turn_continuation", False):
+            return content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT
+        return True
+    return False
+
+
+def _leading_static_prefix_end(messages: Sequence[Any]) -> tuple[int, int]:
+    """Return ``(leading_system_end, leading_static_end)`` skipping system prompts and static ``begin_dialogs``."""
     total = len(messages)
     leading_system_end = 0
     while leading_system_end < total:
@@ -1098,31 +1134,163 @@ def _completed_region_bounds(
             break
         leading_system_end += 1
 
-    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_system_end:]]
+    leading_static_end = leading_system_end
+    prev_msg: Any = None
+    while leading_static_end < total:
+        msg = messages[leading_static_end]
+        if not _is_leading_begin_dialog_message(msg, prev_message=prev_msg):
+            break
+        prev_msg = msg
+        leading_static_end += 1
+
+    return leading_system_end, leading_static_end
+
+
+def _build_begin_dialogs_boundary_wire_messages(
+    begin_dialogs_prefix: Sequence[Any],
+    sample_messages: Sequence[Any],
+) -> list[Any]:
+    """Construct static boundary messages matching the container's message shape safely."""
+    if not begin_dialogs_prefix:
+        return []
+    if ends_with_begin_dialogs_boundary(begin_dialogs_prefix, require_marked=False):
+        return []
+    boundary_dicts = build_begin_dialogs_boundary_messages(begin_dialogs_prefix)
+    if not boundary_dicts:
+        return []
+    uses_objects = any(not isinstance(msg, Mapping) for msg in sample_messages)
+    if uses_objects:
+        from astrbot.core.agent.message import Message
+
+        built: list[Any] = []
+        for item in boundary_dicts:
+            msg = Message(role=item["role"], content=item["content"])
+            msg._no_save = True
+            if item.get("_turn_continuation"):
+                msg._turn_continuation = True
+            if hasattr(msg, "_is_begin_dialog"):
+                msg._is_begin_dialog = True
+            built.append(msg)
+        return built
+    # Plain dict containers on stock unpatched AstrBot: keep only keys stripped by
+    # stock Provider._prepare_messages so unknown keys never leak onto the provider wire.
+    return [
+        {
+            k: v
+            for k, v in item.items()
+            if k in ("role", "content", "_no_save", "_turn_continuation")
+        }
+        for item in boundary_dicts
+    ]
+
+
+def ensure_foreground_begin_dialogs_system_prompt(req: Any) -> bool:
+    """Idempotently ensure ``req.system_prompt`` frames leading ``begin_dialogs`` on stock AstrBot.
+
+    Read-only with respect to ``req.contexts`` (never mutates ``req.contexts`` in place,
+    so AstrBot 4.30 emits zero ``context.rebased(origin="plugin")`` events). Zero-op on
+    patched AstrBot Core where ``<begin_dialogs_instructions>`` is already present.
+    """
+    if req is None:
+        return False
+    contexts = getattr(req, "contexts", None)
+    if not isinstance(contexts, Sequence) or isinstance(contexts, (str, bytes)) or not contexts:
+        return False
+    leading_system_end, leading_static_end = _leading_static_prefix_end(contexts)
+    if leading_static_end <= leading_system_end:
+        return False
+    raw_sys = getattr(req, "system_prompt", None)
+    sys_text = raw_sys if isinstance(raw_sys, str) else ""
+    updated = insert_begin_dialogs_system_instruction(sys_text)
+    if updated == sys_text:
+        return False
+    try:
+        req.system_prompt = updated
+    except Exception:
+        return False
+    return True
+
+
+def _project_ensure_begin_dialogs_boundary(messages: list[Any]) -> tuple[list[Any], int]:
+    """Copy-on-write insert static ``[Begin Dialogs End]`` boundary after leading ``begin_dialogs``.
+
+    Idempotent zero-op when no leading ``begin_dialogs`` exist or when AstrBot Core
+    already inserted the static boundary and ``<begin_dialogs_instructions>``.
+    """
+    if not isinstance(messages, list) or not messages:
+        return messages, 0
+    leading_system_end, leading_static_end = _leading_static_prefix_end(messages)
+    if leading_static_end <= leading_system_end:
+        return messages, 0
+
+    bd_prefix = messages[leading_system_end:leading_static_end]
+    boundary = _build_begin_dialogs_boundary_wire_messages(bd_prefix, messages)
+    updated_sys: list[Any] | None = None
+    if leading_system_end > 0:
+        last_str_sys_idx = -1
+        for idx in range(leading_system_end):
+            if isinstance(_value(messages[idx], "content"), str):
+                last_str_sys_idx = idx
+        if last_str_sys_idx != -1:
+            sys_msg = messages[last_str_sys_idx]
+            raw_sys = _value(sys_msg, "content")
+            assert isinstance(raw_sys, str)
+            framed_sys = insert_begin_dialogs_system_instruction(raw_sys)
+            if framed_sys != raw_sys:
+                updated_sys = list(messages[:leading_system_end])
+                updated_sys[last_str_sys_idx] = _clone_message_update(sys_msg, "content", framed_sys)
+
+    if not boundary and updated_sys is None:
+        return messages, 0
+
+    leading_part = updated_sys if updated_sys is not None else messages[:leading_system_end]
+    projected = [
+        *leading_part,
+        *bd_prefix,
+        *boundary,
+        *messages[leading_static_end:],
+    ]
+    return projected, len(boundary)
+
+
+def _completed_region_bounds(
+    messages: list[Any],
+    *,
+    current_prompt: Any = None,
+) -> tuple[int, int]:
+    """Return ``(leading_prefix_end, completed_end)`` protecting system prompts, ``begin_dialogs``, and the active turn."""
+    total = len(messages)
+    _leading_system_end, leading_prefix_end = _leading_static_prefix_end(messages)
+
+    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_prefix_end:]]
     # Conservatively require at least one real user turn start (excluding
-    # _turn_continuation tool images / steers / reminders) after leading system prompts.
+    # _turn_continuation tool images / steers / reminders and static begin_dialogs)
+    # after leading system prompts and begin_dialogs.
     has_user = any(
         str(item.get("role") or "").strip().lower() == "user"
         and not is_compaction_summary_message(item)
         and not is_turn_continuation_message(item)
+        and not item.get("_is_begin_dialog")
+        and not item.get("_no_save")
+        and not is_begin_dialogs_boundary_message(item)
         for item in canonical_tail
     )
     if not has_user:
-        return leading_system_end, leading_system_end
+        return leading_prefix_end, leading_prefix_end
 
     raw_turn_start = _current_turn_start(messages, current_prompt)
-    completed_end = max(leading_system_end, min(total, raw_turn_start))
-    if completed_end <= leading_system_end:
-        return leading_system_end, leading_system_end
+    completed_end = max(leading_prefix_end, min(total, raw_turn_start))
+    if completed_end <= leading_prefix_end:
+        return leading_prefix_end, leading_prefix_end
 
     # Never split a complete conversation turn or an atomic tool-call span at the turn boundary.
-    rel_target = completed_end - leading_system_end
+    rel_target = completed_end - leading_prefix_end
     for span_start, span_end in find_complete_turn_spans(canonical_tail):
         if span_start < rel_target < span_end:
-            completed_end = leading_system_end + span_start
+            completed_end = leading_prefix_end + span_start
             break
 
-    return leading_system_end, completed_end
+    return leading_prefix_end, completed_end
 
 
 def _unwrap_deferred_call(raw_name: str, raw_args: Any) -> tuple[str, Any]:
@@ -2117,6 +2285,7 @@ def project_wire_messages(
         return projected, WireProjectionStats(orphan_batches_removed=removed)
 
     working: list[Any] = messages
+    working, begin_dialogs_boundary_inserted = _project_ensure_begin_dialogs_boundary(working)
     reasoning_trimmed = 0
     if trim_historical_reasoning:
         working, reasoning_trimmed = _project_trim_reasoning(
@@ -2356,10 +2525,9 @@ def project_wire_messages(
                 strip_banter_tool_prompt_blocks,
             )
 
-            sys_end = 0
-            while sys_end < len(working) and str(_value(working[sys_end], "role") or "").strip().lower() == "system":
-                sys_end += 1
+            sys_end, static_prefix_end = _leading_static_prefix_end(working)
             leading_system = list(working[:sys_end])
+            leading_begin_dialogs = list(working[sys_end:static_prefix_end])
             for idx, sys_msg in enumerate(leading_system):
                 raw_content = _value(sys_msg, "content")
                 if isinstance(raw_content, str):
@@ -2389,16 +2557,16 @@ def project_wire_messages(
                         banter_prompt_blocks_stripped += 1
 
             turn_start = _current_turn_start(working)
-            if turn_start < sys_end:
-                turn_start = sys_end
-            completed_history = working[sys_end:turn_start]
+            if turn_start < static_prefix_end:
+                turn_start = static_prefix_end
+            completed_history = working[static_prefix_end:turn_start]
             active_turn = working[turn_start:]
             max_turns = int(banter_wire_cfg.get("max_turns") or DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS)
             sliced_history = slice_pure_banter_history(completed_history, max_turns=max_turns)
             removed_count = max(0, len(completed_history) - len(sliced_history))
             if removed_count or banter_prompt_blocks_stripped:
                 banter_history_sliced = removed_count
-                working = [*leading_system, *sliced_history, *active_turn]
+                working = [*leading_system, *leading_begin_dialogs, *sliced_history, *active_turn]
                 logger.info(
                     "[CompanionV2] 出站投影已应用纯聊零工具只读视图 mode=wire_projection where=%s "
                     "history_removed=%s prompt_blocks_stripped=%s event_ref=%s",
@@ -2429,6 +2597,7 @@ def project_wire_messages(
         banter_prompt_blocks_stripped=banter_prompt_blocks_stripped,
         warm_summary_promoted=warm_summary_promoted,
         submitted_images_evicted=submitted_images_evicted,
+        begin_dialogs_boundary_inserted=begin_dialogs_boundary_inserted,
     )
     return working, stats
 
@@ -2493,6 +2662,7 @@ def _agy_persisted_user(contexts, run_context) -> dict[str, Any] | None:
     if (
         _value(user, "role") != "user"
         or _value(user, "_no_save")
+        or _value(user, "_is_begin_dialog")
         or _value(user, "_turn_continuation")
     ):
         return None
@@ -2676,6 +2846,12 @@ def install_core_reply_wire_projection(
                 preserve_history_images=agy_history,
                 warm_async_available=warm_async_available,
             )
+            if stats.begin_dialogs_boundary_inserted and isinstance(payload, Mapping):
+                raw_payload_sys = payload.get("system_prompt")
+                if isinstance(raw_payload_sys, str):
+                    framed_payload_sys = insert_begin_dialogs_system_instruction(raw_payload_sys)
+                    if framed_payload_sys != raw_payload_sys:
+                        payload = {**payload, "system_prompt": framed_payload_sys}
             # A fallback attempt deliberately omits the primary request's model override.
             projected, payload = _project_model_perception(
                 projected, event, provider=provider, model=payload.get("model"),

@@ -5439,8 +5439,12 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
-        from .astrbot_host.core_reply_wire_projection import attach_core_reply_wire_compaction
+        from .astrbot_host.core_reply_wire_projection import (
+            attach_core_reply_wire_compaction,
+            ensure_foreground_begin_dialogs_system_prompt,
+        )
         from .astrbot_host.settings import parse_runtime_compaction_settings
+        ensure_foreground_begin_dialogs_system_prompt(req)
         compaction = parse_runtime_compaction_settings(getattr(self, "config", None), strict=False)
         attach_core_reply_wire_compaction(
             event,
