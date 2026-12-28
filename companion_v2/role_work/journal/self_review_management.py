@@ -269,6 +269,11 @@ class SelfReviewManagement:
                 self._invalidate_pin_cache(context_key=context.key)
                 return retained
             if action == "withdraw":
+                # A retried withdrawal replays the operation key the click already
+                # settled: answer with the settled state instead of refusing it.
+                if (str(row["decided_by"] or "").startswith("withdrawn:")
+                        and row["decision_key"] == decision_key):
+                    return {"item_id": item_id, "state": "withdrawn", "replayed": True}
                 if row["state"] != "accepted":
                     raise TaskError("self_review_command_invalid", "only accepted guidance can be withdrawn")
                 changed = connection.execute("""UPDATE role_self_review_items
