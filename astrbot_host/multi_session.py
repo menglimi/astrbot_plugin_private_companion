@@ -2174,14 +2174,15 @@ class MultiHostSession:
                                     text=combine_text_and_forward_summary(captured.text, parsed_forwards),
                                 )
                 from .turn_intent_router import get_event_turn_intent_bundle
-                from .group_lurking_runtime import (
+                from .group_vision_runtime import (
                     extract_lossless_group_components,
                     extract_sender_identity,
+                    schedule_inbound_group_vision_intake,
                 )
 
                 existing_event_bundle = get_event_turn_intent_bundle(event)
                 speaker_name, speaker_role = extract_sender_identity(event)
-                lossless_components, _ = extract_lossless_group_components(
+                lossless_components, inbound_image_targets = extract_lossless_group_components(
                     event,
                     context.scope.account_id,
                     parsed_forwards=parsed_forwards,
@@ -2209,6 +2210,23 @@ class MultiHostSession:
                         components=lossless_components,
                         message_id=msg_id_str,
                     )
+                if inbound_image_targets and getattr(self.application, "vision_cache", None) is not None:
+                    try:
+                        gp_vals = await asyncio.to_thread(group_participation_settings, self.runtime, context)
+                        schedule_inbound_group_vision_intake(
+                            self.application,
+                            context,
+                            event,
+                            image_targets=inbound_image_targets,
+                            settings=gp_vals,
+                            message_id=msg_id_str,
+                            speaker_id=captured.principal.native_account_id,
+                            received_at=captured.at,
+                            native_context=getattr(self.bridge, "context", None),
+                            controller=getattr(self, "controller", None),
+                        )
+                    except Exception:
+                        pass
                 rhythm_runtime = getattr(self, "group_rhythm", None)
                 if rhythm_runtime is not None:
                     rhythm_runtime.preempt_on_message(

@@ -73,13 +73,28 @@ def apply_host_performance_tuning(
     applied: dict[str, Any] = {
         "sqlite_applied": False,
         "background_slots_applied": False,
+        "visual_byte_cache_applied": False,
+        "vision_cache_applied": False,
         "tts_max_concurrency": plan.values["tts_max_concurrency"],
         "telemetry_ttl_days": plan.values["telemetry_ttl_days"],
         "write_batch_window_ms": plan.values["write_batch_window_ms"],
         "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
         "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
         "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
+        "group_vision_caption_mode": plan.values["group_vision_caption_mode"],
+        "group_vision_timeout_seconds": plan.values["group_vision_timeout_seconds"],
+        "group_vision_max_concurrency": plan.values["group_vision_max_concurrency"],
+        "group_vision_thumb_cache_mb": plan.values["group_vision_thumb_cache_mb"],
+        "visual_byte_cache_mb": plan.values["visual_byte_cache_mb"],
     }
+
+    try:
+        from .core_reply_media import resize_visual_byte_cache_mb
+
+        resize_visual_byte_cache_mb(int(plan.values["visual_byte_cache_mb"]))
+        applied["visual_byte_cache_applied"] = True
+    except Exception:
+        pass
 
     target_runtime = runtime if runtime is not None else getattr(controller, "runtime", None)
     session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
@@ -111,6 +126,16 @@ def apply_host_performance_tuning(
         if outbound is not None and hasattr(outbound, "concurrency"):
             try:
                 outbound.concurrency = bg_slots
+            except Exception:
+                pass
+        vision_cache = getattr(application, "vision_cache", None)
+        if vision_cache is not None and callable(getattr(vision_cache, "update_limits", None)):
+            try:
+                vision_cache.update_limits(
+                    max_concurrency=int(plan.values["group_vision_max_concurrency"]),
+                    thumb_cache_mb=int(plan.values["group_vision_thumb_cache_mb"]),
+                )
+                applied["vision_cache_applied"] = True
             except Exception:
                 pass
 
@@ -191,6 +216,11 @@ class TuningWebAPI:
             "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
             "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
             "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
+            "group_vision_caption_mode": plan.values["group_vision_caption_mode"],
+            "group_vision_timeout_seconds": plan.values["group_vision_timeout_seconds"],
+            "group_vision_max_concurrency": plan.values["group_vision_max_concurrency"],
+            "group_vision_thumb_cache_mb": plan.values["group_vision_thumb_cache_mb"],
+            "visual_byte_cache_mb": plan.values["visual_byte_cache_mb"],
             "batched_writes": batch_stats,
         }
 

@@ -1610,6 +1610,42 @@ async def _repair_reply_components(
     tier1_count = 0
     local_md5_count = 0
 
+    def _record_tier5_caption_fallback(caption_text: str) -> None:
+        if not caption_text or owner_event is None:
+            return
+        from .group_vision_runtime import QUOTED_CAPTION_FALLBACKS_EXTRA
+        getter = getattr(owner_event, "get_extra", None)
+        setter = getattr(owner_event, "set_extra", None)
+        if not (callable(getter) and callable(setter)):
+            return
+        existing = getter(QUOTED_CAPTION_FALLBACKS_EXTRA)
+        bucket = list(existing) if isinstance(existing, (list, tuple)) else []
+        if caption_text not in bucket:
+            bucket.append(caption_text)
+            setter(QUOTED_CAPTION_FALLBACKS_EXTRA, bucket)
+
+    def _lookup_tier5_media(msg_id: str, md5_hex: str | None = None, slot_idx: int | None = None):
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.GROUP:
+            return ()
+        vision_cache = getattr(application, "vision_cache", None)
+        if vision_cache is None:
+            return ()
+        tables_exist = getattr(vision_cache, "_tables_exist", None)
+        if callable(tables_exist) and not tables_exist():
+            return ()
+        try:
+            now_fn = getattr(getattr(application, "tasks", None), "now", None)
+            now_at = now_fn() if callable(now_fn) else None
+            return vision_cache.lookup_recoverable_media(
+                context,
+                message_id=msg_id,
+                md5=md5_hex or "",
+                slot_index=slot_idx,
+                at=now_at,
+            )
+        except Exception:
+            return ()
+
     for part in reply_parts:
         if not isinstance(part, Reply):
             continue
@@ -1696,10 +1732,10 @@ async def _repair_reply_components(
         else:
             effective_sender = reply_sender
 
-        # Case A: Empty / placeholder Reply.chain (e.g. vanilla aiocqhttp dropped mface).
+        # Case A: Empty / placeholder Reply.chain (e.g. vanilla aiocqhttp dropped mface or expired group photo).
         if missing_images and raw_segments:
             new_components: list[Any] = []
-            for seg in raw_segments[:MAX_INPUT_IMAGES]:
+            for seg_idx, seg in enumerate(raw_segments[:MAX_INPUT_IMAGES]):
                 recovered = await _recover_one_raw_segment_tier1(
                     call_action, event, seg, path_mappings=path_mappings,
                 )
@@ -1723,6 +1759,17 @@ async def _repair_reply_components(
                         event=event,
                     )
                     used_local_md5 = recovered is not None
+                # Tier 5: Inbound group old-image self-healing (any sender, local WebP cache + 30d caption fallback).
+                if recovered is None and not scope_mismatch:
+                    tier5_assets = await asyncio.to_thread(_lookup_tier5_media, reply_id, seg.md5, seg_idx)
+                    for asset in tier5_assets:
+                        if asset.thumb_exists and asset.thumb_path:
+                            recovered = await asyncio.to_thread(_load_local_image_bytes, Path(asset.thumb_path))
+                            if recovered is not None:
+                                used_local_md5 = True
+                                break
+                        if asset.caption_status == "ready" and asset.caption:
+                            _record_tier5_caption_fallback(asset.caption)
                 if recovered is not None:
                     path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
                     new_components.append(Image(file=path_str, path=path_str, url=path_str))
@@ -1731,6 +1778,25 @@ async def _repair_reply_components(
                         local_md5_count += 1
                     else:
                         tier1_count += 1
+            if new_components:
+                if part.chain is None or not isinstance(part.chain, list):
+                    part.chain = list(chain)
+                part.chain.extend(new_components)
+        elif missing_images and not scope_mismatch:
+            # Tier 5 zero-RPC fallback when OneBot get_msg failed / expired completely.
+            tier5_assets = await asyncio.to_thread(_lookup_tier5_media, reply_id, None, None)
+            new_components = []
+            for asset in tier5_assets[:MAX_INPUT_IMAGES]:
+                if asset.thumb_exists and asset.thumb_path:
+                    recovered = await asyncio.to_thread(_load_local_image_bytes, Path(asset.thumb_path))
+                    if recovered is not None:
+                        path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
+                        new_components.append(Image(file=path_str, path=path_str, url=path_str))
+                        repaired_total += 1
+                        local_md5_count += 1
+                        continue
+                if asset.caption_status == "ready" and asset.caption:
+                    _record_tier5_caption_fallback(asset.caption)
             if new_components:
                 if part.chain is None or not isinstance(part.chain, list):
                     part.chain = list(chain)
@@ -1764,6 +1830,7 @@ async def _repair_reply_components(
                 still_pending.append((pending, md5_hex))
 
         # Step 2 (Tiers 2 / 3 / 4): Bot self-sent exact 128-bit MD5 local recovery.
+        unresolved_after_bot: list[tuple[_PendingQuotedImage, str | None]] = []
         if still_pending and effective_sender == context.scope.account_id and not scope_mismatch:
             if recalls is not None:
                 try:
@@ -1771,16 +1838,47 @@ async def _repair_reply_components(
                 except TaskError:
                     continue
             for pending, md5_hex in still_pending:
-                if md5_hex is None:
+                recovered = None
+                if md5_hex is not None:
+                    recovered = await asyncio.to_thread(
+                        find_session_bot_sent_image_by_md5,
+                        application,
+                        context,
+                        md5_hex,
+                        allow_role_catalog_fallback=scope_verified,
+                        event=event,
+                    )
+                if recovered is None:
+                    unresolved_after_bot.append((pending, md5_hex))
                     continue
-                recovered = await asyncio.to_thread(
-                    find_session_bot_sent_image_by_md5,
-                    application,
-                    context,
+                path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
+                pending.component.file = path_str
+                pending.component.path = path_str
+                pending.component.url = path_str
+                repaired_total += 1
+                local_md5_count += 1
+        else:
+            unresolved_after_bot = list(still_pending)
+
+        # Step 3 (Tier 5): Inbound group old-image self-healing (ANY sender) from companion WebP pool.
+        if unresolved_after_bot and not scope_mismatch:
+            for pending, md5_hex in unresolved_after_bot:
+                tier5_assets = await asyncio.to_thread(
+                    _lookup_tier5_media,
+                    reply_id,
                     md5_hex,
-                    allow_role_catalog_fallback=scope_verified,
-                    event=event,
+                    getattr(pending, "slot_index", None),
                 )
+                if not tier5_assets:
+                    tier5_assets = await asyncio.to_thread(_lookup_tier5_media, reply_id, md5_hex, None)
+                recovered = None
+                for asset in tier5_assets:
+                    if asset.thumb_exists and asset.thumb_path:
+                        recovered = await asyncio.to_thread(_load_local_image_bytes, Path(asset.thumb_path))
+                        if recovered is not None:
+                            break
+                    if asset.caption_status == "ready" and asset.caption:
+                        _record_tier5_caption_fallback(asset.caption)
                 if recovered is None:
                     continue
                 path_str = await asyncio.to_thread(_track_and_materialize_quoted_image, owner_event, recovered)
@@ -2559,6 +2657,16 @@ class VisualByteCache:
         with self._lock:
             return len(self._entries)
 
+    def update_max_bytes(self, max_bytes: int) -> None:
+        """Hot-resize byte budget from 5-tier performance tuning, evicting LRU tail if needed."""
+        new_cap = max(1024, int(max_bytes))
+        with self._lock:
+            self.max_bytes = new_cap
+            while self._current_bytes > self.max_bytes and self._entries:
+                _, (_, evicted_size) = self._entries.popitem(last=False)
+                self._current_bytes = max(0, self._current_bytes - evicted_size)
+                self._evictions += 1
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -2573,6 +2681,13 @@ class VisualByteCache:
 
 
 _LAYERED_ENCODE_CACHE = VisualByteCache()
+
+
+def resize_visual_byte_cache_mb(cache_mb: int) -> int:
+    """Resize the process-wide LRU visual byte cache in megabytes (returns new max_bytes)."""
+    max_bytes = max(1, int(cache_mb)) * 1024 * 1024
+    _LAYERED_ENCODE_CACHE.update_max_bytes(max_bytes)
+    return max_bytes
 
 
 def clear_visual_byte_cache() -> None:

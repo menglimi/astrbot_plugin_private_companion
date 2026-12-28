@@ -3294,7 +3294,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             return
     from companion_v2.conversation.group_lurking_buffer import LURKING_ZONE_C_HEADER
 
-    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】", LURKING_ZONE_C_HEADER)
+    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】", LURKING_ZONE_C_HEADER, "[被引用旧图（原图已过期")
     parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
     details = {}
@@ -3768,6 +3768,19 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     lurking_ctx = prepared.get("group_lurking_context")
     if isinstance(lurking_ctx, str) and lurking_ctx.strip():
         perception_parts["group_lurking_context"] = lurking_ctx.strip()
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        from .group_vision_runtime import QUOTED_CAPTION_FALLBACKS_EXTRA
+
+        quoted_caps = getter(QUOTED_CAPTION_FALLBACKS_EXTRA)
+        if isinstance(quoted_caps, (list, tuple)) and quoted_caps:
+            cap_lines = [
+                f"[被引用旧图（原图已过期，以下为当时视觉记录）：{c}]"
+                for c in quoted_caps
+                if isinstance(c, str) and c.strip()
+            ]
+            if cap_lines:
+                perception_parts["quoted_expired_image_captions"] = "\n".join(cap_lines[:4])
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():

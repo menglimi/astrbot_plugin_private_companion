@@ -95,6 +95,14 @@ CONFIG_DEFAULTS = {
     "group_lurking_persist_max_messages": 700,
     "group_lurking_inject_max_messages": 300,
     "group_lurking_dedupe_host_icl": True,
+    "group_vision_caption_mode": "off",
+    "group_vision_provider_id": "",
+    "group_vision_timeout_seconds": 75,
+    "group_vision_max_concurrency": 3,
+    "group_vision_sticker_policy": "dedup_once",
+    "group_vision_thumb_cache_mb": 256,
+    "group_vision_thumb_ttl_days": 7,
+    "group_vision_coexistence_mode": "auto_yield",
     "enable_group_behavior_learning": True,
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
@@ -114,7 +122,11 @@ CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_repeat_window_seconds": (10, 600),
                  "group_context_max_age_hours": (1, 168),
                  "group_lurking_persist_max_messages": (50, 10000),
-                 "group_lurking_inject_max_messages": (16, 2000)}
+                 "group_lurking_inject_max_messages": (16, 2000),
+                 "group_vision_timeout_seconds": (30, 300),
+                 "group_vision_max_concurrency": (1, 16),
+                 "group_vision_thumb_cache_mb": (32, 4096),
+                 "group_vision_thumb_ttl_days": (1, 90)}
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
 CONFIG_INTERRUPT_MODE = "group_repeat_interrupt_mode"
 CONFIG_INTERRUPT_PROVIDER_ID = "group_repeat_interrupt_provider_id"
@@ -131,6 +143,10 @@ CONFIG_DECISION_ENGINE = "group_repeat_decision_engine"
 CONFIG_LAYA_CONFIDENCE_THRESHOLD = "group_repeat_laya_confidence_threshold"
 CONFIG_INTERRUPT_COOLDOWN_MINUTES = "group_repeat_interrupt_cooldown_minutes"
 CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+CONFIG_VISION_CAPTION_MODE = "group_vision_caption_mode"
+CONFIG_VISION_PROVIDER_ID = "group_vision_provider_id"
+CONFIG_VISION_STICKER_POLICY = "group_vision_sticker_policy"
+CONFIG_VISION_COEXISTENCE_MODE = "group_vision_coexistence_mode"
 CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD)
 CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
 CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
@@ -144,10 +160,17 @@ GROUP_REPEAT_INTERRUPT_MEDIA_STRATEGIES = ("image_only", "mixed", "text_then_ima
 GROUP_REPEAT_DECISION_ENGINES = ("probability", "auto_jev", "laya_only")
 GROUP_REPEAT_IMAGE_SOURCES = ("upload", "sticker", "manual")
 SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
+GROUP_VISION_CAPTION_MODES = ("eager_background", "pre_expiry_lazy", "off")
+GROUP_VISION_STICKER_POLICIES = ("dedup_once", "skip", "always")
+GROUP_VISION_COEXISTENCE_MODES = ("auto_yield", "companion_primary")
 _TUNING_LINKED_KEYS = frozenset({
     "group_lurking_history_enabled",
     "group_lurking_persist_max_messages",
     "group_lurking_inject_max_messages",
+    "group_vision_caption_mode",
+    "group_vision_timeout_seconds",
+    "group_vision_max_concurrency",
+    "group_vision_thumb_cache_mb",
 })
 MAX_INTERRUPT_TEXT = 80
 MAX_INTERRUPT_LINES = 20
@@ -173,7 +196,7 @@ def configuration_fields():
         max_chars = (
             1200 if name == "group_behavior_guidance"
             else MAX_INTERRUPT_TEXT_TOTAL if name == CONFIG_INTERRUPT_TEXT
-            else MAX_INTERRUPT_PROVIDER_ID if name == CONFIG_INTERRUPT_PROVIDER_ID
+            else MAX_INTERRUPT_PROVIDER_ID if name in (CONFIG_INTERRUPT_PROVIDER_ID, CONFIG_VISION_PROVIDER_ID)
             else MAX_INTERRUPT_IMAGES_JSON if name == CONFIG_INTERRUPT_IMAGES
             else None
         )
@@ -453,6 +476,48 @@ def validate_sleep_mute_allow_wake(mode):
     return mode
 
 
+def validate_vision_caption_mode(mode):
+    """Closed enum for companion-owned group image vision mode."""
+    if type(mode) is not str or mode not in GROUP_VISION_CAPTION_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_caption_mode must be one of: eager_background, pre_expiry_lazy, off",
+        )
+    return mode
+
+
+def validate_vision_provider_id(provider_id):
+    """Optional provider ID for group image pre-captioning (empty = active multimodal main model)."""
+    if type(provider_id) is not str or len(provider_id) > MAX_INTERRUPT_PROVIDER_ID or any(
+        ord(char) < 32 or ord(char) == 127 for char in provider_id
+    ):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"group_vision_provider_id must be a single-line string of at most {MAX_INTERRUPT_PROVIDER_ID} chars",
+        )
+    return provider_id
+
+
+def validate_vision_sticker_policy(policy):
+    """Closed enum for sticker caption deduplication policy."""
+    if type(policy) is not str or policy not in GROUP_VISION_STICKER_POLICIES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_sticker_policy must be one of: dedup_once, skip, always",
+        )
+    return policy
+
+
+def validate_vision_coexistence_mode(mode):
+    """Closed enum for coexistence with AstrBot built-in image_caption."""
+    if type(mode) is not str or mode not in GROUP_VISION_COEXISTENCE_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_coexistence_mode must be one of: auto_yield, companion_primary",
+        )
+    return mode
+
+
 class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
     """Window-scoped group participation settings.
 
@@ -528,6 +593,18 @@ def _check_interrupt_text(fields):
     allow_wake = fields.get(CONFIG_GROUP + "." + CONFIG_SLEEP_MUTE_ALLOW_WAKE)
     if allow_wake is not None:
         validate_sleep_mute_allow_wake(allow_wake.value)
+    vision_mode = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_CAPTION_MODE)
+    if vision_mode is not None:
+        validate_vision_caption_mode(vision_mode.value)
+    vision_provider = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_PROVIDER_ID)
+    if vision_provider is not None:
+        validate_vision_provider_id(vision_provider.value)
+    sticker_policy = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_STICKER_POLICY)
+    if sticker_policy is not None:
+        validate_vision_sticker_policy(sticker_policy.value)
+    coexistence = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_COEXISTENCE_MODE)
+    if coexistence is not None:
+        validate_vision_coexistence_mode(coexistence.value)
 
 
 def group_participation_settings(runtime, context):
@@ -581,6 +658,10 @@ def group_participation_settings(runtime, context):
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
     validate_sleep_mute_allow_wake(settings[CONFIG_SLEEP_MUTE_ALLOW_WAKE])
+    validate_vision_caption_mode(settings[CONFIG_VISION_CAPTION_MODE])
+    validate_vision_provider_id(settings[CONFIG_VISION_PROVIDER_ID])
+    validate_vision_sticker_policy(settings[CONFIG_VISION_STICKER_POLICY])
+    validate_vision_coexistence_mode(settings[CONFIG_VISION_COEXISTENCE_MODE])
     return settings
 
 

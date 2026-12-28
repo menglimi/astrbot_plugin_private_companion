@@ -104,7 +104,7 @@ def extract_lossless_group_components(
     *,
     parsed_forwards: Mapping[str, Any] | None = None,
     display_names: Mapping[str, str] | None = None,
-    image_collector: Callable[[int, Any, Any], Any] | None = None,
+    image_collector: Callable[..., Any] | None = None,
 ) -> tuple[dict[str, Any], tuple[Any, ...]]:
     """Extract 100% lossless structured native components from an AstrBot/OneBot group event.
 
@@ -370,16 +370,31 @@ def extract_lossless_group_components(
             str(file_ref).lower().endswith(".gif")
             or str(url).lower().endswith(".gif")
             or "动图" in summary
+            or "gif" in summary.lower()
         )
         images.append({
             "slot_index": img_slot,
+            "sha256": "",
             "md5": md5_hex,
+            "caption": "",
             "summary": summary,
             "is_sticker": is_sticker,
             "is_animated": is_animated,
+            "file_ref": _safe_str(file_ref, 256),
         })
         if callable(image_collector):
-            target = image_collector(img_slot, npart, rseg)
+            b64 = str(rdata.get("base64") or "").strip()
+            target = image_collector(
+                slot_index=img_slot,
+                url=url,
+                file_ref=file_ref,
+                file_id=file_id,
+                base64_data=b64,
+                md5=md5_hex,
+                is_sticker=is_sticker,
+                is_animated=is_animated,
+                summary=summary,
+            )
             if target is not None:
                 image_targets.append(target)
         img_slot += 1
