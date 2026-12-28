@@ -557,6 +557,7 @@ def validate(values):
         "voice_asmr_ear_motion",
         "voice_asmr_qq_stereo_mode",
         "voice_asmr_room_tone",
+        "voice_qq_voice_normalize",
         *(name for name in voice if name.startswith("voice_prosody_")),
         "voice_drift_bridge_mode",
         "voice_group_ambient_max_stale_seconds",

@@ -15,6 +15,7 @@ from companion_v2.execution.sap_json_repair import (
     parse_json_value_tolerant,
     repair_json_text,
 )
+from companion_v2.role_work.state.model_wire import OUTING_KINDS, ROOM_CATEGORIES
 from companion_v2.sources.privacy import redact_public_text
 from .calendar import event_data
 from .models import INTERRUPTIBILITY_CHOICES as INTERRUPTIBILITIES, Schedule
@@ -330,6 +331,13 @@ INTERVENTION_INSTRUCTION = (
 ) + ACTIVITY_KIND_HINT
 
 
+_INTERVENTION_TARGET_REQUIRED_KEYS = {
+    "move": {"action", "id", "revision", "sequence", "start"},
+    "refine": {"action", "id", "revision", "sequence", "detail"},
+    "cancel": {"action", "id", "revision"},
+}
+
+
 _DEFAULT_PLANNING_SCHEMA_HINT = {
     "type": ["object", "array"],
     "items": {
@@ -369,6 +377,43 @@ _DEFAULT_PLANNING_SCHEMA_HINT = {
 }
 
 
+def _nullable(schema: dict) -> dict:
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+def _shared_plan_metadata_properties() -> dict:
+    return {
+        "presence": _nullable({"type": "string", "maxLength": 8}),
+        "interruptibility": _nullable({"type": "string", "enum": sorted(INTERRUPTIBILITIES)}),
+        "activity_kind": _nullable({"type": "string", "enum": list(ACTIVITY_KINDS)}),
+        "room_category": _nullable({"type": "string", "enum": sorted(ROOM_CATEGORIES)}),
+        "outing_kind": _nullable({"type": "string", "enum": sorted(OUTING_KINDS)}),
+    }
+
+
+def _plan_item_properties() -> dict:
+    return {
+        "title": {"type": "string"},
+        "start": {"type": "string"},
+        "minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+        "detail": {"type": "string"},
+        "goal_id": _nullable({"type": "string"}),
+        "parent_id": _nullable({"type": "string"}),
+        "routine": _nullable({"type": "string", "enum": sorted(_VALID_ROUTINES)}),
+        **_shared_plan_metadata_properties(),
+        "share_seed": _nullable({"type": "string", "maxLength": 48}),
+        "phone": _nullable({
+            "type": "object",
+            "required": ["package", "goal"],
+            "additionalProperties": False,
+            "properties": {
+                "package": {"type": "string"},
+                "goal": {"type": "string"},
+            },
+        }),
+    }
+
+
 def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
     """Return a lightweight JSON Schema hint for SAP candidate selection and coercion."""
     if mode == "refine":
@@ -390,22 +435,35 @@ def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
                         "type": "object",
                         "required": ["action"],
                         "properties": {
-                            "action": {"type": "string"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", *_INTERVENTION_TARGET_REQUIRED_KEYS],
+                            },
                             "id": {"type": "string"},
                             "revision": {"type": "integer"},
                             "sequence": {"type": "integer"},
                             "start": {"type": "string"},
-                            "minutes": {"type": "integer"},
+                            "minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
                             "title": {"type": "string"},
                             "detail": {"type": "string"},
+                            **_shared_plan_metadata_properties(),
                         },
                     },
                 },
             },
         }
+    default_properties = _DEFAULT_PLANNING_SCHEMA_HINT["properties"]
+    # Generate canonical items; decode still uses the permissive fallback hint.
     properties = {
-        "items": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["items"],
-        "exploration_queries": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["exploration_queries"],
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title", "start", "minutes"],
+                "properties": _plan_item_properties(),
+            },
+        },
+        "exploration_queries": default_properties["exploration_queries"],
     }
     if include_outfit:
         properties["outfit_prompt"] = {"type": "string"}
@@ -1182,11 +1240,9 @@ def parse_intervention(data, job):
                     **({"outing_kind": outing_kind} if outing_kind else {})}))
                 continue
 
-            if action not in {"move", "refine", "cancel"}:
+            required_keys = _INTERVENTION_TARGET_REQUIRED_KEYS.get(action)
+            if required_keys is None:
                 raise ValueError(f"unsupported action '{action}'")
-            required_keys = {"move": {"action", "id", "revision", "sequence", "start"},
-                             "refine": {"action", "id", "revision", "sequence", "detail"},
-                             "cancel": {"action", "id", "revision"}}[action]
             missing_keys = sorted(required_keys - set(raw_change))
             if missing_keys or type(raw_change.get("id")) is not str:
                 raise ValueError(f"{action} missing required fields {missing_keys or ['id']}")

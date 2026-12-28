@@ -319,6 +319,7 @@
       voice_asmr_ear_motion: "expert",
       voice_asmr_qq_stereo_mode: "expert",
       voice_asmr_room_tone: "expert",
+      voice_qq_voice_normalize: "advanced",
       voice_prosody_enabled: "advanced",
       voice_prosody_extension_id: "expert",
       voice_prosody_rhythm: "advanced",

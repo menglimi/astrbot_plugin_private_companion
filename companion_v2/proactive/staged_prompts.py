@@ -21,7 +21,7 @@ from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
-from .prompts import (CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION,
+from .prompts import (contact_schema, CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION,
                       FOLLOW_USER_TIMEZONE_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION,
                       INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
@@ -128,7 +128,7 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
     return replace(base, context=SealedForegroundContext(
         _compact_materials(base, history_count=history_count, hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS), (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
-                   output_format="proactive_plan")
+                   output_format="proactive_plan", response_schema_json=json.dumps(contact_schema(plan=True)))
 
 
 def plan_output(text):
@@ -247,7 +247,8 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
     ) if part)
     return replace(base, context=SealedForegroundContext(materials, (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
-                   output_format="proactive_contact", response_format="json_object")
+                   output_format="proactive_contact", response_format="json_object",
+                   response_schema_json=json.dumps(contact_schema(staged_write=True, official_alert=official_alert)))
 
 
 def write_output(text, confidence, *, tolerate_minor=False):

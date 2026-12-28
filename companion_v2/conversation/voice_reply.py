@@ -441,10 +441,14 @@ class VoiceReplyPolicy:
     prosody_en_tempo: float = 1.0
     prosody_en_eq: str = "off"
     prosody_extension_id: str = ""
+    # QQ 语音条规格对齐，默认关闭。
+    qq_voice_normalize: bool = False
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
             raise ValueError("voice reply asmr switch must be boolean")
+        if type(self.qq_voice_normalize) is not bool:
+            object.__setattr__(self, "qq_voice_normalize", False)
         prosody_defaults = {"prosody_enabled": False, "prosody_rhythm": True, "prosody_tidy": True,
                             "prosody_shape_enabled": False, "prosody_emotion_shape": True}
         for name, default in prosody_defaults.items():

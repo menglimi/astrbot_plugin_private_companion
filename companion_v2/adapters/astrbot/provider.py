@@ -1383,16 +1383,22 @@ class AstrBotTextProvider:
                         or callable(getattr(native, "text_chat_stream", None))):
                     native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
             outbound_tools = _anthropic_tools(wire) if anthropic_native else wire.tools
+            signature_tools = list(outbound_tools)
             tool_specs = [self.function_tool_type(**t, handler=None) for t in outbound_tools]
             structured_tool = None
             if (self.is_anthropic and wire.output_format not in ("conversation", "memory_reflection")
                     and not wire.tools):
-                tool_specs.append(self.function_tool_type(
-                    name=STRUCTURED_TOOL,
-                    description="Return the final structured result for the current task.",
-                    parameters={"type": "object", "properties": {},
-                                "additionalProperties": True},
-                    handler=None))
+                structured_entry = {
+                    "name": STRUCTURED_TOOL,
+                    "description": "Return the final structured result for the current task.",
+                    "parameters": (
+                        json.loads(envelope.original.response_schema_json)
+                        if envelope.original.response_schema_json
+                        else {"type": "object", "properties": {}, "additionalProperties": True}
+                    ),
+                }
+                tool_specs.append(self.function_tool_type(**structured_entry, handler=None))
+                signature_tools.append(structured_entry)
                 structured_tool = STRUCTURED_TOOL
             tools = self.tool_set_type(tools=tool_specs) if tool_specs else None
 
@@ -1615,7 +1621,7 @@ class AstrBotTextProvider:
                         signature_messages = [{"role": "system", "content": payload["system"]}, *signature_messages]
                     envelope.record_cache_signature(signature_for_payload(
                         payload.get("model", envelope.model_override or self.model),
-                        signature_messages, outbound_tools))
+                        signature_messages, signature_tools))
                 except Exception:
                     logger.debug("cache signature collection failed", exc_info=True)
         except Exception as error:

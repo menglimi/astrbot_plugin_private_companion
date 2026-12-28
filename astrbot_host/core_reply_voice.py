@@ -49,6 +49,7 @@ from companion_v2.conversation.voice_reply import (
     with_minimal_persona_mode,
     wrap_authored_speech,
 )
+from .audio.qq_voice import is_qq_voice_platform, normalize_qq_voice_base64
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
 from companion_v2.conversation.voice_markup import (
@@ -1331,6 +1332,17 @@ def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: st
         return Record(file=file_value, text=chunk)
 
 
+def _voice_platform(event, context) -> str:
+    getter = getattr(event, "get_platform_name", None)
+    platform = ""
+    if callable(getter):
+        try:
+            platform = str(getter() or "")
+        except Exception:
+            platform = ""
+    return platform or str(getattr(getattr(context, "scope", None), "platform", "") or "")
+
+
 def _format_tts_failure_summary(failure_report: Mapping[str, Any] | None) -> str:
     """Build a concise redacted summary from NativeVoiceReply.render failure_report."""
     if not isinstance(failure_report, Mapping) or not failure_report:
@@ -1465,16 +1477,7 @@ async def _render_chunk(
         if umo:
             render_options.update(singing_umo=umo, singing_config_umo=singsing_config_origin(event))
     elif getattr(policy, "asmr_enabled", False) and _callable_accepts_kwarg(renderer, "asmr_config"):
-        platform_getter = getattr(event, "get_platform_name", None)
-        platform_name = ""
-        if callable(platform_getter):
-            try:
-                platform_name = str(platform_getter() or "")
-            except Exception:
-                platform_name = ""
-        if not platform_name:
-            platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
-        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
+        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=_voice_platform(event, context))
     if not singing and getattr(policy, "prosody_enabled", False):
         options = _prosody_options(
             policy, chunk, language, event=event, kind=kind,
@@ -1502,6 +1505,8 @@ async def _render_chunk(
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
     else:
+        if getattr(policy, "qq_voice_normalize", False) and is_qq_voice_platform(_voice_platform(event, context)):
+            file_value = await normalize_qq_voice_base64(file_value)
         record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:

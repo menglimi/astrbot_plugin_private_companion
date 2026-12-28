@@ -1083,6 +1083,12 @@
         "default": "off",
         "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
       },
+      "qq_voice_normalize": {
+        "description": "QQ 语音条规格对齐",
+        "type": "bool",
+        "default": false,
+        "hint": "当 QQ 语音条变调或发闷时，可开启此项，用 FFmpeg 将高采样率或双声道音频转为 24 kHz 单声道 16-bit PCM WAV。已符合规格的 WAV、SILK 和立体声文件直接发送，转码失败时沿用原音频。"
+      },
       "drift_bridge_mode": {
         "description": "群聊语音插楼衔接方式",
         "type": "string",

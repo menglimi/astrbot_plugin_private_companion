@@ -50,6 +50,7 @@ PRIVATE_REPLY_FIELDS = frozenset((
     "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
     "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
     "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone",
+    "voice_qq_voice_normalize",
     "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds",
     "voice_stream_read_idle_timeout_seconds",
     "enable_private_image_self_recognition",

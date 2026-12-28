@@ -1152,9 +1152,31 @@ class PhoneActionService:
         context = run.task.spec.context
         trigger = BackgroundPromptTrigger(digest([run.task.task_id, "phone-step"]),
                                           context.actor.principal, context.scope, at)
+        phone_schema = {
+            "type": "object",
+            "required": ["kind"],
+            "additionalProperties": True,
+            "properties": {
+                "kind": {"type": "string"},
+                "text": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "to_x": {"type": "integer"},
+                "to_y": {"type": "integer"},
+                "package": {"type": "string"},
+                "key": {"type": "string"},
+                "seconds": {"type": "number"},
+                "reason": {"type": "string"},
+                "did": {"type": "string"},
+                "learned": {"type": "string"},
+                "previous_step": {"type": "object"},
+            },
+        }
         return PromptRequest(trigger, ROLE_INSTRUCTION, SealedForegroundContext((), (), ()),
                              instruction, context.role_binding, output_format="phone_action",
-                             response_format="json_object", images=(image,) if image is not None else ())
+                             response_format="json_object",
+                             response_schema_json=json.dumps(phone_schema),
+                             images=(image,) if image is not None else ())
 
     async def _describe_screen(self, run, record, observation, at):
         image = await asyncio.to_thread(self._prompt_image, record, observation, run, at)

@@ -1545,6 +1545,7 @@ class ExpressionStyleService:
                 (PromptMaterial(OWNER, "role_expression_samples", encode_prompt_ordered(material)),), (), ()),
             learning_instruction(job["policy"].learning_mode, limit),
             context.role_binding, output_format="role_expression_learning",
+            response_schema_json=encode(material["output_schema"]),
             response_format="json_object")
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
         return apply_background_zone_prefix(

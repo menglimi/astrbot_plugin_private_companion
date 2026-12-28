@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 import unittest
 
 from companion_v2.configuration.registry import FieldRegistry
@@ -14,6 +15,7 @@ from companion_v2.role_work.journal import (DreamRecall, JournalContext, Journal
     JournalMaterial, JournalOrigin, JournalRef, JournalState, MaterialKind, RoleJournalService)
 from companion_v2.role_work.models import (RoleActivity, RoleActivityState, RoleArtifact,
     RoleArtifactJournalMeaning as Meaning, RoleArtifactKind)
+from companion_v2.role_work.journal.prompts import request_for
 from companion_v2.role_work.journal.writing import writing_profiles
 from companion_v2.sources.models import SourceRecord
 from tests.test_host_application import HostFixture
@@ -76,6 +78,12 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         envelope = self.called[0]
         self.assertEqual(envelope.original.role_instruction, "保留的角色人格")
         self.assertEqual(envelope.original.output_format, "journal")
+        self.assertEqual(envelope.original.response_format, "text")
+        schema = json.loads(envelope.original.response_schema_json)
+        self.assertEqual(set(schema["required"]), {"body", "form", "recall", "afterglow"})
+        self.assertEqual(schema["properties"]["recall"], {"type": "null"})
+        self.assertNotIn("const", schema["properties"]["afterglow"])
+        self.assertEqual(schema["properties"]["afterglow"], {"type": "string", "enum": [""]})
         offered = json.loads(next(m.payload for m in envelope.original.context.materials if m.purpose == "writing_materials"))
         self.assertEqual([m["kind"] for m in offered], [m.kind.value for m in materials])
         self.assertEqual((offered[0]["origin"], offered[1]["origin"]), ("story-1", "story-1"))
@@ -94,6 +102,12 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             target = self.target("2026-09-2" + str(index), JournalKind.DREAM)
             result = (await self.write(target=target, request="dream-" + str(index))).unwrap().task
             self.assertEqual(result.state, "succeeded")
+            request = self.called[-1].original
+            self.assertEqual((request.output_format, request.response_format), ("journal", "text"))
+            schema = json.loads(request.response_schema_json)
+            self.assertEqual(set(schema["properties"]["recall"]["enum"]), {"full", "fragments", "afterglow"})
+            self.assertIn("derivatives", schema["properties"])
+            self.assertNotIn("derivatives", schema["required"])
             entry = self.journal.get(target.key)
             self.assertEqual((entry.draft.body, entry.draft.afterglow, entry.draft.recall),
                              (text, afterglow, DreamRecall(recall)))
@@ -241,6 +255,20 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         derived = RoleJournalService(self.open_runtime(), now=self.clock.now).derivatives(parent.reference.key)
         self.assertEqual(derived.material.fragment_origins, (("scene",),))
         self.assertEqual(len(self.called), 2)
+        writing, extraction = (call.original for call in self.called)
+        self.assertEqual(extraction.response_format, "text")
+        schema = json.loads(extraction.response_schema_json)
+        self.assertEqual(schema, json.loads(writing.response_schema_json)["properties"]["derivatives"])
+        self.assertEqual(set(schema["required"]), {"summary", "dream_fragments", "continuity"})
+        fragments = schema["properties"]["dream_fragments"]
+        self.assertEqual(set(fragments["items"]["required"]), {"text", "material_ids"})
+        self.assertEqual(fragments["items"]["properties"]["material_ids"]["items"], {"type": "string"})
+
+        job = SimpleNamespace(event=self.trigger, context=self.task_context, target=parent.draft.context,
+                              role_instruction="保留的角色人格", materials=(material,))
+        without_inline = request_for(job, (), inline_derivatives=False)
+        self.assertEqual((without_inline.output_format, without_inline.response_format), ("journal", "text"))
+        self.assertNotIn("derivatives", json.loads(without_inline.response_schema_json)["properties"])
 
     async def test_failed_or_malformed_result_never_creates_fallback_and_never_replays(self):
         await self.setup_writer()

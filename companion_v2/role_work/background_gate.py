@@ -508,6 +508,14 @@ async def _run_routed_llm_state_delta_gate(
         context.role_binding,
         output_format="role_state",
         response_format="json_object",
+        response_schema_json=json.dumps({
+            "type": "object",
+            "required": ["state_delta_present"],
+            "additionalProperties": False,
+            "properties": {
+                "state_delta_present": {"type": "string", "enum": ["yes", "no"]},
+            },
+        }),
     )
     try:
         _provider_id, model_override, providers = router.selected_route(context, task_kind, request, at=at)

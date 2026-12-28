@@ -20,6 +20,7 @@ function harness({withReplyPage = false} = {}) {
     return match ? {dataset: {nativeExtensionHost: match[1]}} : null;
   }};
   const panel = {innerHTML: "", hidden: false, scrollIntoView() {},
+    insertAdjacentHTML(_position, markup) {this.innerHTML += markup;},
     querySelector(selector) {
       if (selector !== "[data-extension-page] [data-native-extension-host]") return null;
       return dialogContent.querySelector.call(this, "[data-native-extension-host]");
@@ -886,4 +887,60 @@ test("rail catalog lists every entry including hidden ones, in rail order", () =
   const reordered = h.run("JSON.stringify(window.CompanionShell"
     + ".railCatalog({order: {settings: ['data']}})[2].items.map(item => item.id))");
   assert.equal(reordered, JSON.stringify(["data", "setup", "appearance", "host"]));
+});
+
+test("calendar furniture loads the state route and mounts planning on the first visit", async () => {
+  const h = harness();
+  const mounts = [];
+  h.target("#roleStateWorkspace", {dataset: {stateInitialFeature: "planning"}});
+  h.window.CompanionStatePage = {mount: (_, options) => mounts.push(options.feature)};
+  h.run(`calendarAssetRequests=[];
+    renderShell=()=>paintPanel();
+    areRouteAssetsReady=()=>Boolean(window.ready);
+    ensureRouteAssets=(bundles, options)=>{
+      calendarAssetRequests.push({bundles:Array.from(bundles), options});
+      return Promise.resolve().then(()=>{window.ready=true;});
+    };`);
+
+  const navigation = h.run("chooseFurniture('calendar')");
+  assert.match(h.panel.innerHTML, /正在加载「生活挂历」/);
+  assert.deepEqual(mounts, []);
+  assert.equal(await navigation, true);
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(calendarAssetRequests)")), [
+    {bundles: ["state"], options: {styles: true}},
+  ]);
+  assert.equal(h.window.CompanionShell.furniture, "calendar");
+  assert.match(h.panel.innerHTML, /data-state-initial-feature="planning"/);
+  assert.deepEqual(mounts, ["planning"]);
+});
+
+test("retrying a failed calendar bundle opens the same furniture", async () => {
+  const h = harness();
+  h.run(`areRouteAssetsReady=()=>Boolean(window.ready);
+    ensureRouteAssets=()=>Promise.reject(new Error("state bundle unavailable"));`);
+
+  assert.equal(await h.run("chooseFurniture('calendar')"), false);
+  assert.match(h.panel.innerHTML, /页面模块加载失败/);
+  assert.match(h.panel.innerHTML, /state bundle unavailable/);
+  h.run("ensureRouteAssets=async()=>{window.ready=true;}");
+  assert.equal(await h.run("retryCurrentRoute()"), true);
+  assert.equal(h.window.CompanionShell.furniture, "calendar");
+  assert.match(h.panel.innerHTML, /data-state-initial-feature="planning"/);
+});
+
+test("a blocked navigation or late calendar load cannot replace another panel", async () => {
+  const h = harness();
+  h.run(`pageLeaveDecision=()=>false;
+    areRouteAssetsReady=bundles=>!bundles.includes("state");
+    ensureRouteAssets=()=>new Promise(resolve=>{window.finishCalendar=resolve;});`);
+  assert.equal(h.run("chooseFurniture('calendar')"), false);
+  assert.equal(h.window.CompanionShell.furniture, null);
+  assert.equal(h.window.finishCalendar, undefined);
+  h.run("pageLeaveDecision=()=>true;");
+  const navigation = h.run("chooseFurniture('calendar')");
+  assert.equal(h.run("chooseFurniture('wardrobe')"), true);
+  h.window.finishCalendar();
+  assert.equal(await navigation, false);
+  assert.equal(h.window.CompanionShell.furniture, "wardrobe");
+  assert.doesNotMatch(h.panel.innerHTML, /roleStateWorkspace/);
 });

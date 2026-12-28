@@ -19,6 +19,7 @@ from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, prepare_core_reply
 from astrbot_host.core_reply_closing import _apply_recorded_closing_marker, record_assistant_closing
 from astrbot_host.core_reply_image_prompt import core_image_tool_contract, resolve_identity_reference_call
 from astrbot_host.core_reply_perception import (
+    SLIM_TRAILING_META_RULE,
     _COMMON_RULE_ENTRIES,
     _GROUP_STATIC_CONTRACT,
     _PRIVATE_STATIC_CONTRACT,
@@ -41,10 +42,7 @@ from companion_v2.conversation.text_processing import (
     has_closing_tag,
     strip_internal_expression_protocol,
 )
-from companion_v2.conversation.trailing_meta import (
-    TRAILING_META_STATIC_INSTRUCTION,
-    extract_trailing_meta,
-)
+from companion_v2.conversation.trailing_meta import extract_trailing_meta
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy, detected_speech_language
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
 from companion_v2.expression import feedback, style_rotation
@@ -500,8 +498,11 @@ class AuthoritativeUserFeedbackTests(unittest.TestCase):
         # Playful banter "你闭嘴啦哈哈" is never struck either authoritatively or via fallback classify.
         self.assertEqual(feedback.classify("你闭嘴啦哈哈"), "")
         self.assertEqual(feedback.classify("快闭嘴吧笑死我了"), "")
-        # Serious direct criticism still works in fallback mode.
-        self.assertEqual(feedback.classify("你闭嘴"), "negative")
+        self.assertEqual(feedback.classify("你闭嘴"), "")
+        self.assertEqual(feedback.classify("你闭嘴", affect_interaction_cue="style_negative",
+                                           turn_posture="serious"), "negative")
+        self.assertEqual(feedback.classify("你闭嘴啦哈哈", affect_interaction_cue="style_negative",
+                                           turn_posture="playful"), "")
 
         self._deliver("banter-1", NOW)
         with self.runtime.transaction() as connection:
@@ -767,6 +768,7 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             calendar_job=cal_job,
         )
         self.assertEqual(rejected, ())
+        sanitize_location_enums(state_obj)
         self.assertEqual((state_obj["room_category"], state_obj["outing_kind"]), ("cafe", "cafe"))
         self.assertEqual((changes[0]["room_category"], changes[0]["outing_kind"]), ("cafe", "cafe"))
 
@@ -781,8 +783,8 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
 
     async def test_static_kv_cache_prompt_hoisting_keeps_system_hash_identical_across_turns(self):
         self.assertTrue(any(flag == "trailing_meta" for flag, _ in _COMMON_RULE_ENTRIES))
-        self.assertIn(TRAILING_META_STATIC_INSTRUCTION, _PRIVATE_STATIC_CONTRACT)
-        self.assertIn(TRAILING_META_STATIC_INSTRUCTION, _GROUP_STATIC_CONTRACT)
+        self.assertIn(SLIM_TRAILING_META_RULE, _PRIVATE_STATIC_CONTRACT)
+        self.assertIn(SLIM_TRAILING_META_RULE, _GROUP_STATIC_CONTRACT)
 
         app = NS(messages=None)
         private_hashes = []
@@ -806,7 +808,7 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             )
             inject_core_reply_perception_policy(event, req)
             await inject_core_reply_perception_context(event, req, application=app)
-            self.assertIn(TRAILING_META_STATIC_INSTRUCTION, req.system_prompt)
+            self.assertIn(SLIM_TRAILING_META_RULE, req.system_prompt)
             sig = signature_for_payload(
                 "test-model",
                 [{"role": "system", "content": req.system_prompt}, {"role": "user", "content": req.prompt}],
@@ -1027,7 +1029,7 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
         )
         self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 0)
 
-        # 4. When Main LLM emits NO <pc_meta>, deferred regex fallback runs cleanly post-LLM.
+        # 4. Free text alone cannot penalize an adopted rule, even after the turn finishes.
         self.clock.advance(timedelta(seconds=5))
         _seed_pending("pc58-delivered-4")
         self.clock.advance(timedelta(seconds=5))
@@ -1043,6 +1045,20 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
             result_chain=MessageChain([Plain("好的，我换回正常语气。")]),
         )
         await self.plugin.observe_companion_model_session(fb_ev, fb_resp)
+        await self._drain_observer()
+        self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 0)
+
+        self.clock.advance(timedelta(seconds=5))
+        _seed_pending("pc58-delivered-5")
+        self.clock.advance(timedelta(seconds=5))
+        neg_ev = self.event(identifier="pc58-neg-turn", text="这个语气怪怪的，别这样说")
+        neg_prep = (await self.controller.prepare_core_reply(neg_ev)).unwrap()
+        await self._drain_observer()
+        neg_ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": neg_prep})
+        neg_raw = '好，我换个说法。<pc_meta>{"user_feedback":{"target":"style","polarity":"neg"}}</pc_meta>'
+        neg_resp = NS(role="assistant", is_chunk=False, tools_call_name=(),
+                      completion_text=neg_raw, result_chain=MessageChain([Plain(neg_raw)]))
+        await self.plugin.observe_companion_model_session(neg_ev, neg_resp)
         await self._drain_observer()
         self.assertEqual(feedback.usage(self.app.runtime, owner_key, scope_key)[signal_id]["negative_count"], 1)
 

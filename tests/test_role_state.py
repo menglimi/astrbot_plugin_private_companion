@@ -437,7 +437,37 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope.original.role_instruction, "原角色人格提示")
         self.assertEqual(envelope.original.output_format, "role_state")
         self.assertEqual(envelope.original.response_format, "json_object")
-        self.assertIn("不可仅凭时间流逝推断完成", envelope.original.user_instruction)
+        schema = json.loads(envelope.original.response_schema_json)
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), set(FIELDS) - {"online_mode"})
+        properties = schema["properties"]
+        mood_object = next(branch for branch in properties["mood"]["anyOf"] if branch.get("type") == "object")
+        cycle_object = next(branch for branch in properties["cycle"]["anyOf"] if branch.get("type") == "object")
+        self.assertEqual(mood_object["properties"]["joy"]["maximum"], 10)
+        self.assertIn("applicable", cycle_object["properties"]["applicability"]["enum"])
+        self.assertIn("description", cycle_object["required"])
+        self.assertEqual(cycle_object["properties"]["description"]["type"], ["string", "null"])
+        self.assertNotIn("format", schema["properties"]["conditions"]["items"]["properties"]["expires_at"])
+        self.assertEqual(properties["health_level"]["type"], ["string", "null"])
+        self.assertEqual(properties["conditions"]["items"]["required"], ["kind", "text", "expires_at"])
+        self.assertEqual(properties["review_after_minutes"]["maximum"], 10080)
+        self.assertIn("bedroom", properties["room_category"]["enum"])
+
+        def validate_anthropic_schema_shape(value):
+            if isinstance(value, dict):
+                if "enum" in value:
+                    self.assertIn("type", value)
+                if isinstance(value.get("type"), list) and "object" in value["type"]:
+                    self.assertFalse({"properties", "required", "maxLength"}.intersection(value))
+                for child in value.values():
+                    validate_anthropic_schema_shape(child)
+            elif isinstance(value, list):
+                for child in value:
+                    validate_anthropic_schema_shape(child)
+
+        validate_anthropic_schema_shape(schema)
+        self.assertIn("须有明确确认或执行回执，不可仅凭时间流逝推断", envelope.original.user_instruction)
         replay = await app.state_maintenance.run(context, "原角色人格提示", "manual")
         self.assertTrue(replay["replayed"])
         self.assertEqual(len(self.called), 1)
@@ -644,6 +674,108 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.role_state.read(context)["revision"], 1)
         await app.state_maintenance.run(context, "原角色人格提示", "bad-json")
         self.assertEqual(len(self.called), 1)
+
+    async def test_no_valid_state_fields_cannot_refresh_previous_state_or_schedule_review(self):
+        _, app, context, _ = await self.ready()
+        app.role_state.write(context, data=state_data(energy=70, hunger="不饿"),
+                             expected_revision=0, operation_key="seed")
+        service = app.state_maintenance
+        invalid = (
+            {}, {"unknown": "ignored"}, {"review_after_minutes": 10},
+            {"energy": "invalid"}, {"busy": {}}, {"conditions": "oops"},
+            {"energy": "invalid", "busy": {}, "conditions": "oops", "review_after_minutes": 10},
+            {"conditions": [{}]}, {"online_mode": "bogus"}, {"health_level": {}},
+            {"health_level": "well"},  # removed because the associated text is absent
+            {"room_category": "bogus"}, {"cycle": {"applicability": "bogus"}},
+            {"mood": {"joy": "oops", "intensity": {}}},
+            {"mood": {"intensity": None}},
+            {"mood": {"intensity": ""}},
+        )
+        for index, payload in enumerate(invalid):
+            with self.subTest(payload=payload):
+                self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode(payload)))
+                before = len(self.called)
+                result = await service.run(context, "原角色人格提示", f"empty-state-{index}")
+                self.assertEqual(result["state"], "failed", result)
+                self.assertEqual(result["code"], "role_state_contract", result)
+                self.assertEqual(len(self.called) - before, 2)
+                self.assertEqual(app.role_state.read(context)["revision"], 1)
+                self.assertIsNone(service.review_status(context)["due_at"])
+
+    async def test_state_validation_retry_can_backfill_a_partial_response(self):
+        _, app, context, _ = await self.ready()
+        conditions = [dict(kind="sleep", text="有点失眠", expires_at=None)]
+        app.role_state.write(context, data=state_data(energy=70, hunger="不饿", busy="阅读中", conditions=conditions),
+                             expected_revision=0, operation_key="seed")
+        responses = iter(({"energy": "invalid"}, {"energy": 55, "busy": {}, "conditions": [{}]}))
+
+        async def model(_envelope):
+            return answered(encode(next(responses)))
+
+        self.model_behavior = model
+        result = await app.state_maintenance.run(context, "原角色人格提示", "recover-partial-state")
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(len(self.called), 2)
+        self.assertEqual(self.called[1].original.response_schema_json,
+                         self.called[0].original.response_schema_json)
+        state = app.role_state.read(context)
+        self.assertEqual(state["revision"], 2)
+        self.assertEqual(state["values"]["energy"], 55)
+        self.assertEqual(state["values"]["hunger"], "不饿")
+        self.assertEqual(state["values"]["busy"], "阅读中")
+        self.assertEqual(state["values"]["conditions"], conditions)
+
+    async def test_valid_state_fields_can_repeat_or_clear_values(self):
+        _, app, context, _ = await self.ready()
+        app.role_state.write(context, data=state_data(energy=70, busy="阅读中", room_category="study"),
+                             expected_revision=0, operation_key="seed")
+        service = app.state_maintenance
+        for revision, (payload, field, expected) in enumerate((
+            ({"energy": "70%", "busy": {}}, "energy", 70),
+            ({"room_category": "卧室"}, "room_category", "bedroom"),
+            ({"room_category": None}, "room_category", None),
+            ({"busy": None}, "busy", None),
+            ({"conditions": []}, "conditions", []),
+        ), start=2):
+            with self.subTest(payload=payload):
+                self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode(payload)))
+                before = len(self.called)
+                result = await service.run(context, "原角色人格提示", f"valid-state-{revision}")
+                self.assertEqual(result["state"], "succeeded", result)
+                self.assertEqual(len(self.called) - before, 1)
+                state = app.role_state.read(context)
+                self.assertEqual(state["revision"], revision)
+                self.assertEqual(state["values"].get(field), expected)
+
+    async def test_combined_intervention_requires_a_valid_state_field(self):
+        from companion_v2.identity_policy.interventions import CALENDAR_INTERVENTION, STATE_INTERVENTION
+        from companion_v2.role_work.combined_intervention import run_combined_intervention
+
+        _, app, context, manager = await self.ready()
+        self.configure(manager, calendar_enabled=True)
+        for capability in (STATE_INTERVENTION, CALENDAR_INTERVENTION):
+            self.identity.issue_grant(grant_id=capability, subject=self.important.subject, scope=context.scope,
+                capability=capability, tier=AuthorizationTier.STANDARD, valid_from=NOW,
+                expected_revision=self.identity.revision)
+        app.role_state.write(context, data=state_data(energy=70, room_category="study"),
+                             expected_revision=0, operation_key="seed")
+        for index, (payload, expected, revision) in enumerate((
+            ({"energy": "invalid", "busy": {}, "conditions": "oops", "review_after_minutes": 10}, "failed", 1),
+            ({"room_category": "bogus"}, "failed", 1),
+            ({"room_category": None}, "succeeded", 2),
+        )):
+            with self.subTest(payload=payload):
+                self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode({
+                    "state": payload, "calendar_changes": [],
+                })))
+                before = len(self.called)
+                result = await run_combined_intervention(app, context, "原角色人格提示", f"combined-state-{index}")
+                self.assertEqual(result["state"], expected, result)
+                if expected == "failed":
+                    self.assertEqual(result["code"], "role_state_contract", result)
+                self.assertEqual(len(self.called) - before, 1)
+                self.assertEqual(app.role_state.read(context)["revision"], revision)
+                self.assertIsNone(app.state_maintenance.review_status(context)["due_at"])
 
     async def test_revocation_during_model_call_discards_the_new_state(self):
         _, app, context, manager = await self.ready()

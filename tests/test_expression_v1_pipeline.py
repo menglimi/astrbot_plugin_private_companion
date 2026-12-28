@@ -22,8 +22,9 @@ from companion_v2.execution.runner import RunResult
 from companion_v2.expression import learning
 from companion_v2.expression.configuration import (GROUP, PRIVATE_GROUP, private_target_for,
     read_settings, target_for)
-from companion_v2.expression.review import (ExpressionDraftReview, REVIEW_BUDGET_SECONDS,
-    REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_WAIT_SECONDS, expression_review_profile, reviewed_text)
+from companion_v2.expression.review import (CIRCUIT_COOLDOWN_BASE_SECONDS, CIRCUIT_FAILURE_THRESHOLD, ExpressionDraftReview,
+    REVIEW_BUDGET_SECONDS, REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_WAIT_SECONDS, _review_result,
+    expression_review_profile, reviewed_text)
 from companion_v2.expression.sharing import build_pack
 from companion_v2.expression.style_management import ExpressionStyleManagement
 from companion_v2.expression.style_service import expression_learning_profile
@@ -172,6 +173,8 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
         host = await self.start()
         app = host.application
         context = await self.seed(host)
+        self.configure_expression(app, {"style_review_enabled": True})
+        uncited_handles = None
         for mode in learning.MODE_GUIDANCE:
             with self.subTest(mode=mode):
                 self.configure_expression(app, {"private_learning_enabled": True, "learning_mode": mode})
@@ -184,9 +187,16 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
                 limit = learning.signal_limit(mode, 100)
                 self.assertEqual(limit, 1)
                 self.assertEqual(value["output_schema"], learning.schema(limit))
+                self.assertEqual(json.loads(envelope.original.response_schema_json), value["output_schema"])
                 self.assertEqual(value["output_schema"]["properties"]["signals"]["maxItems"], limit)
                 self.assertIn(learning.mode_instruction(mode, limit), envelope.original.instruction)
-                self.assertEqual(len(value["samples"]), 6)
+                handles = [item["handle"] for item in value["samples"]]
+                if uncited_handles is None:
+                    self.assertEqual(len(handles), 6)
+                    # The first rule cites the first two samples. Later modes reuse the remaining inputs.
+                    uncited_handles = handles[2:]
+                else:
+                    self.assertCountEqual(handles, uncited_handles)
                 self.assertTrue(all(item["text"].startswith("嗯哼") for item in value["samples"]))
                 self.assertTrue(all(item["handle"].startswith("input:") for item in value["samples"]))
                 if mode != next(iter(learning.MODE_GUIDANCE)):
@@ -344,7 +354,7 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
     async def test_review_failure_timeout_and_cancel_keep_boundaries_and_clean_children(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
         app = host.application
-        self.configure_expression(app, {"private_learning_enabled": False})
+        self.configure_expression(app, {"private_learning_enabled": False, "style_review_enabled": True})
         self.adopt_pack(app)
         for failure in ("json", "exception", "timeout"):
             with self.subTest(failure=failure):
@@ -363,7 +373,7 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
                         stopped.set()
                 self.model_behavior = model
                 before = len(self.sent)
-                with patch("companion_v2.expression.review.REVIEW_WAIT_SECONDS", 0.1):
+                with patch("companion_v2.expression.review.REVIEW_WAIT_SECONDS", 2.0):
                     await self.reply(host, "failed-" + failure)
                 self.assertTrue(entered.is_set())
                 self.assertEqual([item.text.strip() for item in self.sent[before:]], ORIGINAL.splitlines())
@@ -371,6 +381,8 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
                 self.assertFalse(app.expression_draft_review.pending)
                 if failure == "timeout":
                     self.assertTrue(stopped.is_set())
+        self.assertTrue(app.expression_draft_review._circuit_is_open("role.expression.review", self.clock.now()))
+        self.clock.advance(timedelta(seconds=CIRCUIT_COOLDOWN_BASE_SECONDS + 1))
         entered = asyncio.Event()
         async def held_review(envelope):
             if envelope.original.output_format == "role_expression_review":
@@ -390,7 +402,7 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
     async def test_review_budget_exhaustion_keeps_original_and_is_logged(self):
         host = await self.start()
         app = host.application
-        self.configure_expression(app, {"private_learning_enabled": False})
+        self.configure_expression(app, {"private_learning_enabled": False, "style_review_enabled": True})
         self.adopt_pack(app)
         entered = asyncio.Event()
         async def held_review(envelope):
@@ -400,7 +412,7 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
             return answered(ORIGINAL)
         self.model_behavior = held_review
         before = len(self.sent)
-        with patch("companion_v2.expression.review.REVIEW_WAIT_SECONDS", 0.1), \
+        with patch("companion_v2.expression.review.REVIEW_WAIT_SECONDS", 2.0), \
                 self.assertLogs("companion_v2.expression.review", level="INFO") as captured:
             await self.reply(host, "budget-exhausted")
         self.assertTrue(entered.is_set())
@@ -426,10 +438,64 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
             await self.reply(host)
         self.assertEqual(app.state, "running")
 
+    async def test_empty_review_keeps_original_and_counts_failure_until_valid_unchanged(self):
+        from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+
+        host = await self.start()
+        review = host.application.expression_draft_review
+        rule = PromptMaterial("role.expression", "expression_style_rule", json.dumps(RULE))
+        request = SimpleNamespace(role_instruction="原角色人格提示", context=SealedForegroundContext((rule,), (), ()))
+        draft = SimpleNamespace(text=ORIGINAL, claims=())
+        spec = SimpleNamespace(context=self.selected_context(), request_ref="review-batch", kind="conversation.reply")
+        for count, raw in [(1, "{}"), (2, '{"decision":"rewrite","text":""}'),
+                           (0, '{"decision":"unchanged","text":""}')]:
+            async def model(envelope):
+                return answered(raw)
+            self.model_behavior = model
+            parent = SimpleNamespace(task=SimpleNamespace(task_id=f"parent-{count}", spec=spec), validate=lambda: None)
+            self.assertEqual(await review.review(parent, request, draft), ORIGINAL)
+            self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), count)
+
+    async def test_guardrail_fallback_does_not_trip_circuit_or_discard_ledger(self):
+        from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
+
+        host = await self.start()
+        review = host.application.expression_draft_review
+        rule = PromptMaterial("role.expression", "expression_style_rule", json.dumps(RULE))
+        request = SimpleNamespace(role_instruction="原角色人格提示", context=SealedForegroundContext((rule,), (), ()))
+        claim = DraftClaim("question", ClaimKind.QUESTION, "明天 8 点见面？")
+        original = "嗯嗯，明天 8 点见面？"
+        draft = SimpleNamespace(text=original, claims=(claim,))
+        spec = SimpleNamespace(context=self.selected_context(), request_ref="review-guardrail", kind="conversation.reply")
+        discarded = []
+        original_discard = host.application.gateway.ledger.discard
+
+        def track_discard(call_id):
+            discarded.append(call_id)
+            return original_discard(call_id)
+
+        raw_replies = [
+            json.dumps({"decision": "rewrite", "text": "明天 9 点见面？"}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "好呀，" + "超长复述" * 200}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "不见不散。"}, ensure_ascii=False),
+            json.dumps({"decision": "rewrite", "text": "改天再约。"}, ensure_ascii=False),
+        ]
+        self.assertGreaterEqual(len(raw_replies), CIRCUIT_FAILURE_THRESHOLD)
+        with patch.object(host.application.gateway.ledger, "discard", side_effect=track_discard):
+            for idx, raw in enumerate(raw_replies):
+                async def model(envelope, payload=raw):
+                    return answered(payload)
+                self.model_behavior = model
+                parent = SimpleNamespace(task=SimpleNamespace(task_id=f"guardrail-{idx}", spec=spec), validate=lambda: None)
+                self.assertEqual(await review.review(parent, request, draft), original)
+                self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), 0)
+                self.assertFalse(review._circuit_is_open("role.expression.review", host.application.tasks.now()))
+        self.assertEqual(discarded, [])
+
     async def test_unsuccessful_review_result_keeps_original(self):
         host = await self.start()
         app = host.application
-        self.configure_expression(app, {"private_learning_enabled": False})
+        self.configure_expression(app, {"private_learning_enabled": False, "style_review_enabled": True})
         self.adopt_pack(app)
         async def failed(context, task_id):
             app.expression_draft_review.results[task_id] = "不可采用的复核正文"
@@ -453,6 +519,11 @@ class ExpressionReviewContractTests(unittest.TestCase):
         self.assertEqual(reviewed_text(rewrite, original, (), (original,)), original)
         safe = json.dumps({"decision": "rewrite", "text": "好呀，明天 8 点见面？"}, ensure_ascii=False)
         self.assertEqual(reviewed_text(safe, draft, (claim,)), "好呀，明天 8 点见面？")
+        self.assertIsNone(_review_result("{}", draft, (claim,), ()))
+        self.assertIsNone(_review_result('{"decision":"rewrite","text":""}', draft, (claim,), ()))
+        self.assertEqual(_review_result(rewrite, original, (), (original,)), original)
+        too_long = json.dumps({"decision": "rewrite", "text": original + "很长" * 200}, ensure_ascii=False)
+        self.assertEqual(_review_result(too_long, original, (), ()), original)
 
     def test_every_review_budget_derives_from_one_ceiling(self):
         self.assertLess(REVIEW_PROVIDER_TIMEOUT_SECONDS, REVIEW_BUDGET_SECONDS)
@@ -627,7 +698,7 @@ class ExpressionContactPipelineTests(ExpressionFixture, ContactFixture, unittest
     async def test_proactive_uses_rules_review_and_first_confirmed_receipt(self):
         self.model_behavior = self.contact_model
         app = await self.enabled(limits=replace(self.limits, background_slots=2))
-        self.configure_expression(app, {"private_learning_enabled": False})
+        self.configure_expression(app, {"private_learning_enabled": False, "style_review_enabled": True})
         identifier = self.adopt_pack(app)
         task = (await self.contact(app)).unwrap().task
         await self.delivery_state(app, task.task_id, "delivered")
@@ -643,7 +714,7 @@ class ExpressionContactPipelineTests(ExpressionFixture, ContactFixture, unittest
     async def test_single_background_slot_can_review_a_proactive_message(self):
         self.model_behavior = self.contact_model
         app = await self.enabled()
-        self.configure_expression(app, {"private_learning_enabled": False})
+        self.configure_expression(app, {"private_learning_enabled": False, "style_review_enabled": True})
         self.adopt_pack(app)
         task = (await self.contact(app)).unwrap().task
         await self.delivery_state(app, task.task_id, "delivered")

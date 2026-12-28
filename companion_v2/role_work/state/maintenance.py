@@ -56,11 +56,12 @@ from .service import (
     ONLINE_MODES,
     PERSONA_STATE_FIELDS,
     REQUIRED_FIELDS,
+    STATUS_LEVELS,
 )
 from . import cycle
 from . import cycle_feelings
 from . import maintenance_context
-from .model_wire import sanitize_location_enums
+from .model_wire import LOCATION_ENUMS, sanitize_location_enums
 from . import review_appointment
 from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
@@ -2537,11 +2538,9 @@ class StateMaintenance:
         coerces numeric ``energy`` into ``0..100``, fills missing condition
         ``expires_at`` with ``None`` while dropping single malformed condition
         items, and falls back to previous values only for missing/malformed
-        optional or recoverable slots — still rejecting truly empty payloads
-        missing required core fields with no previous fallback.
+        optional or recoverable slots. Returns the model-supplied fields that
+        did not fall back, independently of whether their values changed.
         """
-        if type(data) is not dict:
-            return data
         prev = previous_values if isinstance(previous_values, Mapping) else None
 
         unknown_keys = sorted(key for key in data if key not in PERSONA_STATE_FIELDS)
@@ -2549,6 +2548,7 @@ class StateMaintenance:
             for key in unknown_keys:
                 data.pop(key, None)
             logger.debug("[CompanionV2] 状态维护忽略未知附加键 keys=%s", unknown_keys)
+        supplied = set(data)
 
         for field_name in REQUIRED_FIELDS:
             if field_name not in data and prev is not None and field_name in prev:
@@ -2559,9 +2559,11 @@ class StateMaintenance:
             coerced_energy = cls._coerce_energy(data["energy"])
             if coerced_energy is None or (type(coerced_energy) is int and 0 <= coerced_energy <= 100):
                 data["energy"] = coerced_energy
-            elif prev is not None and "energy" in prev:
-                logger.debug("[CompanionV2] 状态维护无效 energy 回退旧值 raw=%r", data["energy"])
-                data["energy"] = prev["energy"]
+            else:
+                supplied.discard("energy")
+                if prev is not None and "energy" in prev:
+                    logger.debug("[CompanionV2] 状态维护无效 energy 回退旧值 raw=%r", data["energy"])
+                    data["energy"] = prev["energy"]
 
         if "presence" in data and type(data["presence"]) is str:
             raw_presence = data["presence"]
@@ -2580,9 +2582,11 @@ class StateMaintenance:
                     data[text_field] = val.strip()[:256]
                     logger.debug("[CompanionV2] 状态维护温和截断超长文本 field=%s original_len=%d",
                                  text_field, len(val))
-            elif prev is not None and text_field in prev:
-                logger.debug("[CompanionV2] 状态维护非文本字段回退旧值 field=%s", text_field)
-                data[text_field] = copy.deepcopy(prev[text_field])
+            else:
+                supplied.discard(text_field)
+                if prev is not None and text_field in prev:
+                    logger.debug("[CompanionV2] 状态维护非文本字段回退旧值 field=%s", text_field)
+                    data[text_field] = copy.deepcopy(prev[text_field])
 
         if "online_mode" in data and data["online_mode"] is not None:
             raw_mode = data["online_mode"]
@@ -2595,9 +2599,11 @@ class StateMaintenance:
                     if mapped_mode in ONLINE_MODES:
                         data["online_mode"] = mapped_mode
                     else:
+                        supplied.discard("online_mode")
                         logger.debug("[CompanionV2] 状态维护忽略未知 online_mode=%r", raw_mode)
                         data["online_mode"] = prev.get("online_mode") if prev is not None else None
             else:
+                supplied.discard("online_mode")
                 data["online_mode"] = prev.get("online_mode") if prev is not None else None
 
         if "cycle" in data and data["cycle"] is not None:
@@ -2626,6 +2632,7 @@ class StateMaintenance:
                     cycle.validate_assertion(coerced_cycle)
                     data["cycle"] = coerced_cycle
                 except TaskError:
+                    supplied.discard("cycle")
                     if prev is not None and "cycle" in prev:
                         logger.debug("[CompanionV2] 状态维护畸形 cycle 回退旧值")
                         data["cycle"] = copy.deepcopy(prev["cycle"])
@@ -2662,22 +2669,28 @@ class StateMaintenance:
                         break
                 if dropped:
                     logger.debug("[CompanionV2] 状态维护剔除 %d 条畸形临时状态条件", dropped)
+                if raw_conditions and not cleaned_conditions:
+                    supplied.discard("conditions")
+                    if prev is not None and isinstance(prev.get("conditions"), list):
+                        cleaned_conditions = copy.deepcopy(prev["conditions"])
                 data["conditions"] = cleaned_conditions
-            elif prev is not None and isinstance(prev.get("conditions"), list):
-                logger.debug("[CompanionV2] 状态维护非列表 conditions 回退旧值")
-                data["conditions"] = copy.deepcopy(prev["conditions"])
+            else:
+                supplied.discard("conditions")
+                if prev is not None and isinstance(prev.get("conditions"), list):
+                    logger.debug("[CompanionV2] 状态维护非列表 conditions 回退旧值")
+                    data["conditions"] = copy.deepcopy(prev["conditions"])
 
         if data.get("mood") is not None:
             data["mood"] = cls._coerce_mood(
                 data["mood"], previous_mood=prev.get("mood") if prev is not None else None,
-                mood_round=mood_round,
+                mood_round=mood_round, supplied=supplied,
             )
-        return data
+        return supplied
 
     _RETAIN_MOOD_DESCRIPTION_MAX_AGE = timedelta(hours=2)
 
     @classmethod
-    def _coerce_mood_axis(cls, raw, fallback: int) -> int:
+    def _coerce_mood_axis(cls, raw, fallback: int | None) -> int | None:
         if type(raw) is int:
             val = raw
         elif type(raw) is float and math.isfinite(raw):
@@ -2691,10 +2704,10 @@ class StateMaintenance:
                 val = fallback
         else:
             val = fallback
-        return max(mood.MINIMUM, min(mood.MAXIMUM, int(val)))
+        return None if val is None else max(mood.MINIMUM, min(mood.MAXIMUM, val))
 
     @classmethod
-    def _coerce_mood(cls, raw_mood, *, previous_mood=None, mood_round=None):
+    def _coerce_mood(cls, raw_mood, *, previous_mood=None, mood_round=None, supplied=None):
         """Resiliently clean model-authored mood while preserving fresh descriptions."""
         if raw_mood is None:
             return None
@@ -2704,6 +2717,8 @@ class StateMaintenance:
         if type(raw_mood) is str:
             cleaned = raw_mood.strip()
             if not cleaned:
+                if supplied is not None:
+                    supplied.discard("mood")
                 return None
             if len(cleaned) > 256:
                 cleaned = cleaned[:256]
@@ -2717,6 +2732,8 @@ class StateMaintenance:
             return cleaned
 
         if type(raw_mood) is not dict:
+            if supplied is not None:
+                supplied.discard("mood")
             return raw_mood
 
         allowed_keys = set(mood.KEYS)
@@ -2736,10 +2753,9 @@ class StateMaintenance:
         )
         fallback_baseline = max(mood.MINIMUM, min(mood.MAXIMUM, int(fallback_baseline)))
 
-        if "baseline" in raw_mood and raw_mood["baseline"] is not None:
-            baseline = cls._coerce_mood_axis(raw_mood["baseline"], fallback_baseline)
-        else:
-            baseline = fallback_baseline
+        model_baseline = cls._coerce_mood_axis(raw_mood.get("baseline"), None)
+        authored = model_baseline is not None
+        baseline = model_baseline if authored else fallback_baseline
 
         result = {"baseline": baseline}
         round_ref = (
@@ -2755,8 +2771,10 @@ class StateMaintenance:
                 fallback_axis = cls._coerce_mood_axis(round_ref[axis_name], default_axis)
             else:
                 fallback_axis = default_axis
-            if axis_name in raw_mood and raw_mood[axis_name] is not None:
-                result[axis_name] = cls._coerce_mood_axis(raw_mood[axis_name], fallback_axis)
+            model_axis = cls._coerce_mood_axis(raw_mood.get(axis_name), None)
+            if model_axis is not None:
+                authored = True
+                result[axis_name] = model_axis
             else:
                 result[axis_name] = max(mood.MINIMUM, min(mood.MAXIMUM, int(fallback_axis)))
 
@@ -2774,6 +2792,7 @@ class StateMaintenance:
             elif type(raw_int) is str:
                 norm_int = raw_int.strip().lower()
                 if norm_int in mood.INTENSITIES:
+                    authored = True
                     intensity = norm_int
                 elif norm_int in ("", "none", "null"):
                     intensity = None
@@ -2784,13 +2803,13 @@ class StateMaintenance:
         result["intensity"] = intensity
 
         raw_desc = raw_mood.get("description")
-        if type(raw_desc) is str:
-            cleaned_desc = raw_desc.strip()
-            result["description"] = cleaned_desc[:256] if cleaned_desc else None
-        else:
-            result["description"] = None
-
+        description = raw_desc.strip()[:256] if type(raw_desc) is str else None
+        result["description"] = description or None
+        if supplied is not None and not (authored or description or
+                                         ("description" in raw_mood and raw_desc is None)):
+            supplied.discard("mood")
         return result
+
     @classmethod
     def _sanitize_status_levels(cls, data):
         """Normalize optional LLM status levels and drop malformed ones without failing the round."""
@@ -2864,6 +2883,24 @@ class StateMaintenance:
             return error
         return None
 
+    def _validate_state_candidate(self, job, data):
+        from .service import validate_state
+
+        record = job.get("record")
+        previous_values = record.get("values") if isinstance(record, Mapping) else None
+        supplied = self._coerce_state_candidate(data, previous_values=previous_values,
+                                                at=job["at"], mood_round=job.get("mood_round"))
+        # Explicit null is valid even for optional enums whose nulls are elided.
+        supplied_nulls = {field for field in supplied if data[field] is None}
+        self._sanitize_status_levels(data)
+        mood_error = self._retain_previous_mood(job, data)
+        if mood_error is not None:
+            supplied.discard("mood")
+        validated = validate_state(data, job["at"])
+        if not supplied.intersection(validated.keys() | supplied_nulls):
+            raise TaskError("role_state_contract", "provide at least one valid state field")
+        return mood_error
+
     _STATE_OUTPUT_SCHEMA_HINT = {
         "type": "object",
         "required": [
@@ -2881,6 +2918,60 @@ class StateMaintenance:
             "online_mode": {"type": ["string", "null"]},
             "conditions": {"type": "array"},
             "review_after_minutes": {"type": ["integer", "null"]},
+        },
+    }
+
+    # Ask providers for the full state without tightening the tolerant SAP repair hint.
+    _STATE_RESPONSE_SCHEMA = {
+        "type": "object",
+        "required": sorted(REQUIRED_FIELDS),
+        "additionalProperties": False,
+        "properties": {
+            **_STATE_OUTPUT_SCHEMA_HINT["properties"],
+            **{field: {"type": ["string", "null"], "maxLength": 8 if field == "presence" else 256}
+               for field in ("hunger", "health", "sleep", "busy", "location", "presence")},
+            **{field: {"type": ["string", "null"], "enum": [*sorted(values), None]}
+               for field, values in {**STATUS_LEVELS, **LOCATION_ENUMS, "online_mode": ONLINE_MODES}.items()},
+            "mood": {"anyOf": [
+                {"type": "object", "required": ["baseline", *mood.AXES, "intensity"],
+                 "additionalProperties": False, "properties": {
+                    **{axis: {"type": "integer", "minimum": mood.MINIMUM, "maximum": mood.MAXIMUM}
+                       for axis in ("baseline", *mood.AXES)},
+                    "intensity": {"type": ["string", "null"], "enum": [*mood.INTENSITIES, None]},
+                    "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 256},
+                }},
+                {"type": "string", "maxLength": 256}, {"type": "null"},
+            ]},
+            "cycle": {"anyOf": [
+                {"type": "object", "required": ["applicability", "description"],
+                 "additionalProperties": False, "properties": {
+                    "applicability": {"type": "string", "enum": list(cycle.APPLICABILITY)},
+                    "description": {"type": ["string", "null"], "maxLength": 256},
+                    "feeling": {"anyOf": [
+                        {"type": "object", "required": ["episode_id", "trend"],
+                         "additionalProperties": False, "properties": {
+                            "episode_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+                            "trend": {"type": "string", "enum": list(cycle_feelings.TRENDS)},
+                        }},
+                        {"type": "null"},
+                    ]},
+                }},
+                {"type": "string", "maxLength": 256}, {"type": "null"},
+            ]},
+            "conditions": {
+                "type": "array", "maxItems": 16,
+                "items": {
+                    "type": "object", "required": ["kind", "text", "expires_at"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": sorted(_CONDITION_KINDS)},
+                        "text": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "expires_at": {"type": ["string", "null"]},
+                    },
+                },
+            },
+            "review_after_minutes": {"type": ["integer", "null"], "minimum": 1,
+                                     "maximum": review_appointment.MAX_MINUTES},
         },
     }
 
@@ -2939,7 +3030,7 @@ class StateMaintenance:
                 COMBINED_INTERVENTION_INSTRUCTION,
                 apply_combined_calendar_changes,
                 combined_calendar_material,
-                parse_combined_intervention_output,
+                combined_intervention_schema, parse_combined_intervention_output,
                 record_combined_calendar_result,
             )
             combined_extra_materials = (combined_calendar_material(combined_cal),)
@@ -3113,6 +3204,10 @@ class StateMaintenance:
             stable_role_instruction, SealedForegroundContext(materials, (), ()),
             BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
             context.role_binding, output_format="role_state", response_format="json_object",
+            response_schema_json=encode(
+                self._STATE_RESPONSE_SCHEMA if combined_cal is None
+                else combined_intervention_schema(self._STATE_RESPONSE_SCHEMA)
+            ),
             user_instruction=full_user_instruction,
             role_guard_instruction=job["instruction"])
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
@@ -3142,7 +3237,7 @@ class StateMaintenance:
                                     "combined intervention needs a complete response")
                 data, calendar_items, calendar_rejected = parse_combined_intervention_output(
                     result.draft.text, calendar_job=combined_cal)
-                after_minutes = review_appointment.minutes(data.pop("review_after_minutes", None)) if isinstance(data, dict) else None
+                after_minutes = review_appointment.minutes(data.pop("review_after_minutes", None))
                 logger.debug("[CompanionV2][开发者追踪] 状态维护正文解析 task=%s data=%r",
                              run.task.task_id, data)
             except BaseException as error:
@@ -3155,8 +3250,6 @@ class StateMaintenance:
                     self.gateway.ledger.discard(result.call_id)
                 raise
         else:
-            from .service import validate_state
-
             def _validate_state_attempt(attempt_completion):
                 logger.debug("[CompanionV2][开发者追踪] 状态维护模型正文 task=%s body=%r",
                              run.task.task_id,
@@ -3173,16 +3266,8 @@ class StateMaintenance:
                     attempt_after = review_appointment.minutes(candidate.pop("review_after_minutes", None))
                 except (TypeError, ValueError, TaskError) as error:
                     raise BackgroundValidationError(error, str(error), parsed_json=True) from error
-                previous_values = (
-                    job["record"].get("values")
-                    if isinstance(job.get("record"), Mapping)
-                    else None
-                )
-                self._coerce_state_candidate(candidate, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
-                self._sanitize_status_levels(candidate)
-                attempt_mood_error = self._retain_previous_mood(job, candidate)
                 try:
-                    validate_state(candidate, job["at"])
+                    attempt_mood_error = self._validate_state_candidate(job, candidate)
                 except (TaskError, ValueError) as error:
                     details = [str(error)]
                     schema_errors = validate_against_schema_hint(candidate, self._STATE_OUTPUT_SCHEMA_HINT)
@@ -3211,14 +3296,7 @@ class StateMaintenance:
                 if self.foreground_busy(context):
                     raise TaskError("state_foreground_active", "defer state changes while an original reply is using them")
                 if combined_cal is not None:
-                    previous_values = (
-                        job["record"].get("values")
-                        if isinstance(job.get("record"), Mapping)
-                        else None
-                    )
-                    self._coerce_state_candidate(data, previous_values=previous_values, at=job["at"], mood_round=job.get("mood_round"))
-                    self._sanitize_status_levels(data)
-                    mood_error = self._retain_previous_mood(job, data)
+                    mood_error = self._validate_state_candidate(job, data)
                 run.begin_effect()
                 if pending_post_wake is not None:
                     data = self._apply_post_wake_energy_in_txn(

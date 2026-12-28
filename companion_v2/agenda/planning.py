@@ -698,10 +698,12 @@ class CalendarPlanning:
             })))
         stable_role_instruction, role_expression_suffix = split_background_role_instruction(job["instruction"])
         user_guidance = "\n".join(filter(None, (role_expression_suffix, prompt_instruction)))
+        schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
         request = PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(
             tuple(materials), (), ()),
             BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION, context.role_binding,
             output_format="calendar_planning", response_format="json_object",
+            response_schema_json=json.dumps(schema_hint, separators=(",", ":")),
             user_instruction=user_guidance,
             role_guard_instruction=job["instruction"])
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
@@ -710,7 +712,6 @@ class CalendarPlanning:
             channel=PrefixChannel.AGENDA,
             role_instruction=job["instruction"],
         )
-        schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
         attempt_no = [0]
 
         def _validate_planning_attempt(attempt_completion):
