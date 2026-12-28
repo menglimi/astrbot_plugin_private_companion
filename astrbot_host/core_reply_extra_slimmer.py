@@ -936,10 +936,16 @@ class DailyPinnedHoistCache:
         section: str,
         loader,
         pin_empty: bool = False,
+        active_ids: frozenset[str] | None = None,
     ) -> str:
+        def still_active(pinned_ids):
+            # Pins from older versions lack IDs and need a one-time refresh.
+            return isinstance(pinned_ids, frozenset) and pinned_ids <= active_ids
+
         text, _ = self.get_or_pin_with_meta(
             role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section,
-            loader=lambda: (loader(), None), pin_empty=pin_empty,
+            loader=lambda: (loader(), active_ids), pin_empty=pin_empty,
+            valid_meta=still_active if active_ids is not None else None,
         )
         return text
 
@@ -952,18 +958,23 @@ class DailyPinnedHoistCache:
         section: str,
         loader,
         pin_empty: bool = False,
+        valid_meta=None,
     ) -> tuple[str, Any]:
         cache_key = (role_key, scope_kind, local_day, section)
+
+        def reusable():
+            return cache_key in self._entries and (valid_meta is None or valid_meta(self._meta.get(cache_key)))
+
         with self._lock:
-            if cache_key in self._entries:
+            if reusable():
                 return self._entries[cache_key], self._meta.get(cache_key)
             if pin_empty and cache_key in self._empty_pins:
                 return "", None
-            in_memory_miss = cache_key not in self._empty_pins
+            in_memory_miss = cache_key not in self._empty_pins and cache_key not in self._entries
             revision = self._revision
         if in_memory_miss and self._hydrate_from_runtime(cache_key):
             with self._lock:
-                if cache_key in self._entries:
+                if reusable():
                     return self._entries[cache_key], self._meta.get(cache_key)
                 if pin_empty and cache_key in self._empty_pins:
                     return "", None
@@ -988,8 +999,8 @@ class DailyPinnedHoistCache:
             if self._invalidating or revision != self._revision:
                 return rendered, meta
             self._empty_pins.pop(cache_key, None)
-            if cache_key not in self._entries:
-                if len(self._entries) >= self._max_entries:
+            if not reusable():
+                if cache_key not in self._entries and len(self._entries) >= self._max_entries:
                     oldest = next(iter(self._entries))
                     self._entries.pop(oldest, None)
                     self._meta.pop(oldest, None)

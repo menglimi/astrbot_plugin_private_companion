@@ -1373,6 +1373,80 @@ body.reduce-motion :is(.model-fb-portal,.model-fb-backdrop,.model-fb-trigger,.mo
 .model-day-scope-seg{flex-wrap:wrap}
 .model-peak-country{min-width:0}
 .model-insp-foot{flex:0 0 auto;display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-3) var(--sp-5);border-top:1px solid var(--m-line);background:var(--m-card2)}
+.model-secret-fd{display:grid;gap:var(--sp-1);min-width:0}
+.model-secret-label-row,.model-secret-label{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;min-width:0;
+}
+.model-secret-label-row label,.model-secret-label label{
+  font-size:var(--fs-micro);font-weight:600;color:var(--m-ink2);margin:0;cursor:pointer;
+}
+.model-secret-input-wrap{
+  position:relative;display:flex;align-items:center;width:100%;min-width:0;
+}
+.model-secret-input-wrap input{
+  width:100%;min-width:0;padding-right:42px;
+}
+.model-secret-eye{
+  position:absolute;right:4px;top:50%;transform:translateY(-50%);
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:34px;min-height:34px;padding:0;
+  border:1px solid transparent;border-radius:var(--r-xs);
+  background:transparent;color:var(--m-ink3);cursor:pointer;
+  transition:background-color .14s ease,color .14s ease,border-color .14s ease;
+}
+.model-secret-eye[hidden]{display:none}
+.model-secret-eye svg{width:16px;height:16px;flex:none;pointer-events:none}
+.model-secret-eye:hover:not(:disabled){background:var(--m-card2);color:var(--m-ink)}
+.model-secret-eye[aria-pressed="true"]{
+  border-color:color-mix(in srgb,var(--m-accent) 34%,var(--m-line));
+  background:var(--m-sel);color:var(--m-accent);
+}
+.model-secret-eye:focus-visible{outline:2px solid var(--t-focus);outline-offset:1px}
+.model-secret-clear-row{
+  display:inline-flex;align-items:center;gap:var(--sp-2);min-height:32px;
+  font-size:var(--fs-micro);color:var(--m-ink2);cursor:pointer;user-select:none;
+}
+.model-secret-clear-row input[type="checkbox"]{width:15px;height:15px;margin:0;accent-color:var(--t-warn)}
+.model-img-key-status,.model-secret-pill{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  padding:2px var(--sp-2);border:1px solid var(--m-line);
+  border-radius:var(--r-xs);font-size:var(--fs-micro);font-weight:600;
+  font-family:var(--numeric-font),monospace;line-height:1.35;vertical-align:baseline;
+  max-width:100%;overflow-wrap:anywhere;
+}
+.model-img-key-status.is-saved,.model-secret-pill.is-saved{
+  border-color:color-mix(in srgb,var(--m-green) 32%,var(--m-line));
+  background:var(--m-green-bg);color:var(--m-green);
+}
+.model-img-key-status.is-pending,.model-secret-pill.is-pending{
+  border-color:color-mix(in srgb,var(--m-accent) 36%,var(--m-line));
+  background:var(--m-sel);color:var(--m-accent);
+}
+.model-img-key-status.is-warn,.model-secret-pill.is-warn{
+  border-color:color-mix(in srgb,var(--m-amber) 38%,var(--m-line));
+  background:var(--m-amber-bg);color:var(--m-amber);
+}
+.model-img-key-status.is-empty,.model-secret-pill.is-empty{
+  border-color:var(--m-line);
+  background:var(--m-card2);color:var(--m-ink3);
+}
+.model-img-url-hint{
+  display:block;margin-top:var(--sp-1);padding:var(--sp-1) var(--sp-2);
+  border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--m-line));
+  border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);
+  font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
+}
+.model-img-url-hint[hidden]{display:none}
+@media (max-width:760px),(pointer:coarse){
+  .model-secret-input-wrap input{padding-right:48px}
+  .model-secret-eye{min-width:44px;min-height:44px;right:2px}
+  .model-secret-clear-row{min-height:44px}
+}
+:root[data-motion="off"] .model-secret-eye,
+body.reduce-motion .model-secret-eye{transition:none!important}
+@media (prefers-reduced-motion:reduce){
+  .model-secret-eye{transition:none!important}
+}
 /* 统一置于全部桌面声明之后，防止后文基础规则按源码顺序遮蔽容器与窄屏折行 */
 @container model-workspace (max-width:780px){
   .model-laya-workbench,.model-laya-deploy-grid.is-two-col{grid-template-columns:minmax(0,1fr)}

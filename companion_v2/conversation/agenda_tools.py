@@ -51,6 +51,15 @@ REMINDER_NEGOTIATION_SCHEMA_HINT = (
 )
 
 
+def memo_cursor(value: object) -> MemoCursor:
+    if not isinstance(value, dict) or set(value) != {"pinned", "memo_id"}:
+        raise AgendaError("invalid_tool_arguments", "after requires exactly pinned and memo_id")
+    try:
+        return MemoCursor(pinned=value["pinned"], memo_id=value["memo_id"])
+    except AgendaError as error:
+        raise AgendaError("invalid_tool_arguments", str(error)) from error
+
+
 def resolve_agenda_action(tool_action: str, arguments: Mapping[str, object]) -> tuple[str, dict[str, object]]:
     """Resolve consolidated ``agenda.memo`` / ``agenda.reminder`` or legacy actions.
 
@@ -169,7 +178,7 @@ class AgendaRoleSession:
         reader: Callable[[], object] | None = None
         if action in ("memo.read", "memo.list", "reminder.read", "reminder.list", "operation.lookup"):
             if action == "memo.list" and "after" in parameters:
-                parameters["after"] = MemoCursor(**parameters["after"])
+                parameters["after"] = memo_cursor(parameters["after"])
             readers = {
                 "memo.read": self.service.read_memo, "memo.list": self.service.list_memos,
                 "reminder.read": self.service.read_reminder, "reminder.list": self.service.list_reminders,

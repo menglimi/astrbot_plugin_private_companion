@@ -165,7 +165,13 @@ window.CompanionShell = (() => {
   }
 
   /* 锚点项不参与隐藏：否则用户藏光了就回不到「外观与设置」自己。 */
-  function visibleRailGroups({simplePrivate = false, simplePrivateShowGroup = false, order = {}, hidden = []} = {}) {
+  function visibleRailGroups({
+    simplePrivate = false,
+    simplePrivateShowGroup = false,
+    simplePrivateShowAction = false,
+    order = {},
+    hidden = [],
+  } = {}) {
     const skip = new Set((Array.isArray(hidden) ? hidden : [])
       .filter((id) => !RAIL_ANCHORS.includes(id)));
     const orderMap = order && typeof order === "object" ? order : {};
@@ -173,7 +179,8 @@ window.CompanionShell = (() => {
       .filter(([id]) => !skip.has(id))
       .filter(([id]) => !simplePrivate
         || !SIMPLE_PRIVATE_HIDDEN_SECTIONS.includes(id)
-        || (simplePrivateShowGroup && SIMPLE_PRIVATE_GROUP_SECTIONS.includes(id)))
+        || (simplePrivateShowGroup && SIMPLE_PRIVATE_GROUP_SECTIONS.includes(id))
+        || (simplePrivateShowAction && id === "action"))
       .map(([id, icon, label, kind]) => ({id, icon, label, view: kind === "view"}))])
       .filter(([, items]) => items.length);
   }

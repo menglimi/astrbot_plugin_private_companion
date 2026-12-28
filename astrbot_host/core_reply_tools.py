@@ -19,9 +19,9 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
+from companion_v2.agenda.models import AgendaError, AgendaTarget
 from companion_v2.capabilities.privacy import group_sensitive_tools_allowed
-from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, resolve_agenda_action
+from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, memo_cursor, resolve_agenda_action
 from companion_v2.conversation.interaction_tools import POKE_ACTION, POKE_SPEC
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.relay_tools import RELAY_ACTIONS
@@ -2500,7 +2500,7 @@ class CoreReplyToolSession:
             target = AgendaTarget(context.scope, context.role_binding.role, context.actor.subject)
             parameters = dict(arguments)
             if action == "memo.list" and "after" in parameters:
-                parameters["after"] = MemoCursor(**parameters["after"])
+                parameters["after"] = memo_cursor(parameters["after"])
             readers = {"memo.read": app.agenda.read_memo, "memo.list": app.agenda.list_memos,
                        "reminder.read": app.agenda.read_reminder, "reminder.list": app.agenda.list_reminders,
                        "operation.lookup": app.agenda.receipt}

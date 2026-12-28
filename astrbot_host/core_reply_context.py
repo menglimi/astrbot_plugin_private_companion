@@ -179,6 +179,7 @@ class CoreReplyPrompt:
     static_material_rules: dict[str, str] | None = None
     message_alias_map: dict[str, str] | None = None
     message_alias_meta: dict[str, dict] | None = None
+    cross_window_coverage: str = "none"
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -730,6 +731,7 @@ class _MaterialSection:
     instruction: str
     materials: tuple[dict, ...]
     instruction_only_render: bool = False
+    pin_member_ids: frozenset[str] | None = None
 
     def render(self):
         if self.instruction_only_render:
@@ -932,6 +934,29 @@ def _legacy_memory_materials(memory, context, native_input, at, timezone_name):
         materials.append(ContextContribution("memory:legacy:" + item["id"], "memory", "historical_memory",
             ContributionState.READY, payload))
     return tuple(materials)
+
+
+_PRIVATE_GROUP_SUMMARY_STUB = "角色与当前发言者近期有私聊互动。"
+
+
+def _classify_cross_window_payload(scope_kind, payload_text: str) -> str:
+    """Classify PC V2 cross-window awareness material coverage for downstream dedup."""
+    if not isinstance(payload_text, str) or not payload_text.strip():
+        return "none"
+    if scope_kind is ScopeKind.GROUP:
+        return "signal_only"
+    try:
+        doc = json.loads(payload_text)
+    except (TypeError, ValueError):
+        return "signal_only"
+    if not isinstance(doc, Mapping) or not doc:
+        return "none"
+    if (doc.get("recent_group_activity")
+            or doc.get("continuity")
+            or doc.get("recent_together_activity")):
+        # Awareness carries compact 96-char snippets, never full multi-turn transcripts.
+        return "snippet_no_reply"
+    return "signal_only"
 
 
 def _cross_window_section(messages, context, at, current_text="", *, input_at=None, **options):
@@ -1253,6 +1278,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 local_day=pin_day,
                 section=section_name,
                 loader=lambda: live_text,
+                active_ids=live.pin_member_ids if isinstance(live, _MaterialSection) else None,
             )
             if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
                 deferred_delta.append(live)
@@ -1327,10 +1353,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     optional("person_card", lambda card=dynamic_card: _material_section(
                         "当前相识资料", "", (card,)),
                         stable=False)
+    cross_window_coverage = "none"
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
+        pgc_clean = private_group_context.strip()
+        cross_window_coverage = "signal_only" if pgc_clean == _PRIVATE_GROUP_SUMMARY_STUB else "full_turns"
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
-                 + private_group_context.strip())
+                 + pgc_clean)
     def account_link_context():
         from companion_v2.relationships.account_link_context import linked_context
         return linked_context(application, context, at=at,
@@ -1338,15 +1367,26 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     optional("account_links", account_link_context)
     def cross_window_context_section():
+        nonlocal cross_window_coverage
         try:
             settings = perception_settings() if context.scope.kind is ScopeKind.PRIVATE else PERCEPTION_DEFAULTS
         except Exception:
             settings = PERCEPTION_DEFAULTS
-        return _cross_window_section(
-            messages, context, at, getattr(native_input, "text", ""),
+        owner = getattr(messages, "cross_window_context", None)
+        if owner is None:
+            return ""
+        material = owner.contribution(
+            context, at, current_text=getattr(native_input, "text", ""),
             input_at=_input_received_at(native_input, at),
             **awareness_context_options(settings, non_default_only=True),
         )
+        if material is None:
+            return ""
+        if cross_window_coverage != "full_turns":
+            detected = _classify_cross_window_payload(context.scope.kind, getattr(material, "payload", "") or "")
+            if detected == "snippet_no_reply" or (detected == "signal_only" and cross_window_coverage == "none"):
+                cross_window_coverage = detected
+        return _material_section("跨窗口在场", CROSS_WINDOW_INSTRUCTION, (material,))
 
     optional("cross_window", cross_window_context_section)
     optional("knowledge_reference", lambda: _material_section("角色知识资料", system_text("knowledge", KNOWLEDGE_INSTRUCTION),
@@ -1727,11 +1767,16 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 ready_material = _ready(material)
                 if not ready_material:
                     return ""
-                return _material_section(
+                section = _material_section(
                     title, instruction, ready_material,
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                     transform=normalize_pinned_timestamps,
                 )
+                if section_name == "self_review":
+                    # The owner already rechecks expiry, withdrawal and evidence on every turn.
+                    # Keep identifiers out of the prompt and compare them before reusing a pin.
+                    return replace(section, pin_member_ids=frozenset(item.contribution_id for item in ready_material))
+                return section
 
             _pin_static_section(
                 section_name,
@@ -2252,6 +2297,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                if key in prompt_overrides},
         message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
         message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
+        cross_window_coverage=cross_window_coverage,
     )
 
 

@@ -3780,6 +3780,7 @@ class UnifiedCompanionExtensionAPI:
                 "register_rollback_extras",
                 "context_provider_stability",
                 "register_extension",
+                "get_extension_target",
                 "negotiate_cep",
                 "record_external_album_image",
                 "submit_extension_media_moment",

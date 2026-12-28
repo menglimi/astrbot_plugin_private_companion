@@ -19,6 +19,7 @@ from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.secret_mask import mask_proxy_url, mask_secret
 
 from .management_identity import current_request_username, require_management_operator
 from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
@@ -598,6 +599,7 @@ class HostOptionsWebAPI:
                    "user_id": balance_user_id if plugin_source else "",
                    "value_divisor": str(balance_divisor) if plugin_source else NEWAPI_DEFAULT_DIVISOR,
                    "has_api_key": bool(balance_key),
+                   "api_key_hint": mask_secret(balance_key) if balance_key else "",
                    **balance_provider_choices(getattr(self.controller, "context", None)),
                    "advanced_from_astrbot": balance_config.get("advanced_from_astrbot", False),
                    "advanced_provider_id": balance_config.get("advanced_provider_id", ""),
@@ -605,9 +607,12 @@ class HostOptionsWebAPI:
                    "advanced_base_url": balance_config.get("advanced_base_url", ""),
                    "advanced_script": balance_config.get("advanced_script", ""),
                    "has_advanced_api_key": bool(balance_config.get("advanced_api_key")),
+                   "advanced_api_key_hint": mask_secret(balance_config.get("advanced_api_key", "")),
                    "has_advanced_access_token": bool(balance_config.get("advanced_access_token")),
+                   "advanced_access_token_hint": mask_secret(balance_config.get("advanced_access_token", "")),
                    "advanced_user_id": balance_config.get("advanced_user_id", ""),
                    "has_advanced_proxy_url": bool(balance_config.get("advanced_proxy_url")),
+                   "advanced_proxy_url_hint": mask_proxy_url(balance_config.get("advanced_proxy_url", "")),
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "group_tool_budget": group_tool_budget,

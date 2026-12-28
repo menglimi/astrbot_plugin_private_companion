@@ -163,6 +163,139 @@ window.CompanionModelsPage = (() => {
     if (event.isPrimary === false) return false;
     return true;
   }
+  const SECRET_EYE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>';
+  const SECRET_EYE_OFF_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>';
+
+  function secretPillState({ saved = false, hint = "", draft = "", clear = false, kind = "key" } = {}) {
+    if (clear) {
+      return {
+        cls: "is-warn",
+        text: kind === "proxy" ? "⚠ 保存后清除代理" : "⚠ 保存后清除",
+      };
+    }
+    if (String(draft || "").trim()) {
+      return {
+        cls: "is-pending",
+        text: kind === "proxy" ? "● 待保存新配置 · 点击保存生效" : "● 待保存新密钥 · 点击保存生效",
+      };
+    }
+    if (saved) {
+      const cleanHint = String(hint || "").trim();
+      return {
+        cls: "is-saved",
+        text: cleanHint ? `✓ 已保存 · ${cleanHint}` : "✓ 已保存",
+      };
+    }
+    return { cls: "is-empty", text: "未配置" };
+  }
+  function secretPillMarkup(opts, pillId, extraClass = "") {
+    const st = secretPillState(opts);
+    const cls = ["model-secret-pill", extraClass, st.cls].filter(Boolean).join(" ");
+    return `<span class="${cls}" data-secret-pill="${esc(pillId)}">${esc(st.text)}</span>`;
+  }
+  function secretPlaceholderText({ saved = false, hint = "", emptyText = "请输入" } = {}) {
+    if (!saved) return emptyText;
+    const cleanHint = String(hint || "").trim();
+    return cleanHint ? `已保存（${cleanHint}）· 留空保留` : "已保存 · 留空保留";
+  }
+  function secretEyeMarkup(eyeId, { hasDraft = false, revealed = false, disabled = false } = {}) {
+    const isShown = Boolean(revealed && hasDraft && !disabled);
+    const hideAttr = (!hasDraft || disabled) ? " hidden" : "";
+    return `<button type="button" class="model-secret-eye" data-secret-eye="${esc(eyeId)}" aria-label="${isShown ? "隐藏刚输入的密钥" : "显示刚输入的密钥"}" aria-pressed="${isShown ? "true" : "false"}" title="${isShown ? "隐藏草稿" : "核对刚输入的密钥"}"${hideAttr}>${isShown ? SECRET_EYE_OFF_ICON : SECRET_EYE_ICON}</button>`;
+  }
+  function secretRevealedSet(s) {
+    if (!s) return new Set();
+    if (!(s.revealedSecrets instanceof Set)) s.revealedSecrets = new Set();
+    return s.revealedSecrets;
+  }
+  function syncSecretLiveUi(s, pillId, opts, { eyeId = "", inputEl = null } = {}) {
+    const st = secretPillState(opts);
+    const hasDraft = String(opts?.draft || "").length > 0;
+    const pillNode = root?.querySelector?.(`[data-secret-pill="${cssEscape(pillId)}"]`);
+    if (pillNode) {
+      pillNode.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+      pillNode.classList.add(st.cls);
+      pillNode.textContent = st.text;
+    }
+    if (eyeId) {
+      const revealed = secretRevealedSet(s);
+      if (!hasDraft && revealed.has(eyeId)) {
+        revealed.delete(eyeId);
+        if (inputEl && inputEl.type !== "password") inputEl.type = "password";
+      }
+      const eyeBtn = root?.querySelector?.(`[data-secret-eye="${cssEscape(eyeId)}"]`);
+      if (eyeBtn) {
+        const isShown = Boolean(revealed.has(eyeId) && hasDraft && !inputEl?.disabled);
+        eyeBtn.hidden = !hasDraft || Boolean(inputEl?.disabled);
+        const nextFlag = String(isShown);
+        if (eyeBtn.dataset.eyeShown !== nextFlag) {
+          eyeBtn.dataset.eyeShown = nextFlag;
+          eyeBtn.setAttribute("aria-pressed", nextFlag);
+          eyeBtn.setAttribute("aria-label", isShown ? "隐藏刚输入的密钥" : "显示刚输入的密钥");
+          eyeBtn.title = isShown ? "隐藏草稿" : "核对刚输入的密钥";
+          eyeBtn.innerHTML = isShown ? SECRET_EYE_OFF_ICON : SECRET_EYE_ICON;
+        }
+      }
+    }
+    return Boolean(pillNode);
+  }
+  function toggleSecretEye(s, eyeBtn) {
+    const eyeId = eyeBtn?.dataset?.secretEye;
+    if (!eyeId || eyeBtn.hidden || eyeBtn.disabled) return false;
+    const wrap = eyeBtn.closest?.(".model-secret-input-wrap");
+    const inputEl = wrap?.querySelector?.("input");
+    if (!inputEl || !inputEl.value) return false;
+    const revealed = secretRevealedSet(s);
+    const nextShown = !revealed.has(eyeId);
+    if (nextShown) revealed.add(eyeId);
+    else revealed.delete(eyeId);
+    inputEl.type = nextShown ? "text" : "password";
+    eyeBtn.dataset.eyeShown = String(nextShown);
+    eyeBtn.setAttribute("aria-pressed", String(nextShown));
+    eyeBtn.setAttribute("aria-label", nextShown ? "隐藏刚输入的密钥" : "显示刚输入的密钥");
+    eyeBtn.title = nextShown ? "隐藏草稿" : "核对刚输入的密钥";
+    eyeBtn.innerHTML = nextShown ? SECRET_EYE_OFF_ICON : SECRET_EYE_ICON;
+    inputEl.focus?.({ preventScroll: true });
+    return true;
+  }
+  function imageOpenAiBareUrlHint(item) {
+    if (!item || imageEffectivePlatform(item) !== "openai") return "";
+    const raw = String(item.base_url || "").trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname) return "";
+      if (parsed.pathname === "" || parsed.pathname === "/") {
+        return `多数中转站 OpenAI 兼容地址需包含 /v1，如 ${parsed.origin}/v1（未带路径时会直接请求 /images/generations）`;
+      }
+    } catch {}
+    return "";
+  }
+  function syncImageUrlHintLive(base, item) {
+    const slot = root?.querySelector?.(`[data-img-url-hint="${cssEscape(base)}"]`);
+    if (!slot) return false;
+    const hint = imageOpenAiBareUrlHint(item);
+    slot.textContent = hint;
+    slot.hidden = !hint;
+    return true;
+  }
+  function syncImageRouteMetaLive(i, ref, item) {
+    const card = root?.querySelector?.(`[data-img-route-card="${cssEscape(ref)}"]`);
+    if (!card) return false;
+    const host = card.querySelector(".model-img-route-host");
+    if (host) {
+      host.textContent = imageRouteHost(item?.base_url);
+      host.title = String(item?.base_url || "");
+    }
+    const supportEl = card.querySelector(".model-img-route-support");
+    if (supportEl && i.configDraft) {
+      const support = imageRouteAvailable(i.configDraft, ref, imageCurrentOperation(i));
+      supportEl.textContent = support;
+      supportEl.className = `model-img-route-support ${imageRouteSupportTone(support)}`;
+    }
+    return true;
+  }
+
   function renderAfterChange() {
     if (deferChangeRender) {
       deferredRenderPending = true;
@@ -4751,7 +4884,7 @@ window.CompanionModelsPage = (() => {
     }
     return value === undefined || value === null ? "" : value;
   };
-  const ttsField = (field, values) => {
+  const ttsField = (field, values, itemId = "", v = null) => {
     const attr = `data-tts-field="${esc(field.key)}"`;
     if (field.type === "bool") return `<label class="model-fd"><span class="model-cap">${esc(field.label)}</span>
       <label class="model-switch"><input type="checkbox" ${attr} ${values[field.key] ? "checked" : ""}><i></i></label></label>`;
@@ -4761,8 +4894,20 @@ window.CompanionModelsPage = (() => {
       return `<label class="model-fd"><span class="model-cap">${esc(field.label)}${field.hint ? ` <em>${esc(field.hint)}</em>` : ""}</span>
         <select ${attr}>${field.options.map(option => `<option value="${esc(option.value)}" ${String(option.value) === current ? "selected" : ""}>${esc(option.label)}</option>`).join("")}${current && !known ? `<option value="${esc(current)}" selected>${esc(current)} · 当前值</option>` : ""}</select></label>`;
     }
-    if (field.secret) return `<label class="model-fd"><span class="model-cap">${esc(field.label)} <em>${field.set ? "已配置 · 留空表示保留" : "未配置"}</em></span>
-      <input type="password" ${attr} value="${esc(values[field.key] || "")}" placeholder="${field.set ? "已配置，留空表示保留" : "请输入"}" autocomplete="new-password"></label>`;
+    if (field.secret) {
+      const draftVal = String(values[field.key] || "");
+      const clearFlag = Boolean(values["clear_" + field.key]);
+      const pillId = `tts.${itemId}.${field.key}`;
+      const revealed = secretRevealedSet(state).has(pillId) && Boolean(draftVal) && !clearFlag;
+      const hint = String(field.secret_hint || "");
+      const placeholder = secretPlaceholderText({ saved: Boolean(field.set), hint, emptyText: "请输入" });
+      const pill = secretPillMarkup({ saved: Boolean(field.set), hint, draft: draftVal, clear: clearFlag }, pillId);
+      const disabled = Boolean(v?.ttsBusy || clearFlag);
+      return `<div class="model-fd model-secret-fd"><label class="model-secret-label" for="tts-secret-${esc(itemId)}-${esc(field.key)}"><span class="model-cap">${esc(field.label)}</span>${pill}</label>
+        <div class="model-secret-input-wrap"><input id="tts-secret-${esc(itemId)}-${esc(field.key)}" type="${revealed ? "text" : "password"}" ${attr} value="${esc(draftVal)}" placeholder="${esc(placeholder)}" autocomplete="new-password"${disabled ? " disabled" : ""}>${secretEyeMarkup(pillId, { hasDraft: Boolean(draftVal), revealed, disabled })}</div>
+        ${field.set ? `<label class="model-secret-clear-row"><input type="checkbox" data-tts-clear-secret="${esc(field.key)}"${clearFlag ? " checked" : ""}${v?.ttsBusy ? " disabled" : ""}><span>保存后清除已保存密钥</span></label>` : ""}
+      </div>`;
+    }
     const hint = field.hint ? ` <em>${esc(field.hint)}</em>` : "";
     if (field.type === "object" || field.type === "list") return `<label class="model-fd"><span class="model-cap">${esc(field.label)}${hint}</span>
       <textarea ${attr} rows="6" spellcheck="false">${esc(ttsFieldValue(field, values[field.key]))}</textarea></label>`;
@@ -4788,7 +4933,7 @@ window.CompanionModelsPage = (() => {
      const fieldGroups = [["connection", "连接与凭据"], ["voice", "模型与音色"], ["advanced", "高级参数"]];
      const fieldMarkup = fieldGroups.map(([group, label]) => {
        const groupFields = fields.filter(field => (field.group || "advanced") === group);
-       return groupFields.length ? `<section class="model-tts-group"><h4>${label}</h4><div class="model-tts-fields">${groupFields.map(field => ttsField(field, values)).join("")}</div></section>` : "";
+       return groupFields.length ? `<section class="model-tts-group"><h4>${label}</h4><div class="model-tts-fields">${groupFields.map(field => ttsField(field, values, item?.id || "", v)).join("")}</div></section>` : "";
      }).join("");
      const testResult = item ? v.ttsTestResults?.[item.id] : null;
      return `<div class="model-card tts-editor"><div class="model-phead"><div class="model-grow"><span class="model-eb">连接管理</span><h3>语音服务配置</h3></div>
@@ -4855,7 +5000,11 @@ window.CompanionModelsPage = (() => {
       } else {
         data = await api("POST", path + "/tts/providers/update", {provider_id: item.id, values}, 30000);
         if (!current(ticket, s)) return;
-        v.catalog = data; delete v.editorValues[item.id]; v.bad = false; v.notice = "语音服务配置已保存，并已写入 AstrBot。";
+        v.catalog = data; delete v.editorValues[item.id];
+        for (const key of [...secretRevealedSet(s)]) {
+          if (key.startsWith(`tts.${item.id}.`)) secretRevealedSet(s).delete(key);
+        }
+        v.bad = false; v.notice = "语音服务配置已保存，并已写入 AstrBot。";
         modelsEmitConfigChanged({ domain: "voice", group: VOICE_CONFIG_GROUP, voice: true, catalogUpdated: true });
         try { window.dispatchEvent?.(new Event("companion:catalogs-updated")); } catch {}
       }
@@ -5363,9 +5512,31 @@ window.CompanionModelsPage = (() => {
       return;
     }
     if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; voiceSyncSaveButton(v); if (event.type === "change") renderAfterChange(); return; }
+    if (t.matches("[data-tts-clear-secret]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
+      const values = ttsValues(v, item), key = t.dataset.ttsClearSecret;
+      values["clear_" + key] = t.checked;
+      if (t.checked) {
+        values[key] = "";
+        secretRevealedSet(s).delete(`tts.${item.id}.${key}`);
+      }
+      if (event.type === "change") renderAfterChange();
+      return; }
     if (t.matches("[data-tts-field]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       const values = ttsValues(v, item), key = t.dataset.ttsField;
+      const fieldDef = (item.fields || []).find(f => f.key === key);
       values[key] = t.type === "checkbox" ? t.checked : (t.type === "number" && Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : t.value);
+      if (fieldDef?.secret) {
+        if (String(values[key] || "").trim()) values["clear_" + key] = false;
+        const pillId = `tts.${item.id}.${key}`;
+        const updated = syncSecretLiveUi(s, pillId, {
+          saved: Boolean(fieldDef.set),
+          hint: fieldDef.secret_hint || "",
+          draft: values[key],
+          clear: Boolean(values["clear_" + key]),
+        }, { eyeId: pillId, inputEl: t });
+        if (event.type === "change" && !updated) renderAfterChange();
+        return;
+      }
       if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-enable]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       ttsValues(v, item).enable = t.checked; if (event.type === "change") renderAfterChange(); return; }
@@ -5701,7 +5872,7 @@ window.CompanionModelsPage = (() => {
     astrbot_provider_id: String(data.astrbot_provider_id ?? ""),
     request_format: data.request_format || "native", remote_model: String(data.remote_model ?? ""),
     endpoint: String(data.endpoint ?? ""), local_model_path: String(data.local_model_path ?? ""),
-    api_key: "", proxy: String(data.proxy ?? ""),
+    api_key: "", clear_api_key: false, proxy: String(data.proxy ?? ""),
     timeout_seconds: Number.isFinite(Number(data.timeout_seconds)) ? Math.max(1, Math.min(300, Number(data.timeout_seconds))) : 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
@@ -5723,6 +5894,7 @@ window.CompanionModelsPage = (() => {
     fallback_astrbot_provider_id: String(data.fallback_astrbot_provider_id ?? ""),
     fallback_endpoint: String(data.fallback_endpoint ?? ""),
     fallback_api_key: "",
+    clear_fallback_api_key: false,
     fallback_remote_model: String(data.fallback_remote_model ?? ""),
     custom_headers_text: layaCustomHeadersText(data.custom_headers),
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
@@ -5750,7 +5922,9 @@ window.CompanionModelsPage = (() => {
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
     if (l.draft.api_key) changes.api_key = l.draft.api_key;
+    else if (l.draft.clear_api_key && l.data.api_key_set) changes.clear_api_key = true;
     if (l.draft.fallback_api_key) changes.fallback_api_key = l.draft.fallback_api_key;
+    else if (l.draft.clear_fallback_api_key && l.data.fallback_api_key_set) changes.clear_fallback_api_key = true;
     if (String(l.draft.custom_headers_text ?? "").trim() !== saved.custom_headers_text) {
       const parsed = layaParseCustomHeaders(l.draft.custom_headers_text);
       if (parsed.ok) changes.custom_headers = parsed.value;
@@ -5828,7 +6002,10 @@ window.CompanionModelsPage = (() => {
        「保持原值」。 */
     const ticket = version, changes = {...rawChanges, proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
     try { const data = await api("POST", path + "/laya/save", {revision: l.data.revision, changes}); if (!current(ticket, s)) return;
-      l.data = data; l.draft = layaDraftFrom(data); l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。";
+      l.data = data; l.draft = layaDraftFrom(data);
+      secretRevealedSet(s).delete("laya.api_key");
+      secretRevealedSet(s).delete("laya.fallback_api_key");
+      l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。";
       modelsEmitConfigChanged({ domain: "laya", group: "laya" });
       l._epoch = productMutationEpoch(); }
     catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "Laya 配置保存未完成。"); }
@@ -6295,6 +6472,23 @@ window.CompanionModelsPage = (() => {
       ...(astrbotMissing ? [[chosen, `${chosen} · 当前未加载`]] : []),
     ];
   }
+  function layaSecretField(l, key, label, emptyHint, emptyPlaceholder = "按服务端要求填写") {
+    const clearKey = `clear_${key}`;
+    const saved = Boolean(l.data?.[`${key}_set`]);
+    const hint = String(l.data?.[`${key}_hint`] || "");
+    const draftVal = String(l.draft?.[key] ?? "");
+    const clearFlag = Boolean(l.draft?.[clearKey]);
+    const disabled = Boolean(l.loading || l.busy);
+    const inputDisabled = disabled || clearFlag;
+    const pillId = `laya.${key}`;
+    const revealed = secretRevealedSet(state).has(pillId) && Boolean(draftVal) && !inputDisabled;
+    const pill = secretPillMarkup({ saved, hint, draft: draftVal, clear: clearFlag }, pillId);
+    const placeholder = secretPlaceholderText({ saved, hint, emptyText: emptyPlaceholder });
+    const helpText = saved
+      ? "输入新密钥会替换当前密钥，留空保留原密钥。"
+      : emptyHint;
+    return `<div class="model-fd model-laya-fd model-secret-fd"><span class="model-laya-label"><label for="laya-secret-${esc(key)}">${esc(label)}</label>${pill}</span><div class="model-laya-control"><div class="model-secret-input-wrap"><input id="laya-secret-${esc(key)}" type="${revealed ? "text" : "password"}" data-laya-field="${esc(key)}" value="${esc(draftVal)}" placeholder="${esc(placeholder)}" autocomplete="new-password"${inputDisabled ? " disabled" : ""}>${secretEyeMarkup(pillId, { hasDraft: Boolean(draftVal), revealed, disabled: inputDisabled })}</div></div>${helpText ? `<small class="model-laya-help">${esc(helpText)}</small>` : ""}${saved ? `<label class="model-secret-clear-row"><input type="checkbox" data-laya-field="${esc(clearKey)}"${clearFlag ? " checked" : ""}${disabled ? " disabled" : ""}><span>保存后清除已保存密钥</span></label>` : ""}</div>`;
+  }
   function layaFallbackConnFieldsMarkup(l) {
     const fallbackMode = String(l.draft?.fallback_mode || "");
     if (fallbackMode === "astrbot") {
@@ -6307,7 +6501,7 @@ window.CompanionModelsPage = (() => {
       );
     }
     if (fallbackMode) {
-      return `${layaField(l, "fallback_endpoint", "备用服务地址", "主通道故障时自动接管；同样支持末尾 / 原路径直连")}${layaField(l, "fallback_api_key", "备用 API Key", l.data?.fallback_api_key_set ? "已配置；留空保留现有密钥" : "按备用服务端要求填写", "password")}${layaField(l, "fallback_remote_model", "备用判断模型名", "留空沿用该协议默认模型名")}`;
+      return `${layaField(l, "fallback_endpoint", "备用服务地址", "主通道故障时自动接管；同样支持末尾 / 原路径直连")}${layaSecretField(l, "fallback_api_key", "备用 API Key", "按备用服务端要求填写；留空表示不鉴权", "按备用服务端要求填写")}${layaField(l, "fallback_remote_model", "备用判断模型名", "留空沿用该协议默认模型名")}`;
     }
     return "";
   }
@@ -6448,7 +6642,7 @@ window.CompanionModelsPage = (() => {
             <div><h4>服务连接</h4><span>选择接入协议并填写端点、鉴权与判断模型</span></div>
             ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : mode === "gemini_decision" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="gemini_decision" ${disabled ? "disabled" : ""}>填入 Google Gemini 官方</button></div>` : ""}
           </header>
-          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne / 星桥 /v1/decisions/）、OpenAI 兼容网关、Workers AI 或 Google Gemini Decision" : "远程 HTTP 服务走 SystemOne（支持末尾 / 原路径直连，如星桥 /v1/decisions/）与 Google Gemini Decision；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne / 星桥 /v1/decisions/）、OpenAI 兼容网关、Workers AI 或 Google Gemini Decision" : "远程 HTTP 服务走 SystemOne（支持末尾 / 原路径直连，如星桥 /v1/decisions/）与 Google Gemini Decision；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaSecretField(l, "api_key", "API Key", mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "按服务端要求填写") : ""}${modelField}</div>
           ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
           <div data-laya-protocol-alert-slot style="display:contents">${layaProtocolAlert(l, mode)}</div>
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
@@ -6599,6 +6793,29 @@ window.CompanionModelsPage = (() => {
       if (rangeEl) rangeEl.value = String(clamped);
       const pillEl = root?.querySelector?.(`[data-laya-rec="${key}"]`);
       if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
+    }
+    if (key === "api_key" || key === "fallback_api_key") {
+      const clearKey = `clear_${key}`;
+      if (String(value || "").trim()) l.draft[clearKey] = false;
+      const pillId = `laya.${key}`;
+      syncSecretLiveUi(s, pillId, {
+        saved: Boolean(l.data?.[`${key}_set`]),
+        hint: l.data?.[`${key}_hint`] || "",
+        draft: l.draft[key],
+        clear: Boolean(l.draft[clearKey]),
+      }, { eyeId: pillId, inputEl: t });
+      layaSyncSaveButton(l);
+      return;
+    }
+    if (key === "clear_api_key" || key === "clear_fallback_api_key") {
+      const targetKey = key.slice(6);
+      if (value) {
+        l.draft[targetKey] = "";
+        secretRevealedSet(s).delete(`laya.${targetKey}`);
+      }
+      layaSyncSaveButton(l);
+      if (event.type === "change") renderAfterChange();
+      return;
     }
     // request_format only applies to the remote slot; a hidden cloudflare
     // value would otherwise follow the user into the next mode.
@@ -6796,6 +7013,11 @@ window.CompanionModelsPage = (() => {
       for (const id of Object.keys(i.endpointTestKeys || {})) if (!known.has(id)) delete i.endpointTestKeys[id];
     }
     i.endpointTesting = null;
+    if (s?.revealedSecrets instanceof Set) {
+      for (const k of [...s.revealedSecrets]) {
+        if (k.startsWith("img.")) s.revealedSecrets.delete(k);
+      }
+    }
     i.config = data; i.configBase = JSON.parse(JSON.stringify(normalized));
     i.configDraft = JSON.parse(JSON.stringify(normalized));
     i.configTextBase = imageConfigText(normalized); i.configText = {...i.configTextBase};
@@ -7271,19 +7493,52 @@ window.CompanionModelsPage = (() => {
     const disable = disabled ? " disabled" : "";
     return `<label class="model-img-field"><span>${label}</span><input type="${type}" data-img-config-field="${esc(field)}" value="${esc(value ?? "")}" ${attrs}${disable}>${help ? `<small>${help}</small>` : ""}</label>`;
   }
+  function imageApiKeyStatus(item, pillId = "") {
+    return secretPillMarkup({
+      saved: Boolean(item?.api_key_set),
+      hint: item?.api_key_hint || "",
+      draft: item?.api_key || "",
+      clear: Boolean(item?.clear_api_key),
+      kind: "key",
+    }, pillId || "img.api_key", "model-img-key-status");
+  }
+  function imageApiKeyPlaceholder(item, emptyText) {
+    return secretPlaceholderText({
+      saved: Boolean(item?.api_key_set),
+      hint: item?.api_key_hint || "",
+      emptyText,
+    });
+  }
+  function imageSecretKeyField(label, fieldPath, item, emptyPlaceholder, emptyHelp, disabled = false) {
+    const draftVal = String(item?.api_key || "");
+    const clearFlag = Boolean(item?.clear_api_key);
+    const inputDisabled = Boolean(disabled || clearFlag);
+    const pillId = `img.${fieldPath}`;
+    const revealed = secretRevealedSet(state).has(pillId) && Boolean(draftVal) && !inputDisabled;
+    const pill = imageApiKeyStatus(item, pillId);
+    const placeholder = imageApiKeyPlaceholder(item, emptyPlaceholder);
+    const help = item?.api_key_set ? "输入新密钥会替换当前密钥，留空保留原密钥。" : emptyHelp;
+    return `<div class="model-img-field model-secret-fd"><span class="model-secret-label-row"><label for="img-secret-${esc(fieldPath)}">${esc(label)}</label>${pill}</span><div class="model-secret-input-wrap"><input id="img-secret-${esc(fieldPath)}" type="${revealed ? "text" : "password"}" data-img-config-field="${esc(fieldPath)}" value="${esc(draftVal)}" autocomplete="new-password" placeholder="${esc(placeholder)}"${inputDisabled ? " disabled" : ""}>${secretEyeMarkup(pillId, { hasDraft: Boolean(draftVal), revealed, disabled: inputDisabled })}</div>${help ? `<small>${help}</small>` : ""}</div>`;
+  }
+  function imageSwitchField(title, desc, fieldPath, checked, disabled = false) {
+    const copy = desc
+      ? `<span class="model-img-inline-copy"><strong>${esc(title)}</strong><small>${desc}</small></span>`
+      : `<span class="model-img-inline-copy"><strong>${esc(title)}</strong></span>`;
+    return `<label class="model-img-field model-img-inline">${copy}<span class="model-switch"><input type="checkbox" data-img-config-field="${esc(fieldPath)}"${checked ? " checked" : ""}${disabled ? " disabled" : ""}><i></i></span></label>`;
+  }
   function imageEndpointConnectionFields(i, item, base, disabled) {
     const option = value => `<option value="${value}"${item.platform === value ? " selected" : ""}>${IMAGE_PLATFORMS[value]}</option>`;
     const options = `<optgroup label="已接入协议">${["auto", "openai", "openrouter", "xai", "agnes", "sensenova", "minimax", "doubao"].map(option).join("")}</optgroup><optgroup label="待适配 · 可保留原配置">${["bailian", "modelscope", "gemini"].map(option).join("")}</optgroup>`;
     const headerKey = `headers.${item.id}`;
     const headerCount = item.custom_header_names?.length || 0;
     const headerPlaceholder = item.custom_headers_set ? `已保存 ${headerCount} 个请求头 · 留空保留` : "可选：填写服务商要求的自定义请求头";
-    const keyField = `${imageConfigField("API Key", `${base}.api_key`, "", "password",
-      `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "按服务商要求填写"}"`,
-      item.api_key_set ? "输入新密钥会替换当前密钥。" : "不要求鉴权时可留空。", disabled)}${item.api_key_set ?
-      `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${base}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
-    const headersField = `<label class="model-img-field model-img-json"><span>自定义请求头（JSON）</span><textarea rows="3" spellcheck="false" data-img-config-json="${esc(headerKey)}" placeholder="${esc(headerPlaceholder)}"${disabled ? " disabled" : ""}>${esc(i.configText?.[headerKey] || "")}</textarea><small>${item.custom_headers_set ? `已保存：${esc((item.custom_header_names || []).join("、"))}。` : "可留空。"}填写新对象会替换现有自定义请求头。</small></label>${item.custom_headers_set ?
-      `<label class="model-img-field model-img-inline"><span>请求头</span><span><input type="checkbox" data-img-config-field="${base}.clear_custom_headers"${item.clear_custom_headers ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存请求头</span></label>` : ""}`;
-    return `<label class="model-img-field"><span>协议</span><select data-img-config-field="${base}.platform"${disabled ? " disabled" : ""}>${options}</select><small>${esc(IMAGE_PROTOCOL_SUPPORT[item.platform] || "请按服务商文档选择")}</small></label>${imageConfigField("API 根地址", `${base}.base_url`, item.base_url, "url", 'placeholder="https://api.example.com/v1"', "可填根地址或完整 images 地址；查询参数会保留，不会重复拼接路径。", disabled)}${imageConfigField("超时秒数", `${base}.timeout_seconds`, item.timeout_seconds, "number", 'min="1" max="1800" step="1"', "本模型请求按此超时；任务等待预算取所有启用模型中的最长值（1–1800 秒），保存后下一次任务生效，正在执行的任务保持原时限。", disabled)}${keyField}${headersField}`;
+    const bareUrlHint = imageOpenAiBareUrlHint(item);
+    const urlField = `<label class="model-img-field"><span>API 根地址</span><input type="url" data-img-config-field="${esc(base)}.base_url" value="${esc(item.base_url ?? "")}" placeholder="https://api.example.com/v1"${disabled ? " disabled" : ""}><small>可填根地址或完整 images 地址；查询参数会保留，不会重复拼接路径。</small><small class="model-img-url-hint" data-img-url-hint="${esc(base)}" role="note"${bareUrlHint ? "" : " hidden"}>${esc(bareUrlHint)}</small></label>`;
+    const keyField = `${imageSecretKeyField("API Key", `${base}.api_key`, item, "按服务商要求填写", "不要求鉴权时可留空。", disabled)}${item.api_key_set ?
+      imageSwitchField("清除已保存密钥", "保存时移除当前密钥", `${base}.clear_api_key`, item.clear_api_key, disabled) : ""}`;
+    const headersField = `<label class="model-img-field model-img-json"><span>自定义请求头（JSON）</span><textarea rows="3" spellcheck="false" data-img-config-json="${esc(headerKey)}" data-img-headers-for="${base}" placeholder="${esc(headerPlaceholder)}"${disabled ? " disabled" : ""}>${esc(i.configText?.[headerKey] || "")}</textarea><small>${item.custom_headers_set ? `已保存：${esc((item.custom_header_names || []).join("、"))}。` : "可留空。"}填写新对象会替换现有自定义请求头。</small></label>${item.custom_headers_set ?
+      imageSwitchField("清除已保存请求头", "保存时移除自定义请求头", `${base}.clear_custom_headers`, item.clear_custom_headers, disabled) : ""}`;
+    return `<label class="model-img-field"><span>协议</span><select data-img-config-field="${base}.platform"${disabled ? " disabled" : ""}>${options}</select><small>${esc(IMAGE_PROTOCOL_SUPPORT[item.platform] || "请按服务商文档选择")}</small></label>${urlField}${imageConfigField("超时秒数", `${base}.timeout_seconds`, item.timeout_seconds, "number", 'min="1" max="1800" step="1"', "本模型请求按此超时；任务等待预算取所有启用模型中的最长值（1–1800 秒），保存后下一次任务生效，正在执行的任务保持原时限。", disabled)}${keyField}${headersField}`;
   }
   const IMAGE_ROUTE_TONES = ["#4f7f64", "#5b70a6", "#9a6a3d", "#795b96", "#a65353", "#3f7b89"];
   function imageRouteHost(value) {
@@ -7366,7 +7621,7 @@ window.CompanionModelsPage = (() => {
     const idleUnloadField = ref === "comfyui"
       ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
       : "";
-    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", `placeholder="${ref === "comfyui" ? "http://127.0.0.1:8188" : "http://127.0.0.1:7860"}"`, "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageSecretKeyField("API Key", `${ref}.api_key`, item, "可选", "", disabled)}${item.api_key_set ? imageSwitchField("清除已保存密钥", "保存时移除当前密钥", `${ref}.clear_api_key`, item.clear_api_key, disabled) : ""}`;
     const workflowSection = ref === "comfyui"
       ? `<fieldset class="model-schema-group"><legend>工作流</legend><div class="model-img-route-grid">${flowFields}</div></fieldset>`
       : flowFields;
@@ -7407,9 +7662,27 @@ window.CompanionModelsPage = (() => {
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
         <div class="model-img-policy-card" data-img-policy-card><label class="model-img-policy-row"><span class="model-switch"><input type="checkbox" data-img-config-field="content_policy_fallback"${config.content_policy_fallback ? " checked" : ""}${locked ? " disabled" : ""} aria-label="内容审核退回时自动切换异构备用路线"><i></i></span><span class="model-img-policy-copy"><strong>内容审核退回时自动切换异构备用路线</strong><small>开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。</small></span></label></div>
-        <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
-          <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
-          ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw" data-collapsible-id="models.image-legacy-raw"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-legacy-raw", false) : ""}><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+        <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid">${(() => {
+          const net = config.network || {};
+          const draftProxy = String(net.download_proxy || "");
+          const clearProxy = Boolean(net.clear_download_proxy);
+          const proxyDisabled = Boolean(locked || clearProxy);
+          const proxyPill = secretPillMarkup({
+            saved: Boolean(net.download_proxy_set),
+            hint: net.download_proxy_hint || "",
+            draft: draftProxy,
+            clear: clearProxy,
+            kind: "proxy",
+          }, "img.network.download_proxy", "model-img-key-status");
+          const proxyPlaceholder = secretPlaceholderText({
+            saved: Boolean(net.download_proxy_set),
+            hint: net.download_proxy_hint || "",
+            emptyText: "可选，例如 http://127.0.0.1:7890",
+          });
+          return `<div class="model-img-field model-secret-fd"><span class="model-secret-label-row"><label for="img-network-download-proxy">图片下载代理</label>${proxyPill}</span><input id="img-network-download-proxy" type="url" data-img-config-field="network.download_proxy" value="${esc(draftProxy)}" placeholder="${esc(proxyPlaceholder)}" autocomplete="off"${proxyDisabled ? " disabled" : ""}><small>${net.download_proxy_set ? "输入新代理会替换当前代理，留空保留已保存代理。" : "可选，支持 http:// 或 https:// 代理地址。"}</small></div>`;
+        })()}${imageSwitchField("继承环境代理", "", "network.use_environment_proxy", config.network?.use_environment_proxy, locked)}
+          ${imageSwitchField("生图提交也使用图片代理", "", "network.proxy_api_requests", config.network?.proxy_api_requests, locked)}
+          ${config.network?.download_proxy_set ? imageSwitchField("清除已保存代理", "保存时移除图片下载代理", "network.clear_download_proxy", config.network?.clear_download_proxy, locked) : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(legacyLabel || config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw" data-collapsible-id="models.image-legacy-raw"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-legacy-raw", false) : ""}><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -7463,10 +7736,33 @@ window.CompanionModelsPage = (() => {
       const key = keys.at(-1), value = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? "" : Number(t.value)) : t.value;
       target[key] = value;
       i.configBad = false; i.configNotice = "";
-      if (key === "clear_api_key" && value) target.api_key = "";
+      const fieldPath = t.dataset.imgConfigField;
+      if (key === "clear_api_key" && value) {
+        target.api_key = "";
+        secretRevealedSet(s).delete(`img.${keys.slice(0, -1).join(".")}.api_key`);
+      }
       if (key === "api_key" && value) target.clear_api_key = false;
       if (key === "clear_download_proxy" && value) target.download_proxy = "";
       if (key === "download_proxy" && value) target.clear_download_proxy = false;
+      if (key === "api_key" || key === "download_proxy") {
+        const pillId = `img.${fieldPath}`;
+        const updated = syncSecretLiveUi(s, pillId, {
+          saved: Boolean(key === "api_key" ? target.api_key_set : target.download_proxy_set),
+          hint: (key === "api_key" ? target.api_key_hint : target.download_proxy_hint) || "",
+          draft: target[key] || "",
+          clear: Boolean(key === "api_key" ? target.clear_api_key : target.clear_download_proxy),
+          kind: key === "download_proxy" ? "proxy" : "key",
+        }, { eyeId: key === "api_key" ? pillId : "", inputEl: t });
+        imageConfigSaveState(i);
+        if (event.type === "change" && !updated) renderAfterChange();
+        return;
+      }
+      if (keys[0] === "endpoints" && key === "base_url") {
+        syncImageUrlHintLive(keys.slice(0, -1).join("."), target);
+        if (target?.id) syncImageRouteMetaLive(i, `online:${target.id}`, target);
+        imageConfigSaveState(i);
+        return;
+      }
       if (event.type === "change") { imageConfigSaveState(i); renderAfterChange(); } else imageConfigSaveState(i);
       return;
     }
@@ -9678,6 +9974,8 @@ window.CompanionModelsPage = (() => {
     deferredRenderPending = false;
     if (window.CompanionWorkbench.scopeHintClick(event)) return;
     const s = state; if (!s || !root?.isConnected) return;
+    const eyeBtn = event.target.closest?.("[data-secret-eye]");
+    if (eyeBtn) { toggleSecretEye(s, eyeBtn); return; }
     const tab = event.target.closest("[data-model-tab]");
     if (tab) { selectTab(tab.dataset.modelTab); return; }
     if (s.tab === "voice") voiceClick(s, event);

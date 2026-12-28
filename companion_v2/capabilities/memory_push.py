@@ -237,18 +237,39 @@ async def push_memory(port, record: MemoryPushRecord) -> str | None:
     return result if isinstance(result, str) and result else None
 
 
+def push_bot_identity_metadata(scope) -> tuple[str, list[tuple[str, str]]]:
+    """Build non-conflicting owner/bot/v2_derived metadata pairs from a ScopeRef."""
+
+    platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
+    account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
+    v2_derived_bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+    platform_norm = platform.casefold()
+    concrete_account_id = (
+        account_id
+        if (
+            account_id
+            and account_id.casefold() != platform_norm
+            and not account_id.casefold().startswith("bot-")
+            and account_id.casefold() != "staging-bot"
+        )
+        else ""
+    )
+    effective_bot_id = concrete_account_id or v2_derived_bot_id
+    pairs: list[tuple[str, str]] = []
+    if effective_bot_id:
+        pairs.append(("owner_bot_id", effective_bot_id))
+        pairs.append(("bot_id", effective_bot_id))
+    if v2_derived_bot_id:
+        pairs.append(("v2_derived_bot_id", v2_derived_bot_id))
+    return effective_bot_id, pairs
+
+
 def _context_push_identity(context):
     scope = getattr(context, "scope", None)
     role = getattr(getattr(context, "role_binding", None), "role", None)
     platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
-    owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
-    bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+    owner_bot_id, meta = push_bot_identity_metadata(scope)
     role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
-    meta = []
-    if owner_bot_id:
-        meta.append(("owner_bot_id", owner_bot_id))
-    if bot_id:
-        meta.append(("bot_id", bot_id))
     if role_id:
         meta.append(("role_id", role_id))
     ctx_or_none = context if isinstance(context, TaskContext) else None
@@ -453,6 +474,7 @@ __all__ = [
     "build_dream_fragment_push_record",
     "build_generated_photo_push_record",
     "build_qzone_life_post_push_record",
+    "push_bot_identity_metadata",
     "push_memory",
     "push_memory_id",
     "resolve_push_user_name",

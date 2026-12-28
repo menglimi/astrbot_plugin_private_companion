@@ -13,7 +13,8 @@ runInNewContext(script, {window:host});
 const fields = host.CompanionCepAuthorization.searchEntries();
 
 test("每项扩展权限在冷启动时都有唯一的完整键和明确的开关", () => {
-  assert.equal(fields.length, 15);
+  assert.equal(fields.length, 16);
+  assert.ok(fields.some(row => row.field === "afterglow.record"), "must include afterglow.record");
   assert.equal(new Set(fields.map(row => row.path)).size, fields.length);
   for (const {path, field, location, label} of fields) {
     assert.equal(path, "cep." + field);
@@ -237,7 +238,7 @@ test("单扩展自动选中、三组中文卡片、弱化英文键、一键勾�
   const chooser = page.locator(".cep-plugin select");
   assert.equal(await chooser.inputValue(), "astrbot_plugin_map_companion");
 
-  // 2. Three intuitive Chinese groups (4 basic + 7 interactive + 4 sensitive = 15), no raw English field IDs visible.
+  // 2. Three intuitive Chinese groups (4 basic + 8 interactive incl. afterglow.record + 4 sensitive = 16), no raw English field IDs visible.
   const sections = await page.locator(".cep-section").evaluateAll(nodes => nodes.map(node => ({
     group: node.dataset.cepGroup,
     title: node.querySelector("h4")?.textContent?.trim(),
@@ -246,7 +247,7 @@ test("单扩展自动选中、三组中文卡片、弱化英文键、一键勾�
   })));
   assert.deepEqual(sections.map(s => [s.group, s.title, s.count]), [
     ["basic", "基础生活同频", 4],
-    ["interactive", "进阶互动", 7],
+    ["interactive", "进阶互动", 8],
     ["sensitive", "定位、外发与付费", 4],
   ]);
   const allVisibleText = sections.map(s => s.visibleText).join("\n");

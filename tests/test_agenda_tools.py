@@ -61,6 +61,25 @@ class AgendaToolTests(unittest.TestCase):
         session = AgendaRoleSession(self.runtime, request=request, target=TARGET, audience=audience, now=clock.now, sources=sources)
         return session, clock
 
+    def test_memo_list_after_uses_last_item_across_pin_boundary(self):
+        self.create(memo_id="a").unwrap()
+        self.create(memo_id="z").unwrap()
+        self.change("pin", memo_id="z").unwrap()
+        session, _ = self.session()
+
+        def page(call_id, **params):
+            result = session.execute(call_id=call_id, action="agenda.memo",
+                                     arguments={"action": "list", "limit": 1, **params}).unwrap()
+            return json.loads(result.payload_json)
+
+        first = page("first")[0]
+        self.assertEqual(first["memo_id"], "z")
+        after = {key: first[key] for key in ("pinned", "memo_id")}
+        self.assertEqual(page("next", after=after)[0]["memo_id"], "a")
+        for i, invalid in enumerate(({}, json.dumps(after), {**after, "pinned": 1},
+                                     {**after, "memo_id": ""}, {**after, "extra": 1})):
+            self.assertEqual(page(f"bad-{i}", after=invalid)["code"], "invalid_tool_arguments")
+
     def test_new_tool_session_cannot_stamp_an_old_prompt_with_a_new_role_binding(self):
         original, clock = self.session()
         self.identity.bind_role(scope=SCOPE, role=SubjectRef(INSTALLATION, SubjectKind.BOT, "role-b"), expected_revision=1)

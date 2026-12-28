@@ -29,7 +29,7 @@ window.CompanionScreenAccess = (() => {
     bridge_timeout:"连接超时。可用同一个操作编号核对原请求。",
     screen_source_invalid:"截图来源保存失败，请核对设备地址与连接密钥；若设置已变化，请先重新读取。",
   };
-  let node = null, path = "", status = null, pending = null, busy = false, notice = "", generation = 0;
+  let node = null, path = "", status = null, pending = null, busy = false, notice = "", generation = 0, draftToken = "";
   const pendingByScope = new Map();
   /* 路由切换会卸载工作区，但最近一次已确认的授权状态仍属于当前
      私聊范围。只放在本页进程内，按范围和实际路由隔离，不落盘。 */
@@ -67,7 +67,7 @@ window.CompanionScreenAccess = (() => {
       <label class="config-field"><span>采集方式</span><select name="screen-source-mode" ${disabled}><option value="local" ${settings.mode === "local" ? "selected" : ""}>AstrBot 所在电脑</option><option value="remote" ${settings.mode === "remote" ? "selected" : ""}>远端电脑</option></select></label>
       <label class="config-field"><span>远端截图地址</span><input name="screen-source-url" type="url" value="${escapeHTML(settings.remote_url)}" placeholder="http://127.0.0.1:6191/capture" ${disabled}></label>
       <label class="config-field"><span>设备名称</span><input name="screen-source-device" value="${escapeHTML(settings.device_id)}" placeholder="与采集端的设备名称一致" ${disabled}></label>
-      <label class="config-field"><span>连接密钥</span><input name="screen-source-token" type="password" autocomplete="new-password" value="" placeholder="${source.token_configured ? "已设置，留空保留" : "填写采集端密钥"}" ${disabled}></label>
+      <label class="config-field"><span>连接密钥 <span class="perception-secret-pill ${draftToken.trim() ? "is-pending" : source.token_configured ? "is-saved" : "is-empty"}" data-screen-token-pill>${draftToken.trim() ? "● 待保存新密钥" : source.token_configured ? "✓ 已保存" : "未配置"}</span></span><input name="screen-source-token" type="password" autocomplete="new-password" value="${escapeHTML(draftToken)}" placeholder="${source.token_configured ? "已保存 · 留空保留" : "填写采集端密钥"}" ${disabled}></label>
       <label class="config-field"><span>等待截图（秒）</span><input name="screen-source-timeout" type="number" min="1" max="20" value="${settings.timeout_seconds}" ${disabled}></label>
       </div><div class="dialog-actions"><button type="button" class="button small primary" data-screen-access-action="save-source" ${disabled}>保存截图来源</button></div>
       </details>`;
@@ -193,6 +193,7 @@ window.CompanionScreenAccess = (() => {
       if (!current(ticket)) return;
       if (result?.saved !== true || !result?.capture_source?.settings) throw {code:"invalid_response"};
       status.capture_source = result.capture_source;
+      draftToken = "";
       statusByScope.set(statusKey(product.scopeKey(), path), status);
       notice = "截图来源已保存，下次采集生效；授权和主动联系设置保持原样。";
     } catch (error) {
@@ -252,13 +253,25 @@ window.CompanionScreenAccess = (() => {
     if (action === "role-disable") { void saveRole(false); return; }
     if (action === "enable" || action === "disable") void save(action === "enable");
   }
-  function unmount() { ++generation; node?.removeEventListener("click", click); node = null; path = ""; status = null; pending = null; busy = false; notice = ""; }
+  function input(event) {
+    if (event.target?.name !== "screen-source-token") return;
+    draftToken = String(event.target.value || "");
+    const pill = node?.querySelector?.("[data-screen-token-pill]");
+    if (pill) {
+      const hasDraft = Boolean(draftToken.trim());
+      const configured = Boolean(status?.capture_source?.token_configured);
+      pill.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+      pill.classList.add(hasDraft ? "is-pending" : configured ? "is-saved" : "is-empty");
+      pill.textContent = hasDraft ? "● 待保存新密钥" : configured ? "✓ 已保存" : "未配置";
+    }
+  }
+  function unmount() { ++generation; node?.removeEventListener("click", click); node?.removeEventListener("input", input); node = null; path = ""; status = null; pending = null; busy = false; notice = ""; draftToken = ""; }
   function mount(host) {
     unmount(); node = host; if (!node) return; path = currentPath();
     const scope = product.scopeKey();
     status = statusByScope.get(statusKey(scope, path)) || null;
     pending = pendingByScope.get(scope) || null;
-    node.addEventListener("click", click); render(); void load();
+    node.addEventListener("click", click); node.addEventListener("input", input); render(); void load();
   }
   return {mount, unmount};
 })();

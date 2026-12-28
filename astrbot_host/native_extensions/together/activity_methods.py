@@ -715,7 +715,12 @@ class TogetherActivityMethods:
         context = resolved.context if resolved is not None else None
         port = getattr(application, 'memory_push', None)
         if port is None or port is DEFAULT_MEMORY_PUSH:
-            port = memory_push_provider(getattr(self, 'context', None))
+            session_obj = getattr(resolved, 'session', None)
+            resolver = getattr(session_obj, '_memory_push_identity', None)
+            port = memory_push_provider(
+                getattr(self, 'context', None),
+                identity_resolver=resolver if callable(resolver) else None,
+            )
         platform = ''
         raw_session_id = room.user_id
         native_scope_id = room.user_id
@@ -761,6 +766,17 @@ class TogetherActivityMethods:
             if epoch <= 0
             else push_memory_id(PUSH_SHARED_EXPERIENCE, 'together_room', room.room_id, f'epoch:{epoch}')
         )
+        concrete_account_id = (
+            bot_account_id
+            if (
+                bot_account_id
+                and bot_account_id.casefold() != platform.casefold()
+                and not bot_account_id.casefold().startswith('bot-')
+                and bot_account_id.casefold() != 'staging-bot'
+            )
+            else ''
+        )
+        effective_bot_id = concrete_account_id or bot_id
         metadata_items = [
             ('source', 'together_room'),
             ('visibility', 'private_owner'),
@@ -769,11 +785,13 @@ class TogetherActivityMethods:
             ('mode', room.mode),
             ('memory_type', memory_type),
             ('user_id', room.user_id),
-            ('bot_id', bot_id),
+            ('bot_id', effective_bot_id),
             ('bot_name', bot_name),
-            ('owner_bot_id', bot_account_id or bot_id),
+            ('owner_bot_id', effective_bot_id),
             ('visual_digest_count', len(getattr(room, 'visual_digest_ring', ()) or ())),
         ]
+        if bot_id:
+            metadata_items.append(('v2_derived_bot_id', bot_id))
         if user_name:
             metadata_items.append(('user_name', user_name))
         if persona_id:

@@ -474,16 +474,37 @@ class RoleAwareness:
     def _recent_group_activity(self, document, context, at, *, hours=WINDOW_HOURS, limit=MAX_PROMPT_ITEMS):
         cutoff = at - timedelta(hours=hours)
         subject = context.actor.subject.subject_id
-        items = []
-        for item in document["events"]:
+        timeline = []
+        for index, item in enumerate(document["events"]):
             when = _when(item["at"])
-            if (item["window"] != "group" or item["kind"] != "spoke" or item["subject"] != subject
-                    or not item["topic"] or not self._same_route(item, context)
-                    or when is None or when < cutoff or when > at
-                    or not self._visible_topic(item, context, at)):
+            if (item["window"] != "group" or item["kind"] not in ("spoke", "reply")
+                    or not self._same_route(item, context)
+                    or when is None or when < cutoff or when > at):
                 continue
-            items.append({"at": item["at"], "group_id": item["group_id"], "topic": item["topic"],
-                          "peers": item["peer_count"]})
+            timeline.append((when, index, item))
+        timeline.sort(key=lambda row: (row[0], row[1]))
+
+        items = []
+        for pos, (_when_at, _index, item) in enumerate(timeline):
+            if (item["kind"] != "spoke" or item["subject"] != subject
+                    or not item["topic"] or not self._visible_topic(item, context, at)):
+                continue
+            entry = {
+                "at": item["at"],
+                "group_id": item["group_id"],
+                "topic": item["topic"],
+                "peers": item["peer_count"],
+            }
+            # Pair with the role's immediate reply in the same group (before any
+            # intervening speaker) so standalone private turns remember both sides.
+            for _later_at, _later_idx, later in timeline[pos + 1:]:
+                if later["group_id"] != item["group_id"]:
+                    continue
+                if later["kind"] == "reply" and later["topic"] and self._visible_topic(later, context, at):
+                    entry["reply"] = later["topic"]
+                # An unavailable first reply also ends this turn.
+                break
+            items.append(entry)
         items.sort(key=lambda item: item["at"])
         return items[-limit:]
 

@@ -104,6 +104,12 @@ const DEFAULTS = {
   voice_asmr_enabled: false, voice_asmr_mode: 'auto', voice_asmr_reference_id: '',
   voice_asmr_dsp_profile: 'close_whisper', voice_asmr_ear_motion: 'auto',
   voice_asmr_qq_stereo_mode: 'voice_bubble_mono_safe', voice_asmr_room_tone: 'off',
+  voice_prosody_enabled: false, voice_prosody_rhythm: true, voice_prosody_tidy: true,
+  voice_prosody_shape_enabled: false, voice_prosody_emotion_shape: true,
+  voice_prosody_zh_pitch: 1, voice_prosody_zh_tempo: 1, voice_prosody_zh_eq: 'off',
+  voice_prosody_ja_pitch: 1, voice_prosody_ja_tempo: 1, voice_prosody_ja_eq: 'off',
+  voice_prosody_en_pitch: 1, voice_prosody_en_tempo: 1, voice_prosody_en_eq: 'off',
+  voice_prosody_extension_id: '',
   voice_private_zh_provider_id: '', voice_private_ja_provider_id: '',
   voice_private_en_provider_id: '', voice_group_zh_provider_id: '',
   voice_group_ja_provider_id: '', voice_group_en_provider_id: '',
@@ -141,7 +147,8 @@ const LIMITS = {
 };
 const GROUP_SCOPE_FIELDS = new Set(['group_wakeup_primary_member_ids', 'group_wakeup_owner_direct_words']);
 const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) => {
-  const kind = name === 'part_gap_log_base' ? 'weight'
+  const multiplier = /^voice_prosody_\w+_(pitch|tempo)$/.test(name);
+  const kind = name === 'part_gap_log_base' || multiplier ? 'weight'
     : ['voice_probability', 'voice_primary_mention_probability',
        'group_wakeup_interest_probability', 'group_wakeup_image_weight'].includes(name)
     ? 'probability'
@@ -172,6 +179,10 @@ const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =
   if (LIMITS[name]) [entry.minimum, entry.maximum] = LIMITS[name];
   if (kind === 'probability') Object.assign(entry, {minimum: 0, maximum: 1, decimal_places: 2});
   if (kind === 'weight') entry.decimal_places = 1;
+  if (multiplier) {
+    entry.decimal_places = 4;
+    [entry.minimum, entry.maximum] = name.endsWith('_pitch') ? [0.96, 1.04] : [0.95, 1.05];
+  }
   return [name, entry];
 }));
 
@@ -220,7 +231,7 @@ function harness() {
     'silence_policy', 'group_air_guard',
     'private_closing', 'group_content_safety',
     'context_image', 'image_narration', 'video_narration', 'file_understanding', 'forwards', 'voice',
-    'voice_asmr', 'voice_channels', 'components', 'checks'];
+    'voice_asmr', 'voice_prosody', 'voice_channels', 'components', 'checks'];
   const sectionTabs = sectionIds.map(id => {
     const tab = {dataset: {wbSection: id}, focus() {}, click() {
       listeners['settings:click']?.({target: {closest: selector => selector === '[data-wb-section]' ? tab : null}});
@@ -462,7 +473,7 @@ test('the card is split into labelled groups but keeps one save', async () => {
   /* vm 上下文里的数组与宿主 realm 不同，比较前先过 plain()。 */
   const ids = plain(instance.state.container.groups.map(group => group.id));
   assert.deepEqual(ids, ['segment', 'style', 'cleanup', 'voice', 'voice_render',
-    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'components', 'checks']);
+    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'voice_prosody', 'components', 'checks']);
   /* 方案 A 单一编辑中心：声线/引擎绑定与渠道覆盖集中在「模型与连接 -> 语音模型」，
      表达页不再重复渲染 voice_engine / voice_channels 可编辑表单。 */
   assert.ok(!ids.includes('voice_engine'));
@@ -2476,6 +2487,33 @@ test('private text debounce order validation warning is suppressed when private_
   assert.match(h.slots.settings.innerHTML, /最短等待（900 毫秒）不能大于最长等待（200 毫秒）/);
   assert.match(h.slots.settings.innerHTML, /data-reply-debounce-fix="private"/);
 
+  h.page.unmount();
+});
+
+test('voice prosody can be found, enabled and saved with pitch above 1', async () => {
+  const h = await loaded(harness());
+  h.page.setExpressionModule('expression-voice');
+  const entry = h.page.searchEntries().find(item => item.field === 'voice_prosody_zh_pitch');
+  assert.equal(entry.section, 'voice_prosody');
+  assert.equal(h.page.sectionRouteFor(entry.section).expressionModule, 'expression-voice');
+  assert.match(h.slots.settings.innerHTML, /data-wb-row="voice_prosody_extension_id" hidden/);
+  for (const wbField of ['voice_prosody_enabled', 'voice_prosody_shape_enabled']) {
+    h.listeners['settings:change']({target: {
+      tagName: 'INPUT', type: 'checkbox', checked: true, dataset: {wbField}, closest: () => null,
+    }});
+  }
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-wb-row="voice_prosody_zh_pitch" hidden/);
+  h.listeners['settings:input']({target: {
+    tagName: 'INPUT', type: 'number', value: '1.02', valueAsNumber: 1.02,
+    dataset: {wbField: 'voice_prosody_zh_pitch'}, closest: () => null,
+  }});
+  assert.equal(live(h).state.draft.voice_prosody_zh_pitch, 1.02);
+  const saving = live(h).save(false);
+  await drains();
+  const changes = {voice_prosody_enabled: true, voice_prosody_shape_enabled: true, voice_prosody_zh_pitch: 1.02};
+  assert.deepEqual(plain(h.requests[1].body.changes), changes);
+  h.requests[1].resolve({result: {operation_id: 'prosody-op'}, status: status(changes, 'd'.repeat(64))});
+  await saving;
   h.page.unmount();
 });
 

@@ -1365,6 +1365,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
         """Protect degraded AstrBot passthrough turns when they will enter core LLM."""
+        from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+        install_unmanaged_protocol_floor(event)
         if (not getattr(event, "is_at_or_wake_command", False)
                 or getattr(event, "call_llm", False)
                 or getattr(event, "_has_send_oper", False)):
@@ -2928,10 +2930,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             target = self.staging.target_for_event(event)
         except Exception as error:
+            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+            install_unmanaged_protocol_floor(event)
             logger.warning("[CompanionV2] V2 原生路由暂不可用，继续 AstrBot 核心回复 error_type=%s",
                            type(error).__name__)
             return
         if target is None:
+            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+            install_unmanaged_protocol_floor(event)
             return
         # AstrBot owns the persona and reply; V2 contributes optional background.
         event_ref = uuid4().hex
@@ -4459,6 +4465,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
             return
+        if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
+            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+            install_unmanaged_protocol_floor(event)
         from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
 
         observe_core_waiting_llm_request(event, now=self.staging.now)
@@ -4489,6 +4498,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         # read-only wire projection in on_agent_begin (install_core_reply_wire_projection).
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if not isinstance(state, dict):
+            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+            install_unmanaged_protocol_floor(event)
             if native_bare_mention:
                 try:
                     await self._attach_native_bare_mention_image(event, req)
@@ -5622,6 +5633,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
             return
+        from .astrbot_host.protocol_floor_guard import restore_unmanaged_protocol_floor
+        restore_unmanaged_protocol_floor(event)
         from .astrbot_host.core_reply_image_delivery import remember_returned_generated_images
         from .astrbot_host.core_reply_steering import finish_steering_turn
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
@@ -5715,7 +5728,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             getter = getattr(event, "get_result", None)
             result = getter() if callable(getter) else None
+            from companion_v2.conversation.protocol_floor import strip_unhandled_companion_protocols
             from companion_v2.conversation.text_processing import strip_internal_expression_protocol
+            unmanaged_event = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None
             # Both the sendable chain and the provider chain can carry the raw
             # model text; strip every plain part of each so a result assembled
             # after the response observer still cannot leak the protocol.
@@ -5726,7 +5741,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if not isinstance(text, str):
                         continue
                     try:
-                        cleaned = strip_internal_expression_protocol(text)
+                        if unmanaged_event:
+                            cleaned = strip_unhandled_companion_protocols(
+                                text,
+                                allow_split=False,
+                                allow_voice=False,
+                                allow_reply_target=False,
+                            )
+                        else:
+                            cleaned = strip_internal_expression_protocol(text)
                         if cleaned != text:
                             part.text = cleaned
                             stripped += len(text) - len(cleaned)
@@ -5962,16 +5985,34 @@ class PrivateCompanionV2StagingPlugin(Star):
             # Strip invisible tags before reaction/voice/history observers run so
             # extract_reply_intent cannot swallow them before capture and no tag
             # ever leaks into voice capture, native history, or observer.output.
-            stripped_text = strip_boundary_flag_protocol(
-                strip_closing_protocol(strip_trailing_meta_protocol(orig_completion))
-            )
+            unmanaged_turn = not isinstance(state_pre, dict)
+            if unmanaged_turn:
+                from companion_v2.conversation.protocol_floor import strip_unhandled_companion_protocols
+                stripped_text = strip_unhandled_companion_protocols(
+                    orig_completion,
+                    allow_split=False,
+                    allow_voice=False,
+                    allow_reply_target=False,
+                )
+            else:
+                stripped_text = strip_boundary_flag_protocol(
+                    strip_closing_protocol(strip_trailing_meta_protocol(orig_completion))
+                )
             if stripped_text != orig_completion:
                 response.completion_text = stripped_text
             for part in chain_parts:
                 if type(getattr(part, "text", None)) is str:
-                    cleaned_part = strip_boundary_flag_protocol(
-                        strip_closing_protocol(strip_trailing_meta_protocol(part.text))
-                    )
+                    if unmanaged_turn:
+                        cleaned_part = strip_unhandled_companion_protocols(
+                            part.text,
+                            allow_split=False,
+                            allow_voice=False,
+                            allow_reply_target=False,
+                        )
+                    else:
+                        cleaned_part = strip_boundary_flag_protocol(
+                            strip_closing_protocol(strip_trailing_meta_protocol(part.text))
+                        )
                     if cleaned_part != part.text:
                         part.text = cleaned_part
         from .astrbot_host.core_reply_reaction_delivery import observe_core_reaction_response

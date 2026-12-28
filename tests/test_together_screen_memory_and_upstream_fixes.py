@@ -283,8 +283,10 @@ class TogetherVisualAndSharedExperienceTests(MemoryPluginDeclaration, MultiFixtu
         self.assertEqual(kw["metadata"]["source"], "together_room")
         self.assertEqual(kw["metadata"]["visibility"], "private_owner")
         self.assertEqual(kw["metadata"]["owner_bot_id"], self.persona["account_id"])
+        self.assertEqual(kw["metadata"]["bot_id"], self.persona["account_id"])
+        self.assertEqual(kw["metadata"]["v2_derived_bot_id"], self.persona["bot_id"])
         self.assertEqual(kw["subject"]["kind"], "bot")
-        self.assertEqual(kw["subject"]["id"], self.persona["bot_id"])
+        self.assertEqual(kw["subject"]["id"], self.persona["account_id"])
         self.assertEqual(kw["object"]["id"], "200")
         self.assertEqual(kw["memory_id"], push_memory_id(PUSH_SHARED_EXPERIENCE, "together_room", self.room.room_id))
 

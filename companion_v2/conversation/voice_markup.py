@@ -386,6 +386,11 @@ def visible_speech(text):
     return strip_pc_instructions(_CONTROLS.sub("", text))
 
 
+def strip_delivery_tags(text):
+    """Remove recognized angle controls while keeping bracketed text for the provider."""
+    return _CONTROLS.sub(lambda match: match[0] if match.group("cue") else "", text)
+
+
 def strip_coverage_cues(text):
     """Strip delivery controls including TTS parenthetical cues for coverage checks."""
     return _COVERAGE_PAREN_CUES.sub("", visible_speech(text))

@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
+from companion_v2.secret_mask import mask_secret
+
 _BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
 
 
@@ -85,6 +87,7 @@ class ExtensionSettings(dict):
                     result[key] = "" if self.secret(key) else redact(item)
                     if self.secret(key):
                         result[key + "_configured"] = bool(item)
+                        result[key + "_hint"] = mask_secret(item) if item else ""
                 return result
             if type(value) is list:
                 return [redact(item) for item in value]
@@ -94,7 +97,19 @@ class ExtensionSettings(dict):
     def update_fields(self, updates):
         def validate(changes, schema):
             result = {}
+            cleared_secrets = set()
             for key, value in changes.items():
+                if key.startswith("clear_"):
+                    target_key = key[6:]
+                    target_field = schema.get(target_key)
+                    if (isinstance(target_field, dict)
+                            and self.secret(target_key)
+                            and target_field.get("type") in ("string", "text", None)):
+                        if type(value) is not bool:
+                            raise ValueError("invalid setting type: " + key)
+                        if value:
+                            cleared_secrets.add(target_key)
+                        continue
                 field = schema.get(key)
                 if not isinstance(field, dict):
                     raise ValueError("unknown extension setting: " + key)
@@ -151,6 +166,10 @@ class ExtensionSettings(dict):
                     elif self.secret(key) and value == "":
                         continue
                     result[key] = value
+            for secret_key in cleared_secrets:
+                if secret_key in result and result[secret_key]:
+                    raise ValueError("conflicting secret update and clear: " + secret_key)
+                result[secret_key] = ""
             return result
         checked = validate(updates, self.schema)
         json.dumps(checked, allow_nan=False)

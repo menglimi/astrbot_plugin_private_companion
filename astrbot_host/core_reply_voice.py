@@ -21,7 +21,10 @@ from companion_v2.conversation.multimodal_gate import (
     resolve_gate_engine,
 )
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
-from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig
+from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig, resolve_effective_voice_cue
+from companion_v2.conversation.voice_prosody import (
+    choose_shape, extract_emotion_cues, local_rate_for, policy_rhythm_hint, shape_from_policy,
+)
 from companion_v2.conversation.voice_reply import (
     HEAD_START_FIRST_CHUNK_CHARS,
     HEAD_START_THRESHOLD_CHARS,
@@ -636,6 +639,9 @@ def voice_turn_note(prepared, *, event=None):
             notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
             notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+        hint = policy_rhythm_hint(active_policy)
+        if hint:
+            notes.append(hint)
         if active_policy.language != "zh" and active_policy.foreign_text_mode == "translation":
             notes.append(
                 "每段外语先写语音标签，紧接一份完整中文译文，这份译文就是给对方看的回复。"
@@ -1367,6 +1373,34 @@ def _format_tts_error_reason(error: BaseException) -> str:
     return err_name
 
 
+def _prosody_options(policy, chunk, language, *, event, kind, segment_index, chunk_index):
+    if policy.asmr_enabled and resolve_effective_voice_cue(chunk, AsmrRuntimeConfig.from_policy(policy)).is_asmr:
+        return {}
+
+    settings = shape_from_policy(policy)
+    local_rate = local_rate_for(chunk)
+    cues = ()
+    if language == "zh" and policy.uses_model_tags and settings.shape_enabled and settings.emotion_shape:
+        cues = extract_emotion_cues(chunk)
+    options = {
+        "prosody_language": language,
+        "prosody_tidy": settings.tidy,
+        "prosody_controls": policy.uses_model_tags,
+        "prosody_shape": choose_shape(settings, language, cues=cues, local_rate=local_rate),
+    }
+    origin = getattr(event, "unified_msg_origin", "")
+    if language == "zh" and policy.prosody_extension_id and origin:
+        options["prosody_extension"] = {
+            "plugin_id": policy.prosody_extension_id,
+            "umo": str(origin),
+            "segment_ref": f"{segment_index}:{chunk_index or 0}",
+            "local_rate": local_rate,
+            "kind": str(kind or ""),
+            "allow_pitch": settings.shape_enabled,
+        }
+    return options
+
+
 async def _render_chunk(
     event,
     context,
@@ -1441,6 +1475,16 @@ async def _render_chunk(
         if not platform_name:
             platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
         render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
+    if not singing and getattr(policy, "prosody_enabled", False):
+        options = _prosody_options(
+            policy, chunk, language, event=event, kind=kind,
+            segment_index=segment_index, chunk_index=chunk_index,
+        )
+        if options and budget is not None:
+            render_options["timeout_seconds"] = min(effective_timeout, budget)
+        for key, value in options.items():
+            if _callable_accepts_kwarg(renderer, key):
+                render_options[key] = value
     render = renderer(context, chunk, **render_options)
     if budget is not None:
         audio = await asyncio.wait_for(render, timeout=budget)

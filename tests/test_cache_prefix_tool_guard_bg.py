@@ -292,6 +292,63 @@ class GrowthTimestampAndDailyPinPersistenceTests(unittest.TestCase):
             router=NS(profiles={}),
         )
 
+    def test_self_review_rechecks_pinned_members_after_expiry_withdrawal_and_restart(self):
+        ctx = _private_context()
+        expires = {"上午提醒": NOW + timedelta(minutes=5), "下午提醒": NOW + timedelta(hours=1)}
+
+        class Review:
+            def capture(self, ctx, at, **options):
+                return [note for note, deadline in expires.items() if deadline > at]
+
+            def contributions(self, notes, ctx, at):
+                return tuple(
+                    ContextContribution(
+                        "self-review:" + digest(note), "role.self_review", "self_review_guidance",
+                        ContributionState.READY, json.dumps({"observation": note, "expires_at": stamp(expires[note])}),
+                    )
+                    for note in notes
+                )
+
+        def prompt(app, minutes):
+            result = build_core_reply_prompt(
+                app, ctx, NS(text="你好", event_id=f"e{minutes}"), at=NOW + timedelta(minutes=minutes),
+            )
+            return result.stable_instruction
+
+        with TemporaryDirectory() as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp) / "v2", installation_id="review-pins")
+            try:
+                # Older installations persisted only rendered text, with no member IDs.
+                DailyPinnedHoistCache(runtime=runtime).get_or_pin(
+                    role_key=ctx.key, scope_kind="private", local_day="2026-12-06",
+                    section="self_review", loader=lambda: "旧版过期提醒",
+                )
+                app = self._make_app(runtime, None, Review())
+                initial = prompt(app, 0)
+                self.assertNotIn("旧版过期提醒", initial)
+                self.assertIn("上午提醒", initial)
+                self.assertIn("下午提醒", initial)
+
+                expires["新增提醒"] = NOW + timedelta(hours=2)
+                self.assertEqual(prompt(app, 1), initial)
+                app = self._make_app(runtime, None, Review())
+                self.assertEqual(prompt(app, 4), initial)
+                updated = prompt(app, 5)
+                self.assertNotIn("上午提醒", updated)
+                self.assertIn("下午提醒", updated)
+                self.assertIn("新增提醒", updated)
+
+                del expires["新增提醒"]
+                self.assertNotIn("新增提醒", prompt(app, 10))
+                expires["替换提醒"] = NOW + timedelta(hours=3)
+                app = self._make_app(runtime, None, Review())
+                replaced = prompt(app, 60)
+                self.assertNotIn("下午提醒", replaced)
+                self.assertIn("替换提醒", replaced)
+                self.assertNotIn("替换提醒", prompt(app, 180))
+            finally:
+                runtime.close()
+
     def test_growth_strips_volatile_timestamps_and_persists_daily_pin_across_restart(self):
         self.assertTrue({"context_at", "captured_at", "updated_at", "occurred_at", "recorded_at"} <= VOLATILE_PINNED_CONTEXT_KEYS)
         normalized = normalize_pinned_timestamps({

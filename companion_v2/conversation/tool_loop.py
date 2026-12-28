@@ -101,7 +101,16 @@ _FIELD_SCHEMAS = {
     "body": {"type": "string", "description": "便签正文"},
     "changes": {"type": "object", "description": "要修改的字段与目标值"},
     "search": {"type": "string", "description": "按关键词过滤"},
-    "after": {"type": "string", "description": "上一页返回的游标"},
+    "after": {
+        "type": "object",
+        "description": "首页省略。翻页时原样传入上一页最后一条便签的 pinned 和 memo_id。",
+        "properties": {
+            "pinned": {"type": "boolean"},
+            "memo_id": {"type": "string", "minLength": 1, "maxLength": 512},
+        },
+        "required": ["pinned", "memo_id"],
+        "additionalProperties": False,
+    },
     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
     "state": {"type": "string", "description": "按状态过滤，例如 active"},
     "message": {"type": "string", "description": "提醒内容，一句用户可见的话"},
