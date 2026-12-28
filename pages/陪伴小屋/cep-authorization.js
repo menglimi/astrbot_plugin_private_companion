@@ -18,9 +18,9 @@
   const SETTINGS_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>';
 
   const EXTRA_CAPABILITY_CATALOG = Object.freeze({
-    'decision.infer': ['委托语义决策（Laya / 决策模型）', '允许扩展调用小屋统一语义判断接口，仅传递必要场景摘要。'],
-    'media.vision.read': ['委托视觉理解（看图）', '允许扩展通过小屋已配置的视觉模型解析当前场景图片。'],
-    'media.image.generate': ['委托扩展生图（可能计费）', '允许扩展通过小屋图片网关生成配图，可能产生模型费用。'],
+    'decision.infer': ['委托语义决策（Laya / 决策模型）', '允许扩展调用小屋统一语义判断接口，仅传递必要场景摘要。', ['Laya', '语义决策', '决策代理', '决策模型']],
+    'media.vision.read': ['读取共享视觉摘要缓存', '允许扩展读取对应授权作用域内已缓存的图片视觉摘要，避免重复识图。', ['视觉摘要', '视觉缓存', '共享看图', '图片摘要']],
+    'media.vision.write': ['写入共享视觉摘要缓存', '允许扩展将已识别的图片摘要写入对应授权作用域的共享缓存。', ['写入视觉摘要', '共享视觉写入', '视觉缓存写入']],
   });
 
   const groups = [
@@ -49,9 +49,9 @@
         ['scene_chat.reply', '回应地图随聊', '允许角色在地图场景里回应你，会调用对话模型。', ['场景对话', '地图轻聊']],
         ['media_moment.submit', '分享媒体动态', '允许扩展把图片与说明交给当前窗口处理。', ['留影分享']],
         ['proactive.signal', '提交主动联系素材', '由角色决定何时分享，仍严格遵守休息和免打扰设置。', ['主动留影', '主动信号']],
+        ['afterglow.record', '写入互动与旅途余韵', '允许扩展在抵达地点或互动后记录轻度余韵，方便后续自然聊起。', ['余韵回响', '旅途余韵', '互动余韵', 'afterglow']],
         ['memory.sync', '同步地图回忆', '核对这个窗口后，允许扩展通过记忆插件读写和删除关联回忆。', ['长期记忆', '地图记忆']],
         ['album.write', '保存到小屋相册', '允许把新留影存入此窗口的相册，不会补传旧照片。', ['相册写入', '图库同步']],
-        ['afterglow.record', '写入互动与旅途余韵', '允许扩展在抵达地点或互动后记录轻度余韵，方便后续自然聊起。', ['余韵回响', '旅途余韵', '互动余韵', 'afterglow']],
       ],
     },
     {
@@ -202,7 +202,7 @@
   }
 
   function searchEntries() {
-    return permissions.map(([field, label, help, aliases]) => ({
+    const baseEntries = permissions.map(([field, label, help, aliases]) => ({
       group: 'cep', groupTitle: '外部插件授权', section: 'permissions', sectionTitle: '当前私聊窗口',
       field, path: 'cep.' + field, label, help, aliases: [...aliases, field],
       location: {
@@ -210,6 +210,15 @@
         selector: '[data-cep-permission="' + field + '"]', scopeRequirement: 'private',
       },
     }));
+    const extraEntries = Object.entries(EXTRA_CAPABILITY_CATALOG).map(([field, [label, help, aliases = []]]) => ({
+      group: 'cep', groupTitle: '外部插件授权', section: 'permissions', sectionTitle: '当前私聊窗口',
+      field, path: 'cep.' + field, label, help, aliases: [...aliases, field],
+      location: {
+        next: 'manage', tab: 'action', root: rootSelector,
+        selector: '[data-cep-permission="' + field + '"]', scopeRequirement: 'private',
+      },
+    }));
+    return [...baseEntries, ...extraEntries];
   }
 
   function selection(getTarget) {

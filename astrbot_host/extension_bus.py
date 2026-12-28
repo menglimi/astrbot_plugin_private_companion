@@ -37,6 +37,12 @@ from companion_v2.cep import (
     CEP_PROTOCOL_VERSION as CEP_V25_PROTOCOL_VERSION,
     CepContributionRegistry,
 )
+from companion_v2.cep.capabilities import (
+    EXTENSION_CAPABILITY_DECISION_INFER,
+    EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
+    EXTENSION_CAPABILITY_MEDIA_VISION_WRITE,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -141,7 +147,14 @@ ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
     EXTENSION_CAPABILITY_MEMORY_SYNC,
     EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
+    EXTENSION_CAPABILITY_DECISION_INFER,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
+    EXTENSION_CAPABILITY_MEDIA_VISION_WRITE,
 })
+
+_CAPABILITY_ALIASES: dict[str, str] = {
+    EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE: EXTENSION_CAPABILITY_IMAGE_GENERATE,
+}
 
 ALLOWED_CAPABILITY_SLOTS = frozenset({
     "understanding.web",
@@ -360,6 +373,8 @@ STANDARD_EVENT_TOPICS = frozenset({
     "room.state_synced",
     "extension.media_moment.active_chat",
     "extension.permissions_changed",
+    "vision.caption.ready",
+    "vision.caption.lookup",
 })
 
 RESERVED_GATEWAY_PREFIXES = frozenset({
@@ -2993,7 +3008,7 @@ def _normalize_capability_set(raw: Any) -> frozenset[str]:
     for item in items:
         if not isinstance(item, str):
             raise ValueError("capability must be a string")
-        cleaned = item.strip().lower()
+        cleaned = _CAPABILITY_ALIASES.get(item.strip().lower(), item.strip().lower())
         if cleaned not in ALLOWED_EXTENSION_DATA_CAPABILITIES:
             raise ValueError(f"unsupported extension capability '{cleaned}'")
         out.add(cleaned)
@@ -3523,6 +3538,7 @@ class ExtensionRegistry:
         if entry is None:
             return None, err
         clean_cap = str(capability or "").strip().lower()
+        clean_cap = _CAPABILITY_ALIASES.get(clean_cap, clean_cap)
         if not clean_cap or clean_cap not in entry.capabilities:
             return None, "capability_denied"
         with self._lock:
@@ -3811,10 +3827,14 @@ def negotiate_cep_capabilities(
             for cap_key in ("extension_data_capabilities", "capabilities"):
                 raw_host_caps = host_capabilities.get(cap_key)
                 if isinstance(raw_host_caps, (list, tuple, set, frozenset)):
-                    host_caps.update(
-                        str(c).strip().lower() for c in raw_host_caps if isinstance(c, str) and c.strip()
-                    )
-        missing_caps = [c for c in req_caps if c.lower() not in host_caps]
+                    for c in raw_host_caps:
+                        if isinstance(c, str) and c.strip():
+                            low = c.strip().lower()
+                            host_caps.add(_CAPABILITY_ALIASES.get(low, low))
+        missing_caps = [
+            c for c in req_caps
+            if _CAPABILITY_ALIASES.get(c.lower(), c.lower()) not in host_caps
+        ]
         if missing_caps:
             return _fail(
                 "missing_capabilities",
@@ -8049,6 +8069,15 @@ class CompanionExtensionBus:
         self.service_providers.close()
         self.contributions.close()
         self.activity_events.close()
+        shared_vision = getattr(self, "_cep_shared_vision_cache", None)
+        if isinstance(shared_vision, tuple) and len(shared_vision) == 3:
+            lock, lru, idx = shared_vision
+            try:
+                with lock:
+                    lru.clear()
+                    idx.clear()
+            except Exception:
+                pass
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
@@ -8151,7 +8180,11 @@ __all__ = [
     "EXTENSION_CAPABILITY_AFTERGLOW_RECORD",
     "EXTENSION_CAPABILITY_ALBUM_WRITE",
     "EXTENSION_CAPABILITY_ARTIFACTS_READ",
+    "EXTENSION_CAPABILITY_DECISION_INFER",
     "EXTENSION_CAPABILITY_IMAGE_GENERATE",
+    "EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE",
+    "EXTENSION_CAPABILITY_MEDIA_VISION_READ",
+    "EXTENSION_CAPABILITY_MEDIA_VISION_WRITE",
     "EXTENSION_CAPABILITY_SCENE_REPLY",
     "EXTENSION_CAPABILITY_SCENE_DELIVER",
     "EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ",

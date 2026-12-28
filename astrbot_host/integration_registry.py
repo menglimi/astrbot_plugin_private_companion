@@ -56,6 +56,7 @@ from .extension_access import (
     plugin_active,
     read_cottage_ui_theme,
     resolve_activity_lease_target,
+    window_subscription,
 )
 from companion_v2.cep import (
     ALLOWED_CONTRIBUTION_SLOTS,
@@ -89,6 +90,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
     EXTENSION_CAPABILITY_MEDIA_MOMENT,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
     EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
     EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
@@ -106,6 +108,7 @@ from .extension_bus import (
 )
 from .memory_page_api import MemoryPageAPI
 from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+from .cep_capabilities_bridge import CepCapabilitiesBridgeMixin, _nonstar_grant_matches_vision_target
 from .turn_semantics_bus import TurnSemanticsBus, get_turn_semantics, turn_semantics_bus_for
 
 # Deprecated import surface for older host tests/extensions. It contains only
@@ -473,7 +476,7 @@ class IntegrationRegistry:
         return item
 
 
-class UnifiedCompanionExtensionAPI:
+class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
     """Public extension facade; conversation/operation authority stays in the host."""
     api_version = "companion.product.v1"
     cep_version = CEP_V2_PROTOCOL_VERSION
@@ -703,18 +706,142 @@ class UnifiedCompanionExtensionAPI:
     def list_context_providers(self):
         return self._extension_bus.context_providers.list_providers()
 
-    def subscribe_event(self, topic, callback, *, subscriber_id=None, is_active=None, owner_extension_id=""):
+    def _verified_vision_subs(self) -> dict[str, tuple[str, str, Any]]:
+        subs = getattr(self._extension_bus, "_cep_verified_vision_subs", None)
+        if not isinstance(subs, dict):
+            subs = {}
+            try:
+                setattr(self._extension_bus, "_cep_verified_vision_subs", subs)
+            except Exception:
+                pass
+        return subs
+
+    def subscribe_event(
+        self,
+        topic,
+        callback,
+        *,
+        subscriber_id=None,
+        is_active=None,
+        owner_extension_id="",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
-        return self._extension_bus.subscribe_event(
+        wrapped_callback = callback
+        is_vision_topic = topic in ("vision.caption.ready", "vision.caption.lookup")
+        verified_vision_ext = ""
+        bound_vision_token = ""
+        bound_vision_plugin: Any = None
+        if is_vision_topic:
+            clean_sub = str(owner_extension_id or subscriber_id or "").strip()
+            is_host = self._is_host_authorized(host_grant_authority)
+            if not is_host:
+                ok_auth, auth_err = self._verify_extension_caller_or_host(
+                    clean_sub,
+                    extension_token=extension_token,
+                    plugin=plugin,
+                    host_grant_authority=host_grant_authority,
+                )
+                if not ok_auth:
+                    raise PermissionError(auth_err)
+                bound_vision_token = str(extension_token or "").strip()
+                bound_vision_plugin = plugin
+            elif not clean_sub:
+                raise PermissionError("extension_credential_required")
+            verified_vision_ext = clean_sub
+            owner_extension_id = clean_sub
+        if topic == "vision.caption.ready" and callable(callback):
+            clean_sub = verified_vision_ext
+            api_ref = self
+            bus_ref = self._extension_bus
+
+            from functools import wraps as _wraps
+
+            def _authorize_vision_ready(args):
+                if not clean_sub:
+                    return False, None
+                entry, _ = bus_ref.extensions._active_entry(clean_sub)
+                if entry is None or EXTENSION_CAPABILITY_MEDIA_VISION_READ not in entry.capabilities:
+                    return False, None
+                if bound_vision_token and not _safe_token_equal(entry.token, bound_vision_token):
+                    return False, None
+                if bound_vision_plugin is not None and entry.plugin is not bound_vision_plugin:
+                    return False, None
+                data = args[-1] if args else None
+                if not isinstance(data, Mapping):
+                    return False, None
+                if entry.plugin is not None:
+                    win_guarded = window_subscription(api_ref, "vision.caption.ready", clean_sub, callback)
+                    if win_guarded is callback:
+                        return False, None
+                    return True, win_guarded
+                host_grant = bus_ref.extensions.get_grant(entry.extension_id)
+                if host_grant is None:
+                    return False, None
+                if (
+                    host_grant.granted_capabilities is not None
+                    and EXTENSION_CAPABILITY_MEDIA_VISION_READ not in host_grant.granted_capabilities
+                ):
+                    return False, None
+                ev_scope_key = str(data.get("scope_key") or "").strip()
+                ev_window_id = str(data.get("window_id") or "").strip()
+                ev_group_id = str(data.get("group_id") or "").strip()
+                if ev_scope_key and ev_group_id and ev_scope_key != ev_group_id:
+                    return False, None
+                present_scopes = {s for s in (ev_scope_key, ev_window_id, ev_group_id) if s}
+                if not present_scopes:
+                    return False, None
+                ev_role = str(data.get("role_id") or "").strip()
+                ev_user = str(data.get("user_id") or "").strip()
+                for single_scope in present_scopes:
+                    if not _nonstar_grant_matches_vision_target(
+                        host_grant,
+                        wanted_scopes={single_scope},
+                        role_id=ev_role,
+                        user_id=ev_user,
+                    ):
+                        return False, None
+                return True, callback
+
+            if inspect.iscoroutinefunction(callback):
+                @_wraps(callback)
+                async def _vision_ready_guard(*args):
+                    ok_v, target_cb = _authorize_vision_ready(args)
+                    if not ok_v or target_cb is None:
+                        return None
+                    res = target_cb(*args)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+            else:
+                @_wraps(callback)
+                def _vision_ready_guard(*args):
+                    ok_v, target_cb = _authorize_vision_ready(args)
+                    if not ok_v or target_cb is None:
+                        return None
+                    return target_cb(*args)
+
+            wrapped_callback = _vision_ready_guard
+        sub_token = self._extension_bus.subscribe_event(
             topic,
-            callback,
+            wrapped_callback,
             subscriber_id=subscriber_id,
             is_active=is_active,
             owner_extension_id=owner_extension_id,
         )
+        if is_vision_topic and sub_token and verified_vision_ext:
+            self._verified_vision_subs()[sub_token] = (
+                verified_vision_ext,
+                bound_vision_token,
+                bound_vision_plugin,
+            )
+        return sub_token
 
     def unsubscribe_event(self, token):
+        self._verified_vision_subs().pop(token, None)
         return self._extension_bus.unsubscribe_event(token)
 
     async def emit_event(self, topic, payload=None, *, timeout_seconds=3.0):
@@ -2370,6 +2497,11 @@ class UnifiedCompanionExtensionAPI:
             "apublish_activity_event",
             "subscribe_activity_events",
             "list_active_activities",
+            "decision_infer",
+            "lookup_vision_caption",
+            "publish_vision_caption",
+            "generate_role_image",
+            "list_image_routes",
             "get_role_public_identity",
             "list_role_activities",
             "authorize_extension_memory_target",
@@ -2450,6 +2582,12 @@ class UnifiedCompanionExtensionAPI:
             plugin_verifier=self._verify_live_plugin,
         )
         cleanup_ext = resolved_ext_id or (raw if raw and not raw.startswith("ext:") else "")
+        if removed and cleanup_ext:
+            verified_subs = self._verified_vision_subs()
+            for sub_tok, owner_rec in tuple(verified_subs.items()):
+                owner_eid = owner_rec[0] if isinstance(owner_rec, tuple) and owner_rec else owner_rec
+                if owner_eid == cleanup_ext:
+                    verified_subs.pop(sub_tok, None)
         if removed and cleanup_ext and getattr(self, "_memory_providers", None) is not None:
             try:
                 for item in tuple(self._memory_providers.snapshot()):
@@ -3830,41 +3968,58 @@ class UnifiedCompanionExtensionAPI:
             except Exception:
                 pass
 
-        # 2. Native image store artifacts (scoped strictly to target_ctx.scope.key & origin_key)
+        # 2. Native image store artifacts (scoped strictly to target_ctx & origin_key)
         store = self._resolve_native_image_store(application)
-        if store is not None and scope_key:
+        if store is not None and (scope_key or target_ctx is not None):
+            native_scope = ""
             try:
-                metadata, raw_bytes = store.artifact(scope_key, aid, load_content=True)
-                if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
-                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
-                art_origin = str(metadata.get("origin_key") or "").strip()
-                art_scope = str(metadata.get("scope_key") or "").strip()
-                if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != scope_key):
-                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
-                raw = bytes(raw_bytes)
-                return {
-                    "ok": True,
-                    "schema": self.artifact_read_api_version,
-                    "artifact_id": aid,
-                    "source": "native_image",
+                import json as _json
+                from .native_extensions.image_native.adapter import scope_key as native_image_scope_key
+                from companion_v2.execution.models import encode as _encode_ctx
+
+                native_scope = str(native_image_scope_key(_json.loads(_encode_ctx(target_ctx))) or "").strip()
+            except Exception:
+                native_scope = ""
+            candidate_scopes = tuple(dict.fromkeys(s for s in (native_scope, scope_key) if s))
+            metadata = None
+            raw_bytes = None
+            matched_scope = ""
+            for cand_scope in candidate_scopes:
+                try:
+                    loaded_meta, loaded_raw = store.artifact(cand_scope, aid, load_content=True)
+                except Exception:
+                    continue
+                if isinstance(loaded_meta, dict) and isinstance(loaded_raw, (bytes, bytearray)):
+                    metadata, raw_bytes, matched_scope = loaded_meta, loaded_raw, cand_scope
+                    break
+            if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
+                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+            art_origin = str(metadata.get("origin_key") or "").strip()
+            art_scope = str(metadata.get("scope_key") or "").strip()
+            if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != matched_scope):
+                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+            raw = bytes(raw_bytes)
+            return {
+                "ok": True,
+                "schema": self.artifact_read_api_version,
+                "artifact_id": aid,
+                "source": "native_image",
+                "media_type": str(metadata.get("media_type") or "image/png"),
+                "width": metadata.get("width"),
+                "height": metadata.get("height"),
+                "size_bytes": len(raw),
+                "sha256": str(metadata.get("sha256") or ""),
+                "content": raw,
+                "metadata": {
+                    "operation": str(metadata.get("operation") or ""),
+                    "ordinal": int(metadata.get("ordinal") or 0),
                     "media_type": str(metadata.get("media_type") or "image/png"),
                     "width": metadata.get("width"),
                     "height": metadata.get("height"),
                     "size_bytes": len(raw),
                     "sha256": str(metadata.get("sha256") or ""),
-                    "content": raw,
-                    "metadata": {
-                        "operation": str(metadata.get("operation") or ""),
-                        "ordinal": int(metadata.get("ordinal") or 0),
-                        "media_type": str(metadata.get("media_type") or "image/png"),
-                        "width": metadata.get("width"),
-                        "height": metadata.get("height"),
-                        "size_bytes": len(raw),
-                        "sha256": str(metadata.get("sha256") or ""),
-                    },
-                }
-            except Exception:
-                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+                },
+            }
 
         return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
 
@@ -4355,6 +4510,7 @@ class UnifiedCompanionExtensionAPI:
             self._mobile_game.flush_active_matches(reason="host_shutdown", immediate=True)
         except Exception:
             pass
+        self._verified_vision_subs().clear()
         self._extension_bus.close()
 
     async def companion_whisper(
@@ -5226,6 +5382,11 @@ class UnifiedCompanionExtensionAPI:
                 "publish_activity_event",
                 "subscribe_activity_events",
                 "list_active_activities",
+                "decision_infer",
+                "lookup_vision_caption",
+                "publish_vision_caption",
+                "generate_role_image",
+                "list_image_routes",
                 "record_external_album_image",
                 "submit_extension_media_moment",
                 "sync_room_state",

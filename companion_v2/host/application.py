@@ -767,6 +767,16 @@ class CompanionApplication:
         if failures is not None:
             cleared["image_narration_failures"] = len(failures)
             failures.clear()
+        window_captions = getattr(narration, "window_captions", None)
+        if window_captions is not None:
+            wc_lock = getattr(narration, "_window_captions_lock", None)
+            if wc_lock is not None:
+                with wc_lock:
+                    cleared["image_narration_window_captions"] = len(window_captions)
+                    window_captions.clear()
+            else:
+                cleared["image_narration_window_captions"] = len(window_captions)
+                window_captions.clear()
         reports = getattr(getattr(self, "diagnostics", None), "_reports", None)
         if isinstance(reports, dict):
             cleared["diagnostics"] = len(reports)
