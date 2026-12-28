@@ -231,7 +231,7 @@ CAPABILITY_PANEL_MAX_ACTIONS = 4
 CAPABILITY_PANEL_MAX_SECONDARY_SLOTS = 2
 CAPABILITY_PANEL_MAX_TITLE_CHARS = 48
 CAPABILITY_PANEL_MAX_SUBTITLE_CHARS = 120
-SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS = 25.0
+SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS = 60.0
 SERVICE_ARTICLE_MAX_CHARS = 24000
 SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS = 8192
 
@@ -6337,6 +6337,7 @@ class ServiceProviderRegistry:
             "transcript": transcript,
             "rich_text": rich_text,
             "emotion": _clean_text(raw.get("emotion"), 64),
+            "emotion_tag": _clean_text(raw.get("emotion_tag"), 48),
             "speaker": _clean_text(raw.get("speaker"), 64),
             "speed": _clean_text(raw.get("speed"), 48),
             "ambient": _clean_text(raw.get("ambient"), 120),

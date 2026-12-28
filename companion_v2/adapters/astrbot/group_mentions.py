@@ -8,9 +8,14 @@ from companion_v2.conversation.group_timing import SELF_MENTION
 from .group_quotes import mention_text
 from .voice_stt import (
     ASTRBOT_STT_TRANSCRIPTS_EXTRA,
+    AUDIO_FILE_EXTENSIONS,
     STT_EXTRA_KEYS,
     VOICE_TRANSCRIPT_PREFIX,
+    is_audio_file_name,
     read_stt_extra,
+    trusted_audio_file_transcript,
+    trusted_audio_file_transcript_with_source,
+    trusted_record_stt_transcript,
     trusted_stt_extra_transcript,
     trusted_stt_extra_with_source,
     trusted_stt_transcript,
@@ -175,12 +180,32 @@ def current_mention_text(target, event, account_id):
     return mention_text(target, account_id)
 
 
+def _part_file_name(part) -> str:
+    data = part.get("data", {}) if isinstance(part, Mapping) else part
+    for key in ("name", "file_name", "file_", "path"):
+        val = _get(data, key, "")
+        if isinstance(val, str) and val.strip():
+            return val.replace("\\", "/").rsplit("/", 1)[-1].strip()[:200]
+    if isinstance(data, Mapping) or not hasattr(data, "file_"):
+        val = _get(data, "file", "")
+        if isinstance(val, str) and val.strip():
+            return val.replace("\\", "/").rsplit("/", 1)[-1].strip()[:200]
+    return ""
+
+
 def group_message_text(event, account_id):
-    """Text and mentions for the model, folding trusted upstream voice transcripts cleanly."""
-    stt_text = trusted_stt_transcript(event)
+    """Text and mentions for the model, folding trusted upstream voice/audio-file transcripts cleanly."""
+    stt_text = trusted_record_stt_transcript(event)
+    parts = group_message_parts(event, account_id)
+    existing_plain = "\n".join(
+        _get(p.get("data", {}) if isinstance(p, Mapping) else p, "text", "")
+        for p in parts
+        if component_kind(p) in ("Plain", "text")
+        and isinstance(_get(p.get("data", {}) if isinstance(p, Mapping) else p, "text", ""), str)
+    )
     text = []
     stt_used = False
-    for part in group_message_parts(event, account_id):
+    for part in parts:
         kind = component_kind(part)
         data = part.get("data", {}) if isinstance(part, Mapping) else part
         if kind in ("Plain", "text"):
@@ -199,4 +224,25 @@ def group_message_text(event, account_id):
         elif kind in ("Record", "record") and stt_text and not stt_used:
             text.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
             stt_used = True
+        elif kind in ("File", "file"):
+            fname = _part_file_name(part)
+            if is_audio_file_name(fname):
+                file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                if file_tr:
+                    rendered_tag = f"[音频文件 {fname}: {file_tr}]"
+                    already_tagged = (
+                        rendered_tag in existing_plain
+                        or rendered_tag in "".join(text)
+                        or bool(
+                            re.search(
+                                r"\[(?:引用)?音频文件\s+"
+                                + re.escape(fname)
+                                + r"(?:\s*[（(][^）)\n]+[）)])?\s*\][：:]\s*"
+                                + re.escape(file_tr),
+                                existing_plain,
+                            )
+                        )
+                    )
+                    if not already_tagged:
+                        text.append(rendered_tag)
     return "".join(text)
