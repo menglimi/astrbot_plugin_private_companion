@@ -213,6 +213,9 @@ class ContactField(FieldDefinition):
                 return curve_text(value)
             if self.field_id.endswith(tuple(".greeting_" + name + "_window" for name in ANCHOR_WINDOW_NAMES)):
                 return anchor_window(value)
+            if self.field_id.endswith(".custom_anchor_windows"):
+                from .prospective import format_custom_anchor_windows
+                return format_custom_anchor_windows(value)
             if self.field_id.endswith(".proactive_persona_judge_exempt_purposes"):
                 return ",".join(judge_exempt_purposes(value))
             if self.field_id.endswith(".important_dates"):
@@ -306,6 +309,7 @@ def configuration_fields():
                 "enable_daily_greetings": False, "allow_insomnia_night_message": False,
                 "greeting_morning_window": "07:45-10:20", "greeting_noon_window": "12:05-13:35",
                 "greeting_evening_window": "20:10-21:20",
+                "custom_anchor_windows": "",
                 "insomnia_night_start": "23:00", "insomnia_night_end": "06:00",
                 "insomnia_require_sleep_state": False,
                 # Morning chain (T43): role wake greeting, routine learning and one

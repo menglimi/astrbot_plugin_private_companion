@@ -144,14 +144,14 @@ SLIM_TRAILING_META_RULE = (
     'boundary:"push"|"harassment"（仅持续越界骚扰）；'
     'state_delta:{"needs_maintain":bool,"mood_shift":"…","activity":"…","location":"…"}（角色真实换地点/忙闲/心境变化填 true，纯闲聊玩梗标 false）；'
     'room_hint:{"room":"…","mood":"…","surprise":"…"}；'
-    'life_lease:{"activity":"…","minutes":5..240,"callback":bool} 或结束时 {"done":true}（明确说起正要去/正在做有持续时长的事时填预计分钟数；仅私聊亲口答应忙完主动回来找对方时加 "callback":true）；'
+    'life_lease:{"activity":"…","minutes":5..240,"callback":bool} 或 {"pause":true}|{"resume":true}|{"done":true}（明确说起正要去/正在做有持续时长的事、临时停下来聊或恢复原事时填写；仅私聊亲口答应忙完主动回来找对方时加 "callback":true）；'
     'reaction:{"intent":"…","appropriate":bool}（图库表情开启时）；'
     'user_feedback:{"target":"sticker|style|address","polarity":"pos|neg"}（仅用户认真评价你时）。'
 )
 SLIM_TRAILING_META_GROUP_MINIMAL_RULE = (
     "台词后仅确有信号时附单行 JSON <pc_meta>{...}</pc_meta>（无则省）："
     "boundary；state_delta{needs_maintain,mood_shift,activity,location}；"
-    "room_hint；life_lease{activity,minutes|done}；"
+    "room_hint；life_lease{activity,minutes|pause|resume|done}；"
     "reaction{intent,appropriate}；user_feedback{target,polarity}。"
 )
 SLIM_SENT_CONTINUATION_RULE = (

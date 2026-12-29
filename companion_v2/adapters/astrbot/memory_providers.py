@@ -188,7 +188,18 @@ class ExternalMemoryProviderRegistry:
         except Exception:
             return False
 
-    def select(self, capability=None, *, handles_model_memory=None, handles_group_people=None):
+    def select(self, capability=None, *, handles_model_memory=None, handles_group_people=None, provider_id=None):
+        if provider_id is not None:
+            entry = self._entries.get(provider_id)
+            if entry is None:
+                return None
+            if capability is not None and getattr(entry, capability, None) is None:
+                return None
+            if handles_model_memory is not None and entry.handles_model_memory is not handles_model_memory:
+                return None
+            if handles_group_people is not None and entry.handles_group_people is not handles_group_people:
+                return None
+            return entry if self.active(entry) else None
         for entry in self._ordered():
             if capability is not None and getattr(entry, capability, None) is None:
                 continue

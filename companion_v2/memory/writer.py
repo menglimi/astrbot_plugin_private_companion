@@ -154,9 +154,9 @@ class MemoryWriter:
         if item.retention == "protected":
             self.access.check(context, "memory.protect")
         if item.operation in ("add", "correct") and item.retention in ("durable", "protected"):
-            if item.discourse_basis in NON_DURABLE_DISCOURSE_BASES:
+            if item.discourse_basis in NON_DURABLE_DISCOURSE_BASES or item.discourse_basis == "playful_seed":
                 raise TaskError("memory_epistemic_non_durable",
-                                "joke, roleplay, hypothetical or venting speech cannot be saved as durable memory")
+                                "joke, playful seed, roleplay, hypothetical or venting speech cannot be saved as durable memory")
             if item.confidence < MIN_DURABLE_CONFIDENCE:
                 raise TaskError("memory_epistemic_low_confidence",
                                 "durable memory requires sufficient confidence")

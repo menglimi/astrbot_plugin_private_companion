@@ -215,6 +215,47 @@ def reset_window(runtime, window, *, reset_id, at):
                 connection.execute("""UPDATE conversation_native_turns SET generation_state = 'failed', phase_at = ?
                     WHERE generation_state IN ('prepared', 'running') AND """ + effective_where,
                     (stamp(at), *effective_values))
+        # Clear per-window prospective lifecycle & paused private activity metadata on /reset.
+        from companion_v2.proactive.prospective import PROSPECTIVE_STATE_PREFIX
+        from companion_v2.role_work.state.continuity import _PRIVATE_PAUSED_ACTIVITY_PREFIX
+        context_keys = {
+            row["origin_key"]
+            for row in connection.execute(
+                "SELECT DISTINCT origin_key FROM conversation_batches b WHERE " + where, values,
+            ).fetchall()
+            if row["origin_key"]
+        }
+        if observations_available(runtime):
+            for obs_row in connection.execute(
+                "SELECT DISTINCT context_key FROM conversation_native_observations WHERE " + effective_where,
+                effective_values,
+            ).fetchall():
+                if obs_row["context_key"]:
+                    context_keys.add(obs_row["context_key"])
+            if turns_available(runtime):
+                for turn_row in connection.execute(
+                    "SELECT DISTINCT context_key FROM conversation_native_turns WHERE " + effective_where,
+                    effective_values,
+                ).fetchall():
+                    if turn_row["context_key"]:
+                        context_keys.add(turn_row["context_key"])
+        for ckey in context_keys:
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key IN (?, ?)",
+                (PROSPECTIVE_STATE_PREFIX + ckey, _PRIVATE_PAUSED_ACTIVITY_PREFIX + ckey),
+            )
+        prospective_upper = PROSPECTIVE_STATE_PREFIX[:-1] + chr(ord(PROSPECTIVE_STATE_PREFIX[-1]) + 1)
+        paused_upper = _PRIVATE_PAUSED_ACTIVITY_PREFIX[:-1] + chr(ord(_PRIVATE_PAUSED_ACTIVITY_PREFIX[-1]) + 1)
+        connection.execute(
+            """DELETE FROM runtime_metadata
+               WHERE ((key >= ? AND key < ?) OR (key >= ? AND key < ?))
+                 AND CASE WHEN json_valid(value) THEN json_extract(value, '$.window_key') END = ?""",
+            (
+                PROSPECTIVE_STATE_PREFIX, prospective_upper,
+                _PRIVATE_PAUSED_ACTIVITY_PREFIX, paused_upper,
+                window.key,
+            ),
+        )
         from companion_v2.memory.reset import expire_temporary
         expired = expire_temporary(runtime, window, at=at)
         if window.kind is ScopeKind.GROUP:

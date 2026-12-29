@@ -273,6 +273,7 @@
       greeting_morning_window: "advanced",
       greeting_noon_window: "advanced",
       greeting_evening_window: "advanced",
+      custom_anchor_windows: "advanced",
       meal_checkin_enabled: "advanced",
       date_checkin_enabled: "advanced",
       weather_checkin_enabled: "advanced",
