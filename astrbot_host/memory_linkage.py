@@ -1,8 +1,13 @@
 """Read a bounded, redacted summary from the active external memory provider."""
 
+import asyncio
 from collections.abc import Mapping
 from typing import Any
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    resolve_astrbot_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
 from companion_v2.foundation.refs import ScopeKind
@@ -42,6 +47,33 @@ def _unavailable(state: str, provider: str, display_name: str, reason: str) -> d
             "reason": reason, "counts": None, "categories": []}
 
 
+def _resolve_session_summary_identity(session, native_context, context) -> CanonicalMemoryIdentity:
+    canonical_getter = getattr(session, "_canonical_memory_identity", None)
+    if callable(canonical_getter):
+        try:
+            candidate = canonical_getter(context, native_context=native_context)
+            if isinstance(candidate, CanonicalMemoryIdentity):
+                return candidate
+        except Exception:
+            pass
+    resolved_hint = None
+    resolver = getattr(session, "_memory_push_identity", None)
+    if callable(resolver):
+        try:
+            candidate = resolver(context)
+            if isinstance(candidate, (Mapping, CanonicalMemoryIdentity)):
+                resolved_hint = candidate
+        except Exception:
+            resolved_hint = None
+    return resolve_astrbot_memory_identity(
+        context,
+        native_context=native_context,
+        bridge=getattr(session, "bridge", None),
+        runtime=getattr(session, "runtime", None),
+        resolved=resolved_hint,
+    )
+
+
 async def read_external_memory_summary(controller, context) -> dict[str, Any]:
     """Read only category counts for one authorized private target and role.
 
@@ -57,11 +89,21 @@ async def read_external_memory_summary(controller, context) -> dict[str, Any]:
         if context.scope.kind is not ScopeKind.PRIVATE:
             return _unavailable("unsupported_scope", entry.provider_id, entry.display_name, "private_target_required")
         try:
-            request = memory_read_request(context, purpose="summary", max_chars=0)
             session = controller.session or controller.last_session
-            request = authorize_memory_request(session.application, context, providers, entry, request)
+
+            def _prepare_summary_request():
+                canonical = _resolve_session_summary_identity(session, native_context, context)
+                req = memory_read_request(
+                    context,
+                    purpose="summary",
+                    max_chars=0,
+                    identity=canonical,
+                )
+                return authorize_memory_request(session.application, context, providers, entry, req)
+
+            request = await asyncio.to_thread(_prepare_summary_request)
             raw = await providers.invoke(entry, "summary", request)
-            validate_memory_request(providers, request)
+            await asyncio.to_thread(validate_memory_request, providers, request)
             if (not isinstance(raw, Mapping) or not isinstance(raw.get("counts"), Mapping)
                     or raw.get("state", "ready") != "ready" or raw.get("ok", True) is not True):
                 raise ValueError("memory summary requires counts")
@@ -100,23 +142,12 @@ async def read_external_memory_summary(controller, context) -> dict[str, Any]:
         if capability is None:
             return _unavailable("unavailable", provider, display_name, "v2_capability_denied")
         session_id = f"{scope.platform}:FriendMessage:{scope.session_id}"
-        mem_identity = {}
         session_obj = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-        resolver = getattr(session_obj, "_memory_push_identity", None)
-        if callable(resolver):
-            try:
-                resolved_id = resolver(context)
-                if isinstance(resolved_id, Mapping):
-                    mem_identity = resolved_id
-            except Exception:
-                mem_identity = {}
-        req_bot_id = str(
-            mem_identity.get("runtime_self_id")
-            or mem_identity.get("owner_bot_id")
-            or scope.bot_id
-            or ""
-        ).strip()
-        req_platform = str(mem_identity.get("adapter_platform_name") or scope.platform or "").strip()
+        canonical = await asyncio.to_thread(
+            _resolve_session_summary_identity, session_obj, native_context, context
+        )
+        req_bot_id = canonical.owner_bot_id or str(scope.bot_id or "").strip()
+        req_platform = canonical.platform or str(scope.platform or "").strip()
         requester = create_context(capability, bot_id=req_bot_id, scope="private",
                                    platform=req_platform, user_id=scope.native_scope_id,
                                    session_id=session_id)
