@@ -14,6 +14,7 @@ from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
 from .cadence import (DEFAULT_CADENCE_ENGINE, DEFAULT_EXPRESSION_STYLE,
                       normalize_cadence_engine, normalize_expression_style)
+from .reactive_continuation import DEFAULT_COMPOSE_PROTOCOL, normalize_compose_protocol
 from .news_sources import NewsSource, SOURCE_KINDS, news_uid, news_url
 from .prompt_templates import PROMPT_DEFAULTS, checked_template
 from .rhythm_configuration import (
@@ -197,6 +198,8 @@ class ContactField(FieldDefinition):
                 return intensity_preset(value)
             if self.field_id.endswith(".generation_mode") and value not in ("single", "two_stage"):
                 raise ValueError("generation mode must be single or two_stage")
+            if self.field_id.endswith(".compose_protocol"):
+                return normalize_compose_protocol(value)
             if self.field_id.endswith(".proactive_expression_style"):
                 return normalize_expression_style(value)
             if self.field_id.endswith(".proactive_cadence_engine"):
@@ -259,7 +262,9 @@ class ContactField(FieldDefinition):
 
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
-                "generation_mode": "single", "quiet_enabled": False,
+                "generation_mode": "single",
+                "compose_protocol": DEFAULT_COMPOSE_PROTOCOL,
+                "quiet_enabled": False,
                 "cross_platform_quiet_scope": DEFAULT_CROSS_PLATFORM_QUIET_SCOPE,
                 "proactive_expression_style": DEFAULT_EXPRESSION_STYLE,
                 "proactive_cadence_engine": DEFAULT_CADENCE_ENGINE,

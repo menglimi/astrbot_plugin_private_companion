@@ -221,6 +221,7 @@ from companion_v2.host.tick_offload import (
     uses_default_method,
 )
 from companion_v2.proactive.cache_sharing import ForegroundPrefixCache
+from companion_v2.proactive.reactive_continuation import ReactivePrefixStore
 from companion_v2.proactive.configuration import ContactConfigurationOwner, GROUP as CONTACT_GROUP, with_contact_fields
 from companion_v2.proactive.rhythm_configuration import migrate_legacy_intensity
 from companion_v2.proactive.service import ProactiveContacts
@@ -413,6 +414,8 @@ class CompanionApplication:
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
         self.foreground_prefix_cache = ForegroundPrefixCache(runtime)
         self.proactive.foreground_prefix_cache = self.foreground_prefix_cache
+        self.reactive_prefix_store = ReactivePrefixStore(runtime)
+        self.proactive.reactive_prefix_store = self.reactive_prefix_store
         self.soul_profiles = PersonaSoulProfileStore(runtime)
         self.proactive.soul_profiles = self.soul_profiles
         self.memory_push = memory_push
@@ -1013,6 +1016,11 @@ class CompanionApplication:
         result = reset_window(self.runtime, window, reset_id=reset_id, at=self.now())
         if getattr(self, "foreground_prefix_cache", None) is not None:
             self.foreground_prefix_cache.invalidate_window(
+                window,
+                reset_at=str(result.get("reset_at") or ""),
+            )
+        if getattr(self, "reactive_prefix_store", None) is not None:
+            self.reactive_prefix_store.invalidate_window(
                 window,
                 reset_at=str(result.get("reset_at") or ""),
             )
@@ -2220,6 +2228,8 @@ class CompanionApplication:
             await self.contact_schedule.close()
             if getattr(self, "foreground_prefix_cache", None) is not None:
                 await self.foreground_prefix_cache.close()
+            if getattr(self, "reactive_prefix_store", None) is not None:
+                await self.reactive_prefix_store.close()
             if self._image_migration_task is not None and not self._image_migration_task.done():
                 self._image_migration_task.cancel()
                 await asyncio.gather(self._image_migration_task, return_exceptions=True)

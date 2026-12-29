@@ -295,6 +295,7 @@ _CONTROL_TAG_SPECS = (
     ("think", False, ()),
     ("timer", False, ()),
     ("private_companion_context", False, ()),
+    ("proactive_moment", False, ()),
     ("core_memory", False, ()),
     ("reference_data", False, ()),
 )
@@ -716,7 +717,7 @@ def strip_trailing_meta_protocol(text):
     cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reply", "pc_reaction_expression", "pc_member_safety",
                                                          "personality_sync", "thinking", "system_reminder",
                                                          "think", "timer", "private_companion_context",
-                                                         "core_memory", "reference_data"))
+                                                         "proactive_moment", "core_memory", "reference_data"))
     masked, restore = _mask_control_code_spans(cleaned)
     if _TRAILING_META_SELF_CLOSING.search(masked) is not None:
         cleaned = _restore_control_code_spans(_TRAILING_META_SELF_CLOSING.sub("", masked), restore)
@@ -950,7 +951,7 @@ _STREAM_CONTROL_TAG_NAME = (
     rf"|{_STREAM_MEMBER_SAFETY_TAG_NAME}"
     rf"|{_STREAM_PERSONALITY_SYNC_TAG_NAME}"
     rf"|thinking|think"
-    rf"|system_reminder|timer|private_companion_context|core_memory|reference_data"
+    rf"|system_reminder|timer|private_companion_context|proactive_moment|core_memory|reference_data"
     rf"|(?:pc_|private_companion_(?!split(?![A-Za-z0-9_-])))[A-Za-z0-9_-]+)"
 )
 _STREAM_CONTROL_TAG_PROTOCOL = regex.compile(
@@ -960,7 +961,7 @@ _STREAM_CONTROL_TAG_PROTOCOL = regex.compile(
 )
 _STREAM_TRUNCATED_CONTROL_HEAD = re.compile(
     rf"(?is)^(?<!<){_PROTOCOL_LT}\s*/?\s*"
-    r"(?:p(?:[\s._-]*c|ersonality|rivate_companion)|th(?:i|$)|tt(?:s|$)"
+    r"(?:p(?:[\s._-]*c|ersonality|rivate_companion|roactive_moment)|th(?:i|$)|tt(?:s|$)"
     r"|system_reminder|timer|core_memory|reference_data)",
 )
 _STREAM_STYLE_SING = re.compile(
@@ -1008,7 +1009,7 @@ def _classify_stream_tag(raw_name):
         return "block", "personality_sync", _STREAM_PERSONALITY_SYNC_TAG_NAME
     lowered = str(raw_name or "").casefold()
     if lowered in {"think", "thinking", "system_reminder", "timer",
-                   "private_companion_context", "core_memory", "reference_data"}:
+                   "private_companion_context", "proactive_moment", "core_memory", "reference_data"}:
         return "block", lowered, regex.escape(lowered)
     return "block", lowered, regex.escape(lowered)
 

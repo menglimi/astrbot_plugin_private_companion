@@ -2407,6 +2407,9 @@ window.CompanionContactPage = (() => {
             srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
           ]},
         {title:"生成方式与历史上下文", active:true, fields:[
+          srcSelect("compose_protocol", "主动消息起草协议",
+            [["reactive_continuation_v2","多轮热续写（推荐·复用前台缓存与语感）"],["legacy_json","经典结构化 JSON"]],
+            "多轮热续写在规划通过后直接复用前台私聊的完整角色档案与近期多轮对话自然续写纯文本，显著提升拟人语感与前缀缓存命中（若已配置规划模型，即使下方生成方式设为「一次调用」也会自动先完成规划再续写）；官方预警、余额提醒与管理诊断始终保留结构化协议。", {span:true}),
           srcSelect("proactive_expression_style", "主动消息表达风格",
             [["casual_im","真人随口（推荐）"],["classic_full","经典完整"]],
             "真人随口允许 5–25 字独立短句、观察碎片与自然陈述收尾，减少铺垫解释和句尾追问；经典完整保留原有较完整展开写法。", {span:true}),
@@ -2997,6 +3000,7 @@ window.CompanionContactPage = (() => {
     proactive_closing_grace_minutes: "budgets",
     proactive_closing_contacts_threshold: "budgets",
     proactive_share_probability: "budgets",
+    compose_protocol: "sources",
     proactive_expression_style: "sources",
     proactive_cadence_engine: "sources",
     generation_mode: "sources",
@@ -3042,7 +3046,7 @@ window.CompanionContactPage = (() => {
     if (section === "screen" || section === "action") return "screen";
     if (section === "balance") return "balance";
     if (["appointment", "context", "judgement", "prompts"].includes(section)
-        || ["generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
+        || ["compose_protocol", "generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
     return "";
   }
   function expandContactDetails(node) {
