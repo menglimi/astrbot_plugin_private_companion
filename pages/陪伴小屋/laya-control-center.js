@@ -2918,11 +2918,19 @@ window.CompanionLayaControlCenter = (() => {
         : ["ok", "error"].includes(response?.data?.status) && response?.data?.data !== undefined ? response.data : null;
     if (wrapped?.status === "error") {
       const code = wrapped.data?.code || wrapped.message || "request_failed";
-      throw Object.assign(new Error(wrapped.message || code), { code });
+      throw Object.assign(new Error(wrapped.message || code), {
+        code,
+        reason: wrapped.reason,
+        data: wrapped.data,
+      });
     }
     if (wrapped?.data?.status === "error") {
       const code = wrapped.data.data?.code || wrapped.data.message || "request_failed";
-      throw Object.assign(new Error(wrapped.data.message || code), { code });
+      throw Object.assign(new Error(wrapped.data.message || code), {
+        code,
+        reason: wrapped.data.reason,
+        data: wrapped.data.data,
+      });
     }
     const value = wrapped ? wrapped.data : response;
     if (!value || typeof value !== "object") {
@@ -2955,6 +2963,7 @@ window.CompanionLayaControlCenter = (() => {
   let mountGeneration = 0;
   let loadTicket = 0;
   let guardUnregister = null;
+  let cancelDeferredSlotPaint = null;
   let modalReturnSelector = "";
   let sandboxReturnSelector = "";
   let state = createInitialState();
@@ -3083,6 +3092,7 @@ window.CompanionLayaControlCenter = (() => {
         call,
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
+          timer?.unref?.();
         }),
       ]);
       const result = unwrapResponse(raw);
@@ -3095,6 +3105,36 @@ window.CompanionLayaControlCenter = (() => {
         }
       }
       return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function cepLayaSlotApi(method, route, payload, reqOpts) {
+    const verb = String(method || "GET").toUpperCase();
+    const product = window.CompanionProduct;
+    if (product && typeof product.request === "function") {
+      if (typeof product.hosted !== "function" || product.hosted()) {
+        return product.request(verb, route, payload, reqOpts);
+      }
+    }
+    const bridge = product?.bridgeNow?.() || (product?.bridgeFor ? await product.bridgeFor() : window.AstrBotPluginPage);
+    if (!bridge || typeof bridge.apiGet !== "function" || typeof bridge.apiPost !== "function") {
+      throw Object.assign(new Error("页面连接尚未就绪，请稍后重试。"), { code: "bridge_unavailable" });
+    }
+    let timer;
+    try {
+      const call = verb === "GET"
+        ? (payload && Object.keys(payload).length ? bridge.apiGet(route, payload) : bridge.apiGet(route))
+        : bridge.apiPost(route, payload);
+      const raw = await Promise.race([
+        call,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
+          timer?.unref?.();
+        }),
+      ]);
+      return unwrapResponse(raw);
     } finally {
       clearTimeout(timer);
     }
@@ -3386,7 +3426,7 @@ window.CompanionLayaControlCenter = (() => {
       state: stateSnap,
     };
     state.loading = false;
-    paint();
+    paintWhenSlotIdle(currentGeneration, paint);
   }
 
   async function saveChangesMap(changeMap, summaryLabel, options = {}) {
@@ -4926,8 +4966,31 @@ window.CompanionLayaControlCenter = (() => {
     </details>`;
   }
 
+  function paintWhenSlotIdle(ticket = mountGeneration, action = paint) {
+    if (ticket !== mountGeneration || !root || root.isConnected === false || !state) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotHost = root.querySelector?.('[data-cep-contrib-slot="laya_center"]') || null;
+    const slotBusy = Boolean(
+      slotRenderer?.isSlotBusy?.(slotHost || root)
+      || slotHost?.querySelector?.(":focus")
+    );
+    if (slotBusy && slotHost && typeof slotRenderer?.whenSlotIdle === "function") {
+      cancelDeferredSlotPaint?.();
+      cancelDeferredSlotPaint = slotRenderer.whenSlotIdle(slotHost, () => {
+        cancelDeferredSlotPaint = null;
+        if (ticket === mountGeneration && root && root.isConnected !== false && state) {
+          paintWhenSlotIdle(ticket, action);
+        }
+      });
+      return;
+    }
+    action();
+  }
+
   function paint() {
     if (!root) return;
+    cancelDeferredSlotPaint?.();
+    cancelDeferredSlotPaint = null;
     const prevDrawerBody = root.querySelector?.(".laya-hub-drawer-body");
     const prevDrawerScrollTop = prevDrawerBody && typeof prevDrawerBody.scrollTop === "number"
       ? prevDrawerBody.scrollTop
@@ -5071,6 +5134,7 @@ window.CompanionLayaControlCenter = (() => {
         </div>`
       : "";
 
+    window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="laya_center"]'));
     root.innerHTML = `<div class="laya-hub" data-pip-auto-compact="true" data-laya-preset="${esc(activePreset)}" data-laya-readiness="${esc(meta.readinessKind)}" data-laya-intent-heads="${esc(intentHeadCount)}">
       <section class="laya-hub-hero" aria-label="Laya 全局状态与一键预设">
         <div class="laya-hub-hero-head">
@@ -5127,6 +5191,8 @@ window.CompanionLayaControlCenter = (() => {
 
       <div class="laya-hub-matrix" aria-label="全部模块决策矩阵">${groupsHtml}</div>
 
+      <div class="cep-contrib-slot-host" data-cep-contrib-slot="laya_center" hidden></div>
+
       ${renderMemoryCompanionCard(state.snapshots)}
 
       ${renderAdvancedDrawer(resolvedAdv)}
@@ -5148,6 +5214,19 @@ window.CompanionLayaControlCenter = (() => {
       if (nextDrawerBody) nextDrawerBody.scrollTop = prevDrawerScrollTop;
     }
     hydrateLayaLucide(root);
+    const cepLayaHost = root.querySelector?.('[data-cep-contrib-slot="laya_center"]');
+    if (cepLayaHost && typeof window.CompanionCepSlotRenderer?.mountSlot === "function") {
+      void window.CompanionCepSlotRenderer.mountSlot(cepLayaHost, "laya_center", {
+        api: cepLayaSlotApi,
+        onToast: msg => {
+          if (typeof window.CompanionToast === "function") {
+            notifyToast(msg);
+            return true;
+          }
+          return false;
+        },
+      });
+    }
   }
   function hydrateLayaLucide(scope) {
     if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
@@ -5322,6 +5401,7 @@ window.CompanionLayaControlCenter = (() => {
       state.notice = "";
       state.bad = false;
       state.pendingPreset = null;
+      window.CompanionCepSlotRenderer?.invalidateCache?.("laya_center");
       void loadAll({ preserveDraft: false });
     }
   }
@@ -5601,7 +5681,7 @@ window.CompanionLayaControlCenter = (() => {
 
   function onLayaUndoChanged(event) {
     if (!root) return;
-    if (!event?.detail?.scope || event.detail.scope === "laya") paint();
+    if (!event?.detail?.scope || event.detail.scope === "laya") paintWhenSlotIdle(mountGeneration, paint);
   }
 
   function emitPipLayoutChange() {
@@ -5627,7 +5707,11 @@ window.CompanionLayaControlCenter = (() => {
       || detail.group === "group_participation"
       || detail.group === "conversation.group_participation";
     if (!relevant || isDirty() || state.loading || state.saving) return;
-    void loadAll({ preserveDraft: false });
+    paintWhenSlotIdle(mountGeneration, () => {
+      if (!isDirty() && !state?.loading && !state?.saving) {
+        void loadAll({ preserveDraft: false });
+      }
+    });
   }
 
   function mount(node, options = {}) {
@@ -5695,6 +5779,8 @@ window.CompanionLayaControlCenter = (() => {
   function unmount() {
     mountGeneration += 1;
     loadTicket += 1;
+    cancelDeferredSlotPaint?.();
+    cancelDeferredSlotPaint = null;
     modalReturnSelector = "";
     sandboxReturnSelector = "";
     if (guardUnregister) {
@@ -5705,6 +5791,7 @@ window.CompanionLayaControlCenter = (() => {
       document.removeEventListener("keydown", onKeydown);
     }
     if (root) {
+      window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="laya_center"]'));
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("input", onInput);
       root.removeEventListener?.("change", onChange);

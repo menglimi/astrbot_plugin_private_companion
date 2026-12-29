@@ -1322,10 +1322,13 @@ class CepV25HostAdapterAndHttpTests(IsolatedAsyncioTestCase):
             )
             self.assertFalse(bad_reg["ok"], f"{bad_key} must be rejected")
 
-        # Manifest distinguishes mounted_slots vs reserved_slots honestly (core PR mounts no UI slots yet)
+        # Manifest distinguishes mounted_slots vs reserved_slots honestly
         manifest = self.api.capabilities_manifest()
-        self.assertEqual(manifest["mounted_slots"], [])
-        self.assertEqual(manifest["reserved_slots"], list(ALLOWED_CONTRIBUTION_SLOTS))
+        self.assertEqual(
+            manifest["mounted_slots"],
+            ["laya_center", "smart_upgrade", "performance_tuning", "maintenance"],
+        )
+        self.assertEqual(manifest["reserved_slots"], ["cottage_furniture"])
         self.assertIn("unregister_contribution", manifest["method_signatures"])
 
         # Unauthenticated wipe attempts MUST raise PermissionError and leave victim intact!

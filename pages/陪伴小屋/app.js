@@ -1,5 +1,6 @@
 'use strict';
 const product = window.CompanionProduct;
+const cepDiagnosticsRequest = (method, path, body, reqOpts) => product.request(method, path, body, reqOpts);
 // Purely client-side 3D cottage render toggle; never disables settings, workspaces, or Web APIs.
 let litePerformanceMode = document.documentElement?.dataset?.performanceMode === 'lite';
 /* 房间陈设的存储键。接上宿主后按「安装 + 会话对象 + 角色」隔离——同一份
@@ -2903,6 +2904,7 @@ function mountPanelWorkspaces(){
   guarded('外部插件授权',()=>grants
     ?window.CompanionCepAuthorization?.mount(grants,{
       api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
+      diagnosticsApi:cepDiagnosticsRequest,
       getTarget:currentPermissionTarget,
       getPrivateWindows:concretePrivateWindowsForCep,
       selectPrivateWindow:win=>product.choose(win.target_id,win.role_id),
@@ -11306,10 +11308,12 @@ function nativePluginTitles(){
     const label=typeof title==='string'?title.trim():'';
     if(id&&label&&label!==id&&!dynamicTitles[id])dynamicTitles[id]=label;
   };
-  for(const list of [integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions]){
+  const cards=typeof product.extensionCards==='function'?product.extensionCards():[];
+  for(const list of [cards,integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions]){
     if(!Array.isArray(list))continue;
     for(const item of list){
-      registerTitle(item?.plugin_id||item?.provider_id||item?.extension_id,item?.display_name||item?.label||item?.title);
+      const routePlugin=parsePluginViewRoute(item?.route||item?.config_route||'')?.plugin;
+      registerTitle(item?.plugin_id||item?.provider_id||item?.extension_id||routePlugin,item?.display_name||item?.label||item?.title);
     }
   }
   const services=window.CompanionCepCapabilitySlots?.getServices?.();
@@ -11318,20 +11322,66 @@ function nativePluginTitles(){
       registerTitle(svc?.plugin_id||svc?.provider_id,svc?.display_name);
     }
   }
+  const panels=window.CompanionCepCapabilitySlots?.getPanels?.()
+    ||window.CompanionCepCapabilitySlots?.getSnapshot?.()?.panels;
+  if(Array.isArray(panels)){
+    for(const panel of panels){
+      registerTitle(panel?.plugin_id||panel?.provider_id,panel?.display_name||panel?.title);
+    }
+  }
   return {
-    ...dynamicTitles,
+    astrbot_plugin_memory_companion:'我会牢牢记住你',
+    astrbot_plugin_map_companion:'陪伴地图',
     ...Object.fromEntries((window.CompanionExperiencePresets?.ECOSYSTEM_UPGRADE_LINKS||[])
       .filter(card=>card.actionType==='plugin_config'&&card.plugin)
       .map(card=>[card.plugin,card.badge])),
+    ...dynamicTitles,
     astrbot_plugin_private_companion:'我会永远陪着你',
-    astrbot_plugin_memory_companion:'我会牢牢记住你',
-    astrbot_plugin_map_companion:'陪伴地图',
   };
 }
-const CROSS_PLUGIN_PANEL_TARGETS=Object.freeze({
+const LEGACY_CROSS_PLUGIN_PANEL_TARGETS=Object.freeze({
   astrbot_plugin_memory_companion:{page:'记忆面板',title:'记忆面板'},
   astrbot_plugin_map_companion:{page:'陪伴地图',title:'陪伴地图'},
 });
+function parsePluginViewRoute(route){
+  if(typeof route!=='string')return null;
+  const match=route.trim().match(/^(?:\/?#)?\/plugin-(?:page|view)\/([^/?#]+)\/([^?#]+)/);
+  if(!match)return null;
+  const safeDecode=part=>{try{return decodeURIComponent(part);}catch(_){return part;}};
+  const plugin=safeDecode(match[1]).trim();
+  const page=safeDecode(match[2]).trim().replace(/\/+$/,'');
+  return plugin&&page?{plugin,page}:null;
+}
+function resolveCrossPluginPanelTarget(plugin,fallbackLocation=null){
+  const cleanPlugin=typeof plugin==='string'?plugin.trim():'';
+  if(!cleanPlugin||cleanPlugin==='astrbot_plugin_private_companion')return null;
+  const explicitPage=typeof fallbackLocation?.panelPage==='string'?fallbackLocation.panelPage.trim():'';
+  if(explicitPage){
+    return {page:explicitPage,title:String(fallbackLocation?.panelTitle||explicitPage).trim()||explicitPage};
+  }
+  const cards=typeof product.extensionCards==='function'?product.extensionCards():[];
+  const panels=window.CompanionCepCapabilitySlots?.getPanels?.()
+    ||window.CompanionCepCapabilitySlots?.getSnapshot?.()?.panels;
+  const sources=[cards,panels,integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions];
+  for(const list of sources){
+    if(!Array.isArray(list))continue;
+    for(const item of list){
+      if(!item||typeof item!=='object')continue;
+      const itemPlugin=String(item.plugin_id||item.extension_id||item.provider_id||'').trim();
+      const parsedRoute=parsePluginViewRoute(item.route||item.config_route||'');
+      const matches=itemPlugin===cleanPlugin||(parsedRoute&&parsedRoute.plugin===cleanPlugin);
+      if(!matches)continue;
+      const page=String(item.panel_page||item.view_page||item.page||parsedRoute?.page||'').trim();
+      if(page){
+        const title=String(item.panel_title||item.title||item.display_name||page).trim()||page;
+        return {page,title};
+      }
+    }
+  }
+  return Object.prototype.hasOwnProperty.call(LEGACY_CROSS_PLUGIN_PANEL_TARGETS,cleanPlugin)
+    ? LEGACY_CROSS_PLUGIN_PANEL_TARGETS[cleanPlugin]
+    : null;
+}
 const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
 function dismissGlobalConfigBanner(){
   document.getElementById?.('globalConfigGuideBanner')?.remove?.();
@@ -11429,16 +11479,16 @@ async function openNearestWorkspaceForGlobalConfig(fallbackLocation,jump){
 }
 async function openNativeConfig({plugin,path},entry,jump,fallbackLocation=null){
   const titles=nativePluginTitles();
-  if(!Object.prototype.hasOwnProperty.call(titles,plugin)||!CONFIG_PATH_PATTERN.test(path))return false;
-  const title=titles[plugin]||'我会永远陪着你';
-  const panelTarget=CROSS_PLUGIN_PANEL_TARGETS[plugin]||null;
+  const panelTarget=resolveCrossPluginPanelTarget(plugin,fallbackLocation);
+  if((!Object.prototype.hasOwnProperty.call(titles,plugin)&&!panelTarget)||!CONFIG_PATH_PATTERN.test(path))return false;
+  const title=titles[plugin]||(plugin==='astrbot_plugin_private_companion'?'我会永远陪着你':panelTarget?.title||plugin);
   const route=`AstrBot → 插件 → ${title} → 插件配置`;
   const bridge=window.AstrBotPluginPage;
   const ticket=navigationIntent;
   let ready;
   try{ready=await bridge?.ready?.();}catch{}
   if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
-  /* 1. 优先跨插件面板深链直达（如 记忆面板 367 项 / 陪伴地图 5 项，直接高亮对应可视化控件）。 */
+  /* 1. 优先通过已注册 CEP 扩展卡片或面板清单动态深链直达对应可视化控件。 */
   if(panelTarget&&typeof bridge?.navigatePluginView==='function'){
     if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
     try{
@@ -11520,9 +11570,9 @@ window.CompanionSettings={
       toast('配置路径格式无效，请检查后重试。');
       return false;
     }
-    await ensureRouteAssets(['search'],{styles:false});
+    await ensureRouteAssets(['search','shared'],{styles:false});
     const entry={label:label||cleanPath};
-    if(Object.prototype.hasOwnProperty.call(nativePluginTitles(),cleanPlugin)){
+    if(Object.prototype.hasOwnProperty.call(nativePluginTitles(),cleanPlugin)||Boolean(resolveCrossPluginPanelTarget(cleanPlugin))){
       const jump=++tokenTaskSettingsJump;
       return openNativeConfig({plugin:cleanPlugin,path:cleanPath},entry,jump);
     }

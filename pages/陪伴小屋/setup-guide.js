@@ -242,6 +242,7 @@ window.CompanionSetup = (() => {
   let wizardReopened = false;
   let quickstartOpen = false;
   let unsubscribeExperience = null;
+  let cancelDeferredSlotRender = null;
   let setupHealth = null;
   let setupHealthBusy = false;
   let setupTargets = null;
@@ -1500,8 +1501,39 @@ window.CompanionSetup = (() => {
     </div>`;
   }
 
+  function renderWhenSlotIdle(guard = () => Boolean(root)) {
+    if (!root || !guard()) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotBusy = Boolean(slotRenderer?.isSlotBusy?.(root));
+    const focusedSlotControl = root.querySelector?.('[data-cep-contrib-slot="smart_upgrade"] :focus');
+    if (slotBusy || focusedSlotControl) {
+      if (typeof slotRenderer?.whenSlotIdle === "function") {
+        cancelDeferredSlotRender?.();
+        cancelDeferredSlotRender = slotRenderer.whenSlotIdle(root, () => {
+          cancelDeferredSlotRender = null;
+          renderWhenSlotIdle(guard);
+        });
+      } else if (focusedSlotControl && !focusedSlotControl._cepSetupRenderDeferred) {
+        focusedSlotControl._cepSetupRenderDeferred = true;
+        focusedSlotControl.addEventListener("blur", () => {
+          delete focusedSlotControl._cepSetupRenderDeferred;
+          requestAnimationFrame(() => renderWhenSlotIdle(guard));
+        }, { once: true });
+      }
+      return;
+    }
+    render();
+  }
+
   function render() {
     if (!root) return;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
+    if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+      for (const oldSlot of root.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]') || []) {
+        window.CompanionCepSlotRenderer.unmountSlot(oldSlot);
+      }
+    }
     if (progressError || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
         || (state.upgrade?.present && !state.upgrade?.configured) || !STEP_EDITORS[currentStep()]) stopStepEditor();
     stopQuickWorkspace();
@@ -1541,6 +1573,7 @@ window.CompanionSetup = (() => {
     }
     if (state.ready && !wizardReopened) {
       root.innerHTML = renderStartGuide();
+      window.CompanionExperiencePresets?.hydrateDynamicSlots?.(root);
       void window.CompanionExperiencePresets?.refreshLiveStatus();
       return;
     }
@@ -1699,7 +1732,7 @@ window.CompanionSetup = (() => {
         void legacyModule().discoverInstall().then(found => {
           if (ticket !== generation || !root || !found) return;
           legacyFinding = found;
-          render();
+          renderWhenSlotIdle(() => ticket === generation && Boolean(root));
         }).catch(() => {});
       }
       if (result?.proactive_test?.state === "started") void watchProactive();
@@ -1864,23 +1897,23 @@ window.CompanionSetup = (() => {
           notice = current === "delivered" || current === "received" ? "当前版本主动联系已完成，收到真实投递回执。"
             : current === "failed" ? "主动联系链路明确失败，可以检查配置后重试。"
             : "投递结果未知；请核对目标私聊，不要再次发送。";
-          render();
+          renderWhenSlotIdle(() => Boolean(root));
           return;
         }
         if (changed) {
           lastSnapshot = nextSnapshot;
-          render();
+          renderWhenSlotIdle(() => Boolean(root));
         }
         await new Promise(resolve => setTimeout(resolve, 750));
       }
       if (currentWatch()) {
         notice = "自动查询已暂停，本次测试仍待确认。";
-        render();
+        renderWhenSlotIdle(() => Boolean(root));
       }
     } catch (error) {
       if (!currentWatch()) return;
       notice = errorText(error, "主动联系状态暂时无法读取，请稍后刷新。");
-      render();
+      renderWhenSlotIdle(() => Boolean(root));
     } finally { if (proactiveWatcher === watcher) proactiveWatcher = null; }
   }
 
@@ -2359,11 +2392,11 @@ window.CompanionSetup = (() => {
       return;
     }
     if (action === "check-health") {
-      void loadSetupHealth({force: true}).then(() => render());
+      void loadSetupHealth({force: true}).then(() => renderWhenSlotIdle(() => Boolean(root)));
       return;
     }
     if (action === "refresh-targets") {
-      void loadSetupTargets({force: true}).then(() => render());
+      void loadSetupTargets({force: true}).then(() => renderWhenSlotIdle(() => Boolean(root)));
       return;
     }
     if (action === "copy-bind-command") {
@@ -2421,6 +2454,7 @@ window.CompanionSetup = (() => {
   }
   function onChange(event) {
     const input = event.target;
+    if (input?.closest?.("[data-cep-contrib-slot]")) return;
     if (busy) { render(); return; }
     if (input?.dataset?.setupRole === "bot") {
       setupRoleBotKey = input.value;
@@ -2502,9 +2536,10 @@ window.CompanionSetup = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
-    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(() => {
-      if (root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen) render();
-    });
+    const scheduleExperienceRender = () => {
+      renderWhenSlotIdle(() => Boolean(root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen));
+    };
+    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(scheduleExperienceRender);
     state = null;
     notice = "";
     progressError = "";
@@ -2556,6 +2591,8 @@ window.CompanionSetup = (() => {
     mountGeneration++;
     unsubscribeExperience?.();
     unsubscribeExperience = null;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
     proactiveWatcher = null;
     quickstartOpen = false;
     window.CompanionQuickstartWizard?.unmount?.();
@@ -2563,6 +2600,11 @@ window.CompanionSetup = (() => {
     stopQuickWorkspace();
     stopStepEditor();
     if (root) {
+      if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+        root.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]')?.forEach(el => {
+          window.CompanionCepSlotRenderer.unmountSlot(el);
+        });
+      }
       root.removeEventListener("click", onClick);
       root.removeEventListener("change", onChange);
       root.removeEventListener("input", onInput);

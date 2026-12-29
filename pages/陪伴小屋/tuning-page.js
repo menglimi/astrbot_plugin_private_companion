@@ -26,10 +26,17 @@ window.CompanionTuningPage = (() => {
   }
 
   let highlightTimer = null;
+  let cancelDeferredSlotRender = null;
   function clearHighlightTimer() {
     if (highlightTimer) {
       clearTimeout(highlightTimer);
       highlightTimer = null;
+    }
+  }
+  function clearDeferredSlotRender() {
+    if (typeof cancelDeferredSlotRender === "function") {
+      try { cancelDeferredSlotRender(); } catch {}
+      cancelDeferredSlotRender = null;
     }
   }
   function prefersReducedMotion() {
@@ -53,10 +60,14 @@ window.CompanionTuningPage = (() => {
     highlightTimer?.unref?.();
   }
 
-  function live(ticket) { return ticket === version && root?.isConnected; }
+  function live(ticket) { return ticket === version && root && root.isConnected !== false; }
   function stop() {
     version += 1;
     clearHighlightTimer();
+    clearDeferredSlotRender();
+    if (root && typeof window !== "undefined") {
+      window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
+    }
     if (listenerAbort) {
       try { listenerAbort.abort(); } catch {}
       listenerAbort = null;
@@ -103,6 +114,31 @@ window.CompanionTuningPage = (() => {
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     throw Object.assign(new Error("bridge_unavailable"), {code: "bridge_unavailable", detail: ""});
+  }
+
+  async function cepTuningSlotApi(method, route, payload, reqOpts) {
+    const product = typeof window !== "undefined" ? window.CompanionProduct : null;
+    if (product && typeof product.request === "function") {
+      if (typeof product.hosted !== "function" || product.hosted()) {
+        return product.request(method, route, payload, reqOpts);
+      }
+    }
+    bridge = bridge || await getBridge();
+    let timer;
+    try {
+      const call = String(method || "GET").toUpperCase() === "GET"
+        ? (payload && Object.keys(payload).length ? bridge.apiGet(route, payload) : bridge.apiGet(route))
+        : bridge.apiPost(route, payload);
+      return await Promise.race([
+        call,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function call(method, body) {
@@ -281,6 +317,8 @@ window.CompanionTuningPage = (() => {
 
   function render() {
     if (!root) return;
+    clearDeferredSlotRender();
+    window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
     if (state.loading) {
       root.innerHTML = `<div class="tuning-loading" role="status">正在识别本机硬件与性能策略…</div>`;
       return;
@@ -429,6 +467,8 @@ window.CompanionTuningPage = (() => {
 
       ${messageHtml}
 
+      <div class="cep-contrib-slot-host" data-cep-contrib-slot="performance_tuning" hidden></div>
+
       <div class="tuning-shortcuts-grid">
         <section class="tuning-shortcut-card" data-tuning-lite-card>
           <div class="tuning-shortcut-head">
@@ -457,6 +497,13 @@ window.CompanionTuningPage = (() => {
         </section>
       </div>
     </div>`;
+
+    const cepTuningHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]');
+    if (cepTuningHost && typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.mountSlot === "function") {
+      void window.CompanionCepSlotRenderer.mountSlot(cepTuningHost, "performance_tuning", {
+        api: cepTuningSlotApi,
+      });
+    }
   }
 
   function applyServerData(result) {
@@ -466,9 +513,27 @@ window.CompanionTuningPage = (() => {
     state.pendingSwitchProfile = null;
   }
 
+  function renderWhenSlotIdle(ticket = version, onAfterRender = null) {
+    if (!live(ticket)) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]') || null;
+    if (slotHost && slotRenderer && typeof slotRenderer.isSlotBusy === "function" && typeof slotRenderer.whenSlotIdle === "function" && slotRenderer.isSlotBusy(slotHost)) {
+      clearDeferredSlotRender();
+      cancelDeferredSlotRender = slotRenderer.whenSlotIdle(slotHost, () => {
+        cancelDeferredSlotRender = null;
+        if (live(ticket)) {
+          renderWhenSlotIdle(ticket, onAfterRender);
+        }
+      });
+      return;
+    }
+    render();
+    if (typeof onAfterRender === "function") onAfterRender();
+  }
+
   async function load(ticket = version) {
     state.loading = true;
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("GET");
       if (!live(ticket)) return;
@@ -488,16 +553,17 @@ window.CompanionTuningPage = (() => {
         ? "请从 AstrBot 管理界面登录后查看性能调优。"
         : "性能调优数据读取失败，请检查管理界面连接后重试。";
     }
-    render();
-    if (!state.error && state.highlightField) {
-      scrollToHighlightedField();
-    }
+    renderWhenSlotIdle(ticket, () => {
+      if (!state.error && state.highlightField) {
+        scrollToHighlightedField();
+      }
+    });
   }
 
   async function save(payload, successMessage, ticket = version) {
     state.busy = true;
     state.message = "";
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("POST", payload);
       if (!live(ticket)) return;
@@ -522,7 +588,7 @@ window.CompanionTuningPage = (() => {
       if (code && !state.message.includes(code)) state.message += `（${code}）`;
     }
     state.busy = false;
-    render();
+    renderWhenSlotIdle(ticket);
   }
 
   function scrollToHighlightedField() {
@@ -818,6 +884,7 @@ window.CompanionTuningPage = (() => {
         return;
       }
       if (button.hasAttribute("data-tuning-reload")) {
+        window.CompanionCepSlotRenderer?.invalidateCache?.("performance_tuning");
         load(ticket);
         return;
       }

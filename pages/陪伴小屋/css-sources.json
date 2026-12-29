@@ -28,6 +28,7 @@
   "action-page.css",
   "cep-authorization.css",
   "cep-capability-slots.css",
+  "cep-slot-renderer.css",
   "home.css",
   "models-page.css",
   "pricing-workbench.css",

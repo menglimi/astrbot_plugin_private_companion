@@ -53,8 +53,15 @@ ALLOWED_CONTRIBUTION_SLOTS: tuple[str, ...] = (
     "maintenance",
     "cottage_furniture",
 )
-MOUNTED_CONTRIBUTION_SLOTS: tuple[str, ...] = ()
-RESERVED_CONTRIBUTION_SLOTS: tuple[str, ...] = ALLOWED_CONTRIBUTION_SLOTS
+MOUNTED_CONTRIBUTION_SLOTS: tuple[str, ...] = (
+    "laya_center",
+    "smart_upgrade",
+    "performance_tuning",
+    "maintenance",
+)
+RESERVED_CONTRIBUTION_SLOTS: tuple[str, ...] = (
+    "cottage_furniture",
+)
 _ALLOWED_SLOT_SET = frozenset(ALLOWED_CONTRIBUTION_SLOTS)
 
 ALLOWED_FIELD_TYPES: tuple[str, ...] = (

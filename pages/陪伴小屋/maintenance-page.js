@@ -414,6 +414,7 @@ window.CompanionMaintenancePage = (() => {
   let root = null;
   let state = null;
   let generation = 0;
+  let cancelDeferredSlotRender = null;
   const DIAGNOSTIC_RESULT_TTL_MS = 15 * 60 * 1000;
   /* 排障页同样会被路由卸载。缓存只存在当前页面生命周期，按安装/对象/角色
      隔离；它保存最近成功读取和未过期的诊断结果，不保存宿主令牌或音频原文。 */
@@ -1762,7 +1763,7 @@ window.CompanionMaintenancePage = (() => {
     const ticket = generation;
     current.liveInjectionLoading = true;
     current.liveInjectionError = "";
-    render();
+    renderWhenSlotIdle(ticket, current);
     try {
       const data = await configRequest("GET", "/live-injection");
       if (ticket !== generation || state !== current) return;
@@ -1777,7 +1778,7 @@ window.CompanionMaintenancePage = (() => {
     } finally {
       if (ticket === generation && state === current) {
         current.liveInjectionLoading = false;
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -1808,7 +1809,7 @@ window.CompanionMaintenancePage = (() => {
     const ticket = generation;
     current.systemPromptsLoading = true;
     current.systemPromptsError = "";
-    render();
+    renderWhenSlotIdle(ticket, current);
     try {
       const data = await configRequest("GET", "", null, {sections: "system.prompts"});
       if (ticket !== generation || state !== current) return;
@@ -1827,7 +1828,7 @@ window.CompanionMaintenancePage = (() => {
     } finally {
       if (ticket === generation && state === current) {
         current.systemPromptsLoading = false;
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -3174,7 +3175,7 @@ window.CompanionMaintenancePage = (() => {
         } else if (hasDiagnosticResults(current)) {
           scheduleDiagnosticAutoClear(current, ticket);
         }
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -3200,7 +3201,7 @@ window.CompanionMaintenancePage = (() => {
       target.memoryRunning = false;
       target.memoryStopReason = reason;
       if (target === state && hasDiagnosticResults(target)) scheduleDiagnosticAutoClear(target);
-      if (shouldRender && target === state) render();
+      if (shouldRender && target === state) renderWhenSlotIdle(generation, target);
     }
   }
 
@@ -3473,7 +3474,8 @@ window.CompanionMaintenancePage = (() => {
       ? "本页测试结果已自动清除（15 分钟）；运行账本没有改动。"
       : "本页测试结果已清除；运行账本没有改动。";
     cacheMaintenanceState();
-    render();
+    if (mode === "auto") renderWhenSlotIdle(generation, target);
+    else render();
   }
 
   function requestProactiveConfirmation() {
@@ -4700,7 +4702,7 @@ window.CompanionMaintenancePage = (() => {
     const current = state, ticket = generation;
     current.logsLoading = true;
     current.logsError = "";
-    render();
+    renderWhenSlotIdle(ticket, current);
     try {
       const params = new URLSearchParams({limit: "300"});
       if (current.logLevel) params.set("level", current.logLevel);
@@ -4716,7 +4718,7 @@ window.CompanionMaintenancePage = (() => {
     } finally {
       if (ticket === generation && state === current) {
         current.logsLoading = false;
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -4726,8 +4728,52 @@ window.CompanionMaintenancePage = (() => {
     const nodes = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
     window.lucide.createIcons({ nodes, root: { querySelectorAll: s => (s === "[data-lucide]" ? nodes : []) }, attrs: { "aria-hidden": "true" } });
   }
+  function renderWhenSlotIdle(ticket = generation, current = state, onAfterRender = null) {
+    if (ticket !== generation || state !== current || !root) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotHost = root.querySelector?.('[data-cep-contrib-slot="maintenance"]') || null;
+    const slotBusy = Boolean(
+      slotRenderer?.isSlotBusy?.(slotHost || root)
+      || slotHost?.querySelector?.(":focus")
+    );
+    const finish = () => {
+      if (ticket !== generation || state !== current || !root) return;
+      render();
+      if (typeof onAfterRender === "function") onAfterRender();
+    };
+    if (slotBusy && slotHost) {
+      if (typeof slotRenderer?.whenSlotIdle === "function") {
+        cancelDeferredSlotRender?.();
+        cancelDeferredSlotRender = slotRenderer.whenSlotIdle(slotHost, () => {
+          cancelDeferredSlotRender = null;
+          if (ticket === generation && state === current && root) {
+            renderWhenSlotIdle(ticket, current, onAfterRender);
+          }
+        });
+      } else {
+        const focused = slotHost.querySelector?.(":focus");
+        if (focused && !focused._cepMaintRenderDeferred) {
+          focused._cepMaintRenderDeferred = true;
+          focused.addEventListener("blur", () => {
+            delete focused._cepMaintRenderDeferred;
+            requestAnimationFrame(() => {
+              if (ticket === generation && state === current && root && !slotHost.querySelector?.(":focus")) {
+                finish();
+              }
+            });
+          }, { once: true });
+        }
+      }
+      return;
+    }
+    finish();
+  }
+
   function render() {
     if (!root || !state) return;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
+    window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="maintenance"]'));
     const samples = root.querySelectorAll?.("details[data-reply-sample]");
     if (samples?.length) state.openReplySamples = new Set(Array.from(samples)
       .filter(item => item.open).map(item => item.dataset.replySample));
@@ -4855,11 +4901,17 @@ window.CompanionMaintenancePage = (() => {
       (state.selectedHour ? '<div class="maint-trace-filter-note">已聚焦时段：' + escapeHtml(state.selectedHour.replace("T", " ") + ":00") + ' <button type="button" class="maint-text-action" data-clear-hour>清除时段</button></div>' : "") +
       recentView + '</section></section>' +
       '<section class="maint-view" data-maint-view="logs"' + (state.activeMaintenanceNav === "logs" ? "" : " hidden") + '>' + logsMarkup() + '</section>' +
+      '<div class="cep-contrib-slot-host" data-cep-contrib-slot="maintenance" hidden></div>' +
       '<footer class="maint-board-footer"><span>当前角色 / ' + escapeHtml(role) + '</span><span>' + escapeHtml(ledgerNote) + '</span></footer></div>';
     if (!state.provider && data.providers?.[0]) state.provider = data.providers[0].id;
     if (!state.voiceProvider && state.integrations?.voice?.providers?.[0]) state.voiceProvider = state.integrations.voice.providers[0].id;
     if (!state.imageAction && state.integrations?.image?.actions?.[0]) state.imageAction = state.integrations.image.actions[0].action;
+    state.balanceUnitAnim = false;
     hydrateMaintIcons();
+    const cepMaintHost = root.querySelector?.('[data-cep-contrib-slot="maintenance"]');
+    if (cepMaintHost && typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.mountSlot === "function") {
+      void window.CompanionCepSlotRenderer.mountSlot(cepMaintHost, "maintenance");
+    }
   }
 
   function usageBucketFingerprint(bucket) {
@@ -5030,7 +5082,8 @@ window.CompanionMaintenancePage = (() => {
       }
       current.loading = false;
       current.backgroundLoading = false;
-      if (!silent || previousReadinessKind !== readiness.kind) render();
+      if (!silent) renderWhenSlotIdle(generation, current);
+      else if (previousReadinessKind !== readiness.kind) renderWhenSlotIdle(generation, current);
       return;
     }
     const ticket = generation;
@@ -5045,7 +5098,7 @@ window.CompanionMaintenancePage = (() => {
       current.loading = true;
       current.error = "";
       current.errorCode = "";
-      render();
+      renderWhenSlotIdle(ticket, current);
     }
     try {
       const path = readiness.path || modelPath();
@@ -5092,14 +5145,14 @@ window.CompanionMaintenancePage = (() => {
         if (silent) {
           current.backgroundLoading = false;
           if (maintenanceSnapshot(current) !== previousSnapshot || current.error !== previousError) {
-            render();
+            renderWhenSlotIdle(ticket, current);
           } else if (current.data?.generated_at) {
             const updated = root?.querySelector?.(".maint-updated");
             if (updated) updated.textContent = "同步于 " + time(current.data.generated_at);
           }
         } else {
           current.loading = false;
-          render();
+          renderWhenSlotIdle(ticket, current);
         }
         if (queryBalance) void refreshBalance();
       }
@@ -5172,9 +5225,12 @@ window.CompanionMaintenancePage = (() => {
       ...state.balance,
       currency_context: { ...ctx, preferred_unit: nextUnit },
     };
-    state.balanceUnitAnim = true;
-    render();
-    state.balanceUnitAnim = false;
+    const current = state;
+    const ticket = generation;
+    current.balanceUnitAnim = true;
+    renderWhenSlotIdle(ticket, current, () => {
+      if (state === current) current.balanceUnitAnim = false;
+    });
   }
 
   async function refreshBalance() {
@@ -5182,7 +5238,7 @@ window.CompanionMaintenancePage = (() => {
     const current = state;
     const ticket = generation;
     current.balanceLoading = true;
-    render();
+    renderWhenSlotIdle(ticket, current);
     try {
       current.balance = await api("GET", modelPath() + "/balance");
     } catch (_error) {
@@ -5195,7 +5251,7 @@ window.CompanionMaintenancePage = (() => {
         /* 余额是独立于账本刷新结果的成功读数；落缓存后切换页面不会退回
            到“尚未查询”，但下一次显式失败仍会覆盖为失败状态。 */
         cacheMaintenanceState();
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -5206,7 +5262,7 @@ window.CompanionMaintenancePage = (() => {
     const ticket = generation;
     current.upstreamLoading = true;
     current.upstreamError = "";
-    render();
+    renderWhenSlotIdle(ticket, current);
     try {
       const qs = new URLSearchParams();
       if (current.upstreamStationId) qs.set("station_id", current.upstreamStationId);
@@ -5224,7 +5280,7 @@ window.CompanionMaintenancePage = (() => {
     } finally {
       if (ticket === generation && state === current) {
         current.upstreamLoading = false;
-        render();
+        renderWhenSlotIdle(ticket, current);
       }
     }
   }
@@ -5825,7 +5881,11 @@ window.CompanionMaintenancePage = (() => {
       focusTarget?.scrollIntoView?.({behavior: "smooth", block: "center"});
       return;
     }
-    if (target.closest("[data-refresh]")) { void refresh(); return; }
+    if (target.closest("[data-refresh]")) {
+      window.CompanionCepSlotRenderer?.invalidateCache?.("maintenance");
+      void refresh();
+      return;
+    }
     if (target.closest("[data-provider-probe]")) { void probe(); return; }
     if (target.closest("[data-voice-test]")) { void testVoice(); return; }
     if (target.closest("[data-image-test]")) void testImage();
@@ -6051,6 +6111,8 @@ window.CompanionMaintenancePage = (() => {
 
   function unmount() {
     generation += 1;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
     cacheMaintenanceState();
     if (state?.refreshTimer) window.clearInterval?.(state.refreshTimer);
     if (state?.memoryTimer != null) window.clearTimeout?.(state.memoryTimer);
@@ -6059,6 +6121,10 @@ window.CompanionMaintenancePage = (() => {
     clearDiagnosticExpiry(state);
     clearVoiceAudio();
     if (root) {
+      const cepMaintHost = root.querySelector?.('[data-cep-contrib-slot="maintenance"]');
+      if (cepMaintHost && typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+        window.CompanionCepSlotRenderer.unmountSlot(cepMaintHost);
+      }
       root.removeEventListener("click", click);
       root.removeEventListener("change", change);
       root.removeEventListener("input", input);
