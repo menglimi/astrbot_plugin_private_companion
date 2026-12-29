@@ -682,6 +682,20 @@ class CompanionApplication:
                                    role_state=self.role_state, authoring=self.authoring,
                                    web_search_factory=search_port_factory,
                                    configuration=self.configuration)
+        from companion_v2.conversation.media.vision_cache import GroupVisionCacheService
+        from companion_v2.storage.tuning_config import (
+            active_group_vision_max_concurrency,
+            active_group_vision_thumb_cache_mb,
+        )
+        _group_part = getattr(self.tools, "group_participation", None)
+        _lurking_buf = getattr(getattr(_group_part, "admission", None), "lurking_buffer", None)
+        self.vision_cache = GroupVisionCacheService(
+            runtime,
+            max_concurrency=active_group_vision_max_concurrency(),
+            thumb_cache_mb=active_group_vision_thumb_cache_mb(),
+            lurking_buffer=_lurking_buf,
+            now_fn=self.now,
+        )
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
@@ -1013,6 +1027,11 @@ class CompanionApplication:
                 participation.admission.withdraw_observation(notice)
             except Exception:
                 pass
+        if getattr(self, "vision_cache", None) is not None:
+            try:
+                self.vision_cache.withdraw_message(notice)
+            except Exception:
+                pass
         if self.presence is not None and result.get("cancelled", 0):
             self.presence.stop_native_scope(
                 notice.platform, notice.account_id, notice.kind, notice.native_scope_id)
@@ -1059,6 +1078,11 @@ class CompanionApplication:
                 participation.admission.reset_window(window, reset_at=reset_at)
             for batch_id in batches:
                 participation._frozen_turns.pop(batch_id, None)
+        if not result["replayed"] and getattr(self, "vision_cache", None) is not None:
+            try:
+                self.vision_cache.reset_window(window, reset_at=reset_at)
+            except Exception:
+                pass
         if self.state == "running":
             for batch_id in batches:
                 for task_id in self.flow._batch_tasks(batch_id):
@@ -2234,6 +2258,8 @@ class CompanionApplication:
             await self.image_review_service.close()
             await self.context_image_caption.close()
             await self.image_narration.close()
+            if getattr(self, "vision_cache", None) is not None:
+                await self.vision_cache.close()
             await self.video_narration.close()
             await self.screen_interpretation.close()
             await self.screen_peek.close()

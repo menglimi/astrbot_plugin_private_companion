@@ -1662,6 +1662,14 @@ window.CompanionConfigEditors = (() => {
         group_lurking_persist_max_messages: "持久化最大消息数量",
         group_lurking_inject_max_messages: "注入上下文最大消息数量",
         group_lurking_dedupe_host_icl: "自动去重 AstrBot 重复群记录",
+        group_vision_caption_mode: "群图看图模式",
+        group_vision_provider_id: "群聊看图模型",
+        group_vision_timeout_seconds: "看图超时秒数",
+        group_vision_max_concurrency: "后台并发看图上限",
+        group_vision_sticker_policy: "群聊表情包看图策略",
+        group_vision_thumb_cache_mb: "防过期缩略图磁盘上限（MB）",
+        group_vision_thumb_ttl_days: "缩略图保留天数",
+        group_vision_coexistence_mode: "与 AstrBot 看图共存策略",
         enable_group_behavior_learning: "学习群聊互动习惯",
         enable_group_behavior_imitation: "允许自然参与互动",
         enable_group_behavior_feedback: "学习互动对象的反馈",
@@ -1712,6 +1720,14 @@ window.CompanionConfigEditors = (() => {
         group_lurking_persist_max_messages: "每个群在本地数据库最多持久化保留多少条消息（范围 50–10000，默认 700；未手动修改时自动跟随性能调优档位）。",
         group_lurking_inject_max_messages: "仅增量注入自机器人上次发言之后的新群消息上限（范围 16–2000，默认 300；例如 5 条新消息只注入 5 条，隔夜 500 条截取最新 300 条，无隐藏字数截断）。",
         group_lurking_dedupe_host_icl: "若同时开着 AstrBot 内置群聊上下文（group_icl_enable），先提取其中的图片描述再自动剥离重复群史，避免每轮花双份 Token。",
+        group_vision_caption_mode: "默认关闭（🌿 经典原味不主动消耗视觉额度）。「后台预看图」在群友发图后立即后台异步看图并缓存，支持未引用直接追问“如何评价？”；「先保鲜按需看图」仅 0-Token 本地存 WebP 防链接过期，引用旧图时按需看图；「关闭」不下载不看图。兼容多平台标准图片附件，无 rkey/OneBot 接口的平台自动平滑降级。",
+        group_vision_provider_id: "指定用来理解群聊图片的视觉模型；留空默认跟随当前群聊的多模态主对话模型，保留完整思考能力不降级。",
+        group_vision_timeout_seconds: "单张群图调用视觉模型的最大等待秒数（范围 30–300，默认 75 秒），彻底告别 25 秒硬超时中断白烧 Token。",
+        group_vision_max_concurrency: "群里连发多图时允许后台同时看几张（范围 1–16，未手动修改时跟随性能调优档位）。",
+        group_vision_sticker_policy: "「同图只看一次」相同表情包按 SHA-256 全局只看一次永久免费复用（省 90%+ 费用）；「跳过表情包」不调用视觉模型；「每张都看」全部正常看图。",
+        group_vision_thumb_cache_mb: "群友发图时趁 QQ 链接新鲜压缩保存 ≤640px WebP 缩略图的磁盘上限（范围 32–4096 MB，超限按最久未用自动淘汰，文字摘要保留 30 天）。",
+        group_vision_thumb_ttl_days: "本地 WebP 缩略图滚动保留天数（范围 1–90 天，默认 7 天）；过期后 30 天内引用旧图仍自动回退视觉文字摘要，不再出现 [图片不可用]。",
+        group_vision_coexistence_mode: "「智能避让」检测到 AstrBot 内置 image_caption 开启时仅做 0-Token 本地保鲜不重复调视觉模型；「陪伴主导」由陪伴全权负责群图理解。",
         enable_group_behavior_learning: "从本群已认证成员的日常发言里默默整理互动习惯笔记，只记录不主动发言。",
         enable_group_behavior_imitation: "回复群聊时自然融入已学到的互动习惯，只优化表达、不单独开口。",
         enable_group_behavior_feedback: "根据发言后群友的真实回应微调互动习惯，没有回应不会误判为受欢迎。",
@@ -1747,11 +1763,28 @@ window.CompanionConfigEditors = (() => {
           mention: "仅允许 @ 我 破冰",
           urgent_mention: "仅允许 @ 我 且紧急唤醒",
         },
+        group_vision_caption_mode: {
+          eager_background: "后台预看图（推荐）",
+          pre_expiry_lazy: "先保鲜按需看图",
+          off: "关闭自管看图",
+        },
+        group_vision_sticker_policy: {
+          dedup_once: "同图只看一次（推荐）",
+          skip: "跳过表情包",
+          always: "每张都看",
+        },
+        group_vision_coexistence_mode: {
+          auto_yield: "智能避让（推荐）",
+          companion_primary: "陪伴主导",
+        },
       },
       segmentedChoices: [
         "group_repeat_decision_engine",
         "group_repeat_interrupt_mode",
         "group_repeat_interrupt_media_strategy",
+        "group_vision_caption_mode",
+        "group_vision_sticker_policy",
+        "group_vision_coexistence_mode",
       ],
       inputs: {
         group_repeat_interrupt_text: "quotes",
@@ -1779,6 +1812,10 @@ window.CompanionConfigEditors = (() => {
         group_context_max_age_hours: "小时",
         group_lurking_persist_max_messages: "条",
         group_lurking_inject_max_messages: "条",
+        group_vision_timeout_seconds: "秒",
+        group_vision_max_concurrency: "路",
+        group_vision_thumb_cache_mb: "MB",
+        group_vision_thumb_ttl_days: "天",
       },
       catalogs: {
         group_repeat_interrupt_provider_id: status => {
@@ -1790,9 +1827,28 @@ window.CompanionConfigEditors = (() => {
           }
           return entries;
         },
+        group_vision_provider_id: status => {
+          const entries = {"": "跟随当前群聊视觉/主对话模型"};
+          for (const item of status?.chat_providers || []) {
+            if (item && typeof item.id === "string" && item.id) {
+              entries[item.id] = item.label || item.id;
+            }
+          }
+          return entries;
+        },
       },
       visibility: {
         sleep_mute_group_allow_wake: {sleep_mute_group_enabled: true},
+        group_lurking_persist_max_messages: {group_lurking_history_enabled: true},
+        group_lurking_inject_max_messages: {group_lurking_history_enabled: true},
+        group_lurking_dedupe_host_icl: {group_lurking_history_enabled: true},
+        group_vision_provider_id: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
+        group_vision_timeout_seconds: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
+        group_vision_max_concurrency: {group_vision_caption_mode: ["eager_background"]},
+        group_vision_sticker_policy: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
+        group_vision_thumb_cache_mb: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
+        group_vision_thumb_ttl_days: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
+        group_vision_coexistence_mode: {group_vision_caption_mode: ["eager_background", "pre_expiry_lazy"]},
         group_repeat_laya_confidence_threshold: {group_repeat_decision_engine: ["auto_jev", "laya_only"]},
         group_repeat_follow_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
         group_repeat_interrupt_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
@@ -1884,6 +1940,30 @@ window.CompanionConfigEditors = (() => {
           "去重群历史", "剥离重复群记录", "group_icl 去重",
           "group_lurking_dedupe_host_icl",
         ],
+        group_vision_caption_mode: [
+          "群图看图模式", "后台预看图", "先保鲜按需看图", "替代 image_caption", "group_vision_caption_mode",
+        ],
+        group_vision_provider_id: [
+          "群聊看图模型", "群图视觉模型", "group_vision_provider_id",
+        ],
+        group_vision_timeout_seconds: [
+          "看图超时秒数", "群图超时", "视觉模型超时", "group_vision_timeout_seconds",
+        ],
+        group_vision_max_concurrency: [
+          "后台并发看图上限", "群图并发数", "group_vision_max_concurrency",
+        ],
+        group_vision_sticker_policy: [
+          "群聊表情包看图策略", "表情包去重", "同图只看一次", "group_vision_sticker_policy",
+        ],
+        group_vision_thumb_cache_mb: [
+          "防过期缩略图磁盘上限", "QQ 旧图保鲜缓存", "WebP 缩略图池", "group_vision_thumb_cache_mb",
+        ],
+        group_vision_thumb_ttl_days: [
+          "缩略图保留天数", "群图保鲜天数", "group_vision_thumb_ttl_days",
+        ],
+        group_vision_coexistence_mode: [
+          "与 AstrBot 看图共存策略", "智能避让 image_caption", "group_vision_coexistence_mode",
+        ],
       },
       order: ["mention_force_reply_enabled", "enable_group_topic_threads", "group_topic_thread_max",
               "enable_group_social_context", "enable_group_mood_detection",
@@ -1908,7 +1988,12 @@ window.CompanionConfigEditors = (() => {
               "group_repeat_interrupt_image_path",
               "group_lurking_history_enabled", "group_lurking_persist_max_messages",
               "group_lurking_inject_max_messages", "group_context_max_age_hours",
-              "group_lurking_dedupe_host_icl", "enable_group_behavior_learning", "enable_group_behavior_imitation",
+              "group_lurking_dedupe_host_icl",
+              "group_vision_caption_mode", "group_vision_provider_id",
+              "group_vision_timeout_seconds", "group_vision_max_concurrency",
+              "group_vision_sticker_policy", "group_vision_thumb_cache_mb",
+              "group_vision_thumb_ttl_days", "group_vision_coexistence_mode",
+              "enable_group_behavior_learning", "enable_group_behavior_imitation",
               "enable_group_behavior_feedback", "group_behavior_guidance",
               "sleep_mute_group_enabled", "sleep_mute_group_allow_wake"],
       /* 三条链各自独立：氛围参考有一层总闸，插话与跟读各有自己的总闸与预算。

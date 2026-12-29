@@ -167,6 +167,20 @@ window.CompanionExperiencePresets = (() => {
     { value: 300, label: "300 条（均衡推荐）" },
     { value: 600, label: "600 条（长上下文高配）" },
   ]);
+  const GROUP_VISION_CAPTION_MODE_OPTIONS = Object.freeze([
+    { value: "eager_background", label: "后台预看图（推荐 · 静默提前看懂群图与表情包去重）" },
+    { value: "pre_expiry_lazy", label: "先保鲜按需看图（0 闲时消耗 · 引用旧图不瞎）" },
+    { value: "off", label: "关闭自管看图（🌿 经典原味默认）" },
+  ]);
+  const GROUP_VISION_STICKER_POLICY_OPTIONS = Object.freeze([
+    { value: "dedup_once", label: "同图只看一次（推荐 · 省 90%+ 费用）" },
+    { value: "skip", label: "跳过表情包（仅看照片）" },
+    { value: "always", label: "每张都看" },
+  ]);
+  const GROUP_VISION_COEXISTENCE_OPTIONS = Object.freeze([
+    { value: "auto_yield", label: "智能避让（推荐 · 宿主开看图时仅做本地保鲜）" },
+    { value: "companion_primary", label: "陪伴主导（全权接管群图理解）" },
+  ]);
 
   // The server expands a named preset. These labels also cover hosts that do
   // not yet publish the concrete parameters and their saved overrides.
@@ -434,6 +448,20 @@ window.CompanionExperiencePresets = (() => {
         requires: ["group_lurking_history_enabled"],
         aliases: ["去重群历史", "剥离重复群记录", "group_icl 去重", "group_lurking_dedupe_host_icl"],
         note: "若同时开着 AstrBot 内置 group_icl，先抢救提取其中图片摘要再剥离重叠内容，避免双重付 Token。" }),
+    extra(GROUP_PART, "group_vision_caption_mode", "群聊图片预看图与防过期保鲜模式", "off",
+      { tier: "advanced", groupOnly: true, choices: GROUP_VISION_CAPTION_MODE_OPTIONS,
+        aliases: ["群图看图模式", "后台预看图", "先保鲜按需看图", "替代 image_caption", "group_vision_caption_mode"],
+        note: "🌿 经典原味默认关闭；勾选后可选「后台预看图」（静默理解并支持未引用直接追问）或「先保鲜按需看图」（0 闲时消耗，7 天 WebP 防链接过期）。兼容多平台标准图片附件，无 rkey/OneBot 接口的平台自动平滑降级。" }),
+    extra(GROUP_PART, "group_vision_sticker_policy", "群聊表情包看图去重策略", "dedup_once",
+      { tier: "expert", groupOnly: true, choices: GROUP_VISION_STICKER_POLICY_OPTIONS,
+        requires: ["group_vision_caption_mode"],
+        aliases: ["表情包看图策略", "同图只看一次", "群表情去重", "group_vision_sticker_policy"],
+        note: "同图按 SHA-256 全局只看一次永久复用（省 90%+ 费用），也可选跳过表情包或每张都看。" }),
+    extra(GROUP_PART, "group_vision_coexistence_mode", "与 AstrBot 看图共存策略", "auto_yield",
+      { tier: "expert", groupOnly: true, choices: GROUP_VISION_COEXISTENCE_OPTIONS,
+        requires: ["group_vision_caption_mode"],
+        aliases: ["看图共存策略", "智能避让 image_caption", "陪伴主导看图", "group_vision_coexistence_mode"],
+        note: "智能避让：检测到宿主开启 image_caption 时仅做 0-Token 本地保鲜不重复调用视觉模型。" }),
     extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
       { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
         aliases: ["连续接话阈值", "续接阈值"],
@@ -1131,6 +1159,19 @@ window.CompanionExperiencePresets = (() => {
     compose_protocol: Object.freeze({
       reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
       legacy_json: "经典结构化 JSON",
+    group_vision_caption_mode: Object.freeze({
+      eager_background: "后台预看图（推荐）",
+      pre_expiry_lazy: "先保鲜按需看图",
+      off: "关闭自管看图",
+    }),
+    group_vision_sticker_policy: Object.freeze({
+      dedup_once: "同图只看一次（推荐）",
+      skip: "跳过表情包",
+      always: "每张都看",
+    }),
+    group_vision_coexistence_mode: Object.freeze({
+      auto_yield: "智能避让（推荐）",
+      companion_primary: "陪伴主导",
     }),
   });
 

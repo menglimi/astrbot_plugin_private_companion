@@ -146,7 +146,7 @@ TUNING_GROUPS: tuple[TuningGroupMeta, ...] = (
     TuningGroupMeta(
         id="context_media",
         title="视觉与上下文预算",
-        description="控制陪伴自托管群聊潜水历史深度与增量上下文注入预算。",
+        description="控制陪伴自托管群聊潜水历史深度、群图看图模式与超时、防过期缩略图池及视觉字节缓存。",
     ),
 )
 
@@ -365,6 +365,72 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         effect_hint="仅增量注入自机器人上次发言之后的新群消息上限（范围 16–2000 条；例如来了 5 条只注入 5 条，隔夜 500 条截取最新上限条，无隐藏字数截断）。",
         aliases=("注入上下文最大消息数量", "群聊注入条数", "潜水注入上限", "group_lurking_inject_max_messages"),
     ),
+    TuningFieldSpec(
+        key="group_vision_caption_mode",
+        group="context_media",
+        label="群图看图模式",
+        kind="enum",
+        options=(
+            ("eager_background", "后台预看图（推荐 · 静默提前看懂群图与表情包去重）"),
+            ("pre_expiry_lazy", "先保鲜按需看图（0 闲时消耗 · 引用旧图不瞎）"),
+            ("off", "关闭自管看图"),
+        ),
+        hot_reload=True,
+        effect_hint="默认关闭（🌿 经典原味不主动消耗视觉额度）。后台预看图：群友发图后立即后台异步理解并缓存摘要；先保鲜按需看图：仅 0-Token 本地存 WebP 缩略图防链接过期，用到时再看；兼容多平台标准图片附件，无 rkey/OneBot 接口的平台自动平滑降级。",
+        aliases=("群图看图模式", "后台预看图", "先保鲜按需看图", "群聊看图模式", "group_vision_caption_mode"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_timeout_seconds",
+        group="context_media",
+        label="看图超时秒数",
+        kind="int",
+        unit="秒",
+        minimum=30,
+        maximum=300,
+        step=5,
+        hot_reload=True,
+        effect_hint="单张群图调用视觉模型的最大等待秒数（范围 30–300 秒，彻底告别 25 秒硬超时中断）。调大：慢速大模型看图更稳；调小：快速失败释放并发。",
+        aliases=("看图超时", "视觉超时", "group_vision_timeout_seconds"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_max_concurrency",
+        group="context_media",
+        label="后台并发看图上限",
+        kind="int",
+        unit="路",
+        minimum=1,
+        maximum=16,
+        step=1,
+        hot_reload=True,
+        effect_hint="群里连发多图时允许后台同时异步理解几张图片（范围 1–16）。调大：多图刷屏更快看懂；调小：降低并发限流风险。",
+        aliases=("后台看图并发", "看图并发上限", "group_vision_max_concurrency"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_thumb_cache_mb",
+        group="context_media",
+        label="防过期缩略图磁盘上限",
+        kind="int",
+        unit="MB",
+        minimum=32,
+        maximum=4096,
+        step=32,
+        hot_reload=True,
+        effect_hint="本地 WebP（≤640px）防过期保鲜缓存磁盘配额（范围 32–4096 MB，超限按最久未用自动清理，文字摘要保留 30 天）。",
+        aliases=("防过期缩略图上限", "群图缩略图池", "WebP缓存", "group_vision_thumb_cache_mb"),
+    ),
+    TuningFieldSpec(
+        key="visual_byte_cache_mb",
+        group="context_media",
+        label="视觉字节缓存",
+        kind="int",
+        unit="MB",
+        minimum=8,
+        maximum=2048,
+        step=8,
+        hot_reload=True,
+        effect_hint="多图对话分级缩放后的内存编码缓存上限（范围 8–2048 MB，受防爆内存护栏保护）。调大：高配机连发多图零重复编码；调小：更省内存。",
+        aliases=("视觉字节缓存", "图片编码缓存", "视觉内存缓存", "visual_byte_cache_mb"),
+    ),
 )
 
 TUNING_FIELD_BY_KEY: dict[str, TuningFieldSpec] = {spec.key: spec for spec in TUNING_FIELDS}
@@ -385,6 +451,11 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_lurking_history_enabled": False,
         "group_lurking_persist_max_messages": 300,
         "group_lurking_inject_max_messages": 120,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 60,
+        "group_vision_max_concurrency": 1,
+        "group_vision_thumb_cache_mb": 64,
+        "visual_byte_cache_mb": 16,
     },
     "balanced": {
         "cache_size_mb": 32,
@@ -401,6 +472,11 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_lurking_history_enabled": False,
         "group_lurking_persist_max_messages": 700,
         "group_lurking_inject_max_messages": 300,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 75,
+        "group_vision_max_concurrency": 3,
+        "group_vision_thumb_cache_mb": 256,
+        "visual_byte_cache_mb": 64,
     },
     "turbo": {
         "cache_size_mb": 128,
@@ -417,6 +493,11 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_lurking_history_enabled": False,
         "group_lurking_persist_max_messages": 2500,
         "group_lurking_inject_max_messages": 600,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 120,
+        "group_vision_max_concurrency": 6,
+        "group_vision_thumb_cache_mb": 1024,
+        "visual_byte_cache_mb": 256,
     },
     "compat": {
         "cache_size_mb": 16,
@@ -433,6 +514,11 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_lurking_history_enabled": False,
         "group_lurking_persist_max_messages": 500,
         "group_lurking_inject_max_messages": 200,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 120,
+        "group_vision_max_concurrency": 2,
+        "group_vision_thumb_cache_mb": 128,
+        "visual_byte_cache_mb": 32,
     },
 }
 
@@ -607,11 +693,12 @@ def _validate_override_value(spec: TuningFieldSpec, raw: Any) -> Any:
     if spec.kind == "enum":
         if type(raw) is not str:
             raise ValueError(f"invalid value for {spec.key}")
-        normalized = raw.strip().upper()
-        allowed = {opt for opt, _ in spec.options}
-        if normalized not in allowed:
+        cleaned = raw.strip()
+        by_casefold = {opt.casefold(): opt for opt, _ in spec.options}
+        matched = by_casefold.get(cleaned.casefold())
+        if matched is None:
             raise ValueError(f"unsupported value for {spec.key}")
-        return normalized
+        return matched
     if type(raw) is not int:
         raise ValueError(f"integer required for {spec.key}")
     assert spec.minimum is not None and spec.maximum is not None
@@ -687,6 +774,11 @@ def _baseline_for_profile(
             "group_lurking_history_enabled": base_extras["group_lurking_history_enabled"],
             "group_lurking_persist_max_messages": base_extras["group_lurking_persist_max_messages"],
             "group_lurking_inject_max_messages": base_extras["group_lurking_inject_max_messages"],
+            "group_vision_caption_mode": base_extras["group_vision_caption_mode"],
+            "group_vision_timeout_seconds": base_extras["group_vision_timeout_seconds"],
+            "group_vision_max_concurrency": base_extras["group_vision_max_concurrency"],
+            "group_vision_thumb_cache_mb": base_extras["group_vision_thumb_cache_mb"],
+            "visual_byte_cache_mb": base_extras["visual_byte_cache_mb"],
         }
         return resolved, baseline, auto_sql
 
@@ -716,6 +808,11 @@ def _anti_oom_limits(hardware: HardwareProfile) -> dict[str, tuple[int, str]]:
         limits["sidecar_cache_size_mb"] = (
             sidecar_cache_cap,
             f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {sidecar_cache_cap} MB。",
+        )
+        visual_cache_cap = max(8, min(2048, int((mem * 0.05) // _MIB)))
+        limits["visual_byte_cache_mb"] = (
+            visual_cache_cap,
+            f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {visual_cache_cap} MB。",
         )
         if not hardware.is_32bit:
             mmap_cap = max(0, min(2048, int((mem * 0.25) // _MIB)))
@@ -894,3 +991,43 @@ def active_group_lurking_inject_max_messages(*, default: int = 300) -> int:
         return default
     value = plan.values.get("group_lurking_inject_max_messages")
     return value if type(value) is int and 16 <= value <= 2000 else default
+
+
+def active_group_vision_caption_mode(*, default: str = "off") -> str:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_caption_mode")
+    return value if isinstance(value, str) and value in ("eager_background", "pre_expiry_lazy", "off") else default
+
+
+def active_group_vision_timeout_seconds(*, default: int = 75) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_timeout_seconds")
+    return value if type(value) is int and 30 <= value <= 300 else default
+
+
+def active_group_vision_max_concurrency(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_max_concurrency")
+    return value if type(value) is int and 1 <= value <= 16 else default
+
+
+def active_group_vision_thumb_cache_mb(*, default: int = 256) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_thumb_cache_mb")
+    return value if type(value) is int and 32 <= value <= 4096 else default
+
+
+def active_visual_byte_cache_mb(*, default: int = 64) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("visual_byte_cache_mb")
+    return value if type(value) is int and 8 <= value <= 2048 else default

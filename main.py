@@ -4870,6 +4870,42 @@ class PrivateCompanionV2StagingPlugin(Star):
                         await self._attach_group_bare_image(event, req, prepared, application)
                     except Exception as error:
                         logger.debug("[CompanionV2] 群聊近期裸图候选注入跳过 error_type=%s", type(error).__name__)
+                if application is not None and not self._skip_group_observation_for_prepared(prepared, event):
+                    try:
+                        from .astrbot_host.group_vision_runtime import (
+                            attach_recent_unquoted_group_images_to_request,
+                            emit_companion_image_observations,
+                        )
+                        from companion_v2.conversation.participation import group_participation_settings
+                        ctx = prepared.get("context")
+                        ev_id = str(prepared.get("event_id") or "")
+                        gp_vision_settings = (
+                            await asyncio.to_thread(group_participation_settings, application.runtime, ctx)
+                            if ctx is not None
+                            else {}
+                        )
+                        if gp_vision_settings.get("group_vision_caption_mode", "off") != "off":
+                            self._ensure_vision_cep_bridge(application)
+                            unquoted_assets = await attach_recent_unquoted_group_images_to_request(
+                                application,
+                                ctx,
+                                event,
+                                req,
+                                at=self.staging.now(),
+                                exclude_message_ids=(ev_id,) if ev_id else (),
+                            )
+                            await emit_companion_image_observations(
+                                application,
+                                ctx,
+                                event,
+                                req,
+                                extra_assets=unquoted_assets,
+                                settings=gp_vision_settings,
+                                native_context=getattr(self.staging, "context", None),
+                                controller=self.staging,
+                            )
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊视觉观测与近期未引用图片桥接跳过 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
             inject_functional_command_instruction(
                 event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,
@@ -5759,6 +5795,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                 runtime.attach_persistent_cas(cas_dir)
         return runtime
 
+    def _ensure_vision_cep_bridge(self, application) -> None:
+        """Lazily bind CEP v2 ``vision.caption.lookup`` / ``vision.caption.ready`` once per app."""
+        if application is None:
+            return
+        from .astrbot_host.group_vision_runtime import ensure_vision_cep_bridge
+
+        ensure_vision_cep_bridge(getattr(self, "context", None), application)
+
     # Keep tool order canonical here without mutating req.contexts in place;
     # outbound history sanitization and opt-in completed-turn compaction run as a
     # read-only wire projection on the active runner so AstrBot 4.30 emits zero
@@ -5803,7 +5847,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         and gp_vals.get("group_lurking_dedupe_host_icl", True)
                     )
                 if dedupe_enabled:
-                    from .astrbot_host.group_lurking_runtime import dedupe_host_group_icl_parts
+                    from .astrbot_host.group_vision_runtime import dedupe_host_group_icl_parts
                     dedupe_host_group_icl_parts(req, application=app_ref, context=ctx_ref, enabled=True)
             except Exception:
                 pass
