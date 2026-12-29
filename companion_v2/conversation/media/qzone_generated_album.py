@@ -9,7 +9,9 @@ from companion_v2.execution.models import TaskError, TaskSpec, digest
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.qzone.images import MAX_IMAGE_BYTES as QZONE_MAX_IMAGE_BYTES
 from companion_v2.qzone.life_images import INVOCATION_PREFIX, KIND, TASK_PREFIX
-from .codec import MAX_ORIGINAL_PIXELS, verify_static_original
+from .codec import verify_static_original
+from .models import MAX_SOURCE_IMAGE_EDGE as MAX_QZONE_IMAGE_EDGE
+from .models import MAX_SOURCE_IMAGE_PIXELS as MAX_QZONE_IMAGE_PIXELS
 from .models import MIME_TYPES, ImageDescriptor
 
 
@@ -37,11 +39,20 @@ class QzoneLifeImageDescriptor:
     def __post_init__(self):
         if (type(self.position) is not int or self.position != 0
                 or self.mime_type not in MIME_TYPES
-                or any(type(v) is not int or v < 1 for v in (self.width, self.height))
-                or self.width * self.height > MAX_ORIGINAL_PIXELS
+                or any(type(v) is not int or not 1 <= v <= MAX_QZONE_IMAGE_EDGE for v in (self.width, self.height))
+                or self.width * self.height > MAX_QZONE_IMAGE_PIXELS
                 or type(self.byte_count) is not int or not 0 < self.byte_count <= QZONE_MAX_IMAGE_BYTES
                 or type(self.content_hash) is not str or not _HEX64_RE.fullmatch(self.content_hash)):
             raise TaskError("image_manifest_invalid", "image manifest is invalid or exceeds the media budget")
+
+
+    @property
+    def rendered_count(self):
+        return 1
+
+    @property
+    def retained_bytes(self):
+        return self.byte_count
 
 
 def _verified_task(context, row):

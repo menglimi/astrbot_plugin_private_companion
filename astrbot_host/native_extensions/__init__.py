@@ -536,6 +536,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
+            proactive_images.read_proactive_image = self.read_proactive_image
         # The real V2 application always exposes ``tasks.identity``.  Keep
         # registry attachment tolerant of a lightweight host fixture (or a
         # partially constructed application) and defer the Screen consumer
@@ -804,7 +805,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
             raise TaskError("work_cover_invalid", "the task is not a work cover request")
         return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID)
 
-    def read_proactive_image(self, spec, operation_id, receipt_ref):
+    def read_proactive_image(self, spec, operation_id, receipt_ref, *, contact_id=None, load_content=True):
         from companion_v2.proactive.generated_images import CALL_ID
         from companion_v2.proactive.persona_judge import KIND as JUDGE_KIND
         from companion_v2.proactive.service import CONTACT_KIND
@@ -812,10 +813,15 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if spec.kind == CONTACT_KIND:
             invocation_id = "contact-" + digest(spec.task_id)
         elif spec.kind == JUDGE_KIND:
-            invocation_id = spec.idempotency_key
+            invocation_id = getattr(spec, "idempotency_key", None)
+            if not isinstance(invocation_id, str) or not invocation_id.strip():
+                raise TaskError("proactive_image_invalid", "proactive judge task lacks idempotency key")
         else:
             raise TaskError("proactive_image_invalid", "the task is not a proactive image request")
-        return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID, invocation_id=invocation_id)
+        if contact_id is not None and contact_id != invocation_id:
+            raise TaskError("proactive_image_invalid", "proactive contact binding mismatch")
+        return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID,
+                                           invocation_id=invocation_id, load_content=load_content)
 
     def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, load_content=True, invocation_id=None):
         for declaration, lease in self._entries.values():

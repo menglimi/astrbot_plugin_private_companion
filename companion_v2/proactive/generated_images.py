@@ -2,11 +2,9 @@
 
 import asyncio
 import base64
-import hashlib
 
-from companion_v2.conversation.content.cover_assets import fit_cover_bytes
 from companion_v2.conversation.media.codec import verify_static_original
-from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, PromptImage
+from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, PromptImage, fit_static_image_bytes
 from companion_v2.conversation.media.output_settings import effective_settings
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.multimodal_gate import (
@@ -38,14 +36,11 @@ def _fit_proactive_image(original, operation_id):
         verify_static_original(metadata, raw, operation_id)
     except TaskError as error:
         raise TaskError("proactive_image_original_changed", "proactive image does not match its static receipt") from error
-    try:
-        raw, mime, width, height = fit_cover_bytes(
-            raw, metadata["media_type"], metadata["width"], metadata["height"],
-            max_bytes=MAX_IMAGE_BYTES, max_edge=8192, max_pixels=MAX_IMAGE_PIXELS,
-        )
-    except TaskError as error:
-        raise TaskError("proactive_image_original_unavailable", "the oversized original could not be fitted") from error
-    descriptor = ImageDescriptor(0, mime, width, height, len(raw), hashlib.sha256(raw).hexdigest())
+    raw, mime, width, height, content_hash = fit_static_image_bytes(
+        raw, metadata["media_type"], metadata["width"], metadata["height"],
+        error_code="proactive_image_original_unavailable",
+    )
+    descriptor = ImageDescriptor(0, mime, width, height, len(raw), content_hash)
     return CapturedImage(descriptor, raw)
 
 
@@ -54,6 +49,7 @@ class ProactiveImages:
         self.runtime = runtime
         self.app = app
         self.port = self.quota = None
+        self.read_proactive_image = None
 
     def check(self, context, at, request_hash, *, diagnostic=False, thought_text="", purpose="",
               visual_worthy=None):
@@ -185,29 +181,21 @@ class ProactiveImages:
                 "call_id": CALL_ID,
                 "on_dispatch": guard,
             }
-            if subject_mode is not None:
-                try:
-                    target_fn = self.port.generate_role_image
-                    side_effect = getattr(target_fn, "side_effect", None)
-                    inspect_target = side_effect if callable(side_effect) else target_fn
-                    sig = inspect.signature(inspect_target)
-                    if "subject_mode" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        gen_kwargs["subject_mode"] = subject_mode
-                except (TypeError, ValueError):
-                    pass
+            if subject_mode is not None and self._accepts_kwarg(self.port.generate_role_image, "subject_mode"):
+                gen_kwargs["subject_mode"] = subject_mode
             result = await self.port.generate_role_image(run, effective_prompt, identity_ref, **gen_kwargs)
             captured = result.images[0] if result.state == "succeeded" and result.images else None
             if (result.state == "succeeded" and result.effect == "committed" and not result.images
                     and result.error_code == "host_image_limit" and result.operation_id and result.receipt_ref):
-                captured = await asyncio.to_thread(self._recover_original, run.task.spec, result)
+                captured = await asyncio.to_thread(self._recover_original, run.task.spec, result, contact_id)
             if captured is None:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
                 code = ("proactive_image_result_unknown" if result.state == "unknown"
                         else result.error_code or "proactive_image_generation_failed")
                 return {"state": "unknown" if result.state == "unknown" else "failed", "code": code}, None
+            if result.source is None:
+                return {"state": "failed", "code": "proactive_image_generation_failed"}, None
             marker = await asyncio.to_thread(store_image, self.runtime.data_root, captured.content,
                                              mime_type=captured.descriptor.mime_type)
             identifier = contact_id + "-generated-image"
@@ -223,12 +211,36 @@ class ProactiveImages:
         except (ValueError, OSError):
             return {"state": "failed", "code": "proactive_image_generation_failed"}, None
 
-    def _recover_original(self, spec, result):
-        reader = getattr(self.port, "read_proactive_image", None)
+    @staticmethod
+    def _accepts_kwarg(func, name: str) -> bool:
+        try:
+            side_effect = getattr(func, "side_effect", None)
+            target = side_effect if callable(side_effect) else func
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == name
+                and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            for param in sig.parameters.values()
+        )
+
+    def _recover_original(self, spec, result, contact_id):
+        reader = self.read_proactive_image or getattr(self.port, "read_proactive_image", None)
         if not callable(reader):
             return None
-        original = reader(spec, result.operation_id, result.receipt_ref)
-        return _fit_proactive_image(original, result.operation_id) if original is not None else None
+        if self._accepts_kwarg(reader, "contact_id"):
+            original = reader(spec, result.operation_id, result.receipt_ref, contact_id=contact_id)
+        else:
+            original = reader(spec, result.operation_id, result.receipt_ref)
+        if original is None:
+            return None
+        if not isinstance(original, tuple) or len(original) != 2:
+            raise TaskError("proactive_image_original_changed", "recovered proactive image receipt is invalid")
+        return _fit_proactive_image(original, result.operation_id)
 
     async def _character_visuals(self, app, context, at):
         role_profile = {}

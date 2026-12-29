@@ -7,6 +7,7 @@ from datetime import timedelta
 import logging
 
 from companion_v2.conversation.media.codec import verify_static_original
+from companion_v2.conversation.media.models import MAX_SOURCE_IMAGE_EDGE, MAX_SOURCE_IMAGE_PIXELS, fit_static_image_bytes
 from companion_v2.execution.models import (
     Lane,
     ProviderBinding,
@@ -22,7 +23,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.qzone.images import MAX_IMAGE_BYTES, PublishImage
+from companion_v2.qzone.images import MAX_IMAGE_BYTES, MIME_FORMATS, PublishImage
 from companion_v2.references.models import ReferenceRole
 from companion_v2.references.prompt_authoring import (
     _classify_route_name,
@@ -357,15 +358,27 @@ class QzoneLifeImageGenerator:
         if (result.effect != "committed" or result.error_code != "host_image_limit"
                 or not result.operation_id or not result.receipt_ref or not callable(reader)):
             return None
-        original = reader(spec, result.operation_id, result.receipt_ref)
-        if original is None:
+        try:
+            original = reader(spec, result.operation_id, result.receipt_ref)
+        except TaskError:
+            raise
+        except Exception as error:
+            # The operation was committed. Preserve the receipt if its native reader is unavailable.
+            logger.warning("QZone life image receipt unavailable error_type=%s", type(error).__name__)
+            return None
+        if not isinstance(original, tuple) or len(original) != 2:
             return None
         metadata, raw = original
         try:
-            verify_static_original(metadata, raw, result.operation_id, max_bytes=MAX_IMAGE_BYTES, decode=True)
+            verify_static_original(metadata, raw, result.operation_id)
+            raw, mime, width, height, content_hash = fit_static_image_bytes(
+                raw, metadata["media_type"], metadata["width"], metadata["height"],
+                max_bytes=MAX_IMAGE_BYTES, max_edge=MAX_SOURCE_IMAGE_EDGE, max_pixels=MAX_SOURCE_IMAGE_PIXELS,
+                allowed_mimes=frozenset(MIME_FORMATS), error_code="qzone_image_invalid",
+            )
         except TaskError as error:
             raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致") from error
-        return PublishImage(raw, metadata["media_type"], metadata["width"], metadata["height"], metadata["sha256"])
+        return PublishImage(raw, mime, width, height, content_hash)
 
     @property
     def active_handles(self):

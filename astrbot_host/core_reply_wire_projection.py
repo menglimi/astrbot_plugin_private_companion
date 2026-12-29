@@ -22,6 +22,7 @@ from contextlib import aclosing
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass, replace
 import hashlib
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -2777,6 +2778,23 @@ def _pin_read_tool_result_on_runner(runner: Any) -> None:
                 pass
 
 
+def _callable_accepts_provider_kwarg(fn: Any) -> bool:
+    """Return True when *fn* accepts a ``provider`` keyword or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "provider" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def install_core_reply_wire_projection(
     event: Any,
     run_context: Any,
@@ -2995,14 +3013,19 @@ def install_core_reply_wire_projection(
             _record_projection_stats(event, stats)
             return sanitizer(projected, *args, **kwargs)
 
+        accepts_provider = callable(resolver) and _callable_accepts_provider_kwarg(resolver)
+
         def projected_func_tool_for_anthropic(*args, **kwargs):
             # Older hosts send ``_func_tool_for_provider()`` without a payload;
             # only an Anthropic attempt needs detached tool copies.
+            provider = kwargs.get("provider", args[0] if args else None)
+            if not accepts_provider:
+                kwargs.pop("provider", None)
             func_tool = resolver(*args, **kwargs)
             if func_tool is None:
                 return None
             return _project_anthropic_tools(
-                {"func_tool": func_tool}, _projection_provider(runner, kwargs.get("provider")),
+                {"func_tool": func_tool}, _projection_provider(runner, provider),
             )["func_tool"]
 
         setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
@@ -3010,10 +3033,13 @@ def install_core_reply_wire_projection(
         if callable(resolver):
             try:
                 setattr(runner, "_func_tool_for_provider", projected_func_tool_for_anthropic)
-            except (AttributeError, TypeError):
-                pass  # A read-only resolver can still use the context sanitizer.
-            else:
-                tool_wrapper = projected_func_tool_for_anthropic
+            except Exception:
+                if had_local:
+                    setattr(runner, "_sanitize_contexts_for_provider", old_local)
+                else:
+                    delattr(runner, "_sanitize_contexts_for_provider")
+                raise
+            tool_wrapper = projected_func_tool_for_anthropic
         state = {
             "runner": runner,
             "run_context": run_context,

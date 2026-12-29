@@ -9,12 +9,12 @@ from PIL import Image
 from companion_v2.execution.models import TaskError
 
 from .animation import AnimationDescriptor, FrameDescriptor
-from .models import MIME_TYPES, ImageDescriptor
+from .models import MAX_SOURCE_IMAGE_PIXELS, MIME_TYPES, ImageDescriptor
 
 
 # Native original limits, before fitting into a particular delivery channel.
 MAX_ORIGINAL_BYTES = 50 * 1024 * 1024
-MAX_ORIGINAL_PIXELS = 40_000_000
+MAX_ORIGINAL_PIXELS = MAX_SOURCE_IMAGE_PIXELS
 
 
 def image_descriptor(data):
@@ -37,8 +37,10 @@ def verify_static_original(metadata, raw, operation_id, *, max_bytes=MAX_ORIGINA
     try:
         if (not isinstance(metadata, dict) or not operation_id or metadata.get("operation_id") != operation_id
                 or type(raw) is not bytes or not 0 < len(raw) <= max_bytes
-                or any(type(metadata.get(key)) is not int for key in ("width", "height", "frame_count", "size_bytes"))
-                or metadata["frame_count"] != 1 or metadata["size_bytes"] != len(raw)
+                or any(type(metadata.get(key)) is not int for key in ("width", "height", "frame_count"))
+                or metadata["frame_count"] != 1
+                or type(metadata.get("size_bytes", len(raw))) is not int
+                or metadata.get("size_bytes", len(raw)) != len(raw)
                 or metadata.get("sha256") != sha256(raw).hexdigest()):
             raise ValueError("invalid receipt")
         with warnings.catch_warnings():
