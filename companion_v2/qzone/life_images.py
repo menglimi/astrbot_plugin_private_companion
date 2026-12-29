@@ -238,6 +238,7 @@ class QzoneLifeImageGenerator:
             identity,
             invocation_id=spec.request_ref,
             call_id=CALL_ID,
+            subject_mode="character" if include_character else "scene_only",
         )
         image = await asyncio.to_thread(self._publish_image, spec, result)
         if image is None:

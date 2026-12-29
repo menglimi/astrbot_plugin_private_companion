@@ -18,6 +18,7 @@ from companion_v2.delivery.media import image_manifest
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import SourceRef, VersionRef
 import inspect
+from companion_v2.references.models import ReferenceRole
 from companion_v2.references.prompt_authoring import (
     author_scene_image_prompt,
     detect_image_prompt_mode,
@@ -263,38 +264,20 @@ class ProactiveImages:
         if app is None:
             return None
         references = getattr(app, "references", None)
-        if references is None:
+        ref_settings = getattr(app, "reference_settings", None)
+        if references is None or ref_settings is None:
             return None
-        for method_name in ("base_identity_asset_id", "identity_reference_id", "default_identity_reference"):
-            finder = getattr(references, method_name, None)
-            if callable(finder):
-                try:
-                    found = finder(context, at)
-                except TypeError:
-                    try:
-                        found = finder(context)
-                    except Exception:
-                        found = None
-                except Exception:
-                    found = None
-                if isinstance(found, str) and found.strip():
-                    return found.strip()
-        lister = getattr(references, "active", None) or getattr(references, "list_active", None)
-        if callable(lister):
-            try:
-                items = lister(context) or ()
-            except Exception:
-                items = ()
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                roles = item.get("roles") or ()
-                usage = item.get("usage") or {}
-                if usage.get("base_identity") or "identity" in roles:
-                    asset_id = item.get("asset_id")
-                    if isinstance(asset_id, str) and asset_id.strip():
-                        return asset_id.strip()
-        return None
+        try:
+            if not ref_settings.read(context, at).get("enabled"):
+                return None
+            assets = references.list_assets(context, role=ReferenceRole.IDENTITY)
+            owner = references.owner(context)
+            for asset in assets:
+                if references.assets.usage_of(owner, asset.asset_id).get("base_identity"):
+                    return asset.asset_id
+            return assets[0].asset_id if assets else None
+        except (TaskError, KeyError, TypeError, ValueError, AttributeError):
+            return None
 
     def read(self, context, original):
         if self.port is None or not self.port.role_image_route(context):
