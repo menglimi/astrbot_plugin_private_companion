@@ -27,10 +27,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 import re
 import threading
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import digest, stamp
@@ -62,6 +64,26 @@ RECENT_RICH_WINDOW: int = 20
 MAX_STORED_TEXT_CHARS: int = 4000
 MAX_QUOTED_SNIPPET_CHARS: int = 80
 LURKING_ZONE_C_HEADER: str = "【本群近期聊天记录（自你上次发言后的群内消息）】"
+
+#: Unambiguous audio file extensions delivered as ``File`` components across IM platforms.
+#: Excludes ``.webm`` to avoid colliding with video attachments.
+AUDIO_FILE_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".amr", ".silk", ".slk", ".wma",
+})
+
+
+def is_audio_file_name(value: Any) -> bool:
+    """Return True when *value* (filename, local path, or URL) ends with an unambiguous audio suffix."""
+    if not isinstance(value, str):
+        return False
+    raw = value.replace("\x00", "").strip()
+    if not raw or raw.startswith("base64://"):
+        return False
+    parsed = urlparse(raw).path if "://" in raw else raw
+    normalized = parsed.replace("\\", "/").rstrip("/")
+    if not normalized:
+        return False
+    return Path(normalized).suffix.lower() in AUDIO_FILE_EXTENSIONS
 
 _HOST_ICL_SYSTEM_REMINDER_RE = re.compile(
     r"<system_reminder>\s*You are in a group chat\b[\s\S]*?</system_reminder>",
@@ -362,6 +384,9 @@ def normalize_lossless_components(
             fsize = item.get("size")
             if isinstance(fsize, int) and not isinstance(fsize, bool) and fsize >= 0:
                 fobj["size"] = fsize
+            ftranscript = _clean_inline(str(item.get("transcript") or ""), 1200)
+            if ftranscript:
+                fobj["transcript"] = ftranscript
             files.append(fobj)
     if files:
         out["files"] = files
@@ -424,6 +449,32 @@ def _merge_components(existing: Mapping[str, Any], incoming: Mapping[str, Any]) 
                     copy["is_animated"] = bool(copy.get("is_animated") or prev.get("is_animated"))
                 combined.append(copy)
             merged["images"] = combined
+        elif key == "files" and isinstance(val, list) and isinstance(existing.get("files"), list):
+            old_files = [it for it in existing["files"] if isinstance(it, Mapping)]
+            old_by_name = {
+                str(it.get("filename") or "").strip().casefold(): it
+                for it in old_files
+                if str(it.get("filename") or "").strip()
+            }
+            combined_files: list[dict[str, Any]] = []
+            for idx, item in enumerate(val):
+                if not isinstance(item, Mapping):
+                    continue
+                copy = dict(item)
+                fname_key = str(copy.get("filename") or "").strip().casefold()
+                prev = (
+                    old_by_name.get(fname_key)
+                    if fname_key
+                    else (old_files[idx] if idx < len(old_files) else None)
+                )
+                if isinstance(prev, Mapping):
+                    for field in ("filename", "transcript"):
+                        if not copy.get(field) and prev.get(field):
+                            copy[field] = prev[field]
+                    if "size" not in copy and "size" in prev:
+                        copy["size"] = prev["size"]
+                combined_files.append(copy)
+            merged["files"] = combined_files
         elif key == "reply" and isinstance(val, Mapping) and isinstance(existing.get("reply"), Mapping):
             rep = dict(existing["reply"])
             for rk, rv in val.items():
@@ -600,6 +651,8 @@ def _render_component_body(
             body,
         ).strip()
         body = re.sub(r"\s*\[文件附件，正文尚未读取\]\s*", " ", body).strip()
+        if comps.get("files"):
+            body = re.sub(r"\s*\[音频文件(?:\s*[:：]\s*[^\[\]\n]{1,200})?\]\s*", " ", body).strip()
     # Collapse internal newlines to single spaces for crisp 1-line transcript readability
     # while keeping 100% of human words intact (zero character truncation).
     body = " ".join(body.split()).strip()
@@ -724,7 +777,33 @@ def _render_component_body(
         if not isinstance(fobj, Mapping):
             continue
         fname = _clean_inline(str(fobj.get("filename") or ""), 200)
-        tags.append(f"[文件: {fname}]" if fname else "[文件]")
+        tr = _clean_inline(str(fobj.get("transcript") or ""), 1200)
+        is_audio = is_audio_file_name(fname) or bool(tr)
+        if is_audio:
+            if tr:
+                if fname:
+                    body = re.sub(
+                        r"(?:^|\s)\[(?:引用)?音频文件\s+"
+                        + re.escape(fname)
+                        + r"(?:\s*[（(][^）)\n]+[）)])?\s*\][：:]\s*"
+                        + re.escape(tr),
+                        " ",
+                        body,
+                    ).strip()
+                if not comps.get("records"):
+                    body = re.sub(
+                        r"(?:^|\s)\[语音转写\]\s*" + re.escape(tr),
+                        " ",
+                        body,
+                    ).strip()
+                body = " ".join(body.split()).strip()
+                tag = f"[音频文件 {fname}: {tr}]" if fname else f"[音频文件: {tr}]"
+                if tag not in body:
+                    tags.append(tag)
+            else:
+                tags.append(f"[音频文件: {fname}]" if fname else "[音频文件]")
+        else:
+            tags.append(f"[文件: {fname}]" if fname else "[文件]")
 
     faces = comps.get("faces") if isinstance(comps.get("faces"), Sequence) else ()
     if faces:
@@ -1841,6 +1920,7 @@ class GroupLurkingBuffer:
 
 
 __all__ = [
+    "AUDIO_FILE_EXTENSIONS",
     "DEFAULT_INJECT_MAX_MESSAGES",
     "DEFAULT_PERSIST_MAX_MESSAGES",
     "LURKING_ZONE_C_HEADER",
@@ -1853,6 +1933,7 @@ __all__ = [
     "LurkingMessageRecord",
     "RenderedLurkingContext",
     "extract_host_icl_image_captions",
+    "is_audio_file_name",
     "is_host_group_icl_reminder",
     "normalize_lossless_components",
     "scope_partition_keys",

@@ -11,6 +11,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
@@ -125,7 +126,11 @@ from companion_v2.system_prompts.catalog import (
     MEMORY_INSTRUCTION,
 )
 from companion_v2.adapters.astrbot.voice_stt import (
+    AUDIO_FILE_EXTENSIONS,
     VOICE_TRANSCRIPT_PREFIX,
+    is_audio_file_name,
+    structured_stt_entries,
+    trusted_audio_file_transcript_with_source,
     trusted_stt_extra_transcript,
     trusted_stt_extra_with_source,
 )
@@ -3237,6 +3242,15 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     _route_extension_context(request, state, details, prefetched.get("extension_context"))
 
     stt_transcribed = _apply_external_stt_to_request(event, request, parts, details)
+    cep_audio_transcribed = await _apply_cep_audio_file_fallback(
+        event,
+        request,
+        parts,
+        details,
+        native_context=native_context,
+        application=application,
+    )
+    stt_transcribed = stt_transcribed or cep_audio_transcribed
 
     if (prepared.get("astrbot_animated_image_understanding_enabled") is True
             and _request_has_image(request)):
@@ -3816,42 +3830,575 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
         return ""
 
 
+_MAX_CEP_AUDIO_FILE_BYTES = 20 * 1024 * 1024
+_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS = 45.0
+_MAX_CEP_AUDIO_FILES_PER_TURN = 2
+_AUDIO_MIME_BY_SUFFIX: Mapping[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".aac": "audio/aac",
+    ".amr": "audio/amr",
+    ".silk": "audio/silk",
+    ".slk": "audio/silk",
+    ".wma": "audio/x-ms-wma",
+}
+_AUDIO_FILE_PLACEHOLDER_RE = re.compile(
+    r"^\[(?P<kind>Audio File|File) Attachment(?P<quoted> in quoted message)?"
+    r"(?:(?P<unavailable> unavailable): name (?P<unavail_name>.*?)"
+    r"|: name (?P<name>.*?), (?P<location>path|ref) (?P<value>.*?))\]$"
+)
+
+
+@dataclass(frozen=True)
+class AudioFilePlaceholder:
+    kind: str
+    name: str
+    location: str
+    value: str
+    quoted: bool
+    unavailable: bool
+    part: object
+
+
+def _parse_audio_file_placeholder(part_or_text) -> AudioFilePlaceholder | None:
+    """Parse an AstrBot audio ``[File Attachment...]`` or ``[Audio File Attachment...]`` placeholder."""
+    raw = part_or_text if isinstance(part_or_text, str) else _part_text(part_or_text)
+    if not isinstance(raw, str):
+        return None
+    match = _AUDIO_FILE_PLACEHOLDER_RE.match(raw.strip())
+    if match is None:
+        return None
+    kind = match.group("kind")
+    quoted = bool(match.group("quoted"))
+    unavailable = bool(match.group("unavailable"))
+    if unavailable:
+        name = (match.group("unavail_name") or "").strip()
+        location = ""
+        value = ""
+    else:
+        name = (match.group("name") or "").strip()
+        location = match.group("location") or ""
+        value = (match.group("value") or "").strip()
+    if kind != "Audio File" and not (is_audio_file_name(name) or is_audio_file_name(value)):
+        return None
+    return AudioFilePlaceholder(
+        kind=kind,
+        name=name,
+        location=location,
+        value=value,
+        quoted=quoted,
+        unavailable=unavailable,
+        part=part_or_text,
+    )
+
+
+def _is_audio_file_placeholder(text) -> bool:
+    """Return True when *text* is a core audio file attachment placeholder."""
+    return isinstance(text, str) and _parse_audio_file_placeholder(text) is not None
+
+
+def audio_file_placeholders(request, *, include_quoted: bool = True) -> tuple[AudioFilePlaceholder, ...]:
+    """Return direct and optionally quoted audio file attachment placeholders from *request*."""
+    parts = getattr(request, "extra_user_content_parts", None)
+    found = []
+    for part in parts if isinstance(parts, list) else ():
+        ph = _parse_audio_file_placeholder(part)
+        if ph is None:
+            continue
+        if ph.quoted and not include_quoted:
+            continue
+        found.append(ph)
+    return tuple(found)
+
+
+def _format_audio_file_transcript_text(
+    name: str,
+    transcript: str,
+    *,
+    quoted: bool = False,
+    emotion_tag: str = "",
+) -> str:
+    prefix = "引用音频文件" if quoted else "音频文件"
+    clean_name = _single_line(name, 200)
+    clean_emo = _single_line(emotion_tag, 48).strip("[]（）() ")
+    emo_suffix = f"（{clean_emo}）" if clean_emo and clean_emo not in transcript else ""
+    if clean_name:
+        return f"[{prefix} {clean_name}{emo_suffix}: {transcript}]"
+    return f"[{prefix}{emo_suffix}转写：{transcript}]"
+
+
+def _set_part_text(part, replacement: str) -> None:
+    if isinstance(part, Mapping):
+        part["text"] = replacement
+    elif hasattr(part, "text"):
+        part.text = replacement
+
+
+def _remove_audio_url_path(request, target_path: str) -> None:
+    if not target_path:
+        return
+    urls = getattr(request, "audio_urls", None)
+    if not isinstance(urls, list) or not urls:
+        return
+    norm_target = target_path.strip()
+    kept = [item for item in urls if not (isinstance(item, str) and item.strip() == norm_target)]
+    if len(kept) != len(urls):
+        urls[:] = kept
+
+
+def _clean_cep_audio_transcript(value: Any, *, max_chars: int = 4096) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.replace("\x00", "").strip()
+    if not cleaned:
+        return ""
+    return cleaned[:max_chars] if len(cleaned) > max_chars else cleaned
+
+
+def _is_temp_content_part(part: Any) -> bool:
+    if isinstance(part, Mapping):
+        return bool(part.get("is_temp") or part.get("_is_temp"))
+    return bool(getattr(part, "is_temp", False) or getattr(part, "_is_temp", False))
+
+
+def _is_unc_or_network_audio_path(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return True
+    if s.startswith(("\\\\", "//")):
+        return True
+    if s.lower().startswith("file://"):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(s)
+        if parsed.netloc:
+            return True
+    return False
+
+
+def _authorized_local_audio_roots(
+    *,
+    application: Any = None,
+    extra_roots: Sequence[Path | str] = (),
+) -> tuple[Path, ...]:
+    import os
+
+    roots: list[Path] = []
+
+    def _add(candidate: Any) -> None:
+        if not candidate:
+            return
+        try:
+            resolved = Path(candidate).resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            pass
+
+    for r in extra_roots or ():
+        _add(r)
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
+
+        _add(get_astrbot_temp_path())
+        _add(get_astrbot_data_path())
+    except Exception:
+        pass
+    env_root = os.environ.get("ASTRBOT_ROOT", "").strip()
+    if env_root:
+        _add(env_root)
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    for attr in ("data_root", "root", "storage_root"):
+        val = getattr(runtime, attr, None)
+        if isinstance(val, (str, Path)) and str(val).strip():
+            _add(val)
+    return tuple(roots)
+
+
+def _normalize_verified_audio_path(raw: str) -> Path | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or _is_unc_or_network_audio_path(s) or s.lower().startswith(("http://", "https://", "data:", "base64://")):
+        return None
+    if s.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(s)
+        p_str = unquote(parsed.path or "")
+        if p_str.startswith("/") and len(p_str) > 2 and p_str[2] == ":":
+            p_str = p_str[1:]
+        if not p_str or _is_unc_or_network_audio_path(p_str):
+            return None
+        s = p_str
+    try:
+        p = Path(s)
+        if p.is_symlink():
+            return None
+        return p.resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _collect_verified_audio_paths(event, request) -> frozenset[Path]:
+    verified: set[Path] = set()
+    for url in getattr(request, "audio_urls", ()) or ():
+        norm = _normalize_verified_audio_path(url)
+        if norm is not None:
+            verified.add(norm)
+    msg_obj = getattr(event, "message_obj", None) if event is not None else None
+    native_parts = getattr(msg_obj, "message", ()) if msg_obj is not None else ()
+    if isinstance(native_parts, (list, tuple)):
+        def _inspect_file_part(part_obj) -> None:
+            raw_file = getattr(part_obj, "file_", "") if hasattr(part_obj, "file_") else getattr(part_obj, "file", "")
+            for candidate in (raw_file, getattr(part_obj, "path", ""), getattr(part_obj, "url", "")):
+                norm = _normalize_verified_audio_path(candidate)
+                if norm is not None:
+                    verified.add(norm)
+
+        for part in native_parts:
+            kind = getattr(part, "type", None) or type(part).__name__
+            kind_str = str(getattr(kind, "value", kind))
+            if kind_str == "File":
+                _inspect_file_part(part)
+            elif kind_str == "Reply":
+                for child in getattr(part, "chain", ()) or ():
+                    ck = getattr(child, "type", None) or type(child).__name__
+                    if str(getattr(ck, "value", ck)) == "File":
+                        _inspect_file_part(child)
+    return frozenset(verified)
+
+
+def _read_bounded_local_audio_file(
+    raw_path: str,
+    *,
+    allowed_roots: Sequence[Path | str] = (),
+    verified_paths: frozenset[Path] = frozenset(),
+) -> tuple[bytes, str] | None:
+    """Strictly validate root containment, symlink/UNC rejection, audio suffix & byte ceiling."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    s = raw_path.strip()
+    if _is_unc_or_network_audio_path(s) or s.lower().startswith(("http://", "https://", "data:", "base64://")):
+        return None
+    if s.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(s)
+        s = unquote(parsed.path or "")
+        if s.startswith("/") and len(s) > 2 and s[2] == ":":
+            s = s[1:]
+        if not s or _is_unc_or_network_audio_path(s):
+            return None
+    try:
+        raw_p = Path(s)
+        if raw_p.is_symlink():
+            return None
+        resolved = raw_p.resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    suffix = resolved.suffix.lower()
+    if suffix not in AUDIO_FILE_EXTENSIONS:
+        return None
+
+    roots = _authorized_local_audio_roots(extra_roots=allowed_roots)
+    contained = False
+    for root in roots:
+        try:
+            resolved_root = root.resolve()
+            if not resolved.is_relative_to(resolved_root):
+                continue
+            rel = resolved.relative_to(resolved_root)
+            cur = resolved_root
+            symlink_found = False
+            for seg in rel.parts:
+                cur = cur / seg
+                if cur.is_symlink():
+                    symlink_found = True
+                    break
+            if not symlink_found:
+                contained = True
+                break
+        except (OSError, ValueError):
+            continue
+    if not contained:
+        return None
+    if verified_paths and resolved not in verified_paths:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+        size = resolved.stat().st_size
+        if size <= 0 or size > _MAX_CEP_AUDIO_FILE_BYTES:
+            return None
+        with resolved.open("rb") as stream:
+            data = stream.read(_MAX_CEP_AUDIO_FILE_BYTES + 1)
+        if not data or len(data) > _MAX_CEP_AUDIO_FILE_BYTES:
+            return None
+        return data, suffix
+    except OSError:
+        return None
+
+
 def _apply_external_stt_to_request(event, request, parts, details):
-    """Adopt upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*``）transcripts without re-transcribing or failing on dead Voice paths."""
+    """Adopt upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*`` / AstrBot STT）transcripts for voice records and audio files."""
     transcript, source = trusted_stt_extra_with_source(event)
-    if not transcript:
-        return False
     replaced_unavailable = False
-    already_present = transcript in str(getattr(request, "prompt", "") or "")
+    replaced_audio_files = 0
+    first_file_transcript = ""
+    prompt_str = str(getattr(request, "prompt", "") or "")
+    already_present = bool(transcript) and (transcript in prompt_str)
+
     for part in parts if isinstance(parts, list) else ():
         text = _part_text(part)
         if not isinstance(text, str):
             continue
-        if transcript in text:
+        if transcript and transcript in text:
             already_present = True
-        if text.strip() in ("[Voice unavailable]", "[语音不可用]", "[语音消息]"):
+        if transcript and text.strip() in ("[Voice unavailable]", "[语音不可用]", "[语音消息]"):
             replacement = f"[语音消息转写：{transcript}]"
-            if isinstance(part, Mapping):
-                part["text"] = replacement
-            else:
-                part.text = replacement
+            _set_part_text(part, replacement)
             replaced_unavailable = True
             already_present = True
-    if not already_present:
+            continue
+        ph = _parse_audio_file_placeholder(part)
+        if ph is not None:
+            file_tr, file_src = trusted_audio_file_transcript_with_source(
+                event,
+                filename=ph.name or ph.value,
+                source_kind="quoted" if ph.quoted else "direct",
+            )
+            if file_tr:
+                display_name = ph.name or (Path(ph.value.replace("\\", "/")).name if ph.value else "")
+                replacement = _format_audio_file_transcript_text(
+                    display_name,
+                    file_tr,
+                    quoted=ph.quoted,
+                )
+                _set_part_text(part, replacement)
+                if ph.location == "path" and ph.value:
+                    _remove_audio_url_path(request, ph.value)
+                replaced_unavailable = True
+                replaced_audio_files += 1
+                if not first_file_transcript:
+                    first_file_transcript = file_tr
+                if not source and file_src:
+                    source = file_src
+                if transcript and (transcript in replacement or file_tr == transcript):
+                    already_present = True
+
+    effective_transcript = transcript or first_file_transcript
+    if not effective_transcript:
+        return False
+
+    if transcript and not already_present:
+        entries = structured_stt_entries(event)
+        if entries:
+            combined_surface = prompt_str + "\n" + "\n".join(
+                t for p in (parts if isinstance(parts, list) else ())
+                if isinstance((t := _part_text(p)), str)
+            )
+            piece_texts = [
+                str(item.get("transcript") or item.get("rich_text") or item.get("raw_text") or "").strip()
+                for item in entries
+            ]
+            piece_texts = [t for t in piece_texts if t]
+            if piece_texts and all(t in combined_surface for t in piece_texts):
+                already_present = True
+
+    if transcript and not already_present:
         from astrbot.core.agent.message import TextPart
 
         parts.append(TextPart(text=f"[语音消息转写：{transcript}]").mark_as_temp())
     if isinstance(getattr(request, "prompt", None), str) and request.prompt.strip() in ("", "[语音消息]"):
-        request.prompt = f"{VOICE_TRANSCRIPT_PREFIX}{transcript}"
+        request.prompt = f"{VOICE_TRANSCRIPT_PREFIX}{effective_transcript}"
     if hasattr(request, "retrieval_query"):
         current_query = getattr(request, "retrieval_query", None)
         if not isinstance(current_query, str) or not current_query.strip():
-            request.retrieval_query = transcript
-    details["audio_transcription"] = {
+            request.retrieval_query = effective_transcript
+    audio_info: dict[str, Any] = {
         "state": "transcribed",
         "source": source or "hear_voice",
         "replaced_unavailable": replaced_unavailable,
     }
+    if replaced_audio_files:
+        audio_info["replaced_audio_files"] = replaced_audio_files
+    details["audio_transcription"] = audio_info
+    return True
+
+
+async def _apply_cep_audio_file_fallback(
+    event,
+    request,
+    parts,
+    details,
+    *,
+    native_context=None,
+    application=None,
+) -> bool:
+    """Bounded non-fatal CEP ``audio.transcribe`` fallback for untranscribed local audio ``[File]`` placeholders."""
+    if not isinstance(parts, list) or not parts:
+        return False
+    candidates: list[AudioFilePlaceholder] = []
+    for part in parts:
+        if _is_temp_content_part(part):
+            continue
+        ph = _parse_audio_file_placeholder(part)
+        if ph is not None and not ph.unavailable and ph.location == "path" and ph.value:
+            candidates.append(ph)
+            if len(candidates) >= _MAX_CEP_AUDIO_FILES_PER_TURN:
+                break
+    if not candidates:
+        return False
+
+    try:
+        from .extension_bus import extension_bus_for
+
+        bus = extension_bus_for(native_context) or extension_bus_for(application)
+        if bus is None or not hasattr(bus, "service_providers") or not bus.service_providers.has_providers("audio.transcribe"):
+            return False
+    except Exception:
+        return False
+
+    owner = getattr(bus, "owner", None)
+    if owner is not None and getattr(owner, "_terminated", False):
+        return False
+    bus_invoke = getattr(bus, "invoke_service_provider", None)
+    if not callable(bus_invoke):
+        return False
+    try:
+        from .extension_access import ServiceGrants
+        from .integration_registry import UnifiedCompanionExtensionAPI
+
+        if owner is not None:
+            grants_host = UnifiedCompanionExtensionAPI(owner, claim=False)
+        else:
+            grants_host = SimpleNamespace(
+                controller=SimpleNamespace(runtime=getattr(application, "runtime", None)),
+                extension_bus=bus,
+            )
+        grants = ServiceGrants(grants_host)
+        active_entries = tuple(bus.service_providers.active_entries("audio.transcribe"))
+        if not active_entries:
+            return False
+
+        def _evaluate_grants_off_loop() -> dict[str, bool]:
+            out: dict[str, bool] = {}
+            for entry in active_entries:
+                pid = str(getattr(entry, "provider_id", "") or "")
+                if not pid:
+                    continue
+                try:
+                    out[pid] = bool(grants.is_service_enabled("audio.transcribe", pid))
+                except Exception:
+                    out[pid] = False
+            return out
+
+        enabled_by_provider = await asyncio.to_thread(_evaluate_grants_off_loop)
+    except Exception:
+        return False
+    if not any(enabled_by_provider.values()):
+        return False
+
+    async def invoke_service(service_type, svc_req, *, timeout_seconds=None):
+        return await bus_invoke(
+            service_type,
+            svc_req,
+            enabled_checker=lambda _svc, pid: bool(enabled_by_provider.get(pid, False)),
+            timeout_seconds=timeout_seconds,
+        )
+
+    allowed_roots = _authorized_local_audio_roots(application=application)
+    verified_paths = await asyncio.to_thread(_collect_verified_audio_paths, event, request)
+
+    transcribed_count = 0
+    first_transcript = ""
+    for ph in candidates:
+        loaded = await asyncio.to_thread(
+            _read_bounded_local_audio_file,
+            ph.value,
+            allowed_roots=allowed_roots,
+            verified_paths=verified_paths,
+        )
+        if loaded is None:
+            continue
+        raw_bytes, suffix = loaded
+        safe_filename = _single_line(
+            Path((ph.name or Path(ph.value.replace("\\", "/")).name).replace("\\", "/")).name,
+            160,
+        )
+        # Never forward raw host filesystem paths to external CEP providers when audio_bytes are supplied.
+        svc_request = {
+            "audio_bytes": raw_bytes,
+            "mime_type": _AUDIO_MIME_BY_SUFFIX.get(suffix, "audio/mpeg"),
+            "filename": safe_filename,
+            "mode": "simple",
+            "purpose": "quoted_audio_file" if ph.quoted else "chat_audio_file",
+            "timeout_seconds": _CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS,
+        }
+        try:
+            result = await asyncio.wait_for(
+                invoke_service(
+                    "audio.transcribe",
+                    svc_request,
+                    timeout_seconds=_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS,
+                ),
+                timeout=_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS + 2.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] CEP audio.transcribe 音频文件回退降级 error_type=%s",
+                type(error).__name__,
+            )
+            continue
+
+        if not isinstance(result, Mapping) or result.get("ok") is not True:
+            continue
+        transcript = _clean_cep_audio_transcript(result.get("transcript") or result.get("rich_text"))
+        if not transcript:
+            continue
+        emotion_tag = _clean_cep_audio_transcript(result.get("emotion_tag"), max_chars=48)
+
+        display_name = safe_filename or ph.name or Path(ph.value.replace("\\", "/")).name
+        replacement = _format_audio_file_transcript_text(
+            display_name,
+            transcript,
+            quoted=ph.quoted,
+            emotion_tag=emotion_tag,
+        )
+        _set_part_text(ph.part, replacement)
+        _remove_audio_url_path(request, ph.value)
+        transcribed_count += 1
+        if not first_transcript:
+            first_transcript = transcript
+
+    if not transcribed_count:
+        return False
+
+    existing_info = details.get("audio_transcription")
+    if isinstance(existing_info, dict):
+        existing_info["replaced_unavailable"] = True
+        existing_info["replaced_audio_files"] = (
+            int(existing_info.get("replaced_audio_files", 0) or 0) + transcribed_count
+        )
+        existing_info["cep_fallback_used"] = True
+    else:
+        details["audio_transcription"] = {
+            "state": "transcribed",
+            "source": "cep_audio_transcribe",
+            "replaced_unavailable": True,
+            "replaced_audio_files": transcribed_count,
+        }
+    if hasattr(request, "retrieval_query"):
+        current_query = getattr(request, "retrieval_query", None)
+        if not isinstance(current_query, str) or not current_query.strip():
+            request.retrieval_query = first_transcript
     return True
 # ---- 本轮视频输入的状态 ----
 #

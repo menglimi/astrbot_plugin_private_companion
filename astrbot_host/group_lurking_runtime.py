@@ -11,7 +11,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids, component_kind
-from companion_v2.adapters.astrbot.voice_stt import trusted_stt_transcript
+from companion_v2.adapters.astrbot.voice_stt import (
+    is_audio_file_name,
+    trusted_audio_file_transcript,
+    trusted_record_stt_transcript,
+)
 from companion_v2.conversation.group_lurking_buffer import (
     LURKING_ZONE_C_HEADER,
     is_host_group_icl_reminder,
@@ -118,7 +122,7 @@ def extract_lossless_group_components(
     raw_segments = raw.get("message") if isinstance(raw, Mapping) and isinstance(raw.get("message"), list) else ()
     native_parts = tuple(getattr(msg_obj, "message", ()) or ())
     bot_ids = bot_mention_ids(event, account_id) if event is not None else {str(account_id or "")}
-    stt_text = trusted_stt_transcript(event) if event is not None else ""
+    stt_text = trusted_record_stt_transcript(event) if event is not None else ""
 
     plain_pieces: list[str] = []
     reply_info: dict[str, str] = {}
@@ -187,11 +191,26 @@ def extract_lossless_group_components(
             if not qtext:
                 chain = getattr(part, "chain", None)
                 if isinstance(chain, (list, tuple)):
-                    qbits = [
-                        getattr(c, "text", "")
-                        for c in chain
-                        if component_kind(c) == "Plain" and isinstance(getattr(c, "text", None), str)
-                    ]
+                    qbits = []
+                    for c in chain:
+                        ckind = component_kind(c)
+                        if ckind == "Plain" and isinstance(getattr(c, "text", None), str):
+                            qbits.append(c.text)
+                        elif ckind == "File":
+                            c_raw = getattr(c, "file_", "") if hasattr(c, "file_") else getattr(c, "file", "")
+                            c_fname = _safe_file_basename(
+                                getattr(c, "name", "") or c_raw or getattr(c, "path", "") or getattr(c, "url", "")
+                            )
+                            if is_audio_file_name(c_fname):
+                                qtr = (
+                                    trusted_audio_file_transcript(event, filename=c_fname, source_kind="quoted")
+                                    if event is not None
+                                    else ""
+                                )
+                                if qtr:
+                                    qbits.append(f"[音频文件 {c_fname}: {qtr}]")
+                                else:
+                                    qbits.append(f"[音频文件: {c_fname}]")
                     qtext = _safe_str("".join(qbits), 300)
             if rid:
                 reply_info["reply_to_message_id"] = rid
@@ -248,12 +267,21 @@ def extract_lossless_group_components(
                 or getattr(part, "path", "")
                 or getattr(part, "url", "")
             )
-            fobj: dict[str, Any] = {"filename": _safe_file_basename(raw_name)}
+            safe_fname = _safe_file_basename(raw_name)
+            fobj: dict[str, Any] = {"filename": safe_fname}
             fsize = getattr(part, "file_size", None)
             if fsize is None:
                 fsize = getattr(part, "size", None)
             if isinstance(fsize, int) and not isinstance(fsize, bool) and fsize >= 0:
                 fobj["size"] = fsize
+            if event is not None and (is_audio_file_name(safe_fname) or is_audio_file_name(raw_name)):
+                file_tr = trusted_audio_file_transcript(
+                    event,
+                    filename=safe_fname or str(raw_name or ""),
+                    source_kind="direct",
+                )
+                if file_tr:
+                    fobj["transcript"] = _safe_str(file_tr, 1200)
             files.append(fobj)
         elif kind in ("Face", "Mface"):
             faces.append({
@@ -264,6 +292,7 @@ def extract_lossless_group_components(
     # Pass 2: enrich from raw OneBot segments (preserves dropped At/Reply/Json/Ark/File/Image metadata).
     raw_image_segs: list[Mapping[str, Any]] = []
     raw_plain_pieces: list[str] = []
+    had_native_files = bool(files)
     for seg in raw_segments:
         if not isinstance(seg, Mapping):
             continue
@@ -313,15 +342,49 @@ def extract_lossless_group_components(
         elif seg_type in ("json", "ark") and not cards:
             title, summary = _extract_card_title_summary(data.get("data"))
             cards.append({"kind": seg_type, "title": title, "summary": summary})
-        elif seg_type == "file" and not files:
+        elif seg_type == "file":
             raw_name = data.get("name") or data.get("file_name") or data.get("file") or data.get("url")
-            fobj = {"filename": _safe_file_basename(raw_name)}
+            safe_fname = _safe_file_basename(raw_name)
             fsize = data.get("file_size")
             if fsize is None:
                 fsize = data.get("size")
-            if isinstance(fsize, int) and not isinstance(fsize, bool) and fsize >= 0:
-                fobj["size"] = fsize
-            files.append(fobj)
+            matched_existing = False
+            if had_native_files:
+                for existing_file in files:
+                    existing_name = str(existing_file.get("filename") or "")
+                    if safe_fname and existing_name and existing_name.casefold() != safe_fname.casefold():
+                        continue
+                    if not existing_name and safe_fname:
+                        existing_file["filename"] = safe_fname
+                    if "size" not in existing_file and isinstance(fsize, int) and not isinstance(fsize, bool) and fsize >= 0:
+                        existing_file["size"] = fsize
+                    if (
+                        "transcript" not in existing_file
+                        and event is not None
+                        and is_audio_file_name(existing_file.get("filename") or safe_fname)
+                    ):
+                        file_tr = trusted_audio_file_transcript(
+                            event,
+                            filename=str(existing_file.get("filename") or safe_fname),
+                            source_kind="direct",
+                        )
+                        if file_tr:
+                            existing_file["transcript"] = _safe_str(file_tr, 1200)
+                    matched_existing = True
+                    break
+            if not matched_existing and len(files) < 8:
+                fobj = {"filename": safe_fname}
+                if isinstance(fsize, int) and not isinstance(fsize, bool) and fsize >= 0:
+                    fobj["size"] = fsize
+                if event is not None and (is_audio_file_name(safe_fname) or is_audio_file_name(raw_name)):
+                    file_tr = trusted_audio_file_transcript(
+                        event,
+                        filename=safe_fname or str(raw_name or ""),
+                        source_kind="direct",
+                    )
+                    if file_tr:
+                        fobj["transcript"] = _safe_str(file_tr, 1200)
+                files.append(fobj)
         elif seg_type in ("face", "mface") and not faces:
             faces.append({
                 "id": _safe_str(data.get("id") or data.get("emoji_id"), 40),

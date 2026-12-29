@@ -24,9 +24,65 @@ from .native import (NativeAudioLocator, NativeConversationInput, NativePrivateB
 from .quotes import NativeQuoteLocator, image_locator
 from .forwards import NativeForwardLocator, resource_id
 from .group_mentions import group_message_parts, group_message_text, current_mention_text
-from .voice_stt import VOICE_TRANSCRIPT_PREFIX, trusted_stt_extra_transcript, trusted_stt_transcript
+from .voice_stt import (
+    VOICE_TRANSCRIPT_PREFIX,
+    has_external_stt_extra,
+    is_audio_file_name,
+    trusted_audio_file_transcript,
+    trusted_record_stt_transcript,
+    trusted_stt_extra_transcript,
+    trusted_stt_transcript,
+)
 from companion_v2.conversation.group_timing import SELF_MENTION
-from .files import file_locator, prepare_file_text, MAX_FILES
+from .files import file_locator, prepare_file_text, safe_name, MAX_FILES
+
+
+def _extract_file_name(part) -> str:
+    """Safely extract a bounded filename from a raw or native ``File`` without calling sync ``File.file``."""
+    if isinstance(part, Mapping):
+        data = part.get("data")
+        if isinstance(data, Mapping):
+            for key in ("name", "file_name", "file"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return safe_name(val.strip())
+        return ""
+    for attr in ("name", "file_", "path"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            return safe_name(val.strip())
+    if not hasattr(part, "file_"):
+        val = getattr(part, "file", None)
+        if isinstance(val, str) and val.strip():
+            return safe_name(val.strip())
+    return ""
+
+
+def _all_raw_files_are_audio(segments) -> bool:
+    if not isinstance(segments, list):
+        return False
+    found = False
+    for part in segments:
+        if not isinstance(part, Mapping) or part.get("type") != "file":
+            continue
+        found = True
+        if not is_audio_file_name(_extract_file_name(part)):
+            return False
+    return found
+
+
+def _is_synthetic_audio_file_plain(text: str, transcripts: set[str]) -> bool:
+    if not isinstance(text, str) or not transcripts:
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    for tr in transcripts:
+        if stripped == f"{VOICE_TRANSCRIPT_PREFIX}{tr}":
+            return True
+        if stripped.startswith(("[音频文件", "[引用音频文件")) and stripped.endswith(tr):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -192,22 +248,30 @@ class NativeGroupBridge(NativePrivateBridge):
             getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
             for part in getattr(event.message_obj, "message", ())
         }
-        stt_text = trusted_stt_transcript(event)
+        stt_text = trusted_record_stt_transcript(event)
+        any_stt_text = trusted_stt_transcript(event)
+        has_trusted_stt = has_external_stt_extra(event)
         # AstrBot can replace a voice/video with a Plain component after a
         # failed host lookup.  The raw envelope must still match a native
         # component before its placeholder is accepted; otherwise an
         # untrusted text rewrite could masquerade as the original media.
         # Upstream astrbot_plugin_hear_voice（兼容 `_gemini_stt_*` /
         # `astrbot_stt_transcripts`）exports trusted transcript extras; allow
-        # transcribed group records in text-only capture when that trusted
-        # extra is explicitly present.
+        # transcribed group records (and audio files) in text-only capture when
+        # that trusted extra is explicitly present.
         native_for_raw = {"image": "Image", "reply": "Reply", "forward": "Forward",
                           "record": "Record", "video": "Video", "file": "File"}
         if any(kind not in {"text", "at", "face", "mface", "json", "ark", *native_for_raw} for kind in raw_kinds):
             raise TaskError("host_group_media_unsupported", "group component type is unavailable")
         if any(
             native_for_raw[kind] not in native_kinds
-            and not (kind == "record" and not require_text and bool(stt_text))
+            and not (kind == "record" and not require_text and bool(any_stt_text))
+            and not (
+                kind == "file"
+                and not require_text
+                and bool(any_stt_text)
+                and _all_raw_files_are_audio(segments)
+            )
             for kind in raw_kinds if kind in native_for_raw
         ):
             raise TaskError("host_group_media_unsupported", "group media differs from its original component")
@@ -239,6 +303,18 @@ class NativeGroupBridge(NativePrivateBridge):
                     forward_summary = "[合并转发消息]"
         forward_summary_used = False
         has_resolved_reply = False
+        audio_file_transcripts: set[str] = set()
+        if has_trusted_stt:
+            for part in parts:
+                pkind = part.get("type") if isinstance(part, Mapping) else getattr(
+                    getattr(part, "type", None), "value", getattr(part, "type", None)
+                )
+                if pkind in ("file", "File"):
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        ftr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if ftr:
+                            audio_file_transcripts.add(ftr)
         text, has_text, stt_used = [], False, False
         for part in parts:
             if isinstance(part, Mapping):
@@ -247,6 +323,8 @@ class NativeGroupBridge(NativePrivateBridge):
                     raise TaskError("host_group_media_unsupported", "group component data is unavailable")
                 if kind == "text" and isinstance(data.get("text"), str):
                     value = data["text"]
+                    if has_trusted_stt and _is_synthetic_audio_file_plain(value, audio_file_transcripts):
+                        continue
                     if stt_text and value.strip() == "[语音消息]" and not stt_used:
                         value = VOICE_TRANSCRIPT_PREFIX + stt_text
                         stt_used = True
@@ -295,7 +373,16 @@ class NativeGroupBridge(NativePrivateBridge):
                 elif kind == "video":
                     text.append("\n[视频不可用]\n")
                 elif kind == "file":
-                    text.append("\n[文件附件，正文尚未读取]\n")
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text.append(f"[音频文件 {fname}: {file_tr}]")
+                            has_text = True
+                        else:
+                            text.append(f"\n[音频文件: {fname}]\n")
+                    else:
+                        text.append("\n[文件附件，正文尚未读取]\n")
                 elif kind in ("face", "mface"):
                     # A sticker carries a feeling, not an attachment. Count it as
                     # the member's message and preserve its QQ Face ID/label so
@@ -312,6 +399,8 @@ class NativeGroupBridge(NativePrivateBridge):
             kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
             if kind == "Plain" and isinstance(getattr(part, "text", None), str):
                 value = part.text
+                if has_trusted_stt and _is_synthetic_audio_file_plain(value, audio_file_transcripts):
+                    continue
                 if stt_text and value.strip() == "[语音消息]" and not stt_used:
                     value = VOICE_TRANSCRIPT_PREFIX + stt_text
                     stt_used = True
@@ -346,6 +435,16 @@ class NativeGroupBridge(NativePrivateBridge):
                         forward_summary_used = True
                     has_text = True
                     continue
+                if kind == "File":
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text.append(f"[音频文件 {fname}: {file_tr}]")
+                            has_text = True
+                        else:
+                            text.append(f"\n[音频文件: {fname}]\n")
+                        continue
                 if kind == "Reply" and _native_reply_is_resolved(part):
                     has_resolved_reply = True
                     has_text |= not require_text
@@ -557,9 +656,17 @@ class NativeGroupBridge(NativePrivateBridge):
                     video_locators.append(NativeVideoLocator(position, value))
                     text_parts.append("\n[视频 " + str(len(video_locators)) + "]\n")
                 elif kind == "File" and self.file_type is not None and type(part) is self.file_type:
-                    if len(file_locators) < MAX_FILES:
-                        file_locators.append(file_locator(position, part))
-                    text_parts.append("\n[文件附件，正文尚未读取]\n")
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text_parts.append(f"[音频文件 {fname}: {file_tr}]")
+                        else:
+                            text_parts.append(f"\n[音频文件: {fname}]\n")
+                    else:
+                        if len(file_locators) < MAX_FILES:
+                            file_locators.append(file_locator(position, part))
+                        text_parts.append("\n[文件附件，正文尚未读取]\n")
                 elif kind in ("Face", "Mface"):
                     # Sticker/emoji: an emotional expression with no payload. It
                     # must not reject the whole group turn as unreadable media.
