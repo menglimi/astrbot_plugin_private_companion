@@ -345,7 +345,15 @@ class QzoneLifePublisher:
                 current_state, current_settings, at=image_at, day=local_day(image_at, timezone_name=tz_now)):
             return {"reason": blocked}
         op_key = life_publish.operation_key(owner, decision.day, at)
-        images, source_refs = await self._prepare_images(application, context, plan, at=at, operation_key=op_key)
+        preferred_image_route = str(current_settings.get("life_publish_image_route") or "").strip()
+        images, source_refs = await self._prepare_images(
+            application,
+            context,
+            plan,
+            at=at,
+            operation_key=op_key,
+            preferred_route=preferred_image_route,
+        )
         publish_text = plan.text
         if not publish_text and not images:
             publish_text = plan.fallback_text
@@ -724,7 +732,10 @@ class QzoneLifePublisher:
             draft_schedules = self._recent_schedules(session, context, at) if schedules is None else schedules
             candidates = self._album_candidates(session, context, at)
             life_images = getattr(application, "qzone_life_images", None)
-            can_generate = bool(life_images is not None and life_images.available(context, at))
+            preferred_image_route = str(settings.get("life_publish_image_route") or "").strip()
+            can_generate = self._life_images_available(
+                life_images, context, at, preferred_route=preferred_image_route,
+            )
             if emotional_spill_hint is None:
                 spill = self._emotional_spill_signal(session, application, context, at)
                 resolved_spill_hint = spill.qzone_hint if spill.active else ""
@@ -801,8 +812,24 @@ class QzoneLifePublisher:
             return ""
 
     @staticmethod
-    async def _prepare_images(application, context, plan, *, at, operation_key):
+    def _life_images_available(life_images, context, at, *, include_character=False, preferred_route=""):
+        if life_images is None:
+            return False
+        kwargs = {}
+        if include_character:
+            kwargs["include_character"] = True
+        if preferred_route:
+            kwargs["preferred_route"] = preferred_route
+        try:
+            return bool(life_images.available(context, at, **kwargs))
+        except TypeError:
+            kwargs.pop("preferred_route", None)
+            return bool(life_images.available(context, at, **kwargs))
+
+    @classmethod
+    async def _prepare_images(cls, application, context, plan, *, at, operation_key, preferred_route=""):
         life_images = getattr(application, "qzone_life_images", None)
+        cleaned_route = str(preferred_route or "").strip()
         if plan.image_source == "album" and plan.album_image_id:
             try:
                 from companion_v2.qzone.images import album_images
@@ -815,16 +842,26 @@ class QzoneLifePublisher:
                 logger.warning("[CompanionV2] 生活说说相册配图读取失败 error_type=%s", type(error).__name__)
                 if not (plan.image_prompt and life_images is not None
                         and await asyncio.to_thread(
-                            life_images.available, context, at, include_character=plan.include_character,
+                            cls._life_images_available,
+                            life_images,
+                            context,
+                            at,
+                            include_character=plan.include_character,
+                            preferred_route=cleaned_route,
                         )):
                     return (), ()
         if plan.image_source in ("generate", "album") and plan.image_prompt and life_images is not None:
             try:
+                gen_kwargs = {
+                    "operation_key": operation_key,
+                    "include_character": plan.include_character,
+                }
+                if cleaned_route:
+                    gen_kwargs["preferred_route"] = cleaned_route
                 generated = await life_images.generate(
                     context,
                     plan.image_prompt,
-                    operation_key=operation_key,
-                    include_character=plan.include_character,
+                    **gen_kwargs,
                 )
                 if generated is not None:
                     return (generated,), ()

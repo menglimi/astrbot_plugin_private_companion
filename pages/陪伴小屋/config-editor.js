@@ -231,7 +231,7 @@ window.CompanionConfigEditors = (() => {
               "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
               "life_publish_review_enabled", "life_publish_respect_sleep", "life_publish_diary_lookback_days",
               "life_publish_style_preset", "life_publish_length_rhythm",
-              "life_publish_allow_photo_only", "life_publish_style_prompt"]},
+              "life_publish_allow_photo_only", "life_publish_image_route", "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
      fields: ["topic_auto_enabled", "topic_require_confirmation", "topic_prompt_guidance"]},
@@ -245,10 +245,84 @@ window.CompanionConfigEditors = (() => {
   ];
   /* 每个主题的 helps 里那串「可选值」是各主题自己的那一份，所以逐主题拼；
      共用一句示例会把「只能用该主题自己的场景」说成另一个主题的场景。 */
+  const DEFAULT_QZONE_IMAGE_ROUTES = Object.freeze({"": "跟随全局生图队列"});
+  function imageRouteCatalogFromOutput(data) {
+    const entries = {...DEFAULT_QZONE_IMAGE_ROUTES};
+    const settings = data?.settings && typeof data.settings === "object" ? data.settings : null;
+    if (!settings) return entries;
+    const nai = data?.nai && typeof data.nai === "object" ? data.nai : {};
+    const endpoints = new Map();
+    for (const item of settings.endpoints || []) {
+      if (item && typeof item === "object" && typeof item.id === "string" && item.id) {
+        endpoints.set(item.id, item);
+      }
+    }
+    const opRoutes = settings.operation_routes && typeof settings.operation_routes === "object"
+      ? settings.operation_routes : null;
+    const rawOrder = [];
+    if (opRoutes) {
+      for (const key of ["generate", "edit"]) {
+        for (const route of opRoutes[key] || []) {
+          if (typeof route === "string" && route && !rawOrder.includes(route)) rawOrder.push(route);
+        }
+      }
+    } else {
+      const selected = String(settings.backend || "").trim().toLowerCase();
+      if (selected === "nai") rawOrder.push("nai");
+      if (selected === "auto" || selected === "online_api") {
+        for (const item of settings.endpoints || []) {
+          if (item?.enabled === true && typeof item.id === "string" && item.id) {
+            rawOrder.push(`online:${item.id}`);
+          }
+        }
+      }
+      for (const local of ["comfyui", "sd_webui"]) {
+        if ((selected === "auto" || selected === local) && settings[local]?.base_url) {
+          rawOrder.push(local);
+        }
+      }
+    }
+    for (const route of rawOrder) {
+      if (route === "nai") {
+        if (nai.available === false) continue;
+        const model = typeof nai.default_model === "string" && nai.default_model.trim()
+          ? `（${nai.default_model.trim()}）` : "";
+        entries.nai = `NovelAI${model}`;
+        continue;
+      }
+      if (route === "comfyui") {
+        if (!settings.comfyui?.base_url && settings.backend !== "comfyui") continue;
+        entries.comfyui = "ComfyUI 本地工作流";
+        continue;
+      }
+      if (route === "sd_webui") {
+        if (!settings.sd_webui?.base_url && settings.backend !== "sd_webui") continue;
+        entries.sd_webui = "Stable Diffusion WebUI 本地模型";
+        continue;
+      }
+      if (route.startsWith("online:")) {
+        const epId = route.slice(7);
+        const ep = endpoints.get(epId);
+        if (!ep || ep.enabled !== true) continue;
+        const title = String(ep.name || ep.model || epId).trim();
+        const model = String(ep.model || "").trim();
+        const platform = String(ep.platform || "").trim();
+        const parts = [title];
+        if (model && model !== title) parts.push(model);
+        if (platform && platform !== "auto" && !parts.includes(platform)) parts.push(platform);
+        entries[route] = parts.join(" · ");
+      }
+    }
+    return entries;
+  }
   function qzoneAudit(values) {
     if (typeof values.owner_uin === "string") {
       const ownerUin = values.owner_uin.trim();
       if (ownerUin && !/^\d{1,20}$/.test(ownerUin)) return "qzone_owner_uin_invalid";
+    }
+    if (typeof values.life_publish_image_route === "string") {
+      const route = values.life_publish_image_route;
+      if (route.length > 64 || /[\x00\r\n]/.test(route)) return "qzone_configuration_invalid";
     }
     for (const topic of QZONE_TOPIC_SECTIONS) {
       const name = `${topic.prefix}_scenes`;
@@ -2164,6 +2238,7 @@ window.CompanionConfigEditors = (() => {
         life_publish_style_preset: "生活说说文风",
         life_publish_length_rhythm: "生活说说篇幅",
         life_publish_allow_photo_only: "允许只发配图",
+        life_publish_image_route: "生活说说生图路线",
         life_publish_style_prompt: "生活说说风格补充",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title}) => [
           [prefix + "_enabled", title + " · 启用"],
@@ -2203,6 +2278,7 @@ window.CompanionConfigEditors = (() => {
         life_publish_style_preset: "选择接近日常动态的口语、简短图注，或描述较细的日记体。",
         life_publish_length_rhythm: "指定文字篇幅，或让长度随内容变化。",
         life_publish_allow_photo_only: "已有配图时，允许正文留空。配图失败时使用备用文字。",
+        life_publish_image_route: "为自动生活说说配图单独指定首选生图路线；留空表示跟随「生图模型」里的全局生图队列。提示词模式（标签/自然语言）会自动随所选路线切换，所选路线不可用时会回退默认队列。",
         life_publish_style_prompt: "只影响生活说说的语气与写法（例如更口语、少用感叹号）；不改变主题、授权、间隔与任何事实边界。",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title, scenes}) => [
           [prefix + "_enabled", "关闭后这个主题的说说一律不发，模型提出的该主题会被拒；不影响其他主题。"],
@@ -2230,10 +2306,18 @@ window.CompanionConfigEditors = (() => {
           long: "较长",
         },
       },
+      catalogs: {
+        life_publish_image_route: () => ({...DEFAULT_QZONE_IMAGE_ROUTES}),
+      },
       searchAliases: {
         auto_feed_enabled: ["自动刷空间", "自动浏览好友动态"],
         life_publish_review_enabled: ["说说复核", "生活动态跳过"],
         life_publish_diary_lookback_days: ["生活说说回看日记", "陈旧日记", "回看日记天数"],
+        life_publish_image_route: [
+          "生活说说生图路线", "空间生图路线", "说说生图路线", "QQ空间生图路线",
+          "生活说说生图模型", "空间配图路线", "QQ空间配图路线", "preferred_route",
+          "life_publish_image_route", "NovelAI", "NAI", "ComfyUI", "SD WebUI",
+        ],
         qzone_gate_engine: [
           "空间智能门控", "空间动态门控", "空间评论分流", "空间门控",
           "说说防小作文", "反小作文", "素材变化门控", "评论点赞分流",
@@ -2505,6 +2589,7 @@ window.CompanionConfigEditors = (() => {
     if (!names.length || (availableNames.length && availableNames.every(kind => !resolvedEndpoints.get(kind)))) return null;
     if (!window.CompanionWorkbench?.create) return null;
     let rolePeople = [];
+    let qzoneImageRoutes = {...DEFAULT_QZONE_IMAGE_ROUTES};
     /* One page often owns several configuration groups.  The backend accepts a
        comma-separated `sections` query, so fetch them once and hand each
        workbench its slice instead of making one request per section.  The
@@ -2562,11 +2647,20 @@ window.CompanionConfigEditors = (() => {
           expression_private_source_subject_ids: people,
           expression_private_application_subject_ids: people}};
       }
+      if (kind === "qzone") {
+        current = {
+          ...current,
+          catalogs: {
+            ...current.catalogs,
+            life_publish_image_route: () => ({...qzoneImageRoutes}),
+          },
+        };
+      }
       if (Array.isArray(view?.sectionIds)) {
         const selected = new Set(view.sectionIds);
         const sections = (base.sections || []).filter(section => selected.has(section.id));
         if (!sections.length) return null;
-        current = {...base, title:view.title || base.title, note:view.note ?? base.note,
+        current = {...current, title:view.title || base.title, note:view.note ?? base.note,
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
@@ -2688,6 +2782,31 @@ window.CompanionConfigEditors = (() => {
       });
     }
 
+    let onImageConfigChanged = null;
+    if (names.includes("qzone") && typeof product?.request === "function"
+        && typeof product?.relative === "function" && product.role?.()?.model_api) {
+      const roleId = product.role()?.role_id;
+      const botId = product.roleTarget?.()?.bot_id;
+      const loadQzoneImageRoutes = () => {
+        const modelApi = product.role?.()?.model_api;
+        if (!modelApi) return;
+        const outputPath = `${product.relative(modelApi)}/image/output`;
+        Promise.resolve(product.request("GET", outputPath)).then(data => {
+          if (product.role?.()?.role_id !== roleId || product.roleTarget?.()?.bot_id !== botId) return;
+          qzoneImageRoutes = imageRouteCatalogFromOutput(data);
+          window.dispatchEvent(new Event("companion:catalogs-updated"));
+        }).catch(() => {
+          qzoneImageRoutes = {...DEFAULT_QZONE_IMAGE_ROUTES};
+          window.dispatchEvent(new Event("companion:catalogs-updated"));
+        });
+      };
+      loadQzoneImageRoutes();
+      onImageConfigChanged = event => {
+        if (event?.detail?.domain === "image") loadQzoneImageRoutes();
+      };
+      window.addEventListener?.("companion:config-changed", onImageConfigChanged);
+    }
+
     return {
       endpoint,
       /* 草稿由工作台自行从 sessionStorage 恢复。 */
@@ -2753,7 +2872,12 @@ window.CompanionConfigEditors = (() => {
         return instance ? instance.saveField(field, value) : Promise.resolve({state: "unavailable"});
       },
       stop() { for (const instance of instances) instance.stop(); },
-      unmount() { for (const instance of instances) instance.unmount(); },
+      unmount() {
+        if (onImageConfigChanged) {
+          window.removeEventListener?.("companion:config-changed", onImageConfigChanged);
+        }
+        for (const instance of instances) instance.unmount();
+      },
       start() { for (const instance of instances) instance.start(); },
       get state() { return {instances}; },
     };
@@ -2786,5 +2910,5 @@ window.CompanionConfigEditors = (() => {
     });
   }
 
-  return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
+  return {create, spec, searchEntries, imageRouteCatalogFromOutput, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
