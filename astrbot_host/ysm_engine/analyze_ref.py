@@ -18,11 +18,51 @@ def rgb_to_hex(rgb) -> str:
     return f"#{int(rgb[0]):02X}{int(rgb[1]):02X}{int(rgb[2]):02X}"
 
 
+def _border_corner_samples(rgba: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Sample all four edges and corner patches for adaptive backdrop estimation."""
+    h, w = rgba.shape[:2]
+    corner = max(1, min(12, h // 20, w // 20))
+    corners = np.concatenate([
+        rgba[:corner, :corner].reshape(-1, 4),
+        rgba[:corner, w - corner:].reshape(-1, 4),
+        rgba[h - corner:, :corner].reshape(-1, 4),
+        rgba[h - corner:, w - corner:].reshape(-1, 4),
+    ], axis=0)
+    edges = np.concatenate([
+        rgba[0, :].reshape(-1, 4),
+        rgba[-1, :].reshape(-1, 4),
+        rgba[:, 0].reshape(-1, 4),
+        rgba[:, -1].reshape(-1, 4),
+    ], axis=0)
+    return corners, edges
+
+
 def _foreground_mask(rgba: np.ndarray, bg_thresh: float = 12.0) -> np.ndarray:
     alpha = rgba[:, :, 3] > 25
+    if rgba.size == 0:
+        return alpha
+    corners, edges = _border_corner_samples(rgba)
+    border = np.concatenate([corners, edges], axis=0)
+    corner_transparent = float(np.mean(corners[:, 3] <= 25))
+    border_transparent = float(np.mean(border[:, 3] <= 25))
+    if corner_transparent >= 0.5 or border_transparent >= 0.25:
+        return alpha
+
+    opaque_border = border[border[:, 3] > 25][:, :3].astype(np.float32)
+    if len(opaque_border) == 0:
+        return alpha
+    bg = np.median(opaque_border, axis=0).astype(np.float32)
+    sample_dist = np.linalg.norm(opaque_border - bg, axis=1)
+    near_bg = sample_dist[sample_dist <= 40.0]
+    adaptive_floor = float(np.percentile(near_bg, 95)) + 6.0 if len(near_bg) else 0.0
+    thresh = max(float(bg_thresh), min(adaptive_floor, 32.0))
+
     rgb = rgba[:, :, :3].astype(np.float32)
-    dist = np.linalg.norm(255.0 - rgb, axis=2)
-    return alpha & (dist > bg_thresh)
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    return alpha & (dist > thresh)
+
+
+foreground_mask = _foreground_mask
 
 
 def _find_bbox(mask: np.ndarray) -> Tuple[int, int, int, int]:
@@ -77,15 +117,16 @@ def analyze_reference(
 
     with Image.open(ref_path) as raw_im:
         im_rgba = raw_im.convert("RGBA")
-    # Composite onto clean white background for consistent RGB analysis
+    raw_rgba = np.array(im_rgba)
+    # Composite onto white for consistent RGB crops/ruler while preserving the
+    # original RGBA channel for foreground/backdrop segmentation.
     white_bg = Image.new("RGBA", im_rgba.size, (255, 255, 255, 255))
     comp_rgba = Image.alpha_composite(white_bg, im_rgba)
     img_rgb = comp_rgba.convert("RGB")
-    rgba = np.array(comp_rgba)
     arr = np.array(img_rgb)
     w, h = img_rgb.size
 
-    boxes = split_views(rgba, expected_views=expected_views)
+    boxes = split_views(raw_rgba, expected_views=expected_views)
     view_names = ["ref_front", "ref_side", "ref_back"] if len(boxes) == 3 else (
         ["ref_front", "ref_back"] if len(boxes) == 2 else [f"ref_view{i}" for i in range(len(boxes))]
     )
@@ -113,7 +154,7 @@ def analyze_reference(
 
     # Vertical silhouette profile in Bedrock units
     profile = {}
-    mask_full = _foreground_mask(rgba)
+    mask_full = _foreground_mask(raw_rgba)
     for pct in range(2, 100, 4):
         nh = pct / 100.0
         row = max(0, min(h - 1, int(round(global_y1 - nh * global_h))))

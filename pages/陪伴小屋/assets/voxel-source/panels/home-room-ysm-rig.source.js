@@ -49,7 +49,7 @@ function boneGeometry(cubes, pivot, { texture_width: width, texture_height: heig
   return geometry;
 }
 
-export function createYsmRig(root, module) {
+export function createYsmRig(root, module, onStatus) {
   const group = new THREE.Group(), meshes = [], joints = new Map();
   const { bones, description } = module.geometry;
   const material = new THREE.MeshLambertMaterial({ alphaTest: .45 });
@@ -90,7 +90,12 @@ export function createYsmRig(root, module) {
     material.map = loaded;
     material.needsUpdate = true;
     group.visible = ready = dirty = true;
-  }, undefined, () => { failed = true; });
+    onStatus?.(true);
+  }, undefined, () => {
+    if (disposed) return;
+    failed = true;
+    onStatus?.(false);
+  });
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.minFilter = texture.magFilter = THREE.NearestFilter;
   texture.generateMipmaps = false;
@@ -163,8 +168,57 @@ export function previewYsm(canvas, module, onLoad) {
   controls.minZoom = .55;
   controls.maxZoom = 3;
   controls.update();
-  const rig = createYsmRig(scene, module);
-  let action = "idle", frame, last, loaded = false;
+
+  let action = "idle", frame = 0, last = 0, loaded = false, settled = false;
+  let disposed = false, intersecting = true, needsRender = true;
+  const hostDialog = canvas?.closest?.("dialog") || null;
+
+  function isVisible() {
+    if (disposed) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    if (canvas && canvas.isConnected === false) return false;
+    if (hostDialog && !hostDialog.open) return false;
+    return intersecting;
+  }
+
+  function isReduced() {
+    const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
+    if (motion === "off") return true;
+    return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  }
+
+  function stop() {
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+  }
+
+  function schedule(dirty = false) {
+    if (dirty) needsRender = true;
+    if (disposed || frame || !isVisible()) return;
+    frame = requestAnimationFrame(tick);
+  }
+
+  const rig = createYsmRig(scene, module, ok => {
+    if (disposed) return;
+    if (!ok) {
+      stop();
+      if (!settled) { settled = true; onLoad(false); }
+      return;
+    }
+    schedule(true);
+  });
+
+  function onVisibility() {
+    if (isVisible()) {
+      last = 0;
+      schedule(true);
+    } else {
+      stop();
+    }
+  }
+
   const resize = new ResizeObserver(() => {
     const width = Math.max(1, canvas.clientWidth), height = Math.max(1, canvas.clientHeight);
     const half = Math.max(1.21, height / width);
@@ -174,33 +228,77 @@ export function previewYsm(canvas, module, onLoad) {
     camera.bottom = -half;
     camera.updateProjectionMatrix();
     renderer.setSize(width, height, false);
+    schedule(true);
   });
   resize.observe(canvas);
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const intersection = typeof IntersectionObserver === "function"
+    ? new IntersectionObserver(entries => {
+        const entry = entries[entries.length - 1];
+        intersecting = Boolean(entry ? entry.isIntersecting : true);
+        if (intersecting) {
+          last = 0;
+          schedule(true);
+        } else {
+          stop();
+        }
+      })
+    : null;
+  intersection?.observe(canvas);
+
+  const onControlChange = () => schedule(true);
+  controls.addEventListener("change", onControlChange);
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+  hostDialog?.addEventListener?.("close", stop);
+
   function tick(now) {
-    if (rig.failed) { onLoad(false); return; }
-    frame = requestAnimationFrame(tick);
-    if (!rig.ready || now - last < 32) return;
+    frame = 0;
+    if (disposed) return;
+    if (rig.failed) {
+      if (!settled) { settled = true; onLoad(false); }
+      return;
+    }
+    if (!isVisible() || !rig.ready) return;
+    const staticPose = isReduced() && action === "idle";
+    if (!needsRender && last && now - last < 32) {
+      if (!staticPose) frame = requestAnimationFrame(tick);
+      return;
+    }
     const dt = last ? Math.min(.1, (now - last) / 1000) : 0;
     last = now;
     const speed = action === "walk" ? .85 : 0;
-    rig.pose(dt, { speed, distance: speed * dt, sitting: Number(action === "sit"),
-      attention: Number(action === "wave"), reduced: reduced && action === "idle" });
-    renderer.render(scene, camera);
-    if (!loaded) { loaded = true; onLoad(true); }
+    const animated = rig.pose(dt, { speed, distance: speed * dt, sitting: Number(action === "sit"),
+      attention: Number(action === "wave"), reduced: staticPose });
+    if (animated || needsRender || !loaded) {
+      needsRender = false;
+      renderer.render(scene, camera);
+    }
+    if (!loaded) {
+      loaded = settled = true;
+      onLoad(true);
+    }
+    if (animated && !staticPose && isVisible()) {
+      frame = requestAnimationFrame(tick);
+    }
   }
-  frame = requestAnimationFrame(tick);
+  schedule(true);
   return {
-    setAction(value) { action = value; },
+    setAction(value) { action = value; last = 0; schedule(true); },
     setView(name) {
       const views = {front: [0, .97, 5], side: [5, .97, 0], back: [0, .97, -5], reset: [1.8, 1.5, 5]};
       camera.position.set(...views[name]);
       camera.zoom = 1;
       camera.updateProjectionMatrix();
       controls.update();
+      schedule(true);
     },
     dispose() {
-      cancelAnimationFrame(frame);
+      disposed = true;
+      stop();
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+      hostDialog?.removeEventListener?.("close", stop);
+      intersection?.disconnect();
+      controls.removeEventListener("change", onControlChange);
       resize.disconnect();
       controls.dispose();
       rig.dispose();

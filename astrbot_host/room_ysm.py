@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .native_extensions.image_native.types import NativeImageError, inspect_image
-from .ysm_engine.analyze_ref import analyze_reference, split_views
+from .ysm_engine.analyze_ref import analyze_reference, foreground_mask, split_views
 from .ysm_engine.builder import YSMModel
 from .ysm_engine.package import package_all
 
@@ -26,7 +26,7 @@ class SheetError(ValueError):
     """A problem with the supplied reference, suitable for the workshop UI."""
 
 
-def _sheet(data_url):
+def _sheet(data_url, *, preserve_alpha=False):
     from .image_material_api import ImageMaterialsWebAPI
 
     raw, media_type = ImageMaterialsWebAPI._decode_upload(data_url)
@@ -37,8 +37,11 @@ def _sheet(data_url):
         with Image.open(io.BytesIO(raw)) as source:
             source.thumbnail((4096, 3072))
             image = ImageOps.exif_transpose(source).convert("RGBA")
-            sheet = Image.new("RGB", image.size, "white")
-            sheet.paste(image, mask=image.getchannel("A"))
+            if preserve_alpha:
+                sheet = image
+            else:
+                sheet = Image.new("RGB", image.size, "white")
+                sheet.paste(image, mask=image.getchannel("A"))
     except (NativeImageError, OSError, Image.DecompressionBombError) as exc:
         raise SheetError("图片无法读取，请使用完整的 PNG、JPEG 或 WebP 静态图。") from exc
 
@@ -48,13 +51,17 @@ def _sheet(data_url):
 
 
 def _views(sheet, face_right):
-    # Estimate a solid backdrop from all four edges, including off-white paper.
-    pixels = np.array(sheet)
-    edges = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
-    bg = np.median(edges, axis=0).astype(np.int16)
-    distance = np.max(np.abs(pixels.astype(np.int16) - bg), axis=2)
-    mask = Image.fromarray((distance > 24).astype(np.uint8) * 255).filter(ImageFilter.MedianFilter(3))
-    silhouette = Image.new("RGBA", sheet.size, "black")
+    # Share the adaptive four-corner/edge segmentation used by reference analysis
+    # so white outfits on light-gray or transparent backdrops stay intact.
+    rgba = np.asarray(sheet.convert("RGBA"))
+    foreground = foreground_mask(rgba)
+    if sheet.mode == "RGBA":
+        sheet_rgb = Image.new("RGB", sheet.size, "white")
+        sheet_rgb.paste(sheet, mask=sheet.getchannel("A"))
+    else:
+        sheet_rgb = sheet.convert("RGB")
+    mask = Image.fromarray(foreground.astype(np.uint8) * 255).filter(ImageFilter.MedianFilter(3))
+    silhouette = Image.new("RGBA", sheet_rgb.size, "black")
     silhouette.putalpha(mask)
     boxes = split_views(np.asarray(silhouette))
     if len(boxes) != 3:
@@ -66,7 +73,7 @@ def _views(sheet, face_right):
         if height < 64 or not 24 <= width <= ROWS:
             raise SheetError("请让每栏只包含一位从头到脚的站立角色，去掉标题和道具。")
         box = (left, top, right, bottom)
-        color = sheet.crop(box).resize((width, ROWS), Image.Resampling.LANCZOS)
+        color = sheet_rgb.crop(box).resize((width, ROWS), Image.Resampling.LANCZOS)
         alpha = mask.crop(box).resize((width, ROWS), Image.Resampling.NEAREST)
         if index == 1 and face_right:
             color, alpha = ImageOps.mirror(color), ImageOps.mirror(alpha)
@@ -269,7 +276,7 @@ def build_resident(data_url, *, head_percent=None, face_right=False):
         raise SheetError("头部比例应为 15% 至 50%。")
     if type(face_right) is not bool:
         raise SheetError("请选择侧面的朝向。")
-    sheet = _sheet(data_url)
+    sheet = _sheet(data_url, preserve_alpha=True)
     sheet.thumbnail((2048, 1536))
     views = _views(sheet, face_right)
     percent = head_percent or _neck(*views[:2])
@@ -286,7 +293,7 @@ def agent_handoff(data_url, *, face_right=False):
     """Share only the selected sheet and measurements, never the account or role configuration."""
     if type(face_right) is not bool:
         raise SheetError("请选择侧面朝向。")
-    sheet = _sheet(data_url)
+    sheet = _sheet(data_url, preserve_alpha=True)
     task = Path(__file__).with_name("ysm_task.md").read_text(encoding="utf-8")
     task = task.replace("{direction}", "右" if face_right else "左")
     with TemporaryDirectory(prefix="companion-ysm-task-") as directory:
