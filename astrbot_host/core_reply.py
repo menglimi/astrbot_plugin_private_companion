@@ -1777,6 +1777,7 @@ def prepare_core_reply_event(
     on_recall_abort: Callable[[Any], Any] | None = None,
     has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
+    voice_runtime_resolver: Callable[[], Mapping[str, Any]] | None = None,
     media_submit: Callable | None = None,
     owner: Any = None,
     application: Any = None,
@@ -3327,6 +3328,7 @@ def prepare_core_reply_event(
         on_recall_abort=on_recall_abort,
         has_surviving_followups=has_surviving_followups,
         prepare_send=prepare_send,
+        voice_runtime_resolver=voice_runtime_resolver,
         media_submit=media_submit,
         owner=owner,
         application=application,
@@ -3384,6 +3386,7 @@ def adopt_core_reply_event(
     on_recall_abort: Callable[[Any], Any] | None = None,
     has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
+    voice_runtime_resolver: Callable[[], Mapping[str, Any]] | None = None,
     media_submit: Callable | None = None,
     application: Any = None,
     astrbot_context: Any = None,
@@ -3442,6 +3445,11 @@ def adopt_core_reply_event(
             else state.get("has_surviving_followups")
         ),
         prepare_send=prepare_send,
+        voice_runtime_resolver=(
+            voice_runtime_resolver
+            if voice_runtime_resolver is not None
+            else state.get("voice_runtime_resolver")
+        ),
         media_submit=media_submit,
         application=application if application is not None else state.get("application"),
         assert_connection_current=assert_connection_current,

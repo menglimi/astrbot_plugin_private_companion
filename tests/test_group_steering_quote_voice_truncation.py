@@ -268,12 +268,13 @@ class CrossSpeakerForcedGroupQuoteTests(unittest.TestCase):
 
 
 class StreamingTruncationAndBilingualGuardTests(unittest.TestCase):
-    def test_closed_short_voice_without_translation_retains_fallback(self):
+    def test_closed_short_voice_without_translation_preserves_voice_span_without_leaking_foreign_text(self):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja", foreign_text_mode="translation")
         filt = _StreamingVoiceProtocolFilter(policy)
         visible = filt.feed('<pc_tts lang="ja">おかえり</pc_tts>') + filt.finish()
-        self.assertEqual(visible, "おかえり")
+        self.assertEqual(visible, "")
         self.assertEqual(len(filt.voice_spans()), 1)
+        self.assertIn("おかえり", filt.voice_spans()[0][1])
 
     def test_unclosed_japanese_voice_tag_at_eof_does_not_leak_half_japanese_fragment(self):
         policy = VoiceReplyPolicy(

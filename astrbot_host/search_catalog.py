@@ -321,6 +321,9 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "trim_historical_reasoning": (
         "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
     ),
+    "keep_recent_reasoning_turns": (
+        "保留最近思考轮数", "保留历史思考", "保留近期思考", "思考裁剪保留轮数", "keep_recent_reasoning_turns",
+    ),
     "segmentation.strip_trailing_bubble_comma": (
         "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
     ),

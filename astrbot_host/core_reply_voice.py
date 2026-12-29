@@ -20,6 +20,8 @@ from companion_v2.conversation.multimodal_gate import (
     evaluate_voice_turn_gate,
     resolve_gate_engine,
 )
+from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+from companion_v2.conversation.segmentation import TRAILING_BUBBLE_COMMA_CHARS
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
 from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig, resolve_effective_voice_cue
 from companion_v2.conversation.voice_prosody import (
@@ -999,28 +1001,157 @@ def _find_authored_span(authored_visible, needle, cursor):
     return orig_indices[match_start], orig_indices[match_end] + 1
 
 
+def _find_authored_span_skipping_ranges(visible, needle, cursor, skip_ranges=()):
+    """Locate ``needle`` from ``cursor`` without ever matching inside skipped/recalled ranges."""
+    if not skip_ranges:
+        return _find_authored_span(visible, needle, cursor)
+    search_pos = cursor
+    while search_pos <= len(visible):
+        jumped = False
+        for r_start, r_end in skip_ranges:
+            if r_start <= search_pos < r_end:
+                search_pos = r_end
+                jumped = True
+                break
+        if jumped:
+            continue
+        start, end = _find_authored_span(visible, needle, search_pos)
+        if start < 0:
+            return -1, -1
+        overlap_end = None
+        for r_start, r_end in skip_ranges:
+            if start < r_end and end > r_start:
+                overlap_end = max(overlap_end or 0, r_end)
+        if overlap_end is not None:
+            search_pos = max(search_pos + 1, overlap_end)
+            continue
+        return start, end
+    return -1, -1
+
+
 def _captured_speech(core, visible):
     authored = core.get("_voice_authored") if isinstance(core, dict) else None
     if not authored:
         return ""
+    authored["last_matched_indices"] = ()
+    authored["last_matched_spans"] = ()
     needle = visible.strip()
-    start, end = _find_authored_span(authored["visible"], needle, authored["cursor"])
+    recalled_ranges = authored.get("recalled_visible_ranges") or ()
+    start, end = _find_authored_span_skipping_ranges(
+        authored["visible"], needle, authored["cursor"], recalled_ranges,
+    )
     if start < 0:
         return ""
     authored["cursor"] = end
+    span_slots = authored.get("span_slots") if isinstance(authored.get("span_slots"), (list, tuple)) else ()
+    span_block_seqs = (
+        authored.get("span_block_seqs")
+        if isinstance(authored.get("span_block_seqs"), (list, tuple))
+        else ()
+    )
+    suppressed_indices = authored.get("suppressed_indices") or ()
+    block_end_offsets = (
+        authored.get("block_end_offsets")
+        if isinstance(authored.get("block_end_offsets"), Mapping)
+        else {}
+    )
+    recalled_indices = authored.get("recalled_indices") or ()
+    active_block_seq = core.get("_voice_active_block_seq")
+    active_route = core.get("_multitarget_active_route")
+    in_multitarget_route = isinstance(active_route, Mapping)
+    active_slot = (
+        str(active_route.get("slot") or "")
+        if in_multitarget_route and active_route.get("valid")
+        else ""
+    )
+    visible_full = authored["visible"]
     selected = []
+    matched_indices = []
+    matched_spans = []
     for index, (position, speech) in enumerate(authored["spans"]):
+        if index in recalled_indices:
+            continue
+        if span_slots and index < len(span_slots):
+            owner_slot = span_slots[index]
+            if owner_slot and active_slot and owner_slot != active_slot:
+                continue
+            if owner_slot and not active_slot and in_multitarget_route:
+                continue
+            if not owner_slot and active_slot:
+                continue
+        if (
+            active_block_seq is not None
+            and span_block_seqs
+            and index < len(span_block_seqs)
+            and span_block_seqs[index] != active_block_seq
+        ):
+            continue
         displayed = visible_speech(speech)
         cue = speech_delivery_cue(speech)
-        if authored["visible"].startswith(displayed, position):
+        if visible_full.startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
                 piece = slice_speech(speech, left - position, right - position)
                 piece = wrap_authored_speech(piece, cue=cue)
                 selected.append(piece)
+                authored["used"].add(index)
+                matched_indices.append(index)
+                matched_spans.append((index, left, piece))
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
+            matched_indices.append(index)
+            matched_spans.append((index, position, speech))
+        elif (
+            index not in authored["used"]
+            and index in suppressed_indices
+            and position >= end
+        ):
+            gap = visible_full[end:position].strip()
+            if not gap or (len(gap) == 1 and gap in TRAILING_BUBBLE_COMMA_CHARS):
+                tail_after_pos = visible_full[position:].lstrip(" \t\r\n")
+                if (
+                    not gap
+                    and tail_after_pos
+                    and tail_after_pos[0] in TRAILING_BUBBLE_COMMA_CHARS
+                ):
+                    tail_after_comma = tail_after_pos[1:].lstrip(" \t\r\n")
+                else:
+                    tail_after_comma = None
+                block_end = (
+                    block_end_offsets.get(active_block_seq)
+                    if active_block_seq is not None
+                    else None
+                )
+                block_gap = (
+                    visible_full[position:block_end].strip()
+                    if isinstance(block_end, int) and position <= block_end
+                    else None
+                )
+                at_bubble_boundary = (
+                    not tail_after_pos
+                    or tail_after_pos.startswith(LLM_SEGMENT_MARKER)
+                    or (
+                        tail_after_comma is not None
+                        and (not tail_after_comma or tail_after_comma.startswith(LLM_SEGMENT_MARKER))
+                    )
+                    or (
+                        block_gap is not None
+                        and (
+                            not block_gap
+                            or (not gap and len(block_gap) == 1 and block_gap in TRAILING_BUBBLE_COMMA_CHARS)
+                        )
+                    )
+                )
+                if at_bubble_boundary:
+                    selected.append(speech)
+                    authored["used"].add(index)
+                    matched_indices.append(index)
+                    matched_spans.append((index, position, speech))
+                    if position > authored["cursor"]:
+                        authored["cursor"] = position
+    authored["last_matched_indices"] = tuple(matched_indices)
+    authored["last_matched_spans"] = tuple(matched_spans)
     joined = "\n".join(selected)
     if not joined:
         return ""
@@ -2282,6 +2413,7 @@ async def prepare_deferred_whole_voice_stream(
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible_text,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=effective_singing,
         authored_spans=bool(spans),
@@ -2683,6 +2815,7 @@ def _schedule_whole_reply_prefetch(
     prefetch_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=False,
         authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
@@ -2727,6 +2860,7 @@ def _evaluate_core_voice_gate(
     prepared,
     *,
     reply_text: str,
+    speech_text: str = "",
     policy,
     singing: bool,
     core=None,
@@ -2779,6 +2913,7 @@ def _evaluate_core_voice_gate(
     return evaluate_voice_delivery_gate(
         user_text=resolved_user_text,
         reply_text=reply_text,
+        speech_text=speech_text,
         policy=policy,
         primary_mention=resolved_primary,
         singing=singing,
@@ -2824,6 +2959,7 @@ def _schedule_remaining_segment_prefetch(
         prefetch_gate = _evaluate_core_voice_gate(
             prepared,
             reply_text=extracted["visible"],
+            speech_text=visible_speech(speech),
             policy=policy,
             singing=extracted["singing"],
             core=core,
@@ -3048,6 +3184,7 @@ async def prepare_core_reply_voice_message(
     delivery_gate = _evaluate_core_voice_gate(
         prepared,
         reply_text=visible,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=singing,
         core=core,
@@ -3259,6 +3396,7 @@ def _evaluate_prepared_voice_delivery_gate(
     prepared,
     *,
     reply_text: str,
+    speech_text: str = "",
     policy,
     singing: bool,
     authored_spans: bool,
@@ -3268,6 +3406,7 @@ def _evaluate_prepared_voice_delivery_gate(
     return _evaluate_core_voice_gate(
         prepared,
         reply_text=reply_text,
+        speech_text=speech_text,
         policy=policy,
         singing=singing,
         authored_spans=authored_spans,
@@ -3427,6 +3566,7 @@ async def synthesize_deferred_whole_voice(
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible_text,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=effective_singing,
         authored_spans=bool(spans),

@@ -276,12 +276,14 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
                 ) / len(base_policy.instruction)
                 self.assertGreaterEqual(rules_reduction_ratio, 0.48)
 
-                # Guardrail 1: Complete positive + anti-example anchor.
-                self.assertIn("正例：<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。", minimal_text)
+                # Guardrail 1: Complete positive + anti-example anchor (time-of-day neutral).
+                self.assertIn("正例：<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下", minimal_text)
                 self.assertIn(
-                    "反例（禁止）：晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。",
+                    "反例（禁止）：知道了，待会儿我看一下<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下",
                     minimal_text,
                 )
+                self.assertNotIn("晚安", minimal_text)
+                self.assertNotIn("晚安", baseline_text)
                 self.assertIn("不加括号", minimal_text)
                 self.assertIn("「翻译：」", minimal_text)
 
@@ -368,8 +370,9 @@ class VoicePromptDeduplicationTests(unittest.TestCase):
 
         note_default = _reaction_turn_note(True, True, voice_policy=policy, minimal_persona_mode=False)
         note_minimal = _reaction_turn_note(True, True, voice_policy=policy, minimal_persona_mode=True)
-        self.assertIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", note_default)
-        self.assertNotIn("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>", note_minimal)
+        self.assertIn("<pc_tts>分かった、あとで確認するよ</pc_tts>", note_default)
+        self.assertNotIn("<pc_tts>分かった、あとで確認するよ</pc_tts>", note_minimal)
+        self.assertNotIn("晚安", note_default)
         self.assertLess(len(note_minimal), len(note_default))
 
     def test_minimal_mode_preserves_full_natural_language_drama3_and_s3_pro_directions(self):

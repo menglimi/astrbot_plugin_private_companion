@@ -713,6 +713,9 @@ window.CompanionHostOptionsPage = (() => {
     {field: "trim_signed_historical_reasoning", searchKey: "trim_signed_historical_reasoning",
       label: "裁剪已完成的签名思考（实验性）", kind: "bool",
       help: "需先开启未签名思考裁剪；仅在模型适配器明确支持时裁剪已完成的纯文字历史签名思考块。"},
+    {field: "keep_recent_reasoning_turns", searchKey: "keep_recent_reasoning_turns",
+      label: "保留最近几轮历史思考", kind: "int", min: 0, max: 20, unit: "轮",
+      help: "开启历史思考裁剪时，保留紧邻当前轮次的最近 N 个已完成对话轮次的思考块（0–20 轮；默认 0 保持最佳前缀缓存稳定，>0 按滑动窗口保留近期思考示例）。"},
   ];
 
   const LAYERED_IMAGE_FIELDS = [

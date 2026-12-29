@@ -281,8 +281,8 @@ def _reaction_turn_note(
                 note += "\n语音标签与末尾 <pc_reaction_expression> 彼此独立，按各自格式输出。"
             else:
                 note += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
-                         '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
-                         '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
+                         '<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下'
+                         '<pc_reaction_expression>{"intent":"轻松应答，表示已知晓"}</pc_reaction_expression>。'
                          '实际回复按本轮语境和角色语气生成，不照抄示例。')
         if allowed_slots and blocked_slots:
             note += (

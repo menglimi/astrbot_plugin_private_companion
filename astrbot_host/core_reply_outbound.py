@@ -615,12 +615,18 @@ def reconcile_multitarget_voice_specs(
         for item in eligible
         if str(item.get("visible_text") or "").strip()
     ) or fallback_visible_text
-    merged_spans = tuple(
-        sorted(
-            (span for item in eligible for span in (item.get("spans") or ())),
-            key=lambda pair: pair[0],
-        )
-    )
+    ordered_spans = []
+    for item_pos, item in enumerate(eligible):
+        item_spans = tuple(item.get("spans") or ())
+        item_keys = tuple(item.get("span_order_keys") or ())
+        for idx, span in enumerate(item_spans):
+            if idx < len(item_keys) and isinstance(item_keys[idx], tuple):
+                sort_key = item_keys[idx]
+            else:
+                sort_key = (span[0] if isinstance(span, tuple) and span else 0, item_pos, idx)
+            ordered_spans.append((sort_key, span))
+    ordered_spans.sort(key=lambda entry: entry[0])
+    merged_spans = tuple(span for _key, span in ordered_spans)
     if not merged_spans and fallback_spans and len(eligible) == len(specs):
         merged_spans = tuple(fallback_spans)
     merged_singing = any(bool(item.get("singing", False)) for item in eligible)

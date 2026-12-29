@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+from typing import Any
 
 from companion_v2.decision.prototype_router import PrototypeRouterCache, REACTION_EMOTION_ROUTES
 from companion_v2.decision.qq_emoji_prototypes import QQ_EMOJI_FOR_ROUTE, QQ_REACTION_ROUTES
@@ -25,7 +26,7 @@ from .reaction_configuration import read_settings as read_reaction_settings
 from .reaction_configuration import read_snapshot as read_reaction_configuration
 from .reactions import ReactionLibrary, INSTRUCTION
 from .reaction_preferences import ReactionPreferences
-from .style_vector_index import StyleVectorIndex
+from .style_vector_index import EMBED_BATCH_SIZE, StyleVectorIndex
 logger = logging.getLogger(__name__)
 
 
@@ -109,6 +110,7 @@ class SemanticService:
         self._reaction_promoted_windows = set()
         self.prepared = set()
         self.closed = False
+        self._config_generation = 0
         descriptions = {"reaction.search": "按角色想怎样回应检索表情原图，可提供安慰、吐槽等用途及否定语境；找不到可不发。",
                         "slang.search": "按当前原句查询本群梗与词义，结果仅作有证据的语义参考。",
                         "slang.learn": "根据本轮原始群发言学习词义；明确纠正时设 correction=true。"}
@@ -1042,6 +1044,8 @@ class SemanticService:
 
     async def close(self):
         self.closed = True
+        self._config_generation = getattr(self, "_config_generation", 0) + 1
+        self.style_index.invalidate()
         tasks = tuple(self.background.values())
         for task in tasks:
             task.cancel()
@@ -1059,6 +1063,8 @@ class SemanticService:
 
     async def configure(self, changes, revision):
         result = self.store.configure(changes, revision)
+        self._config_generation = getattr(self, "_config_generation", 0) + 1
+        self.style_index.invalidate()
         tasks = tuple(self.background.values())
         for task in tasks:
             task.cancel()
@@ -1067,7 +1073,6 @@ class SemanticService:
         await self._qq_reaction_routers.cancel_pending()
         await self._reaction_emotion_routers.cancel_pending()
         self._reaction_emotion_routers.clear()
-        self.style_index.invalidate()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()
@@ -1097,29 +1102,122 @@ class SemanticService:
             alternate_owners=alternates,
         )
 
-    async def prepare_style_recall(self, context, rules, *, owner_key=None, query_text=""):
-        """Index adopted expression rules and resolve the query vector reusing shared cache."""
+    async def prepare_style_recall(
+        self,
+        context,
+        rules,
+        *,
+        owner_key=None,
+        query_text="",
+        wait_budget: float | None = None,
+    ):
+        """Load persisted style vectors or warm in background, reusing the shared query cache."""
+        if getattr(self, "closed", False):
+            return None
+        gen = getattr(self, "_config_generation", 0)
         cfg = self.store.settings()
         if not cfg.get("enabled"):
             return None
         provider_id = str(cfg.get("embedding_provider") or "").strip()
         primary_owner = owner_key or self.owner(context)
-        indexed = await self.style_index.ensure_indexed(
-            primary_owner,
-            rules,
-            gateway=self.gateway,
-            provider_id=provider_id,
+        runtime = _style_runtime(self)
+        rule_items = tuple(rules or ())
+        if not rule_items:
+            self.style_index.invalidate(primary_owner)
+            return None
+
+        # Fast path: in-memory or SQLite persisted float32 matrix (0 embedding API calls).
+        index_gen_fn = getattr(self.style_index, "generation_for", None)
+        expected_index_gen = index_gen_fn(primary_owner) if callable(index_gen_fn) else None
+        commit_guard = (
+            lambda _svc=self, _gen=gen: (
+                not getattr(_svc, "closed", False)
+                and getattr(_svc, "_config_generation", 0) == _gen
+            )
         )
-        if not indexed or not isinstance(query_text, str) or not query_text.strip():
+        load_kwargs: dict[str, Any] = {
+            "gateway": self.gateway,
+            "provider_id": provider_id,
+            "runtime": runtime,
+        }
+        if expected_index_gen is not None:
+            load_kwargs["expected_generation"] = expected_index_gen
+            load_kwargs["commit_guard"] = commit_guard
+        if runtime is not None:
+            cached_ready = await asyncio.to_thread(
+                self.style_index.try_load_cached,
+                primary_owner,
+                rule_items,
+                **load_kwargs,
+            )
+        else:
+            cached_ready = self.style_index.try_load_cached(
+                primary_owner,
+                rule_items,
+                **load_kwargs,
+            )
+        if not commit_guard():
+            return None
+        if not cached_ready:
+            if (
+                expected_index_gen is not None
+                and callable(index_gen_fn)
+                and index_gen_fn(primary_owner) != expected_index_gen
+            ):
+                return None
+            if not _has_active_style_embedding_binding(self, cfg):
+                return None
+            registry = _style_warmup_registry(self)
+            task_key = _style_warmup_key(primary_owner)
+            existing = registry.get(task_key)
+            if existing is not None and not existing.done():
+                # Background warmup already in flight for this owner: 0ms reply block.
+                return None
+            task = _schedule_style_index_warmup(
+                self,
+                primary_owner,
+                rule_items,
+                provider_id=provider_id,
+                runtime=runtime,
+                expected_generation=gen,
+                expected_index_generation=expected_index_gen,
+                check_runtime_cache=False,
+            )
+            if task is None:
+                return None
+            # Large unindexed batches (> EMBED_BATCH_SIZE) or zero wait budget warm
+            # asynchronously in the background without blocking the live reply hot path.
+            if len(rule_items) > EMBED_BATCH_SIZE or (
+                wait_budget is not None and wait_budget <= 0
+            ):
+                return None
+            # Wait for small-batch warmup via asyncio.wait (Python 3.10+ native):
+            # caller timeouts never cancel the background task, background-only
+            # cancellation (e.g. configure()/close()) fails open cleanly, and
+            # caller cancellation always propagates without being swallowed.
+            done, _pending = await asyncio.wait({task}, timeout=wait_budget)
+            if task not in done or task.cancelled():
+                return None
+            try:
+                indexed = bool(task.result())
+            except Exception:
+                return None
+            if not commit_guard() or not indexed:
+                return None
+
+        if not isinstance(query_text, str) or not query_text.strip():
             return None
         alternates = _style_alternate_owners(self, context, primary_owner)
-        return await self.style_index.embed_query_reusing_cache(
+        vector = await self.style_index.embed_query_reusing_cache(
             self.gateway,
             primary_owner,
             query_text,
             provider_id=provider_id,
             alternate_owners=alternates,
         )
+        if not commit_guard():
+            return None
+        return vector
 
     def status(self):
         cfg = self.store.settings()
@@ -1132,6 +1230,161 @@ class SemanticService:
                 "metrics": dict(self.gateway.metrics), "errors": dict(self.errors),
                 "reaction_collection_circuit": self.reaction_collection_circuit_state(),
                 "background_jobs": len(self.active_handles), "providers": self.gateway.port.inventory()}
+
+
+def _style_runtime(service):
+    """Resolve the SQLite runtime for ``SemanticService`` or test stubs."""
+    runtime = getattr(service, "runtime", None)
+    if runtime is not None:
+        return runtime
+    return getattr(getattr(service, "app", None), "runtime", None)
+
+
+def _style_warmup_key(owner_key: str) -> str:
+    return f"style-index:{owner_key}"
+
+
+def _style_warmup_registry(service) -> dict:
+    background = getattr(service, "background", None)
+    if isinstance(background, dict):
+        return background
+    registry = getattr(service, "_style_warmup_tasks", None)
+    if isinstance(registry, dict):
+        return registry
+    registry = {}
+    try:
+        setattr(service, "_style_warmup_tasks", registry)
+    except Exception:
+        pass
+    return registry
+
+
+def _has_active_style_embedding_binding(service, cfg=None) -> bool:
+    """Return True when semantic recall is enabled and an embedding model binding resolves."""
+    if service is None or getattr(service, "closed", False):
+        return False
+    if cfg is None:
+        store = getattr(service, "store", None)
+        settings_fn = getattr(store, "settings", None)
+        if not callable(settings_fn):
+            return False
+        try:
+            cfg = settings_fn()
+        except Exception:
+            return False
+    if not isinstance(cfg, dict) and not hasattr(cfg, "get"):
+        return False
+    if not cfg.get("enabled"):
+        return False
+    gateway = getattr(service, "gateway", None)
+    port = getattr(gateway, "port", None)
+    binding_fn = getattr(port, "binding", None)
+    if not callable(binding_fn):
+        return False
+    provider_id = str(cfg.get("embedding_provider") or "").strip()
+    try:
+        return bool(binding_fn(provider_id, "embedding"))
+    except Exception:
+        return False
+
+
+def _schedule_style_index_warmup(
+    service,
+    primary_owner: str,
+    rules,
+    *,
+    provider_id: str,
+    runtime,
+    expected_generation: int | None = None,
+    expected_index_generation: tuple[int, int] | None = None,
+    check_runtime_cache: bool = True,
+):
+    """Spawn at most one deduplicated background build task per style-index owner."""
+    if getattr(service, "closed", False):
+        return None
+    gen = (
+        getattr(service, "_config_generation", 0)
+        if expected_generation is None
+        else expected_generation
+    )
+    if getattr(service, "_config_generation", 0) != gen:
+        return None
+    registry = _style_warmup_registry(service)
+    task_key = _style_warmup_key(primary_owner)
+    existing = registry.get(task_key)
+    if existing is not None and not existing.done():
+        return existing
+
+    style_index = service.style_index
+    index_gen_fn = getattr(style_index, "generation_for", None)
+    idx_gen = (
+        expected_index_generation
+        if expected_index_generation is not None
+        else (index_gen_fn(primary_owner) if callable(index_gen_fn) else None)
+    )
+    mark_fn = getattr(style_index, "mark_warming", None)
+    unmark_fn = getattr(style_index, "unmark_warming", None)
+    commit_guard = (
+        lambda _svc=service, _gen=gen: (
+            not getattr(_svc, "closed", False)
+            and getattr(_svc, "_config_generation", 0) == _gen
+        )
+    )
+
+    async def _build() -> bool:
+        try:
+            if not commit_guard():
+                return False
+            ensure_kwargs: dict[str, Any] = {
+                "gateway": service.gateway,
+                "provider_id": provider_id,
+                "runtime": runtime,
+            }
+            if idx_gen is not None:
+                ensure_kwargs["expected_generation"] = idx_gen
+                ensure_kwargs["commit_guard"] = commit_guard
+                ensure_kwargs["check_runtime_cache"] = check_runtime_cache
+            built = bool(
+                await style_index.ensure_indexed(
+                    primary_owner,
+                    rules,
+                    **ensure_kwargs,
+                )
+            )
+            if not commit_guard():
+                return False
+            return built
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 表达习惯向量索引后台预热降级 owner=%s error_type=%s",
+                primary_owner,
+                type(error).__name__,
+            )
+            return False
+
+    task = asyncio.create_task(_build(), name="v2-style-index-warmup")
+    registry[task_key] = task
+    if callable(mark_fn):
+        mark_fn(primary_owner)
+
+    def _cleanup(finished_task: asyncio.Task) -> None:
+        if not finished_task.cancelled():
+            try:
+                finished_task.exception()
+            except Exception:
+                pass
+        current_registered = registry.get(task_key)
+        if current_registered is finished_task:
+            registry.pop(task_key, None)
+            if callable(unmark_fn):
+                unmark_fn(primary_owner)
+        elif current_registered is None and callable(unmark_fn):
+            unmark_fn(primary_owner)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 def _style_alternate_owners(service, context, primary_owner: str) -> tuple[str, ...]:
