@@ -6989,6 +6989,7 @@ window.CompanionModelsPage = (() => {
     value.comfyui = value.comfyui && typeof value.comfyui === "object" ? value.comfyui : {};
     value.sd_webui = value.sd_webui && typeof value.sd_webui === "object" ? value.sd_webui : {};
     value.content_policy_fallback = value.content_policy_fallback === true;
+    value.timeout_failover = value.timeout_failover === true;
     if (!value.operation_routes || typeof value.operation_routes !== "object") value.operation_routes = imageDefaultRoutes(value);
     for (const operation of ["generate", "edit"]) {
       if (!Array.isArray(value.operation_routes[operation])) value.operation_routes[operation] = imageDefaultRoutes(value)[operation];
@@ -8111,6 +8112,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
         <div class="model-img-policy-card" data-img-policy-card><label class="model-img-policy-row"><span class="model-switch"><input type="checkbox" data-img-config-field="content_policy_fallback"${config.content_policy_fallback ? " checked" : ""}${locked ? " disabled" : ""} aria-label="内容审核退回时自动切换异构备用路线"><i></i></span><span class="model-img-policy-copy"><strong>内容审核退回时自动切换异构备用路线</strong><small>开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。</small></span></label></div>
+        <div class="model-img-policy-card" data-img-timeout-failover-card><label class="model-img-policy-row"><span class="model-switch"><input type="checkbox" data-img-config-field="timeout_failover"${config.timeout_failover ? " checked" : ""}${locked ? " disabled" : ""} aria-label="超时自动切换备用线路"><i></i></span><span class="model-img-policy-copy"><strong>超时自动切换备用线路</strong><small>极少数上游超时可能已扣费，默认关闭；开启后将冷却超时端点并自动切下一条不同备用线路。</small></span></label></div>
         <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid">${(() => {
           const net = config.network || {};
           const draftProxy = String(net.download_proxy || "");
@@ -10757,6 +10759,7 @@ window.CompanionModelsPage = (() => {
       clear_download_proxy:'清除已保存代理', use_environment_proxy:'使用系统代理',
       proxy_api_requests:'生图提交也使用图片代理',
       content_policy_fallback:'内容审核退回时自动切换异构备用路线',
+      timeout_failover:'超时自动切换备用线路',
       parameters:'生图参数', operation_routes:'调用顺序', generate:'文生图', edit:'改图',
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
@@ -11139,6 +11142,24 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "image",
         root: "#modelWorkspace",
         selector: '[data-img-config-field="content_policy_fallback"], [data-img-policy-card]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 生图模型",
+      section: "image_routing",
+      sectionTitle: "生图容灾与审核回退",
+      field: "timeout_failover",
+      label: "超时自动切换备用线路",
+      help: "极少数上游超时可能已扣费，默认关闭；开启后将冷却超时端点并自动切下一条不同备用线路。",
+      aliases: [
+        "超时自动切换", "超时自动切换备用线路", "生图超时切源", "超时容灾",
+        "timeout_failover", "native_v2.output.timeout_failover",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "image",
+        root: "#modelWorkspace",
+        selector: '[data-img-config-field="timeout_failover"], [data-img-timeout-failover-card]',
       },
     },
     {

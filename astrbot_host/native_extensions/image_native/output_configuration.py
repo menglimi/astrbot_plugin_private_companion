@@ -341,6 +341,7 @@ def settings(plugin):
                 endpoint.setdefault("size_label", f"{endpoint.get('width', 1024)}x{endpoint.get('height', 1024)}")
         result["operation_routes"] = _stored_operation_routes(result)
         result["content_policy_fallback"] = result.get("content_policy_fallback") is True
+        result["timeout_failover"] = result.get("timeout_failover") is True
         return result
     connection = copy.deepcopy(native.get("connection", {}))
     result = {"enabled": native.get("enabled") is True,
@@ -348,6 +349,7 @@ def settings(plugin):
               "legacy_backend": "",
               "legacy_options": {}, "network": {}, "postprocess": postprocess_configuration(),
               "content_policy_fallback": False,
+              "timeout_failover": False,
               "sd_webui": connection if native.get("backend") != "comfyui" else {},
               "comfyui": ({**connection, "idle_unload_seconds": normalize_comfyui_idle_unload_seconds(
                   connection.get("idle_unload_seconds"), strict=False)}
@@ -547,15 +549,17 @@ def save_configuration(plugin, revision, changes):
         raise NativeImageError("configuration_conflict")
     if not isinstance(changes, dict) or changes.keys() - {
             "enabled", "backend", "legacy_backend", "legacy_options", "network", "endpoints", "sd_webui",
-            "comfyui", "operation_routes", "postprocess", "content_policy_fallback"}:
+            "comfyui", "operation_routes", "postprocess", "content_policy_fallback", "timeout_failover"}:
         raise NativeImageError("invalid_configuration")
     candidate = {**before, **copy.deepcopy(changes)}
     if (type(candidate.get("enabled")) is not bool or candidate.get("backend") not in BACKENDS
             or type(candidate.get("content_policy_fallback", False)) is not bool
+            or type(candidate.get("timeout_failover", False)) is not bool
             or not isinstance(candidate.get("legacy_backend", ""), str)
             or len(candidate.get("legacy_backend", "")) > 64):
         raise NativeImageError("invalid_configuration")
     candidate["content_policy_fallback"] = candidate.get("content_policy_fallback", False) is True
+    candidate["timeout_failover"] = candidate.get("timeout_failover", False) is True
     candidate["legacy_options"] = _legacy_options(candidate.get("legacy_options"), before.get("legacy_options", {}))
     candidate["postprocess"] = postprocess_configuration(candidate.get("postprocess"))
     candidate["network"] = _network(candidate.get("network", {}), before.get("network", {}))

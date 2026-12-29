@@ -301,6 +301,7 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
             "models.surface.network.use_environment_proxy",
             "models.surface.network.proxy_api_requests",
             "models.surface.content_policy_fallback",
+            "models.surface.timeout_failover",
             "output.postprocess.mode",
             "output.postprocess.model",
             "output.postprocess.target_long_edge",
