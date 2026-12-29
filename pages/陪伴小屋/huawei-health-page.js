@@ -10,8 +10,12 @@ window.CompanionHuaweiHealthPage = (() => {
     NEED_SMS: "等待手机验证码",
     NEED_CRED: "等待账号密码", NEED_TRUST: "等待信任选择", DONE: "登录成功", FAILED: "登录失败",
   };
+  const MAX_POLL_ATTEMPTS = 45;
+  const WAIT_INPUT_STATES = new Set(["NEED_CRED", "NEED_SMS", "NEED_TRUST"]);
   let root = null, status = null, perception = null, perceptionError = "", busy = false, notice = "", generation = 0;
-  let pollTimer = null, pollGeneration = 0;
+  let pollTimer = null, pollGeneration = 0, pollAttempts = 0;
+  let pollActive = false, pollPausedByLimit = false, pollSuspendedByVisibility = false, pollRefreshPath = null;
+  let visibilityTarget = null;
   let cachedStatus = null;
   const draft = {
     account: "", password: "", cookieFields: {}, cookieJson: "", sms: "",
@@ -19,6 +23,22 @@ window.CompanionHuaweiHealthPage = (() => {
   };
 
   const active = ticket => root?.isConnected && ticket === generation;
+  function hostDocument() {
+    return typeof document !== "undefined" ? document : window.document || null;
+  }
+  function isDocumentHidden() {
+    return Boolean(hostDocument()?.hidden);
+  }
+  function pollIntervalMs(attempt, state) {
+    if (WAIT_INPUT_STATES.has(state)) {
+      if (attempt < 5) return 2000;
+      if (attempt < 15) return 5000;
+      return 10000;
+    }
+    if (attempt < 10) return 2000;
+    if (attempt < 25) return 4000;
+    return 8000;
+  }
   const errorText = failure => {
     const code = failure?.data?.code || failure?.code || failure?.message || "";
     if (code === "huawei_health_cookie_invalid") {
@@ -60,7 +80,7 @@ window.CompanionHuaweiHealthPage = (() => {
     cachedStatus = next;
     return next;
   }
-  function setNotice(text) { notice = String(text || ""); render(); }
+  function setNotice(text) { captureDraft(); notice = String(text || ""); render(); }
   function perceptionApiPath() {
     if (!product.hosted?.()) return "perception-native";
     const target = product.target?.();
@@ -182,6 +202,9 @@ window.CompanionHuaweiHealthPage = (() => {
       <label class="hw-health-check"><input type="checkbox" data-hw-login-auto-trust checked> 自动信任此浏览器</label>
       <label class="hw-health-check"><input type="checkbox" data-hw-login-visible-fallback> 自动失败时打开可见窗口</label>
       <div class="hw-health-login-state"><span data-hw-login-state>${esc(loginState())}</span><small data-hw-login-deadline>${login.deadline_left ? `剩余 ${Math.max(0, Number(login.deadline_left))} 秒` : ""}</small></div>
+      ${pollPausedByLimit && loginPending() ? `<div class="hw-health-actions" data-hw-poll-paused>
+        <button class="button small primary" type="button" data-hw-action="poll-resume" ${busy ? "disabled" : ""}>继续检查状态</button>
+      </div>` : ""}
       ${need.sms || /NEED_SMS/.test(login.state || "") ? `<div class="hw-health-inline"><input data-hw-sms placeholder="手机验证码" inputmode="numeric" maxlength="8"><button class="button small" type="button" data-hw-action="login-sms" ${busy ? "disabled" : ""}>提交验证码</button></div>` : ""}
       ${need.trust || /NEED_TRUST/.test(login.state || "") ? `<div class="hw-health-actions">
         <button class="button small" type="button" data-hw-trust="true" ${busy ? "disabled" : ""}>信任此浏览器</button>
@@ -369,6 +392,15 @@ window.CompanionHuaweiHealthPage = (() => {
       }
     }
   }
+  async function performRefresh(ticket, path) {
+    const result = await call("POST", "refresh", {}, 120000);
+    if (!active(ticket)) return;
+    status = {...status, ...result.status, latest: result.latest || result.status?.latest};
+    cachedStatus = status;
+    window.CompanionPerceptionOverviewPage?.invalidateCache?.();
+    const enabled = path && path === perceptionApiPath() && await ensureHealthPerception(ticket);
+    notice = enabled ? "运动健康摘要已更新，当前私聊已开启健康感知。" : "摘要已更新。请在所选私聊开启健康感知。";
+  }
   async function run(action, choice = "") {
     if (busy) return;
     if (action === "status" && !status) return load();
@@ -378,9 +410,35 @@ window.CompanionHuaweiHealthPage = (() => {
     render();
     const ticket = generation;
     const path = perceptionApiPath();
+    let refreshStarted = action === "refresh";
     try {
       if (action === "status") {
         await loadPerception(ticket, {force: true});
+      } else if (action === "poll-resume") {
+        const next = await readStatus(ticket);
+        if (!next) return;
+        pollPausedByLimit = false;
+        status = next;
+        const state = status.login?.state;
+        if (loginPending()) {
+          notice = "已继续检查登录状态。";
+          startPolling(pollRefreshPath);
+        } else {
+          const targetPath = pollRefreshPath;
+          stopPolling({clearContext: true});
+          if (state === "DONE" && tokenValid()) {
+            if (targetPath === perceptionApiPath()) {
+              refreshStarted = true;
+              notice = "登录成功，正在拉取运动健康数据…";
+              render();
+              await performRefresh(ticket, targetPath);
+            } else {
+              notice = "登录成功。请在目标私聊拉取最新健康数据。";
+            }
+          } else if (state === "FAILED") {
+            notice = "登录未完成，请按上方提示重新验证。";
+          }
+        }
       } else if (action === "cookie-import") {
         const fields = {};
         for (const name of cookieNames) fields[name] = draft.cookieFields[name] || "";
@@ -426,7 +484,7 @@ window.CompanionHuaweiHealthPage = (() => {
       } else if (action === "login-cancel") {
         await call("POST", "login/cancel", {});
         if (!active(ticket)) return;
-        stopPolling();
+        stopPolling({clearContext: true});
         notice = "已取消登录。";
       } else if (action === "login-sms") {
         const code = draft.sms.trim();
@@ -443,25 +501,20 @@ window.CompanionHuaweiHealthPage = (() => {
         notice = "信任选择已提交。";
         startPolling(path);
       } else if (action === "refresh") {
-        const result = await call("POST", "refresh", {}, 120000);
-        if (!active(ticket)) return;
-        status = {...status, ...result.status, latest: result.latest || result.status?.latest};
-        cachedStatus = status;
-        window.CompanionPerceptionOverviewPage?.invalidateCache?.();
-        const enabled = path && path === perceptionApiPath() && await ensureHealthPerception(ticket);
-        notice = enabled ? "运动健康摘要已更新，当前私聊已开启健康感知。" : "摘要已更新。请在所选私聊开启健康感知。";
+        await performRefresh(ticket, path);
       }
       if (!active(ticket)) return;
       if (["status", "cookie-import", "cookie-clear", "credential-save", "credential-clear", "login-cancel"].includes(action)) {
         const next = await readStatus(ticket);
         if (!next) return;
         status = next;
-        if (loginPending()) startPolling();
+        if (loginPending()) startPolling(pollRefreshPath);
+        else stopPolling({clearContext: true});
       }
     } catch (failure) {
       if (!active(ticket)) return;
       notice = failure.message;
-      if (action === "refresh") {
+      if (refreshStarted) {
         const next = await readStatus(ticket).catch(() => null);
         if (next) {
           status = next;
@@ -506,26 +559,53 @@ window.CompanionHuaweiHealthPage = (() => {
     }
     return true;
   }
-  function stopPolling() {
+  function stopPolling({clearContext = false} = {}) {
     if (pollTimer != null) { clearTimeout(pollTimer); pollTimer = null; }
     pollGeneration++;
+    pollActive = false;
+    pollSuspendedByVisibility = false;
+    if (clearContext) {
+      pollPausedByLimit = false;
+      pollRefreshPath = null;
+      pollAttempts = 0;
+    }
   }
-  function startPolling(refreshPath = null) {
+  function pausePollingAtLimit() {
     stopPolling();
+    pollPausedByLimit = true;
+    setNotice("登录等待时间较长，已暂停自动检查状态。完成验证后请点击「继续检查状态」。");
+  }
+  function runPollingLoop({immediate = false} = {}) {
+    if (pollTimer != null) { clearTimeout(pollTimer); pollTimer = null; }
+    pollGeneration++;
     const ticket = generation;
     const poll = pollGeneration;
     let errors = 0;
-    const scheduleNext = () => {
-      if (!active(ticket) || poll !== pollGeneration) return;
-      pollTimer = setTimeout(tick, 2000);
+    const scheduleNext = (delayOverride = null) => {
+      if (!active(ticket) || poll !== pollGeneration || !pollActive) return;
+      if (isDocumentHidden()) {
+        pollSuspendedByVisibility = true;
+        return;
+      }
+      const delay = delayOverride != null ? delayOverride : pollIntervalMs(pollAttempts, status?.login?.state);
+      pollTimer = setTimeout(tick, delay);
     };
     const tick = async () => {
       pollTimer = null;
-      if (!active(ticket) || poll !== pollGeneration) return;
+      if (!active(ticket) || poll !== pollGeneration || !pollActive) return;
+      if (isDocumentHidden()) {
+        pollSuspendedByVisibility = true;
+        return;
+      }
       if (busy) { scheduleNext(); return; }
+      if (pollAttempts >= MAX_POLL_ATTEMPTS) {
+        pausePollingAtLimit();
+        return;
+      }
       try {
         const resolved = await readStatus(ticket);
         if (!resolved || poll !== pollGeneration) return;
+        pollAttempts += 1;
         errors = 0;
         const unchanged = status && loginStructureKey(status) === loginStructureKey(resolved);
         status = resolved;
@@ -535,26 +615,67 @@ window.CompanionHuaweiHealthPage = (() => {
         }
         const state = status.login?.state;
         if (!loginPending()) {
-          stopPolling();
+          const targetPath = pollRefreshPath;
+          stopPolling({clearContext: true});
           if (state === "DONE" && tokenValid()) {
-            if (refreshPath === perceptionApiPath()) await run("refresh");
+            if (targetPath === perceptionApiPath()) await run("refresh");
             else setNotice("登录成功。请在目标私聊拉取最新健康数据。");
           } else if (state === "FAILED") {
             setNotice("登录未完成，请按上方提示重新验证。");
           }
           return;
         }
+        if (pollAttempts >= MAX_POLL_ATTEMPTS) {
+          pausePollingAtLimit();
+          return;
+        }
       } catch (failure) {
         if (!active(ticket) || poll !== pollGeneration) return;
+        pollAttempts += 1;
         if (++errors >= 3) {
           stopPolling();
-          setNotice(failure.message + " 请刷新状态。");
+          if (loginPending()) pollPausedByLimit = true;
+          setNotice(failure.message + " 请点击「继续检查状态」或刷新状态。");
+          return;
+        }
+        if (pollAttempts >= MAX_POLL_ATTEMPTS) {
+          pausePollingAtLimit();
           return;
         }
       }
       scheduleNext();
     };
-    scheduleNext();
+    scheduleNext(immediate ? 0 : null);
+  }
+  function startPolling(refreshPath = null) {
+    stopPolling();
+    pollRefreshPath = refreshPath;
+    pollPausedByLimit = false;
+    pollAttempts = 0;
+    pollActive = true;
+    pollSuspendedByVisibility = false;
+    runPollingLoop({immediate: false});
+  }
+  function onVisibilityChange() {
+    if (!root?.isConnected) return;
+    if (isDocumentHidden()) {
+      if (pollTimer != null) { clearTimeout(pollTimer); pollTimer = null; }
+      if (pollActive) {
+        pollGeneration++;
+        pollSuspendedByVisibility = true;
+      }
+      return;
+    }
+    if (pollActive && pollSuspendedByVisibility && !pollPausedByLimit) {
+      pollSuspendedByVisibility = false;
+      if (!loginPending()) {
+        pollActive = false;
+      } else if (pollAttempts >= MAX_POLL_ATTEMPTS) {
+        pausePollingAtLimit();
+      } else {
+        runPollingLoop({immediate: true});
+      }
+    }
   }
   function mount(node) {
     unmount();
@@ -562,11 +683,15 @@ window.CompanionHuaweiHealthPage = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("input", onFormChange);
     root.addEventListener("change", onFormChange);
+    visibilityTarget = hostDocument();
+    visibilityTarget?.addEventListener?.("visibilitychange", onVisibilityChange);
     load();
   }
   function unmount() {
     generation++;
-    stopPolling();
+    stopPolling({clearContext: true});
+    visibilityTarget?.removeEventListener?.("visibilitychange", onVisibilityChange);
+    visibilityTarget = null;
     root?.removeEventListener?.("click", onClick);
     root?.removeEventListener?.("input", onFormChange);
     root?.removeEventListener?.("change", onFormChange);
