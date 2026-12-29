@@ -1510,8 +1510,12 @@ function paintRouteLoadError(host,error){
   icons(host);
 }
 function retryCurrentRoute(){
-  if(window.CompanionShell?.furniture==='calendar')return chooseFurniture('calendar');
-  const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:'';
+  if(window.CompanionShell?.furniture)return chooseFurniture(window.CompanionShell.furniture);
+  const expressionSubtab=manageTab==='expression'
+    ?replyPane||({"expression-platform":"platform","expression-reaction":"reaction",
+      "expression-group":"group"}[expressionModule]||'')
+    :'';
+  const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:manageTab==='memory'?memoryWorkspaceRoute:manageTab==='expression'?expressionSubtab:'';
   return navigate(route,route==='life'?lifeTab:manageTab,currentSubtab,{replace:true,scroll:false});
 }
 function openRoomEditorWhenReady(station=''){

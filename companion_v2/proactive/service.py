@@ -1070,9 +1070,19 @@ class ProactiveContacts:
                 "additionalProperties": False,
                 "properties": {"posture": posture_prop},
             }
+        elif stage == "polish":
+            cadence_schema = {
+                "type": "object",
+                "required": ["text"],
+                "additionalProperties": False,
+                "properties": {
+                    "text": {"type": "string"},
+                },
+            }
         else:
             cadence_schema = {
                 "type": "object",
+                "required": ["verdict"],
                 "additionalProperties": False,
                 "properties": {
                     "verdict": {"type": "string", "enum": ["natural_human", "ai_formulaic"]},
