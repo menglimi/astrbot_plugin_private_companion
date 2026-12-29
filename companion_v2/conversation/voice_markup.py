@@ -378,6 +378,25 @@ _BODY_CONTROL_PREFIX = (
 )
 _BODY_CONTROL_CACHE = {}
 _BODY_CONTROL = _cue_pattern(_BODY_CUES)
+# Bare Fish Audio / Japanese TTS stage directions leaked outside <pc_tts> tags
+# (e.g. ``[気だるげに]``, ``[气だるげに]``, ``[軽く鼻で笑って]``, ``[照れを隠して小声で]``).
+# Structural check (requires at least one Hiragana/Katakana character inside a
+# short single-bracket span, excluding ``[[...]]`` and Markdown ``[text](url)``)
+# avoids any brittle wordlist while leaving ordinary Chinese/numeric brackets
+# such as ``第[一]章``, ``选项[A]``, ``[笑]``, ``[图片]`` completely untouched.
+_BARE_KANA_STAGE_DIRECTION_RE = re.compile(
+    r"(?<!\[)[\[［](?=[^\[\]［］\r\n]{0,27}[\u3040-\u30ff\u31f0-\u31ff])"
+    r"[^\[\]［］\r\n]{2,28}[\]］](?!\]|\s*\()[ \t]?"
+)
+
+
+def strip_bare_stage_directions(text):
+    """Strip bare Japanese-kana TTS stage directions leaked into visible prose."""
+    if type(text) is not str or not text:
+        return text
+    if ("[" not in text and "［" not in text) or not re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", text):
+        return text
+    return _BARE_KANA_STAGE_DIRECTION_RE.sub("", text)
 
 
 

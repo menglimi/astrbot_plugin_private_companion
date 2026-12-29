@@ -787,6 +787,7 @@ def observe_core_voice_response(event, response, *, final=True):
     prepared = core.get("prepared")
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
     cleanup_policy = _cleanup_voice_policy(prepared)
+    strip_cues = bool(isinstance(policy, VoiceReplyPolicy) and getattr(policy, "language", "zh") != "zh")
     singsing = bool(isinstance(prepared, Mapping) and (
         prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
     ))
@@ -794,12 +795,14 @@ def observe_core_voice_response(event, response, *, final=True):
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(
+            result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing, strip_stage_cues=strip_cues,
+        )
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing, strip_stage_cues=strip_cues)
         if visible != text:
             response.completion_text = visible
     if isinstance(policy, VoiceReplyPolicy):
@@ -905,7 +908,10 @@ def capture_core_voice_message(event, message):
     singsing = bool(isinstance(prepared, Mapping) and (
         prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
     ))
-    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    strip_cues = bool(isinstance(policy, VoiceReplyPolicy) and getattr(policy, "language", "zh") != "zh")
+    visible, spans, cleaned = _clean_plain_runs(
+        message, cleanup_policy, singsing=singsing, strip_stage_cues=strip_cues,
+    )
     if spans and isinstance(policy, VoiceReplyPolicy):
         existing_authored = core.get("_voice_authored") if isinstance(core, dict) else None
         singing_flag = bool(
@@ -1144,9 +1150,14 @@ def _already_checked_code(core, source):
     return bool(segment and segment in authored)
 
 
-def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False):
+def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False, strip_stage_cues=None):
     def separate(text):
-        return separate_spoken(unwrap_text_emit_calls(text) if unwrap_calls else text, policy, singsing=singsing)
+        return separate_spoken(
+            unwrap_text_emit_calls(text) if unwrap_calls else text,
+            policy,
+            singsing=singsing,
+            strip_stage_cues=strip_stage_cues,
+        )
 
     if isinstance(message, str):
         visible, spans = separate(message)

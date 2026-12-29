@@ -59,6 +59,7 @@ class ContactJob:
     diagnostic_image_intent: str | None = None
     diagnostic_generated_image: bool = False
     voice_policy: VoiceReplyPolicy | None = None
+    voice_reply_always: bool = False
     plan: dict | None = None
     plan_call_id: str | None = None
     plan_usage_known: bool = False

@@ -25,7 +25,8 @@ from .prompts import (contact_schema, CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIME
                       FOLLOW_USER_TIMEZONE_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION,
                       INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, coerce_contact_decision_data,
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, _compact_proactive_voice_extra,
+                      coerce_contact_decision_data,
                       extract_proactive_self_check,
                       normalize_contact_decision_data, parse_contact_json_object, resolve_purpose_guidance,
                       split_proactive_role_instruction)
@@ -229,10 +230,21 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         WRITE_REACTION_INSTRUCTION if reactions_available else "",
         overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
-        ("声音更适合这句轻唤或亲近短话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
-         "不补充新问题或事实；语音使用" +
-         {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
-         "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if effective_voice_available else "",
+        (
+            (
+                "当前角色已开启「总是语音」模式，请在本轮 JSON 中输出 voice_intent:true；中文直接朗读 text，外语配音务必同时给出自然口语的 voice_text，"
+                if getattr(job, "voice_reply_always", False)
+                else "声音更适合这句轻唤或亲近短话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
+            )
+            + "不补充新问题或事实；语音使用"
+            + {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文")
+            + "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。"
+            + (
+                "\n语音表达偏好：" + _compact_proactive_voice_extra(getattr(job.voice_policy, "extra_prompt", ""))
+                if _compact_proactive_voice_extra(getattr(job.voice_policy, "extra_prompt", ""))
+                else ""
+            )
+        ) if effective_voice_available else "",
         WRITE_POKE_INSTRUCTION if poke_available else "",
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
         CADENCE_INSTRUCTION if has_cadence else "",

@@ -461,6 +461,21 @@ def _proactive_memory_query(local_fields, purpose, thought_summary, records, dia
     return " ".join(deduped)[:max_chars].strip()
 
 
+def _build_proactive_voice_policy(presentation):
+    """Build proactive ``(VoiceReplyPolicy, voice_reply_always)`` honoring ``voice_enabled``."""
+    voice_reply_always = (
+        bool(presentation.get("voice_enabled"))
+        and str(presentation.get("voice_trigger_mode") or "").strip().lower() == "always"
+    )
+    proactive_voice_settings = {**presentation, "voice_enabled": True}
+    if (
+        not voice_reply_always
+        and str(proactive_voice_settings.get("voice_trigger_mode") or "").strip().lower() == "always"
+    ):
+        proactive_voice_settings["voice_trigger_mode"] = "adaptive"
+    return voice_policy(proactive_voice_settings), voice_reply_always
+
+
 class ProactiveContacts:
     def __init__(self, configuration, memory_push=None):
         self.configuration, self.runtime = configuration, configuration.runtime
@@ -1241,7 +1256,20 @@ class ProactiveContacts:
         last = self._last_plan_at(context, "poke", since=at - timedelta(minutes=minutes)) if minutes > 0 else None
         return last is None or at >= last + timedelta(minutes=minutes)
 
-    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None, voice_instructions=""):
+    def _expression_plans(
+        self,
+        context,
+        preferences,
+        body,
+        decision,
+        at,
+        *,
+        policy=None,
+        voice_instructions="",
+        always_voice: bool | None = None,
+        purpose: str = "",
+        is_official_alert: bool = False,
+    ):
         """Decide what may leave, from model intent plus the relationship's own accounting.
 
         The model only says that a voice note or a poke would suit the moment.
@@ -1254,11 +1282,26 @@ class ProactiveContacts:
         voice = poke = None
         instructions = voice_instructions.strip()[:500] if isinstance(voice_instructions, str) else ""
         voice_worthy = decision.get("voice_worthy")
+        non_voice_purpose = bool(is_official_alert or purpose in ("news", "environment", "screen"))
+        always_flag = (
+            bool(always_voice)
+            if always_voice is not None
+            else getattr(policy, "trigger_mode", None) == "always"
+        )
+        always_enforced = (
+            always_flag
+            and not non_voice_purpose
+            and decision.get("voice_intent") is not False
+            and voice_worthy is not False
+        )
         wants_voice = (
-            voice_worthy is not False
-            and (decision.get("voice_intent") is True
-                 or (voice_worthy is True and decision.get("voice_intent") is not False)
-                 or (bool(instructions) and decision.get("voice_intent") is not False))
+            always_enforced
+            or (
+                voice_worthy is not False
+                and (decision.get("voice_intent") is True
+                     or (voice_worthy is True and decision.get("voice_intent") is not False)
+                     or (bool(instructions) and decision.get("voice_intent") is not False))
+            )
         )
         if wants_voice and self._voice_available(context, preferences, at):
             policy = policy or VoiceReplyPolicy(position="after_text")
@@ -1269,7 +1312,14 @@ class ProactiveContacts:
             # 中文朗读与用户看到的正文用同一份内容：模型在 voice_text 里的改写
             # 经常省略后半句或换一种说法，语音和文字就会对不上。外语配音仍
             # 使用同一次调用产出的台词，避免把中文交给外语音色。
-            speech = body if policy.language == "zh" else script
+            if policy.language == "zh":
+                speech = body
+            elif script.strip():
+                speech = script
+            elif detected_speech_language(body) == policy.language:
+                speech = body
+            else:
+                speech = ""
             if (policy.language == "zh" and script.strip()
                     and re.sub(r"\s+", "", script) != re.sub(r"\s+", "", body)):
                 logger.info("V2 proactive voice 使用可见正文朗读：模型台词与正文不一致")
@@ -1965,8 +2015,10 @@ class ProactiveContacts:
                                     if humanized.is_sleepy(state_summary):
                                         segmentation_settings.setdefault("role_sleepy", True)
                             deadline = min(opportunity.expires_at, at + timedelta(days=7))
+                            proactive_policy, voice_reply_always = _build_proactive_voice_policy(presentation)
                             job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
-                                          voice_policy=voice_policy({**presentation, "voice_enabled": True}),
+                                          voice_policy=proactive_policy,
+                                          voice_reply_always=voice_reply_always,
                                           segmentation_settings=segmentation_settings,
                                           deadline_at=deadline)
                             if not administrator_test:
@@ -3838,6 +3890,9 @@ class ProactiveContacts:
                     voice, poke = self._expression_plans(
                         job.context, preferences, body, decision_data, self.tasks.now(),
                         policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                        always_voice=bool(getattr(job, "voice_reply_always", False)),
+                        purpose=job.intent.purpose,
+                        is_official_alert=bool(source_origin and "official_alert_event" in source_origin),
                     )
                     if (poke is None and body is not None and not job.administrator_test
                             and is_unanswered_afterglow(source_origin)
@@ -3871,6 +3926,9 @@ class ProactiveContacts:
                         voice, poke = self._expression_plans(
                             job.context, preferences, body, decision_data, self.tasks.now(),
                             policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                            always_voice=bool(getattr(job, "voice_reply_always", False)),
+                            purpose=job.intent.purpose,
+                            is_official_alert=bool(source_origin and "official_alert_event" in source_origin),
                         )
                         now_at = self.tasks.now()
                         is_alert_origin = bool(source_origin and "official_alert_event" in source_origin)
@@ -5120,6 +5178,8 @@ class ProactiveContacts:
                         SET body=?, record_json=?, payload_hash=?, operation_id=? WHERE contact_id=?""",
                         (body_text, encode(document), payload_hash,
                          operation.operation_id if provenance is not None else current["operation_id"], contact_id))
+                    require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
                     if not send:
                         self._release_open_loop_in_tx(connection, origin)
                     if send:
@@ -5128,8 +5188,6 @@ class ProactiveContacts:
                             datetime.fromisoformat(document["opened_at"]))))
                         if document.get("emotional_spill_used"):
                             self._mark_emotional_spill_emitted(context, self.tasks.now())
-                    require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
-                        next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
                     run.record_operation(operation.operation_id)
 
         await asyncio.to_thread(_commit_judged_contact_sync)

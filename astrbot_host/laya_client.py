@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from dataclasses import replace
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -810,6 +812,68 @@ def is_retryable_payload_limit_error(error: BaseException, *, question_count: in
             "context length",
         )
     )
+
+
+def _is_http_413_error(error: BaseException) -> bool:
+    if not isinstance(error, LayaClientError):
+        return False
+    if error_http_status(error) == 413:
+        return True
+    reason = str(getattr(error, "reason", "") or "").lower()
+    return bool(re.search(r"\b413\b", reason) or "payload too large" in reason or "exceeds 512" in reason)
+
+
+def _shrink_laya_images_budget(
+    images: Sequence[Mapping[str, Any]] | None,
+    *,
+    max_per_image_bytes: int = 24 * 1024,
+    max_total_bytes: int = 120 * 1024,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Re-compress base64 image payloads down to a tighter budget after HTTP 413."""
+    if not images:
+        return [], False
+    try:
+        from PIL import Image as _PILImage
+    except Exception:
+        return [dict(item) for item in images if isinstance(item, Mapping)], False
+    per_budget = min(max_per_image_bytes, max(8 * 1024, max_total_bytes // max(1, len(images))))
+    shrunk: list[dict[str, Any]] = []
+    changed = False
+    for item in images:
+        if not isinstance(item, Mapping):
+            continue
+        copy = dict(item)
+        raw_b64 = copy.get("data")
+        if isinstance(raw_b64, str) and raw_b64:
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=False)
+                if len(raw_bytes) > per_budget:
+                    with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
+                        frame = opened.convert("RGBA")
+                        canvas = _PILImage.new("RGB", frame.size, (255, 255, 255))
+                        canvas.paste(frame, mask=frame.split()[3])
+                    best: bytes | None = None
+                    for edge in (224, 160, 128):
+                        scaled = canvas.copy()
+                        scaled.thumbnail((edge, edge))
+                        for quality in (60, 45, 35):
+                            buf = io.BytesIO()
+                            scaled.save(buf, format="JPEG", quality=quality, optimize=True)
+                            encoded = buf.getvalue()
+                            best = encoded
+                            if len(encoded) <= per_budget:
+                                break
+                        if best is not None and len(best) <= per_budget:
+                            break
+                    if best is not None and len(best) < len(raw_bytes):
+                        copy["mime_type"] = "image/jpeg"
+                        copy["data"] = base64.b64encode(best).decode("ascii")
+                        copy["resolution"] = "low"
+                        changed = True
+            except Exception:
+                pass
+        shrunk.append(copy)
+    return shrunk, changed
 
 
 def _is_question_count_limit_error(error: BaseException, *, question_count: int = 1) -> bool:
@@ -3155,13 +3219,21 @@ class LayaDecisionClient:
         lane_sem = self._lane_semaphore(resolved_lane)
         deadline = monotonic() + effective_timeout
 
-        async def _dispatch_single_chunk(chunk_questions: dict, call_timeout: float) -> tuple[dict, str, str | None]:
+        active_images = images
+
+        async def _dispatch_single_chunk(
+            chunk_questions: dict,
+            call_timeout: float,
+            *,
+            override_images: Any = ...,
+        ) -> tuple[dict, str, str | None]:
+            effective_images = active_images if override_images is ... else override_images
             if self.mode == "astrbot" or (self.astrbot_context is not None and self.transport is None):
                 self.last_trace["request"]["sent"] = True
                 self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
                 ask_opts: dict[str, Any] = {
                     "timeout_seconds": call_timeout,
-                    "images": images,
+                    "images": effective_images,
                     "allow_partial": allow_partial,
                 }
                 if image_resolution is not None:
@@ -3176,7 +3248,7 @@ class LayaDecisionClient:
             if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
                 post_opts: dict[str, Any] = {
                     "timeout_seconds": call_timeout,
-                    "images": images,
+                    "images": effective_images,
                 }
                 if image_resolution is not None:
                     post_opts["image_resolution"] = image_resolution
@@ -3199,7 +3271,14 @@ class LayaDecisionClient:
             )
             return result, "json", raw_body
 
-        async def _run_chunk_with_bisection(chunk_questions: dict, depth: int = 0) -> tuple[dict, str, str | None]:
+        async def _run_chunk_with_bisection(
+            chunk_questions: dict,
+            depth: int = 0,
+            *,
+            override_images: Any = ...,
+            image_retry_stage: int = 0,
+        ) -> tuple[dict, str, str | None]:
+            effective_images = active_images if override_images is ... else override_images
             try:
                 if lane_sem is not None:
                     wait_budget = max(0.01, deadline - monotonic())
@@ -3212,15 +3291,42 @@ class LayaDecisionClient:
                         if remaining_timeout <= 0.0:
                             raise LayaClientError("laya_inference_timeout", timeout_label)
                         chunk_stats["chunks_executed"] += 1
-                        return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+                        return await _dispatch_single_chunk(
+                            chunk_questions, remaining_timeout, override_images=effective_images
+                        )
                     finally:
                         lane_sem.release()
                 remaining_timeout = deadline - monotonic()
                 if remaining_timeout <= 0.0:
                     raise LayaClientError("laya_inference_timeout", timeout_label)
                 chunk_stats["chunks_executed"] += 1
-                return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+                return await _dispatch_single_chunk(
+                    chunk_questions, remaining_timeout, override_images=effective_images
+                )
             except LayaClientError as error:
+                if _is_http_413_error(error) and effective_images:
+                    # HTTP 413 with attached images is caused by image payload bytes,
+                    # NOT question count: bisecting questions while resending the exact
+                    # same full images amplifies 1 failed call into 7x 413 storms.
+                    if image_retry_stage == 0:
+                        shrunk, changed = await asyncio.to_thread(_shrink_laya_images_budget, effective_images)
+                        if changed and shrunk:
+                            logger.info(
+                                "[CompanionV2] Laya HTTP 413 触发附图压缩重试 mode=%s images=%d",
+                                self.mode, len(shrunk),
+                            )
+                            return await _run_chunk_with_bisection(
+                                chunk_questions, depth, override_images=shrunk, image_retry_stage=1
+                            )
+                    if image_retry_stage <= 1 and rendered_state.strip():
+                        logger.info(
+                            "[CompanionV2] Laya HTTP 413 压缩后仍超限，降级纯文本元数据重试 mode=%s images=%d",
+                            self.mode, len(effective_images),
+                        )
+                        return await _run_chunk_with_bisection(
+                            chunk_questions, depth, override_images=None, image_retry_stage=2
+                        )
+                    raise
                 if (
                     len(chunk_questions) >= 2
                     and depth < MAX_ADAPTIVE_BISECTION_DEPTH
