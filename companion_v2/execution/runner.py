@@ -272,7 +272,7 @@ class LocalTaskRunner(_TaskRunner):
 
 DEFAULT_FOREGROUND_CHECK_INTERVAL = 0.05
 DEFAULT_BACKGROUND_CHECK_INTERVAL = 0.5
-_EXPECTED_DEFERRAL_CODES = frozenset({"state_foreground_active"})
+_EXPECTED_DEFERRAL_CODES = frozenset({"state_foreground_active"}) | INPUT_CHANGE_REASONS
 
 
 def _default_exact_check_interval(supervisor: TaskSupervisor, kinds: frozenset[str]) -> float:

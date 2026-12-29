@@ -44,6 +44,7 @@ from companion_v2.conversation.passive_cadence import (
 from companion_v2.conversation.reply_settings import GROUP as REPLY_SETTINGS_GROUP
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, digest, require, stamp
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import ModelEnvelope
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA

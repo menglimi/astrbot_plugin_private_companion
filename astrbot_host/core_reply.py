@@ -2070,6 +2070,19 @@ def prepare_core_reply_event(
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None:
+                        logger.warning(
+                            "[CompanionV2] 延迟媒体发送返回模糊回执，不重发当前项并继续后续发送 "
+                            "code=%s has_record=%s event_ref=%s",
+                            ambiguous_code,
+                            current_has_record,
+                            str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                        if is_voice and not delivered_any:
+                            commit_pending_voice_claim(event)
+                        _record_qq_send(had_record=current_has_record)
+                        continue
                     raise
                 if send_result is False:
                     if is_voice and not delivered_any:
@@ -2914,6 +2927,23 @@ def prepare_core_reply_event(
                     notify_delivery("unknown")
                     observe_generated_image_send(image_delivery, part, "unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None:
+                        # NTQQ/SnowLuma ``result=241`` frequently delivers the
+                        # bubble even though OneBot returns an error ack. Never
+                        # resend the current bubble (anti-dup), and never crash
+                        # RespondStage and kill subsequent bubbles/voice either.
+                        logger.warning(
+                            "[CompanionV2] 平台返回模糊发送回执，不重发当前分段并继续后续收尾 "
+                            "code=%s has_record=%s event_ref=%s",
+                            ambiguous_code,
+                            current_has_record,
+                            str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                        if current_has_record:
+                            commit_pending_voice_claim(event)
+                        _record_qq_send(had_record=current_has_record)
+                        continue
                     raise
                 if send_result is False:
                     release_pending_voice_claim(event)

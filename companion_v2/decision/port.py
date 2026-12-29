@@ -315,10 +315,26 @@ class LayaDecisionPort:
             astrbot_ctx = getattr(service, "astrbot_context", None)
             if astrbot_ctx is not None:
                 try:
-                    from astrbot_host.astrbot_decision_compat import resolve_astrbot_decision_provider
+                    from .store import _resolve_astrbot_provider_duck
 
                     pid = str(raw_cfg.get("astrbot_provider_id") or "").strip() or None
-                    provider = resolve_astrbot_decision_provider(astrbot_ctx, pid)
+                    provider = _resolve_astrbot_provider_duck(astrbot_ctx, pid)
+                    if provider is None:
+                        get_all = getattr(astrbot_ctx, "get_all_decision_providers", None)
+                        providers = list(get_all() or ()) if callable(get_all) else []
+                        if pid:
+                            for cand in providers:
+                                cfg = getattr(cand, "provider_config", None)
+                                cfg_id = str(cfg.get("id") or "").strip() if isinstance(cfg, Mapping) else ""
+                                meta_fn = getattr(cand, "meta", None)
+                                meta = meta_fn() if callable(meta_fn) else None
+                                cid = cfg_id or getattr(meta, "id", None) or getattr(cand, "id", None)
+                                if cid == pid:
+                                    provider = cand
+                                    break
+                        elif providers:
+                            using_fn = getattr(astrbot_ctx, "get_using_decision_provider", None)
+                            provider = using_fn() if callable(using_fn) else providers[0]
                     if provider is not None:
                         p_cfg = getattr(provider, "provider_config", None)
                         p_type = str(

@@ -316,6 +316,7 @@ def _resolve_astrbot_provider_duck(astrbot_context: Any, provider_id: str | None
             inst_id = str(getattr(inst, "id", "") or getattr(inst, "provider_id", "") or "").strip()
             if target_id in {cfg_id, meta_id, inst_id}:
                 return inst
+        return None
     return candidates[0] if candidates else None
 
 
