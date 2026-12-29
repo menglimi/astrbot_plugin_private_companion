@@ -2866,6 +2866,7 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
                 return ext_bus.build_scene_snapshot(
                     user_id=ext_user_id,
                     role_id=ext_role_id,
+                    window_id=getattr(context, "key", ""),
                     scope=ext_scope,
                 )
             tasks["companion_scene"] = _load_external_scene()

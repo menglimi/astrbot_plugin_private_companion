@@ -475,7 +475,7 @@ class StandaloneExternalGameExtensionCompatTests(unittest.IsolatedAsyncioTestCas
         catalog = api.mobile_extension_catalog()
         self.assertEqual(catalog["cep_version"], CEP_V1_PROTOCOL_VERSION)
         self.assertEqual(catalog["cep_v2_version"], CEP_V2_PROTOCOL_VERSION)
-        self.assertEqual(catalog["supported_cep_versions"], ["cep.v1", "cep.v2"])
+        self.assertEqual(catalog["supported_cep_versions"], ["cep.v1", "cep.v2", "cep.v2.5"])
         self.assertEqual(catalog["game_providers"], [{"provider_id": "standalone_game_ext", "namespace": "game"}])
         self.assertEqual(catalog["actions"], {"game": [{"action": "quick_ping", "description": "Ping game room"}]})
         self.assertEqual(catalog["media_resolvers"][0]["provider_id"], "demo.media")

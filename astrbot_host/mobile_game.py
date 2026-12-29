@@ -687,6 +687,7 @@ class MobileGameBridge(MobileTogetherBridge):
             publish_activity(
                 host,
                 source="game",
+                extension_id=prior.provider_id,
                 window_id=prior.window_id,
                 role_id=prior.role_id,
                 user_id=prior.user_id,
@@ -701,6 +702,7 @@ class MobileGameBridge(MobileTogetherBridge):
         publish_activity(
             host,
             source="game",
+            extension_id=active.provider_id,
             window_id=active.window_id,
             role_id=active.role_id,
             user_id=active.user_id,
@@ -754,6 +756,7 @@ class MobileGameBridge(MobileTogetherBridge):
         published = publish_activity(
             self._host_context(),
             source="game",
+            extension_id=match.provider_id,
             window_id=match.window_id,
             role_id=match.role_id,
             user_id=match.user_id,
@@ -864,9 +867,10 @@ class MobileGameBridge(MobileTogetherBridge):
                     match.revision,
                     match.game_type,
                     match.game_label,
+                    match.provider_id,
                 )
 
-            window_id, role_id, uid, sid, rid, revision, current_type, current_label = snapshot
+            window_id, role_id, uid, sid, rid, revision, current_type, current_label, owner_pid = snapshot
             if not current_label and current_type and provider is not None:
                 fallback = self._resolve_game_label(current_type, data, provider=provider)
                 if fallback:
@@ -879,6 +883,7 @@ class MobileGameBridge(MobileTogetherBridge):
             published = publish_activity(
                 self._host_context(),
                 source="game",
+                extension_id=owner_pid,
                 window_id=window_id,
                 role_id=role_id,
                 user_id=uid,

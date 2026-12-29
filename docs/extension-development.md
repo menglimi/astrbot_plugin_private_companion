@@ -355,6 +355,17 @@ class ExampleWebReaderPlugin:
 
 - **双层授权边界**：涉及私聊数据的 `WindowGrants` 依然严格默认拒绝（Fail-Closed），可通过 `register_extension(..., display_name=...)` 声明展示名；无状态实用服务的 `ServiceGrants`（持久化于 `runtime_metadata` 的 `cep.service.v1:*`）对已安装并激活的插件默认开启，管理员可在「外部插件授权」或能力面板随时一键停用/重新启用并即刻生效。
 
+## 声明式槽位配置、能力自省与热重载生命周期（CEP v2.5）
+
+CEP v2.5 在 100% 保留 CEP v1 / v2 接口的前提下，将纯领域契约沉淀到 `companion_v2/cep/`（零 `astrbot` / `astrbot_host` 依赖），并新增四项增量原语：
+
+1. **能力自省与版本协商**：调用 `api.capabilities_manifest()` 或 `api.negotiate_cep(client_versions=("cep.v2.5", "cep.v2"))` 获取宿主协议版本（`"2.5"`）、已挂载与预留配置槽位（`mounted_slots` / `reserved_slots`）以及运行时方法签名清单。
+2. **跨模块设置贡献（`register_contribution` / `unregister_contribution`）与 `CapabilityPanelRegistry` 的职责划分**：
+   - 既有 **`CapabilityPanelRegistry`（`companion.capability-panel.v1`）** 面向垂直能力页签与单能力运维面板（`understanding.*`、`models.*`、`action.capabilities`、`perception.external`），提供实时状态遥测（`get_status`）、快捷开关与受控运维动作（`actions` / `run_action`）。
+   - 新增 **`CepContributionRegistry`（`register_contribution` / `unregister_contribution`）** 面向跨功能模块的配置插槽（`laya_center`、`smart_upgrade`、`performance_tuning`、`maintenance` 及预留的 `cottage_furniture`），支持 `bool`、`enum`、`select`、`number`、`text`、`tags` 纯 JSON 字段声明与统一敏感键过滤，并在后台聚合真实扩展健康诊断（`ready` / `needs_authorization` / `error` / `incompatible`）。两者共享相同的零幽灵原则与所有权鉴权边界，旧版 `register_capability_panel` 零破坏共存。
+3. **原子热重载清理（`unregister_extension`）**：插件在 `terminate()` 中携带 `extension_token` 或 `plugin=self` 调用 `api.unregister_extension(extension_id, ...)`，可按精确 `owner_extension_id` 一次性原子清理插槽贡献、诊断记录、活动事件订阅、活动租约、主动能力、能力面板、服务提供者、上下文/网关/UI 卡片/移动端动作/媒体解析器与回滚键；绝不按字符串前缀误删其他扩展的资源。
+4. **标准化活动事件总线（`publish_activity_event` / `subscribe_activity_events` / `list_active_activities`）**：在既有 `ExtensionEventBus`（`activity.interaction`）与 `ActivityLeaseRegistry` 之上提供纯领域 `ActivityEventBus` 生命周期视图（`start` / `update` / `end` 与自动过期清理），写入与订阅均受扩展所有权及 `role_activities.read` 窗口授权约束，并在运行中事件循环内安全调度异步订阅者。
+
 ## 版本兼容与发布
 
 - 将 API 版本检查作为启动时能力探测。遇到未知版本时不要猜测字段或回退到内部实现。
