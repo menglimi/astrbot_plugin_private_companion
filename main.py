@@ -4675,9 +4675,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                                type(error).__name__)
             if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event):
                 try:
+                    raw_fg_system = getattr(req, "system_prompt", None)
+                    fg_system = raw_fg_system if isinstance(raw_fg_system, str) and raw_fg_system.strip() else ""
+                    stable_inst = prepared.get("stable_prompt_instruction")
+                    if isinstance(stable_inst, str) and stable_inst.strip() and stable_inst.strip() not in fg_system:
+                        fg_system = f"{fg_system.rstrip()}\n\n{stable_inst.strip()}" if fg_system else stable_inst.strip()
                     await application.proactive.record_foreground_prefix(
                         prepared.get("context"),
                         role_instruction=prepared.get("instruction"),
+                        system_prompt=fg_system or prepared.get("instruction"),
                         submit=getattr(observer, "submit", None),
                     )
                 except Exception as error:

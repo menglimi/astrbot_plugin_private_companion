@@ -95,10 +95,12 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_recent_timing, coerce_contact_decision_data, contact_output, dedup_guidance,
-                      extract_proactive_self_check,
+from .prompts import (_compact_role_expression_suffix, _recent_timing, coerce_contact_decision_data,
+                      contact_output, dedup_guidance, extract_proactive_self_check,
                       history_round_groups, local_time_fields, news_presentation_instruction,
-                      normalize_contact_decision_data, parse_contact_json_object, prompt_sections, request_for)
+                      normalize_contact_decision_data, parse_contact_json_object,
+                      proactive_presentation_instruction, proactive_segmentation_instruction,
+                      prompt_sections, request_for, split_proactive_role_instruction)
 from . import rhythm as proactive_rhythm
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
@@ -654,8 +656,16 @@ class ProactiveContacts:
             and purpose != "news"
         )
 
-    async def record_foreground_prefix(self, context, *, role_instruction, submit=None) -> None:
-        """Cache only the bound private persona text after the window opts in."""
+    async def record_foreground_prefix(
+        self,
+        context,
+        *,
+        role_instruction,
+        system_prompt=None,
+        begin_dialogs=None,
+        submit=None,
+    ) -> None:
+        """Cache the bound private persona + stable profile prefix & begin_dialogs after opt-in."""
         cache = self.foreground_prefix_cache
         if (cache is None or context is None or context.scope.kind is not ScopeKind.PRIVATE
                 or not isinstance(role_instruction, str) or not role_instruction.strip()):
@@ -665,28 +675,58 @@ class ProactiveContacts:
         if not preferences.is_success or not preferences.unwrap().values["cache_sharing_proactive"]:
             return
 
+        effective_system = (
+            system_prompt
+            if isinstance(system_prompt, str) and system_prompt.strip()
+            else role_instruction
+        )
         previous = cache.get_cached(context, role_instruction=role_instruction)
         snapshot = cache.record(
-            context, role_instruction, role_instruction=role_instruction, at=at, persist=False,
+            context,
+            effective_system,
+            role_instruction=role_instruction,
+            begin_dialogs=begin_dialogs,
+            at=at,
+            persist=False,
         )
-        if snapshot is not None and (previous is None or previous.system_hash != snapshot.system_hash):
+        if snapshot is not None and (
+            previous is None
+            or previous.system_hash != snapshot.system_hash
+            or previous.begin_dialogs != snapshot.begin_dialogs
+        ):
             cache.schedule_persist(snapshot, submit=submit)
 
-    async def _foreground_prefix_for_async(self, context, *, role_instruction: str | None) -> str | None:
+    async def _foreground_prefix_bundle_for_async(
+        self,
+        context,
+        *,
+        role_instruction: str | None,
+    ) -> tuple[str | None, tuple[tuple[str, str], ...]]:
         if context is None:
-            return None
+            return None, ()
         if not isinstance(role_instruction, str) or not role_instruction.strip():
-            return None
+            return None, ()
+        from .cache_sharing import extract_begin_dialogs
         cache = self.foreground_prefix_cache
         if cache is not None:
             snapshot = await asyncio.to_thread(cache.get, context, role_instruction=role_instruction)
             if snapshot is not None and snapshot.system_prompt:
-                return snapshot.system_prompt
+                dialogs = snapshot.begin_dialogs
+                if not dialogs:
+                    _, dialogs = extract_begin_dialogs(role_instruction)
+                return snapshot.system_prompt, dialogs
+        _, dialogs = extract_begin_dialogs(role_instruction)
         from companion_v2.role_work.background_prefix import build_background_zone_a
         bundle, _suffix = build_background_zone_a(getattr(context, "role_binding", None), role_instruction)
         if bundle is not None and bundle.rendered_system_text:
-            return bundle.rendered_system_text
-        return None
+            return bundle.rendered_system_text, dialogs
+        return None, dialogs
+
+    async def _foreground_prefix_for_async(self, context, *, role_instruction: str | None) -> str | None:
+        prefix, _dialogs = await self._foreground_prefix_bundle_for_async(
+            context, role_instruction=role_instruction,
+        )
+        return prefix
     def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
         """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
         at = self.tasks.now() if self.tasks is not None else None
@@ -3044,15 +3084,15 @@ class ProactiveContacts:
             plan_source_origin is not None and "official_alert_event" in plan_source_origin
             or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
         )
-        plan_shared_prefix = (
-            await self._foreground_prefix_for_async(job.context, role_instruction=job.role_instruction)
+        plan_shared_prefix, plan_examples = (
+            await self._foreground_prefix_bundle_for_async(job.context, role_instruction=job.role_instruction)
             if self._cache_sharing_eligible(
                 preferences,
                 purpose=job.intent.purpose,
                 administrator_test=bool(job.administrator_test),
                 is_official_alert=plan_official_alert,
             )
-            else None
+            else (None, ())
         )
         if plan_shared_prefix:
             plan_turns = extract_multi_turn_history(
@@ -3066,6 +3106,7 @@ class ProactiveContacts:
                 request,
                 shared_system_prefix=plan_shared_prefix,
                 multi_turn_history=plan_turns,
+                persona_examples=plan_examples,
             )
         fits, detail = self._contact_request_fits(run, request)
         if not fits:
@@ -3080,7 +3121,11 @@ class ProactiveContacts:
                                             prompt_overrides=prompt_overrides,
                                             history_count=history_count)
             request = (
-                apply_cache_sharing(compact_plan, shared_system_prefix=plan_shared_prefix)
+                apply_cache_sharing(
+                    compact_plan,
+                    shared_system_prefix=plan_shared_prefix,
+                    persona_examples=plan_examples,
+                )
                 if plan_shared_prefix
                 else compact_plan
             )
@@ -3479,8 +3524,12 @@ class ProactiveContacts:
                 annual_calendars=annual_calendars, cadence=cadence_payload,
                 prompt_overrides=prompt_overrides, role_timezone_policy=tz_policy,
                 linked_activity=linked_activity)
-            stable_extra = "\n".join(text for text in
-                (segmentation.instruction, presentation.instruction) if text)
+            _, role_expr_suffix = split_proactive_role_instruction(job.role_instruction)
+            compact_role_expr_suffix = _compact_role_expression_suffix(role_expr_suffix)
+            stable_extra = "\n".join(text for text in (
+                proactive_segmentation_instruction(segmentation),
+                proactive_presentation_instruction(presentation, role_expression_suffix=compact_role_expr_suffix),
+            ) if text)
             news_extra = (news_presentation_instruction(segmentation)
                           if job.intent.purpose == "news"
                           or source_origin is not None and "news_event" in source_origin else "")
@@ -3508,8 +3557,8 @@ class ProactiveContacts:
                     generated_images_available=generated_images_available,
                     poke_available=poke_available, extra_instruction=stable_extra,
                     variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
-            shared_prefix = (
-                await self._foreground_prefix_for_async(job.context, role_instruction=job.role_instruction)
+            shared_prefix, shared_examples = (
+                await self._foreground_prefix_bundle_for_async(job.context, role_instruction=job.role_instruction)
                 if (job.plan is None or job.plan["decision"] == "send")
                 and self._cache_sharing_eligible(
                     preferences,
@@ -3517,7 +3566,7 @@ class ProactiveContacts:
                     administrator_test=bool(job.administrator_test),
                     is_official_alert=is_official_alert,
                 )
-                else None
+                else (None, ())
             )
             if shared_prefix:
                 cache_turns = int(
@@ -3536,6 +3585,7 @@ class ProactiveContacts:
                     request,
                     shared_system_prefix=shared_prefix,
                     multi_turn_history=multi_turns,
+                    persona_examples=shared_examples,
                 )
             fits, detail = self._contact_request_fits(run, request) if (
                 job.plan is None or job.plan["decision"] == "send") else (True, None)
@@ -3565,7 +3615,11 @@ class ProactiveContacts:
                         poke_available=poke_available, extra_instruction=stable_extra,
                         variable_extra_instruction=variable_extra, prompt_overrides=prompt_overrides)
                 compact_candidate = (
-                    apply_cache_sharing(compact, shared_system_prefix=shared_prefix)
+                    apply_cache_sharing(
+                        compact,
+                        shared_system_prefix=shared_prefix,
+                        persona_examples=shared_examples,
+                    )
                     if shared_prefix
                     else compact
                 )
@@ -4941,15 +4995,15 @@ class ProactiveContacts:
                 not judge_official_alert
                 and data.get("purpose") != "repair"
             )
-            judge_shared_prefix = (
-                await self._foreground_prefix_for_async(context, role_instruction=batch["role_instruction"])
+            judge_shared_prefix, judge_examples = (
+                await self._foreground_prefix_bundle_for_async(context, role_instruction=batch["role_instruction"])
                 if self._cache_sharing_eligible(
                     preferences,
                     purpose=data["purpose"],
                     administrator_test=bool(data.get("administrator_test")),
                     is_official_alert=judge_official_alert,
                 )
-                else None
+                else (None, ())
             )
             judge_multi_turns = (
                 extract_multi_turn_history(
@@ -4975,6 +5029,7 @@ class ProactiveContacts:
                         prompt_overrides=prompt_overrides,
                         shared_system_prefix=judge_shared_prefix,
                         multi_turn_history=judge_multi_turns,
+                        persona_examples=judge_examples,
                     ),
                 )
                 if completion.draft is None:

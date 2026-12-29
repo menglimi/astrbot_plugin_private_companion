@@ -579,10 +579,10 @@ def native_client_connected(platform, account_id, client=None):
     return True
 
 
-def persona_instruction(persona):
-    """Retain the exact prompt and optional host-processed persona examples."""
+def _validated_persona_parts(persona):
+    """Validate and return ``(base_prompt, cleaned_dialogs)`` for a host persona."""
     if persona is None:
-        return ""
+        return "", []
     prompt = persona.get("prompt")
     if not isinstance(prompt, str):
         raise TaskError("host_persona_invalid", "selected host persona has no text prompt")
@@ -597,6 +597,12 @@ def persona_instruction(persona):
     ):
         raise TaskError("host_persona_invalid", "persona examples require the verified text format")
     cleaned = [{"role": d["role"], "content": d["content"]} for d in dialogs]
+    return prompt, cleaned
+
+
+def persona_instruction(persona):
+    """Retain the exact prompt and optional host-processed persona examples."""
+    prompt, cleaned = _validated_persona_parts(persona)
     if cleaned:
         prompt += "\n\n以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情：\n" + encode(cleaned)
     return prompt

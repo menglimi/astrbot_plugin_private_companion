@@ -722,6 +722,7 @@ class ForegroundPrefixCache:
         self._scopes_by_window: dict[str, set[str]] = {}
         self._invalidated_windows: dict[str, str] = {}
         self._persist_tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
         self._closed = False
 
     @staticmethod
@@ -939,7 +940,7 @@ class ForegroundPrefixCache:
 
         Never spawns unmanaged fire-and-forget tasks; exceptions are logged cleanly.
         """
-        if self._closed or self.runtime is None or not snapshot.scope_key:
+        if self._closing or self._closed or self.runtime is None or not snapshot.scope_key:
             return None
         if callable(submit):
             try:
@@ -997,12 +998,13 @@ class ForegroundPrefixCache:
             return sum(1 for task in self._persist_tasks if not task.done())
 
     async def close(self, *, timeout: float = 1.0) -> None:
-        """Mark closed and drain/cancel all tracked persistence tasks before DB shutdown."""
+        """Stop accepting new writes and drain/cancel all tracked persistence tasks before DB shutdown."""
         with self._lock:
-            self._closed = True
+            self._closing = True
             pending = tuple(task for task in self._persist_tasks if not task.done())
         if not pending:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
             return
         try:
@@ -1013,6 +1015,7 @@ class ForegroundPrefixCache:
                 await asyncio.gather(*still_pending, return_exceptions=True)
         finally:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
 
     def _load_persisted(self, scope_key: str) -> ForegroundPrefixSnapshot | None:

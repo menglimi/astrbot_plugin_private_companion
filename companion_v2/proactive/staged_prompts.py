@@ -26,6 +26,7 @@ from .prompts import (contact_schema, CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIME
                       INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
                       SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, _compact_proactive_voice_extra,
+                      _compact_role_expression_suffix, _dedupe_guidance_parts,
                       coerce_contact_decision_data,
                       extract_proactive_self_check,
                       normalize_contact_decision_data, parse_contact_json_object, resolve_purpose_guidance,
@@ -216,8 +217,8 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         and not official_alert
         and (job.administrator_test or job.intent.purpose not in ("news", "environment", "screen"))
     )
-    variable_instruction = "\n".join(part for part in (
-        role_expression_suffix,
+    variable_instruction = _dedupe_guidance_parts((
+        _compact_role_expression_suffix(role_expression_suffix),
         write_guidance,
         purpose_instruction,
         UNANSWERED_AFTERGLOW_INSTRUCTION if not job.administrator_test and is_unanswered_afterglow(job.automatic_origin) else "",
@@ -255,8 +256,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         CONTACT_SELF_CHECK_INSTRUCTION if preferences.values.get("enable_llm_proactive_persona_judge") else "",
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
-        "每次写作都只返回一个含 text 的完整 JSON 对象，续写短句也一样。长度要求只针对 text，发送决定由前一步负责。",
-    ) if part)
+    ))
     return replace(base, context=SealedForegroundContext(materials, (), ()),
                    instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
                    output_format="proactive_contact", response_format="json_object",
