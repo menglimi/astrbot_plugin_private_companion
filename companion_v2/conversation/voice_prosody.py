@@ -186,11 +186,16 @@ _LABELS = {
     'playful': '撒娇|撒娇卖萌|俏皮|撒娇似的',
 }
 _ALIASES = {word: key for key, words in _LABELS.items() for word in words.split('|')}
-_TONE = re.compile(r'(?:语气|声音|带着|带点|有点|略显|略带|轻声|十分|非常|很)*(.*?)(?:地|的语气|的声音|一点)?$')
+_TONE_PREFIX = r'(?:语气|声音|带着|带点|有点|略显|略带|轻声|十分|非常|很)*'
+_TONE_SUFFIX = r'(?:地|的语气|的声音|一点)?'
+_ALIAS_PATTERN = '|'.join(re.escape(word) for word in sorted(_ALIASES, key=len, reverse=True))
+_TONE = re.compile(rf'{_TONE_PREFIX}(?P<alias>{_ALIAS_PATTERN}){_TONE_SUFFIX}\Z')
 _CUE = re.compile(r'(?<!\[)(?:\[([^\[\]\n]{1,64})\]|［([^［］\n]{1,64})］|\(([a-zA-Z -]{1,24})\))(?!\]|\s*\()')
 
 
 def direction_emotion(raw: str) -> str:
+    if not isinstance(raw, str):
+        return ''
     raw = raw.strip().casefold()
     if raw in _DELTAS:
         return raw
@@ -199,7 +204,12 @@ def direction_emotion(raw: str) -> str:
         part = part.strip()
         if part in ('轻声', '小声', '低声', '像贴近对方说话'):
             continue
-        key = _ALIASES.get(_TONE.fullmatch(part)[1])
+        key = _ALIASES.get(part)
+        if not key:
+            match = _TONE.fullmatch(part)
+            if not match:
+                return ''
+            key = _ALIASES.get(match[1])
         if not key:
             return ''
         labels.add(key)

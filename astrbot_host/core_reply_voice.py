@@ -1332,15 +1332,20 @@ def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: st
         return Record(file=file_value, text=chunk)
 
 
-def _voice_platform(event, context) -> str:
+def _voice_platform_type(event) -> str:
     getter = getattr(event, "get_platform_name", None)
-    platform = ""
     if callable(getter):
         try:
             platform = str(getter() or "")
+            if platform:
+                return platform
         except Exception:
-            platform = ""
-    return platform or str(getattr(getattr(context, "scope", None), "platform", "") or "")
+            pass
+    return str(getattr(getattr(event, "platform_meta", None), "name", "") or "")
+
+
+def _voice_platform(event, context) -> str:
+    return _voice_platform_type(event) or str(getattr(getattr(context, "scope", None), "platform", "") or "")
 
 
 def _format_tts_failure_summary(failure_report: Mapping[str, Any] | None) -> str:
@@ -1488,6 +1493,7 @@ async def _render_chunk(
         for key, value in options.items():
             if _callable_accepts_kwarg(renderer, key):
                 render_options[key] = value
+    render_started = time.monotonic()
     render = renderer(context, chunk, **render_options)
     if budget is not None:
         audio = await asyncio.wait_for(render, timeout=budget)
@@ -1505,8 +1511,20 @@ async def _render_chunk(
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
     else:
-        if getattr(policy, "qq_voice_normalize", False) and is_qq_voice_platform(_voice_platform(event, context)):
-            file_value = await normalize_qq_voice_base64(file_value)
+        platform_type = _voice_platform_type(event)
+        platform_name = platform_type or str(getattr(getattr(context, "scope", None), "platform", "") or "")
+        if getattr(policy, "qq_voice_normalize", False) and is_qq_voice_platform(platform_name, platform_type=platform_type):
+            remaining_candidates = []
+            if budget is not None:
+                remaining_candidates.append(budget - (time.monotonic() - render_started))
+            if deadline is not None:
+                remaining_candidates.append(deadline - time.monotonic())
+            if remaining_candidates:
+                remaining_budget = min(remaining_candidates)
+                if remaining_budget > 0:
+                    file_value = await normalize_qq_voice_base64(file_value, timeout_s=remaining_budget)
+            else:
+                file_value = await normalize_qq_voice_base64(file_value)
         record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:
