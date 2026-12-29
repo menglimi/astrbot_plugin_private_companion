@@ -718,7 +718,7 @@ def build_unified_group_transcript(
         order_idx += 1
 
     timeline.sort(key=lambda row: (row[0], row[1]))
-    cap = max(1, min(MAX_TRANSCRIPT_ENTRIES, int(max_entries)))
+    cap = max(1, min(60, int(max_entries)))
     trimmed = [row[2] for row in timeline[-cap:]]
 
     lines: list[str] = []

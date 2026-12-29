@@ -117,7 +117,7 @@ def unified_transcript_instruction(
 
 def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None,
                               turn_intent_bundle=None, display_names=None, bot_messages=(),
-                              timezone_name=None):
+                              timezone_name=None, vision_cache=None, bot_label="我"):
     """Read effective references; the model remains responsible for participation."""
     if turn_intent_bundle is None:
         turn_intent_bundle = getattr(native_input, "turn_intent_bundle", None)
@@ -181,26 +181,102 @@ def native_participation_turn(participation, context, native_input, settings, *,
     if behavior:
         compact["behavior"] = behavior
     tz_name = timezone_name or getattr(getattr(participation, "messages", None), "timezone_name", "Asia/Shanghai") or "Asia/Shanghai"
+    lurking_text = ""
+    lurking_total = 0
+    lurking_result = None
+    lurking_buf = getattr(getattr(participation, "admission", None), "lurking_buffer", None)
+    if lurking_buf is not None and values.get("group_lurking_history_enabled", False):
+        try:
+            inc_recs, last_bot = lurking_buf.read_incremental_lurking_messages(
+                context,
+                at=at,
+                inject_max_messages=values["group_lurking_inject_max_messages"],
+                max_age_hours=values["group_context_max_age_hours"],
+                exclude_event_ids=tuple(merged_ids),
+                bot_turns=bot_messages or turns,
+            )
+            caption_lookup = {}
+            if vision_cache is not None and callable(getattr(vision_cache, "lookup_captions_for_context", None)):
+                shas, md5s = [], []
+                for rec in inc_recs:
+                    for img in (rec.components.get("images") or ()):
+                        if isinstance(img, dict):
+                            if img.get("sha256"):
+                                shas.append(img["sha256"])
+                            if img.get("md5"):
+                                md5s.append(img["md5"])
+                if shas or md5s:
+                    caption_lookup = vision_cache.lookup_captions_for_context(
+                        context, shas=shas, md5s=md5s,
+                    )
+            lurking_result = lurking_buf.render_incremental_context(
+                context,
+                at=at,
+                inject_max_messages=values["group_lurking_inject_max_messages"],
+                max_age_hours=values["group_context_max_age_hours"],
+                exclude_event_ids=tuple(merged_ids),
+                bot_turns=bot_messages or turns,
+                display_names=display_names,
+                bot_label=bot_label,
+                timezone_name=tz_name,
+                caption_lookup=caption_lookup,
+                preloaded=(inc_recs, last_bot),
+            )
+            lurking_text = lurking_result.text
+            lurking_total = lurking_result.total_injected
+        except Exception:
+            lurking_result = None
+            lurking_text = ""
+            lurking_total = 0
+
     transcript = build_unified_group_transcript(
         recent_visible,
         bot_turns=bot_messages or turns,
         display_names=display_names,
         timezone_name=tz_name,
+        max_entries=20,
     )
-    if transcript.entries:
-        compact["recent_speakers"] = list(transcript.entries)
-        compact["group_transcript"] = list(transcript.lines)
+    if lurking_result is not None and lurking_total > 0:
+        alias_map = dict(lurking_result.alias_to_message_id)
+        alias_meta = dict(lurking_result.alias_to_meta)
+        prev_was_self = lurking_result.prev_group_message_was_self
+        # Provide compact deduplicated speaker list ONLY; do NOT duplicate transcript
+        # lines into compact JSON because Zone C emits `lurking_context_text` cleanly once.
+        seen_spk = {}
+        for ent in lurking_result.recent_entries:
+            sid = str(ent.get("speaker_id") or "").strip()
+            if sid and sid not in seen_spk:
+                seen_spk[sid] = str(ent.get("speaker") or "").strip()
+        if seen_spk:
+            compact["recent_speakers"] = [
+                {"id": sid, **({"name": name} if name else {})}
+                for sid, name in seen_spk.items()
+            ]
+        compact["lurking_injected_count"] = lurking_total
+        transcript_instruction = ""
+    else:
+        alias_map = dict(transcript.alias_to_message_id)
+        alias_meta = dict(transcript.alias_to_meta)
+        prev_was_self = bool(transcript.entries and transcript.entries[-1].get("is_self"))
+        if transcript.entries:
+            compact["recent_speakers"] = list(transcript.entries)
+            compact["group_transcript"] = list(transcript.lines)
+        current_sid_tmp = context.actor.principal.native_account_id
+        current_name_tmp = (display_names or {}).get(current_sid_tmp, "") if isinstance(display_names, dict) else ""
+        transcript_instruction = unified_transcript_instruction(
+            transcript,
+            current_sid_tmp,
+            current_display_name=current_name_tmp,
+        )
     current_sid = context.actor.principal.native_account_id
-    current_name = (display_names or {}).get(current_sid, "") if isinstance(display_names, dict) else ""
     compact["current_speaker"] = current_sid
     return {"instruction": INSTRUCTION + hints
-                + unified_transcript_instruction(
-                    transcript,
-                    current_sid,
-                    current_display_name=current_name,
-                )
+                + transcript_instruction
                 + "\n这里的发送记录只证明 AstrBot 发送调用正常返回，不等于平台确认送达；缺失记录不能证明此前无人发言。",
             "compact_facts": compact,
-            "message_alias_map": dict(transcript.alias_to_message_id),
-            "message_alias_meta": dict(transcript.alias_to_meta),
+            "lurking_context_text": lurking_text,
+            "lurking_total_injected": lurking_total,
+            "message_alias_map": alias_map,
+            "message_alias_meta": alias_meta,
+            "prev_group_message_was_self": prev_was_self,
             "act": act, "signature": ""}

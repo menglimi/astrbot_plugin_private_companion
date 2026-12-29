@@ -187,6 +187,31 @@ async def _run_intake_work(operation, *args, **kwargs):
         raise
 
 
+async def _call_observe_early_async(
+    observe_early,
+    context,
+    *,
+    max_attempts: int = 3,
+    base_delay: float = 0.05,
+    **kwargs,
+):
+    """Run ``observe_early`` off the asyncio event loop with bounded retry on writer busy."""
+    from companion_v2.storage.runtime import StorageWriterBusyError
+
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            return await asyncio.to_thread(observe_early, context, **kwargs)
+        except StorageWriterBusyError:
+            if attempt >= attempts - 1:
+                logger.warning(
+                    "[CompanionV2] observe_early SQLite writer busy after %d attempts; continuing without blocking",
+                    attempts,
+                )
+                return False
+            await asyncio.sleep(float(base_delay) * (attempt + 1))
+
+
 async def _verify_current_binding(bridge, scope, binding):
     resolved = await asyncio.to_thread(bridge.authority.personas.resolve, scope, observed_at=bridge.now())
     if require(resolved).binding != binding:
@@ -2134,8 +2159,21 @@ class MultiHostSession:
                                     text=combine_text_and_forward_summary(captured.text, parsed_forwards),
                                 )
                 from .turn_intent_router import get_event_turn_intent_bundle
+                from .group_lurking_runtime import (
+                    extract_lossless_group_components,
+                    extract_sender_identity,
+                )
 
                 existing_event_bundle = get_event_turn_intent_bundle(event)
+                speaker_name, speaker_role = extract_sender_identity(event)
+                lossless_components, _ = extract_lossless_group_components(
+                    event,
+                    context.scope.account_id,
+                    parsed_forwards=parsed_forwards,
+                )
+                msg_id_str = str(
+                    getattr(getattr(event, "message_obj", None), "message_id", "") or captured.event_id
+                )
                 # V1 records the bounded group observation before its reply
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
@@ -2145,19 +2183,21 @@ class MultiHostSession:
                 # and untriggered messages never reach prepare_group).
                 observe_early = getattr(participation, "observe_early", None)
                 if callable(observe_early) and (allow_passive_lurking or allow_admin_self_ctx):
-                    try:
-                        observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
-                                                    else captured.text),
-                                      speaker_id=captured.principal.native_account_id,
-                                      received_at=captured.at, event_id=captured.event_id,
-                                      turn_intent_bundle=existing_event_bundle,
-                                      persist_records=persist_directory)
-                    except TypeError:
-                        observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
-                                                    else captured.text),
-                                      speaker_id=captured.principal.native_account_id,
-                                      received_at=captured.at, event_id=captured.event_id,
-                                      turn_intent_bundle=existing_event_bundle)
+                    await _call_observe_early_async(
+                        observe_early,
+                        context,
+                        text=(latest_native_text if isinstance(latest_native_text, str) else captured.text),
+                        speaker_id=captured.principal.native_account_id,
+                        received_at=captured.at,
+                        event_id=captured.event_id,
+                        turn_intent_bundle=existing_event_bundle,
+                        reply_ids=group_trigger_facts(event, context.scope.account_id)["reply_ids"],
+                        speaker_name=speaker_name,
+                        speaker_role=speaker_role,
+                        components=lossless_components,
+                        message_id=msg_id_str,
+                        persist_records=persist_directory,
+                    )
                 rhythm_runtime = getattr(self, "group_rhythm", None)
                 if rhythm_runtime is not None and allow_unsolicited:
                     rhythm_runtime.preempt_on_message(
@@ -3167,6 +3207,7 @@ class MultiHostSession:
                 static_material_rules = None
                 message_alias_map = None
                 message_alias_meta = None
+                group_lurking_context = ""
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 presealed_laya_decision = None
@@ -3401,6 +3442,7 @@ class MultiHostSession:
                         static_material_rules = getattr(prompt, "static_material_rules", None)
                         message_alias_map = getattr(prompt, "message_alias_map", None)
                         message_alias_meta = getattr(prompt, "message_alias_meta", None)
+                        group_lurking_context = getattr(prompt, "group_lurking_context", "") or ""
                         native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
@@ -3624,6 +3666,7 @@ class MultiHostSession:
                     "static_material_rules": static_material_rules,
                     **({"message_alias_map": dict(message_alias_map)} if isinstance(message_alias_map, Mapping) and message_alias_map else {}),
                     **({"message_alias_meta": dict(message_alias_meta)} if isinstance(message_alias_meta, Mapping) and message_alias_meta else {}),
+                    **({"group_lurking_context": group_lurking_context} if channel == "group" and group_lurking_context else {}),
                     **({"group_talk_value": captured_group_talk_value} if channel == "group" else {}),
                     **({"group_rhythm_runtime": self.group_rhythm}
                        if channel == "group" and allow_group_rhythm and getattr(self, "group_rhythm", None) is not None else {}),

@@ -2955,7 +2955,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             request.extra_user_content_parts = parts
         except Exception:
             return
-    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+    from companion_v2.conversation.group_lurking_buffer import LURKING_ZONE_C_HEADER
+
+    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】", LURKING_ZONE_C_HEADER)
     parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
     details = {}
@@ -3426,6 +3428,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     addressee_line = _format_group_addressee_framing(prepared)
     if addressee_line:
         perception_parts["group_addressee"] = addressee_line
+    lurking_ctx = prepared.get("group_lurking_context")
+    if isinstance(lurking_ctx, str) and lurking_ctx.strip():
+        perception_parts["group_lurking_context"] = lurking_ctx.strip()
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():

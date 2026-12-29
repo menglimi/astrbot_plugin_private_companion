@@ -76,6 +76,9 @@ def apply_host_performance_tuning(
         "tts_max_concurrency": plan.values["tts_max_concurrency"],
         "telemetry_ttl_days": plan.values["telemetry_ttl_days"],
         "write_batch_window_ms": plan.values["write_batch_window_ms"],
+        "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
+        "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
+        "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
     }
 
     target_runtime = runtime if runtime is not None else getattr(controller, "runtime", None)
@@ -185,6 +188,9 @@ class TuningWebAPI:
             "tts_max_concurrency": plan.values["tts_max_concurrency"],
             "telemetry_ttl_days": plan.values["telemetry_ttl_days"],
             "write_batch_window_ms": plan.values["write_batch_window_ms"],
+            "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
+            "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
+            "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
             "batched_writes": batch_stats,
         }
 

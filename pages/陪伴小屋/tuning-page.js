@@ -272,11 +272,23 @@ window.CompanionTuningPage = (() => {
     ].filter(Boolean).join(" ");
 
     let control = "";
-    if (spec.kind === "enum") {
-      control = `<div class="tuning-enum-group" role="radiogroup" aria-label="${text(spec.label)}">${
-        (spec.options || []).map(opt => {
+    if (spec.kind === "bool") {
+      const checked = Boolean(displayValue);
+      const baseChecked = Boolean(baseline[spec.key]);
+      control = `<div class="tuning-bool-control${checked ? " is-on" : ""}" data-tuning-bool-wrap="${text(spec.key)}">
+        <div class="tuning-bool-status">
+          <span class="tuning-bool-state" data-tuning-bool-state="${text(spec.key)}">${checked ? "已开启" : "已关闭"}</span>
+          <span class="tuning-field-baseline">档位默认：${baseChecked ? "开启" : "关闭"}</span>
+        </div>
+        <button type="button" class="switch tuning-bool-switch" role="switch" aria-checked="${checked}" aria-label="${text(spec.label)}" data-tuning-bool-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}"${state.busy ? " disabled" : ""}></button>
+      </div>`;
+    } else if (spec.kind === "enum") {
+      const options = spec.options || [];
+      const stacked = options.length > 2;
+      control = `<div class="tuning-enum-group${stacked ? " is-stacked" : ""}" role="radiogroup" aria-label="${text(spec.label)}">${
+        options.map(opt => {
           const active = String(displayValue) === String(opt.value);
-          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
+          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
         }).join("")
       }</div>`;
     } else {
@@ -641,17 +653,35 @@ window.CompanionTuningPage = (() => {
     let touched = false;
     const validKey = normalizeFieldKey(changedKey);
     if (validKey) {
-      if (sourceType === "range" || (commit && sourceType !== "enum")) {
+      if (sourceType === "range" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const numberEl = root.querySelector(`[data-tuning-number="${validKey}"]`);
         if (numberEl) {
           numberEl.value = String(value);
           touched = true;
         }
       }
-      if (sourceType === "number" || (commit && sourceType !== "enum")) {
+      if (sourceType === "number" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const rangeEl = root.querySelector(`[data-tuning-range="${validKey}"]`);
         if (rangeEl) {
           rangeEl.value = String(value);
+          touched = true;
+        }
+      }
+      if (sourceType === "bool") {
+        const checked = Boolean(value);
+        const switchEl = root.querySelector(`[data-tuning-bool-key="${validKey}"]`);
+        if (switchEl?.setAttribute) {
+          switchEl.setAttribute("aria-checked", String(checked));
+          touched = true;
+        }
+        const wrapEl = root.querySelector(`[data-tuning-bool-wrap="${validKey}"]`);
+        if (wrapEl?.classList?.toggle) {
+          wrapEl.classList.toggle("is-on", checked);
+          touched = true;
+        }
+        const stateEl = root.querySelector(`[data-tuning-bool-state="${validKey}"]`);
+        if (stateEl) {
+          stateEl.textContent = checked ? "已开启" : "已关闭";
           touched = true;
         }
       }
@@ -851,6 +881,18 @@ window.CompanionTuningPage = (() => {
         if (!syncAdvancedPanelOpen()) render();
         return;
       }
+      const boolKey = button.getAttribute?.("data-tuning-bool-key");
+      if (boolKey) {
+        const base = baselineFor(state.draftProfile);
+        const currentVal = Object.prototype.hasOwnProperty.call(state.draftOverrides, boolKey)
+          ? Boolean(state.draftOverrides[boolKey])
+          : Boolean(base[boolKey]);
+        const nextVal = !currentVal;
+        if (Boolean(base[boolKey]) === nextVal) delete state.draftOverrides[boolKey];
+        else state.draftOverrides[boolKey] = nextVal;
+        if (!syncDraftIndicators(boolKey, nextVal, "bool", {commit: true})) render();
+        return;
+      }
       const enumKey = button.getAttribute?.("data-tuning-enum-key");
       if (enumKey) {
         const enumVal = button.getAttribute("data-tuning-enum-val");
@@ -865,7 +907,7 @@ window.CompanionTuningPage = (() => {
         delete state.draftOverrides[resetKey];
         const spec = (state.data?.fields || []).find(item => item.key === resetKey);
         const baseVal = baselineFor(state.draftProfile)[resetKey];
-        const srcType = spec?.kind === "enum" ? "enum" : "number";
+        const srcType = spec?.kind === "enum" ? "enum" : spec?.kind === "bool" ? "bool" : "number";
         if (baseVal === undefined || !syncDraftIndicators(resetKey, baseVal, srcType, {commit: true})) {
           render();
         }

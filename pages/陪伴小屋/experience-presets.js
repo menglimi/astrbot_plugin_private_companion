@@ -156,6 +156,16 @@ window.CompanionExperiencePresets = (() => {
   const COMPOSE_PROTOCOL_OPTIONS = Object.freeze([
     { value: "reactive_continuation_v2", label: "多轮热续写（推荐·复用前台缓存与语感）" },
     { value: "legacy_json", label: "经典结构化 JSON" },
+  const GROUP_LURKING_PERSIST_OPTIONS = Object.freeze([
+    { value: 300, label: "300 条（省内存）" },
+    { value: 700, label: "700 条（均衡推荐）" },
+    { value: 1500, label: "1500 条（活跃群）" },
+    { value: 2500, label: "2500 条（高性能大内存）" },
+  ]);
+  const GROUP_LURKING_INJECT_OPTIONS = Object.freeze([
+    { value: 120, label: "120 条（轻量）" },
+    { value: 300, label: "300 条（均衡推荐）" },
+    { value: 600, label: "600 条（长上下文高配）" },
   ]);
 
   // The server expands a named preset. These labels also cover hosts that do
@@ -405,6 +415,25 @@ window.CompanionExperiencePresets = (() => {
         requires: ["enable_group_repeat_follow"],
         aliases: ["打断冷却间隔", "复读打断冷却", "防连刷冷却", "group_repeat_interrupt_cooldown_minutes"],
         note: "同一群聊两次打断复读之间至少间隔的分钟数（默认 5 分钟，0 表示不限冷却）。" }),
+    extra(GROUP_PART, "group_lurking_history_enabled", "启用陪伴自托管群聊记录（多平台可选升级）", true,
+      { tier: "advanced", groupOnly: true,
+        aliases: ["自托管群历史", "群聊潜水历史", "群潜水持久化", "自托管群聊记录", "group_lurking_history_enabled"],
+        note: "🌿 经典原味默认关闭以保持各平台向后兼容；勾选开启后由陪伴自托管 SQLite 无损持久化群聊潜水记录并严格增量注入。兼容 OneBot/Telegram/Discord/webridge/WebChat，无消息 ID 或引用结构的平台自动优雅降级为纯文本与标准附件。" }),
+    extra(GROUP_PART, "group_lurking_persist_max_messages", "群聊自托管持久化最大条数", 700,
+      { tier: "expert", groupOnly: true, choices: GROUP_LURKING_PERSIST_OPTIONS,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["持久化最大消息数量", "群聊持久化条数", "潜水保留条数", "group_lurking_persist_max_messages"],
+        note: "单群本地 SQLite 最大保留条数（50–10000 条），支持重启恢复与旧消息引用回查。" }),
+    extra(GROUP_PART, "group_lurking_inject_max_messages", "群聊增量注入上下文上限", 300,
+      { tier: "expert", groupOnly: true, choices: GROUP_LURKING_INJECT_OPTIONS,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["注入上下文最大消息数量", "群聊注入条数", "潜水注入上限", "group_lurking_inject_max_messages"],
+        note: "仅增量注入上次回复之后的新群消息（16–2000 条），无隐藏 4,500 字静默截断。" }),
+    extra(GROUP_PART, "group_lurking_dedupe_host_icl", "自动去重 AstrBot 重复群聊记录", true,
+      { tier: "advanced", groupOnly: true,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["去重群历史", "剥离重复群记录", "group_icl 去重", "group_lurking_dedupe_host_icl"],
+        note: "若同时开着 AstrBot 内置 group_icl，先抢救提取其中图片摘要再剥离重叠内容，避免双重付 Token。" }),
     extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
       { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
         aliases: ["连续接话阈值", "续接阈值"],

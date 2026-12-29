@@ -149,6 +149,7 @@ class CoreReplyPrompt:
     static_material_rules: dict[str, str] | None = None
     message_alias_map: dict[str, str] | None = None
     message_alias_meta: dict[str, dict] | None = None
+    group_lurking_context: str = ""
     cross_window_coverage: str = "none"
 
 
@@ -1518,6 +1519,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     message_alias_map: dict[str, str] = {}
     message_alias_meta: dict[str, dict] = {}
+    group_lurking_context = ""
     if context.scope.kind is ScopeKind.PRIVATE:
         prior_user_at_cache: dict[str, Any] = {}
 
@@ -1839,6 +1841,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             return display_names
 
         def group_participation():
+            nonlocal group_lurking_context
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
             from .core_reply_extra_slimmer import slim_group_participation_payload
@@ -1864,7 +1867,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 display_names=_group_display_names(),
                 bot_messages=recent_bot_messages,
                 timezone_name=tz_name,
+                vision_cache=getattr(application, "vision_cache", None),
             )
+            if isinstance(turn.get("lurking_context_text"), str) and turn["lurking_context_text"].strip():
+                group_lurking_context = turn["lurking_context_text"]
             if isinstance(turn.get("message_alias_map"), Mapping):
                 message_alias_map.update(turn["message_alias_map"])
             if isinstance(turn.get("message_alias_meta"), Mapping):
@@ -2277,6 +2283,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                if key in prompt_overrides},
         message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
         message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
+        group_lurking_context=group_lurking_context if is_group_scope else "",
         cross_window_coverage=cross_window_coverage,
     )
 

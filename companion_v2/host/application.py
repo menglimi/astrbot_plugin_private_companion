@@ -1007,6 +1007,12 @@ class CompanionApplication:
     def platform_recall(self, notice):
         self.require_running()
         result = require(self.messages.recalls.accept(notice))
+        participation = getattr(self.tools, "group_participation", None)
+        if participation is not None:
+            try:
+                participation.admission.withdraw_observation(notice)
+            except Exception:
+                pass
         if self.presence is not None and result.get("cancelled", 0):
             self.presence.stop_native_scope(
                 notice.platform, notice.account_id, notice.kind, notice.native_scope_id)
@@ -1047,9 +1053,10 @@ class CompanionApplication:
             if work.batch_id in batches:
                 worker.cancel()
         participation = getattr(self.tools, "group_participation", None)
+        reset_at = str(result.get("reset_at") or "")
         if participation is not None:
             if not result["replayed"]:
-                participation.admission.reset_window(window)
+                participation.admission.reset_window(window, reset_at=reset_at)
             for batch_id in batches:
                 participation._frozen_turns.pop(batch_id, None)
         if self.state == "running":
