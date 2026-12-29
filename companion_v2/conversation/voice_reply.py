@@ -90,68 +90,89 @@ _BARE_STRAY_TAG = re.compile(
     rf"(?is){VOICE_PROTOCOL_LT}\s*/?\s*{VOICE_TAG_NAME_PATTERN}\b(?![^>]*>)"
 )
 _SINGING_STYLE = re.compile(r"""\s+style\s*=\s*(?:"sing"|'sing')\s*""", re.I)
-_SINGING_REQUEST = re.compile(
+# Compact negated-safe offline singing fallback used ONLY when neither Laya
+# TurnIntentBundle.media_request nor SemanticPrototypeRouter is available.
+_OFFLINE_SINGING_REQ_RE = re.compile(
     r"(?:^(?:请|麻烦|可以|能不能)?\s*(?:给我)?(?:唱歌|唱一[首段句]|唱个|哼一[段句首])"
     r"|(?:给我|为我|帮我)\s*(?:用[^，。！？\n]{1,12})?\s*(?:唱|哼)"
     r"|(?:唱|哼)[^，。！？\n]{0,12}给我听"
     r"|(?:请|能不能|可以|想听你)[^，。！？\n]{0,12}(?:唱歌|唱一[首段句]|唱一下|哼一[段句首])"
-    r"|^(?:(?:please|can you|could you|would you)\s+)?sing\s+(?:me\b|for me\b|a song\b))", re.I)
-_NEGATED_SINGING = re.compile(r"(?:别|不要|不用|不必|不需要).{0,8}(?:唱|哼)|\b(?:don't|do not|no)\s+sing", re.I)
-_TURN_LANGUAGE_NAMES = {
-    "ja": r"(?:日语|日語|日文|日本语|日本語|japanese)",
-    "en": r"(?:英语|英語|英文|english)",
-    "zh": r"(?:中文|汉语|漢語|普通话|国语|國語|中国语|中国語|chinese)",
+    r"|^(?:(?:please|can you|could you|would you)\s+)?sing\s+(?:me\b|for me\b|a song\b))",
+    re.I,
+)
+_OFFLINE_SINGING_NEG_RE = re.compile(
+    r"(?:别|不要|不用|不必|不需要|取消|停止).{0,8}(?:唱|哼)|\b(?:don't|do not|never|no)\s+sing\b",
+    re.I,
+)
+_LANG_SPECS = (
+    ("ja", r"日语|日語|日文|日本语|日本語|japanese"),
+    ("en", r"英语|英語|英文|english"),
+    ("zh", r"中文|汉语|漢語|普通话|国语|國語|中国语|中国語|chinese"),
+)
+_LANG_SKIP_RE = re.compile(
+    r"(?:是什么意思|什么意思|怎么理解|如何理解|指什么|含义|语法|词义|单词怎么读|怎么说|如何表达|meaning of|what does .{1,48} mean"
+    r"|翻译|译成|翻成|翻訳|\btranslate\b|\btranslation\b"
+    r"|(?:不要|别|不用|不必|不需要|取消|停止|避免).{0,16}(?:用|说|讲|回复|回答|答复|唱|朗读|念|读)"
+    r"|\b(?:don't|do not|never|stop|avoid)\b.{0,32}\b(?:speak|say|reply|answer|read)\b)",
+    re.I,
+)
+# Two-tier Chinese language switch guard:
+# 1) With explicit preposition 用/以, allow a short 0-8 char adverbial modifier before the verb.
+# 2) Without 用/以, require the language name to be immediately adjacent to the speech verb
+#    so everyday sentences like "我今天上英语课老师说要考试" never misfire.
+_LANG_ZH_REQ_RE = {
+    code: (
+        re.compile(
+            rf"(?:用|以)\s*(?:{names})\s*(?:语音)?[，,、\s]*[^，。！？,.!?\n]{{0,8}}?(?:回复|回答|答复|说|讲|聊|唱|哼|朗读|念|读)",
+            re.I,
+        ),
+        re.compile(
+            rf"(?:{names})\s*(?:语音)?\s*(?:回复|回答|答复|说|讲|聊|唱|朗读|念|读)",
+            re.I,
+        ),
+    )
+    for code, names in _LANG_SPECS
 }
+_LANG_FOREIGN_REQ_RE = re.compile(
+    r"\b(?:speak|say|reply|answer|read)(?:\s+(?:to\s+me|it))?\s+in\s+(english|japanese|chinese)\b"
+    r"|(英語|日本語|中国語|中文)で(?:話して|答えて|返事して|返信して|読んで|朗読して)",
+    re.I,
+)
 
 
-def requested_voice_language(input_text, *, turn_intent_bundle=None):
-    """Recognize a direct, turn-local language request without changing settings."""
+def requested_voice_language(input_text, *, turn_intent_bundle=None, prototype_router=None, query_vector=None):
+    """Resolve turn-local language override via TurnIntentBundle -> SemanticPrototypeRouter -> compact fallback."""
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if bundle is not None and bundle.is_laya_bundle and bundle.has_head("voice_lang"):
         return "" if bundle.voice_lang == "auto" else bundle.voice_lang
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False):
+                route = str(getattr(match, "route", "") or "").strip().lower()
+                if route in ("voice_lang_ja", "ja"):
+                    return "ja"
+                if route in ("voice_lang_en", "en"):
+                    return "en"
+                if route in ("voice_lang_zh", "zh"):
+                    return "zh"
     if not isinstance(input_text, str) or not input_text.strip():
         return ""
-    text = input_text.strip()
-    text = re.sub(r"^(?:\s*\[At:\d+\]\s*)+", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"^@\S+\s+", "", text).strip()
-    if re.search(r"(?:是什么意思|怎么理解|如何理解|指什么|含义|语法|词义|单词怎么读|meaning of|what does .{1,48} mean)", text, re.I):
+    text = re.sub(r"^(?:\s*\[At:\d+\]\s*)+|^@\S+\s+", "", input_text.strip(), flags=re.IGNORECASE).strip()
+    if not text or _LANG_SKIP_RE.search(text):
         return ""
-    if (re.search(r"(?:不要|别|不用|不必|不需要|取消|停止|避免).{0,16}(?:用|说|讲|回复|回答|答复|朗读|念|读)", text)
-            or re.search(r"\b(?:do not|don't|never|stop|avoid)\b.{0,32}\b(?:speak|say|reply|answer|read)\b", text, re.I)):
-        return ""
-    if (re.search(r"(?:翻译|译成|翻成|改写|怎么说|如何表达|翻訳).{0,24}(?:成|为|into|to)?\s*(?:英语|英語|英文|日语|日語|日文|中文|汉语|日本語|english|japanese|chinese)", text, re.I)
-            or re.search(r"\b(?:translate|translation)\b.{0,36}\b(?:into|to)\b", text, re.I)):
-        return ""
-
-    for language, name in _TURN_LANGUAGE_NAMES.items():
-        # 说/讲/聊/唱/念/读 都算“指定朗读语种”；动词和语种之间允许一段简短的
-        # 状语（「用中文随便说点什么」「用日语简单地唱一句」），否则用户换个说法
-        # 就会静默沿用保存的语种。
-        chinese_request = re.search(
-            rf"(?:请|麻烦|这次|这回|本次|接下来)?\s*(?:用|以)\s*{name}\s*(?:语音)?\s*[，,、\s]*"
-            rf"[^，。！？,.!?\n]{{0,8}}?(?:回复|回答|答复|说|讲|聊|唱|哼|朗读|念|读)(?:一句|一段|一首|一下)?",
-            text, re.I,
-        ) or re.search(
-            rf"(?:请|麻烦)?\s*{name}\s*(?:语音)?\s*(?:回复|回答|答复|说|讲|聊|唱|朗读|念|读)", text, re.I,
-        )
-        if chinese_request:
-            return language
-
-    english_request = re.search(
-        r"\b(?:please\s+)?(?:speak|say|reply|answer|read)(?:\s+(?:to\s+me|it))?\s+in\s+(english|japanese|chinese)\b",
-        text, re.I,
-    )
-    if english_request:
-        language = english_request.group(1).casefold()
-        return {"english": "en", "japanese": "ja", "chinese": "zh"}[language]
-
-    japanese_request = re.search(
-        r"(?:英語|日本語|中国語|中文)で(?:話して|答えて|返事して|返信して|読んで|朗読して)(?:ください|お願い)?",
-        text,
-    )
-    if japanese_request:
-        return "en" if japanese_request.group(0).startswith("英語") else \
-            "ja" if japanese_request.group(0).startswith("日本語") else "zh"
+    for code, (with_prep_re, direct_re) in _LANG_ZH_REQ_RE.items():
+        if with_prep_re.search(text) or direct_re.search(text):
+            return code
+    foreign = _LANG_FOREIGN_REQ_RE.search(text)
+    if foreign:
+        en_hit = foreign.group(1)
+        if en_hit:
+            return {"english": "en", "japanese": "ja", "chinese": "zh"}[en_hit.casefold()]
+        jp_hit = foreign.group(2)
+        if jp_hit:
+            return "en" if jp_hit == "英語" else "ja" if jp_hit == "日本語" else "zh"
     return ""
 
 
@@ -2179,7 +2200,7 @@ def planned_speech(visible, parts, spans, policy):
 
 
 def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False,
-             turn_intent_bundle=None):
+             turn_intent_bundle=None, prototype_router=None, query_vector=None):
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if (bundle is not None and bundle.is_laya_bundle
             and bundle.has_head("media_request") and bundle.media_request == "text_only"):
@@ -2193,10 +2214,24 @@ def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow
             if not (voice_requested or singing_requested):
                 return False
         else:
+            singing_requested = False
+            if allow_singing:
+                if prototype_router is not None and query_vector is not None:
+                    route_fn = getattr(prototype_router, "route_vector", None)
+                    if callable(route_fn):
+                        match = route_fn(query_vector)
+                        singing_requested = bool(
+                            getattr(match, "matched", False)
+                            and str(getattr(match, "route", "") or "").strip().lower() == "voice_sing"
+                        )
+                elif isinstance(input_text, str) and input_text.strip():
+                    cleaned_sing = re.sub(
+                        r"^(?:\s*\[At:\d+\]\s*)+|^@\S+\s+", "", input_text.strip(), flags=re.IGNORECASE
+                    ).strip()
+                    if cleaned_sing and not _OFFLINE_SINGING_NEG_RE.search(cleaned_sing):
+                        singing_requested = bool(_OFFLINE_SINGING_REQ_RE.search(cleaned_sing))
             keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
-            singing_request = (allow_singing and not _NEGATED_SINGING.search(input_text)
-                               and _SINGING_REQUEST.search(input_text.strip()))
-            if not singing_request and not any(word in input_text.casefold() for word in keywords):
+            if not singing_requested and not any(word in input_text.casefold() for word in keywords):
                 return False
     chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
     return chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance
