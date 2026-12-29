@@ -7124,6 +7124,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 /* room-animation.css */
 .stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--t-accent-ink)}
 @media(max-width:600px){
+  .stage-overlay .ysm-prefix {display:none}
   .stage-topbar {gap:var(--sp-1)}
   .stage-topbar > .stage-role {padding:0 var(--sp-2);min-height:40px;height:40px}
   .stage-topbar .stage-role-title {font-size:var(--fs-tiny);gap:var(--sp-1)}
@@ -7158,6 +7159,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 .cottage-module-refresh{flex-shrink:0}
 
 dialog.cottage-ysm {
+  color-scheme: light;
   --ysm-ink: #233c35;
   --ysm-muted: #576e64;
   --ysm-line: #d9e5dd;
@@ -7183,6 +7185,7 @@ dialog.cottage-ysm {
   line-height: 1.6;
 }
 .cottage-ysm[open] {display: flex; flex-direction: column}
+dialog.cottage-ysm:focus {outline: none}
 .cottage-ysm::backdrop {background: #102d27a3}
 .cottage-ysm *, .cottage-ysm *::before {box-sizing: border-box; min-width: 0}
 .cottage-ysm [hidden] {display: none !important}
@@ -7195,7 +7198,7 @@ dialog.cottage-ysm {
 .cottage-ysm :is(h2, h3, p) + p {margin-top: 6px}
 .cottage-ysm code {font-size: .94em; color: var(--ysm-green); overflow-wrap: anywhere}
 .cottage-ysm svg {flex-shrink: 0; width: 17px; height: 17px; stroke-width: 1.8}
-.cottage-ysm :is(button, .ysm-btn) {
+.cottage-ysm :where(button, .ysm-btn) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7221,7 +7224,7 @@ dialog.cottage-ysm {
   box-shadow: none;
 }
 .cottage-ysm .link {align-self: flex-start; padding-inline: 4px}
-.cottage-ysm :is(button:enabled, .ysm-btn):hover {background: #f1f8f3; border-color: #96bdab}
+.cottage-ysm :where(button:enabled, .ysm-btn):hover {background: #f1f8f3; border-color: #96bdab}
 .cottage-ysm button:is(.primary, [aria-pressed="true"]) {
   color: #fff;
   background: var(--ysm-green);
@@ -7265,6 +7268,7 @@ dialog.cottage-ysm {
   border-bottom: 3px solid transparent;
   border-radius: 0;
 }
+.cottage-ysm nav button:hover {color: var(--ysm-green); border-color: #aacdbe}
 .cottage-ysm nav button[aria-current] {color: var(--ysm-green); border-color: currentColor}
 .ysm-body {flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--ysm-gap)}
 .ysm-grid {
@@ -7294,7 +7298,7 @@ dialog.cottage-ysm {
 .ysm-btn {overflow: hidden}
 .cottage-ysm [data-ysm-trial-tip] {font-size: 13px; margin: 0}
 .ysm-note {padding: 17px; border: 1px solid var(--ysm-line); background: #f4f8f3; border-radius: 15px}
-.ysm-note > * + *, .ysm-steps :is(button, details) {margin-top: 10px}
+.cottage-ysm .ysm-note > * + *, .cottage-ysm .ysm-steps :is(button, details) {margin-top: 10px}
 .cottage-ysm summary {cursor: pointer; color: var(--ysm-green); font-weight: 600}
 .ysm-steps {display: grid; gap: 20px; list-style-position: outside; padding-left: 1.5em}
 .ysm-steps li {padding-left: 5px}
@@ -7334,7 +7338,9 @@ dialog.cottage-ysm {
 .cottage-ysm.is-dragging .ysm-art {outline: 3px solid #4b9c74; outline-offset: -4px}
 .cottage-ysm :is(.ysm-drop, .ysm-empty) > svg {width: 46px; height: 46px; stroke-width: 1.45; color: var(--ysm-green); margin-bottom: 6px}
 .cottage-ysm :is(.ysm-drop, .ysm-empty) strong {font-size: 18px}
-.ysm-state {display: block; color: var(--ysm-green); font-size: 13px; margin-bottom: 6px; font-weight: 650}
+.ysm-state {display: flex; align-items: center; gap: 8px; color: var(--ysm-green); font-size: 13px; margin-bottom: 6px; font-weight: 650}
+.ysm-state::before {content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%}
+.cottage-ysm [data-ysm-stats] {font-size: 13px; font-variant-numeric: tabular-nums}
 .ysm-stage {
   flex: 1;
   min-height: 360px;
@@ -7372,10 +7378,11 @@ dialog.cottage-ysm {
 .ysm-alert {justify-content: space-between}
 .ysm-alert button {flex-shrink: 0}
 @media (max-width: 760px) {
+  html:has(.cottage-ysm[open]) {scrollbar-gutter: auto; overflow: hidden}
   dialog.cottage-ysm {width: 100%; height: 100dvh; border: 0; border-radius: 0; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom)}
   .ysm-top {padding-block: 7px}
-  .cottage-ysm nav {gap: 3px; padding-inline: 6px}
-  .cottage-ysm nav button {flex: 1; font-size: clamp(12px, 3.4vw, 14px); padding: 6px 0 9px; white-space: nowrap}
+  .cottage-ysm nav {gap: 4px; padding-inline: 8px}
+  .cottage-ysm nav button {flex: 1 0 auto; font-size: clamp(12px, 3.4vw, 14px); padding: 6px 0 9px; white-space: nowrap}
   .cottage-ysm nav svg {display: none}
   .ysm-grid {grid-template-columns: minmax(0, 1fr); min-height: 0}
   .ysm-art {min-height: 205px}
@@ -7387,6 +7394,8 @@ dialog.cottage-ysm {
   .ysm-stage [data-ysm-canvas] {top: 24px; height: calc(100% - 24px)}
   .cottage-ysm .ysm-camera button {min-height: 32px; padding-inline: 7px}
   .ysm-stack, .ysm-view {gap: 12px}
+  .cottage-ysm .ysm-row > :is(button, .ysm-btn) {flex: 1 0 auto}
+  .ysm-note {padding: 14px}
 }
 @media (max-height: 500px) {
   dialog.cottage-ysm {height: 100dvh}
