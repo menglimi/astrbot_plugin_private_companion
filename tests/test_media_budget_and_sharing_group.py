@@ -817,7 +817,7 @@ class MediaBudgetAndSharingGroupTests(unittest.IsolatedAsyncioTestCase):
 
             class _FakeSearch:
                 @staticmethod
-                async def search(_owner, _kind, _intent, *, context=None, limit=5):
+                async def search(_owner, _kind, _intent, *, context=None, limit=5, persist_vectors=True):
                     return {
                         "items": [],
                         "mode": "exact_term",

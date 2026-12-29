@@ -186,6 +186,7 @@ window.CompanionExperiencePresets = (() => {
   const COMPOSE_PROTOCOL_OPTIONS = Object.freeze([
     { value: "reactive_continuation_v2", label: "多轮热续写（推荐·复用前台缓存与语感）" },
     { value: "legacy_json", label: "经典结构化 JSON" },
+  ]);
   const GROUP_LURKING_PERSIST_OPTIONS = Object.freeze([
     { value: 300, label: "300 条（省内存）" },
     { value: 700, label: "700 条（均衡推荐）" },
@@ -1255,6 +1256,7 @@ window.CompanionExperiencePresets = (() => {
     compose_protocol: Object.freeze({
       reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
       legacy_json: "经典结构化 JSON",
+    }),
     group_vision_caption_mode: Object.freeze({
       eager_background: "后台预看图（推荐）",
       pre_expiry_lazy: "先保鲜按需看图",

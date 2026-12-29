@@ -1978,6 +1978,7 @@ window.CompanionConfigEditors = (() => {
         ],
         group_vision_coexistence_mode: [
           "与 AstrBot 看图共存策略", "智能避让 image_caption", "group_vision_coexistence_mode",
+        ],
         group_interject_style_preset: [
           "主动插话风格档位", "傲娇高冷克制档", "tsundere_restrained", "群聊插话预设", "group_interject_style_preset",
         ],

@@ -3103,9 +3103,13 @@ class NonWhitelistedGroupEndToEndTests(MultiFixture, unittest.IsolatedAsyncioTes
 
             # 4. Post-prefetch steering abort AND CancelledError in prepare_companion_core_request
             #    must release ephemeral lease, inflight turn, reply_steering, and bridged enable_streaming!
-            for kind in ("post_prefetch_steering", "cancelled_error"):
+            for group_id, kind in (
+                ("50000134", "post_prefetch_steering"),
+                ("50000135", "cancelled_before_prefetch"),
+                ("50000136", "cancelled_after_prefetch"),
+            ):
                 ev_ab = self._nonwl_event(
-                    group_id="50000134" if kind == "post_prefetch_steering" else "50000135",
+                    group_id=group_id,
                     sender="778404",
                     event_id=f"pipe-ab-{kind}",
                     text="打断测试",
@@ -3120,20 +3124,28 @@ class NonWhitelistedGroupEndToEndTests(MultiFixture, unittest.IsolatedAsyncioTes
                 ev_ab.set_extra("enable_streaming", True)
                 req_ab = NS(system_prompt="base", prompt="打断测试", contexts=[], extra_user_content_parts=[], func_tool=None)
 
-                if kind == "post_prefetch_steering":
-                    # Flip steering_aborted DURING the async record_foreground_prefix await (right before the second check!).
-                    async def _flip_steering(*_a, **_kw):
-                        ab_state["_steering_aborted"] = True
+                # Media localization runs both before and after prefetch.
+                calls = 0
 
-                    with patch.object(app.proactive, "record_foreground_prefix", side_effect=_flip_steering):
-                        await plugin.prepare_companion_core_request(ev_ab, req_ab)
-                else:
-                    async def _raise_cancel(*_a, **_kw):
+                async def interrupt(*_args, **_kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1 and kind != "cancelled_before_prefetch":
+                        return
+                    if kind == "post_prefetch_steering":
+                        ab_state["_steering_aborted"] = True
+                    else:
                         raise asyncio.CancelledError()
 
-                    with patch.object(app.proactive, "record_foreground_prefix", side_effect=_raise_cancel):
+                with patch.object(plugin, "_localize_event_followup_images", side_effect=interrupt), \
+                        patch.object(app.proactive, "record_foreground_prefix") as record_prefix:
+                    if kind == "post_prefetch_steering":
+                        await plugin.prepare_companion_core_request(ev_ab, req_ab)
+                    else:
                         with self.assertRaises(asyncio.CancelledError):
                             await plugin.prepare_companion_core_request(ev_ab, req_ab)
+                    self.assertEqual(calls, 1 if kind == "cancelled_before_prefetch" else 2)
+                    record_prefix.assert_not_called()
 
                 self.assertFalse(
                     self.controller.session.bridge.groups.has_active_ephemeral_turn(ephem_ab),

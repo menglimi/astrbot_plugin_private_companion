@@ -4692,7 +4692,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             # Drain follow-ups collected before on_llm_request while keeping the
             # window open until all async preparation gathers below complete.
             self._call_apply_private_follow_ups(event, req, close_window=False)
-            await self._localize_event_followup_images(event, req)
+            try:
+                await self._localize_event_followup_images(event, req)
+            except asyncio.CancelledError:
+                self._cleanup_cancelled_core_request(event, state, req)
+                raise
         prepared = state.get("prepared")
         if isinstance(prepared, dict) and prepared.get("lightweight_presentation_only") is True:
             try:
@@ -4990,16 +4994,15 @@ class PrivateCompanionV2StagingPlugin(Star):
             if lifecycle is not None:
                 lifecycle.mark_llm_pre_first_token(event)
         except asyncio.CancelledError:
-            reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "request_cancelled"
-            cancel_prepared = state.get("prepared") if isinstance(state, dict) else None
-            should_suppress = bool(
-                is_soft_barge_in_aborted(event)
-                or (isinstance(state, dict) and state.get("recall_aborted"))
-            )
-            self._cleanup_aborted_core_request(
-                event, cancel_prepared, reason=reason, req=req, suppress_history=should_suppress
-            )
+            self._cleanup_cancelled_core_request(event, state, req)
             raise
+
+    def _cleanup_cancelled_core_request(self, event, state, req):
+        interrupted = is_soft_barge_in_aborted(event)
+        self._cleanup_aborted_core_request(
+            event, state.get("prepared"), reason="soft_barge_in" if interrupted else "request_cancelled",
+            req=req, suppress_history=bool(interrupted or state.get("recall_aborted")),
+        )
 
     def _cleanup_aborted_core_request(
         self,

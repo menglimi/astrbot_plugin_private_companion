@@ -72,6 +72,7 @@ from companion_v2.conversation.media.vision_cache import (
 from companion_v2.conversation.participation import (
     CONFIG_DEFAULTS,
     CONFIG_GROUP,
+    GroupParticipation,
     GroupParticipationConfigurationOwner,
     configuration_fields as gp_configuration_fields,
     group_participation_settings,
@@ -1167,6 +1168,15 @@ class GroupLurkingContextTests(unittest.TestCase):
                     expected_revision=0,
                     observed_at=NOW,
                 )
+                # Admin access to an unlisted group stays temporary even with history enabled.
+                temporary = GroupParticipation(stub_messages)
+                self.assertTrue(temporary.observe_early(
+                    ctx, text="temporary", speaker_id="10001", received_at=NOW,
+                    event_id="ev-nonwl", persist_records=False,
+                ))
+                self.assertIsNone(runtime.read_one(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (LURKING_TABLE,),
+                ))
                 for i in range(850):
                     admission.lurking_buffer.record_member_message(
                         ctx,
