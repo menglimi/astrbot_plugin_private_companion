@@ -89,6 +89,7 @@ class TurnDeliveryEntry:
     has_mention: bool = False
     mention_targets: tuple[str, ...] = ()
     has_media: bool = False
+    has_generated_image: bool = False
     text: str = ""
     finish_turn: bool = False
     confirmed: bool = True
@@ -156,6 +157,7 @@ def record_turn_delivery(
     has_mention: bool = False,
     mention_targets: tuple[str, ...] | list[str] = (),
     has_media: bool = False,
+    has_generated_image: bool = False,
     text: str = "",
     finish_turn: bool = False,
     confirmed: bool = True,
@@ -176,6 +178,7 @@ def record_turn_delivery(
         has_mention=bool(has_mention or targets),
         mention_targets=targets,
         has_media=bool(has_media),
+        has_generated_image=bool(has_generated_image),
         text=str(text or "").strip(),
         finish_turn=bool(finish_turn) if is_current else False,
         confirmed=bool(confirmed),

@@ -1187,6 +1187,25 @@ def observe_core_tool_finished(event, tool):
         item.update(state="returned", finished_at=_at(state))
 
 
+_DELIVERY_STATE_RANK = {
+    "not_started": 0,
+    "started": 1,
+    "failed": 2,
+    "ambiguous_ack": 3,
+    "returned": 4,
+    "unknown": 5,
+    "denied": 6,
+}
+
+
+def _promote_delivery_state(current: str, candidate: str) -> str:
+    if _DELIVERY_STATE_RANK.get(candidate, -1) > _DELIVERY_STATE_RANK.get(current, -1):
+        return candidate
+    if candidate not in _DELIVERY_STATE_RANK and current not in ("unknown", "denied"):
+        return candidate
+    return current
+
+
 @_passive
 def observe_core_reply_delivery(event, stage="returned"):
     state = _state(event)
@@ -1210,12 +1229,13 @@ def observe_core_reply_delivery(event, stage="returned"):
         delivery["returned"] += 1
         delivery["first_returned_at"] = delivery["first_returned_at"] or _at(state)
         delivery["last_returned_at"] = _at(state)
+    elif stage == "ambiguous_ack":
+        delivery["ambiguous_ack"] = delivery.get("ambiguous_ack", 0) + 1
     elif stage == "unknown":
         delivery["unknown"] += 1
     elif stage == "failed":
         delivery["failed"] += 1
-    if delivery["state"] not in ("unknown", "denied"):
-        delivery["state"] = stage
+    delivery["state"] = _promote_delivery_state(delivery["state"], stage)
 
 
 @_passive
@@ -1232,6 +1252,12 @@ def finish_core_reply_telemetry(event, delivery=None):
         observed["returned"] = source.get("send_returns", observed["returned"])
         observed["unknown"] = source.get("unknown_sends", source.get("send_unknown", observed["unknown"]))
         observed["failed"] = source.get("send_failed", observed["failed"])
+        ambiguous_count = source.get(
+            "send_ambiguous_ack",
+            source.get("ambiguous_sends", observed.get("ambiguous_ack", 0)),
+        )
+        if ambiguous_count or "ambiguous_ack" in observed:
+            observed["ambiguous_ack"] = ambiguous_count
         if not observed["returned"]:
             observed["first_returned_at"] = observed["last_returned_at"] = None
         if source.get("denial_notified") or source.get("send_state") == "denied":
@@ -1242,6 +1268,8 @@ def finish_core_reply_telemetry(event, delivery=None):
             observed["state"] = "returned"
             observed["first_returned_at"] = observed["first_returned_at"] or _at(state)
             observed["last_returned_at"] = observed["last_returned_at"] or _at(state)
+        elif ambiguous_count:
+            observed["state"] = "ambiguous_ack"
         elif observed["failed"]:
             observed["state"] = "failed"
     _snapshot(state)

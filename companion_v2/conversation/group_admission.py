@@ -39,6 +39,22 @@ REASONS = {"mention": "明确 @ 机器人", "native_wakeup": "命中宿主唤醒
 # textual reason", so 0.2 cannot behave exactly like 1.0.
 IMAGE_WAKEUP_MIN_WEIGHT = 0.5
 
+_SEND_STATE_RANK = {
+    "not_started": 0,
+    "started": 1,
+    "failed": 2,
+    "ambiguous_ack": 3,
+    "returned": 4,
+    "unknown": 5,
+    "denied": 6,
+}
+
+
+def _promote_send_state(current: str, candidate: str) -> str:
+    if _SEND_STATE_RANK.get(candidate, -1) > _SEND_STATE_RANK.get(current, -1):
+        return candidate
+    return current
+
 
 def image_wakeup_candidate(wakeup, *, has_image, text):
     """Whether an image alone is a group participation reason.
@@ -191,9 +207,12 @@ class GroupReplyAdmission:
                 if when is not None and when >= inflight_floor:
                     return True
                 continue
-            if (turn.get("send_state") in ("started", "returned", "unknown")
-                    or turn.get("send_returns", 0) > 0):
-                when = parse_moment(turn.get("returned_at") or turn.get("admitted_at"))
+            if (turn.get("send_state") in ("started", "returned", "ambiguous_ack", "unknown")
+                    or turn.get("send_returns", 0) > 0
+                    or turn.get("ambiguous_sends", 0) > 0):
+                when = parse_moment(
+                    turn.get("returned_at") or turn.get("ambiguous_at") or turn.get("admitted_at")
+                )
                 if when is not None and when >= returned_floor:
                     return True
         return False
@@ -579,8 +598,7 @@ class GroupReplyAdmission:
             elif stage == "send_started":
                 saved.update(state="inflight", inflight_at=stamp(at))
                 saved["send_attempts"] += 1
-                if saved["send_state"] not in ("unknown", "denied"):
-                    saved["send_state"] = "started"
+                saved["send_state"] = _promote_send_state(saved["send_state"], "started")
             elif stage == "send_returned":
                 first_return = saved["send_returns"] == 0
                 if first_return:
@@ -592,8 +610,7 @@ class GroupReplyAdmission:
                                                if saved.get("reason") in FOLLOW_UP_REASONS else 0)
                 saved["send_returns"] += 1
                 saved["returned_at"] = stamp(at)
-                if saved["send_state"] not in ("unknown", "denied"):
-                    saved["send_state"] = "returned"
+                saved["send_state"] = _promote_send_state(saved["send_state"], "returned")
                 saved["platform_ids"] = list(dict.fromkeys((*saved["platform_ids"], *platform_ids)))[-MAX_OBSERVATIONS:]
                 if isinstance(text, str):
                     clean_sent = clean_group_text(text)
@@ -615,15 +632,18 @@ class GroupReplyAdmission:
                         )
                     )
                     rhythm_record = (effective_talk, forced)
+            elif stage == "send_ambiguous_ack":
+                saved["ambiguous_sends"] = saved.get("ambiguous_sends", 0) + 1
+                saved["ambiguous_at"] = stamp(at)
+                saved["send_state"] = _promote_send_state(saved["send_state"], "ambiguous_ack")
             elif stage == "send_unknown":
                 saved["unknown_sends"] += 1
-                saved["send_state"] = "unknown"
+                saved["send_state"] = _promote_send_state(saved["send_state"], "unknown")
             elif stage == "send_denied":
-                saved["send_state"] = "denied"
+                saved["send_state"] = _promote_send_state(saved["send_state"], "denied")
             elif stage == "send_failed":
                 saved["send_failed"] = saved.get("send_failed", 0) + 1
-                if saved["send_state"] not in ("unknown", "denied"):
-                    saved["send_state"] = "failed"
+                saved["send_state"] = _promote_send_state(saved["send_state"], "failed")
             elif stage == "completed" and saved["state"] != "completed":
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
@@ -815,9 +835,17 @@ class GroupReplyAdmission:
         if cooldown_seconds <= 0:
             return False
         for turn in reversed(self._current_core_turns(context, instruction, at)):
-            if turn.get("send_state") != "returned" or turn.get("send_returns", 0) <= 0:
+            if turn.get("send_state") in ("denied", "unknown"):
                 continue
-            when = parse_moment(turn.get("returned_at") or turn.get("admitted_at"))
+            delivered = (
+                turn.get("send_returns", 0) > 0
+                or turn.get("ambiguous_sends", 0) > 0
+            )
+            if not delivered:
+                continue
+            when = parse_moment(
+                turn.get("returned_at") or turn.get("ambiguous_at") or turn.get("admitted_at")
+            )
             if when is not None and 0 <= (at - when).total_seconds() < cooldown_seconds:
                 return True
             break

@@ -3785,6 +3785,9 @@ def is_transient_voice_highway_error(error: BaseException) -> bool:
     """
     if isinstance(error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, VoiceAudioTooLargeError)):
         return False
+    from .core_reply import is_ambiguous_onebot_send_error
+    if is_ambiguous_onebot_send_error(error):
+        return False
     detail, retcode = _voice_error_details(error)
     if any(marker in detail for marker in _PERMANENT_VOICE_REJECTION_MARKERS):
         return False

@@ -225,7 +225,25 @@ def _finalize_offer_generated_images(
     delivery["offers"][(tool_name, call_id)] = tuple(artifact_ids)
 
 
+def _review_ledger_for_state(state):
+    if not isinstance(state, dict):
+        return None
+    return state.setdefault(
+        "_generated_image_review_ledger",
+        {"offers": {}, "cache_calls": {}, "cached": {}, "submitted_artifacts": set()},
+    )
+
+
+def _record_review_offer(session, tool_name, call_id, artifact_ids):
+    if not artifact_ids:
+        return
+    ledger = _review_ledger_for_state(getattr(session, "state", None))
+    if ledger is not None:
+        ledger["offers"][(tool_name, call_id)] = tuple(str(a) for a in artifact_ids if a)
+
+
 def offer_generated_images(session, tool_name, call_id, artifact_ids, *, settings=None, denial_code=None):
+    _record_review_offer(session, tool_name, call_id, artifact_ids)
     if not _offer_precheck_passes(session, artifact_ids):
         return
     application = getattr(session, "application", None)
@@ -247,6 +265,7 @@ def offer_generated_images(session, tool_name, call_id, artifact_ids, *, setting
 
 
 async def offer_generated_images_async(session, tool_name, call_id, artifact_ids, *, settings=None):
+    _record_review_offer(session, tool_name, call_id, artifact_ids)
     if not _offer_precheck_passes(session, artifact_ids):
         return
     application = getattr(session, "application", None)
@@ -274,58 +293,180 @@ def _delivery_for_session(session):
     return session.state.setdefault("_generated_image_delivery", {
         "application": session.application, "context": session.context,
         "offers": {}, "cached": {}, "cache_calls": {}, "cached_artifacts": {},
-        "returned_artifacts": set(), "pushed_artifacts": set(),
+        "returned_artifacts": set(), "published_artifacts": set(), "pushed_artifacts": set(),
         "fallback_sent_artifacts": set(), "fallback_sent_locators": set(),
     })
 
 
 def record_auto_generated_images(session, artifact_ids, delivered_indices):
+    delivered = [str(artifact_ids[index]) for index in delivered_indices if artifact_ids[index]]
+    if delivered:
+        ledger = _review_ledger_for_state(getattr(session, "state", None))
+        if ledger is not None:
+            ledger["submitted_artifacts"].update(delivered)
     if _is_private_single_recipient(getattr(session, "context", None)):
         _delivery_for_session(session)["returned_artifacts"].update(
             artifact_ids[index] for index in delivered_indices
         )
 
 
+def _lookup_offer_artifacts(offers, tool_name: str, call_id):
+    """Look up offered artifacts by (tool_name, call_id), falling back to a unique call_id match."""
+    key = (tool_name, call_id)
+    artifacts = offers.get(key)
+    if artifacts:
+        return key, artifacts
+    if not call_id:
+        return key, None
+    matches = [
+        (offer_key, offer_arts)
+        for offer_key, offer_arts in offers.items()
+        if isinstance(offer_key, tuple) and len(offer_key) == 2 and offer_key[1] == call_id and offer_arts
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return key, None
+
+
 def observe_generated_image_cache(event, cached_image):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-    delivery = core.get("_generated_image_delivery") if isinstance(core, dict) else None
-    if delivery is None:
+    if not isinstance(core, dict):
         return
-    key = (cached_image.tool_name, cached_image.tool_call_id)
-    artifacts = delivery["offers"].get(key)
-    if not artifacts:
+    delivery = core.get("_generated_image_delivery")
+    ledger = core.get("_generated_image_review_ledger")
+    has_delivery = isinstance(delivery, dict) and bool(delivery.get("offers"))
+    has_ledger = isinstance(ledger, dict) and bool(ledger.get("offers"))
+    if not has_delivery and not has_ledger:
         return
-    path = Path(cached_image.file_path).resolve()
+    tool_name = getattr(cached_image, "tool_name", None)
+    tool_call_id = getattr(cached_image, "tool_call_id", None)
+    if not isinstance(tool_name, str) or not tool_name:
+        return
+    key, artifacts = (
+        _lookup_offer_artifacts(delivery["offers"], tool_name, tool_call_id)
+        if has_delivery
+        else (None, None)
+    )
+    rev_key, review_artifacts = (
+        _lookup_offer_artifacts(ledger["offers"], tool_name, tool_call_id)
+        if has_ledger
+        else (None, None)
+    )
+    if not artifacts and not review_artifacts:
+        return
+    raw_file_path = getattr(cached_image, "file_path", None)
+    if not isinstance(raw_file_path, (str, Path)) or not str(raw_file_path).strip():
+        return
+    path = Path(raw_file_path).resolve()
     locators = str(path), path.as_uri()
-    if locators in delivery["cached"]:
-        return
-    seen = delivery.setdefault("cache_calls", {}).setdefault(key, [])
-    if len(seen) < len(artifacts) and (isinstance(artifacts, tuple) or len(artifacts) == 1):
-        delivery.setdefault("cached_artifacts", {})[locators] = tuple(artifacts)[len(seen)]
-    seen.append(locators)
-    delivery["cached"][locators] = "pending"
+
+    if has_delivery and artifacts and locators not in delivery["cached"]:
+        seen = delivery.setdefault("cache_calls", {}).setdefault(key, [])
+        if len(seen) < len(artifacts) and (isinstance(artifacts, tuple) or len(artifacts) == 1):
+            delivery.setdefault("cached_artifacts", {})[locators] = tuple(artifacts)[len(seen)]
+        seen.append(locators)
+        delivery["cached"][locators] = "pending"
+
+    if has_ledger and review_artifacts:
+        from .core_reply_media import normalize_media_locator
+
+        seen_rev = ledger.setdefault("cache_calls", {}).setdefault(rev_key, [])
+        if locators not in seen_rev:
+            idx = len(seen_rev)
+            art_id = (
+                tuple(review_artifacts)[idx]
+                if idx < len(review_artifacts)
+                else tuple(review_artifacts)[-1]
+            )
+            seen_rev.append(locators)
+            for raw_loc in locators:
+                norm = normalize_media_locator(raw_loc)
+                if norm:
+                    ledger["cached"][norm] = str(art_id)
+                ledger["cached"][raw_loc] = str(art_id)
 
 
 def observe_generated_image_publication(session, arguments):
-    delivery = session.state.get("_generated_image_delivery")
-    if delivery is not None:
-        published = set(arguments.get("image_ids") or ())
-        if any(published.intersection(artifacts) for artifacts in delivery["offers"].values()):
-            delivery["publication_attempted"] = True
-
-
-def observe_generated_image_send(delivery, message, outcome):
-    if delivery is None:
+    published = {str(item) for item in (arguments.get("image_ids") or ()) if item}
+    if not published:
         return
-    locations = {location for part in getattr(message, "chain", ()) if isinstance(part, Image)
-                 for location in (part.path, part.file) if location}
-    for locators, previous in delivery["cached"].items():
-        if previous != "returned" and locations.intersection(locators):
-            delivery["cached"][locators] = outcome
-            if outcome == "returned":
-                artifact = delivery.get("cached_artifacts", {}).get(locators)
-                if artifact:
-                    delivery.setdefault("returned_artifacts", set()).add(artifact)
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return
+    delivery = state.get("_generated_image_delivery")
+    if isinstance(delivery, dict):
+        offered_all = {
+            str(artifact)
+            for artifacts in delivery["offers"].values()
+            for artifact in (artifacts or ())
+            if artifact
+        }
+        matched = published.intersection(offered_all)
+        if matched:
+            delivery["publication_attempted"] = True
+            delivery.setdefault("published_artifacts", set()).update(matched)
+    ledger = state.get("_generated_image_review_ledger")
+    if isinstance(ledger, dict):
+        offered_rev = {
+            str(artifact)
+            for artifacts in ledger["offers"].values()
+            for artifact in (artifacts or ())
+            if artifact
+        }
+        matched_rev = published.intersection(offered_rev)
+        if matched_rev:
+            ledger.setdefault("submitted_artifacts", set()).update(matched_rev)
+
+
+def observe_generated_image_send(delivery, message, outcome, *, state=None) -> bool:
+    ledger = state.get("_generated_image_review_ledger") if isinstance(state, dict) else None
+    if delivery is None and not isinstance(ledger, dict):
+        return False
+    from .core_reply_media import normalize_media_locator
+
+    locations: set[str] = set()
+    for part in getattr(message, "chain", ()):
+        if not isinstance(part, Image):
+            continue
+        for attr in ("path", "file", "url"):
+            location = getattr(part, attr, None)
+            if isinstance(location, str) and location:
+                locations.add(location)
+                norm = normalize_media_locator(location)
+                if norm:
+                    locations.add(norm)
+    if not locations:
+        return False
+    matched = False
+    if isinstance(delivery, dict):
+        for locators, previous in delivery["cached"].items():
+            if previous == "returned":
+                continue
+            cached_keys = set(locators)
+            for loc in locators:
+                norm = normalize_media_locator(loc)
+                if norm:
+                    cached_keys.add(norm)
+            if locations.intersection(cached_keys):
+                matched = True
+                delivery["cached"][locators] = outcome
+                if outcome == "returned":
+                    artifact = delivery.get("cached_artifacts", {}).get(locators)
+                    if artifact:
+                        delivery.setdefault("returned_artifacts", set()).add(artifact)
+    if isinstance(ledger, dict):
+        cached_map = ledger.get("cached") or {}
+        submitted = ledger.setdefault("submitted_artifacts", set())
+        for loc in locations:
+            art_id = cached_map.get(loc)
+            if art_id:
+                if outcome in {"returned", "ambiguous_ack"}:
+                    if str(art_id) not in submitted:
+                        matched = True
+                    submitted.add(str(art_id))
+                else:
+                    matched = True
+    return matched
 
 
 async def remember_returned_generated_images(event):
@@ -526,7 +667,7 @@ async def _try_auto_fallback_pending_images(event, core, delivery, *, event_ref:
     try:
         send_result = await send_fn(outbound)
     except Exception as error:
-        from .core_reply import is_definite_platform_rejection
+        from .core_reply import is_ambiguous_onebot_send_error, is_definite_platform_rejection
         if is_definite_platform_rejection(error):
             if "send_failed" in core:
                 core["send_failed"] += 1
@@ -540,6 +681,25 @@ async def _try_auto_fallback_pending_images(event, core, delivery, *, event_ref:
                 type(error).__name__,
             )
             return "failed", f"send_rejected:{type(error).__name__}"
+        if is_ambiguous_onebot_send_error(error):
+            core["send_ambiguous_ack"] = core.get("send_ambiguous_ack", 0) + 1
+            observe_generated_image_send(delivery, outbound, "ambiguous_ack")
+            for locators, _path, _artifact in selected:
+                if delivery["cached"].get(locators) != "returned":
+                    delivery["cached"][locators] = "ambiguous_ack"
+            record_qq = core.get("_record_qq_send")
+            if callable(record_qq):
+                try:
+                    record_qq(None, had_record=False)
+                except TypeError:
+                    record_qq()
+            delivery["reported"] = True
+            logger.warning(
+                "[CompanionV2][image] stage=delivery_fallback event_ref=%s outcome=ambiguous_ack error_type=%s",
+                event_ref,
+                type(error).__name__,
+            )
+            return "ambiguous_ack", f"send_ambiguous_ack:{type(error).__name__}"
         if "send_unknown" in core:
             core["send_unknown"] += 1
         observe_generated_image_send(delivery, outbound, "unknown")
@@ -620,13 +780,25 @@ async def complete_generated_image_delivery(event, response, *, runner):
         return
     event_ref = (core.get("prepared") or {}).get("event_ref", "unknown")
     reason = "direct"
+    if (
+        "ambiguous_ack" in outcomes
+        and not ({"unknown", "started"} & outcomes)
+        and not core.get("send_unknown")
+    ):
+        delivery["reported"] = True
+        logger.info(
+            "[CompanionV2][image] stage=delivery event_ref=%s state=ambiguous_ack reason=%s",
+            event_ref,
+            reason,
+        )
+        return
     if "unknown" in outcomes or "started" in outcomes or core.get("send_unknown"):
         status, notice = "unknown", "图片已生成，发送结果暂时无法确认。"
     elif "failed" in outcomes:
         status, notice = "failed", "图片已生成，但平台发送失败。"
     elif outcomes:
         fb_status, reason = await _try_auto_fallback_pending_images(event, core, delivery, event_ref=event_ref)
-        if fb_status == "fallback_sent":
+        if fb_status in {"fallback_sent", "ambiguous_ack"}:
             return
         if fb_status == "suppressed":
             delivery["reported"] = True
