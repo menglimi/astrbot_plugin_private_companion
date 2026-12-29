@@ -25,7 +25,7 @@
 .setup-progress > li:not(.setup-progress-group).current { color: var(--ink); font-weight: 700; }
 .setup-progress > li:not(.setup-progress-group).complete { color: var(--green, var(--t-ok-ink)); }
 .setup-progress-marker { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--line-strong); border-radius: 50%; color: inherit; font-size:var(--fs-micro); font-variant-numeric: tabular-nums; }
-.setup-progress > li:not(.setup-progress-group).current .setup-progress-marker { border-color: var(--accent); color: var(--accent); }
+.setup-progress > li:not(.setup-progress-group).current .setup-progress-marker { border-color: var(--accent); color: var(--t-accent-ink); }
 .setup-progress > li:not(.setup-progress-group).complete .setup-progress-marker { border-color: currentColor; }
 .setup-content { grid-column: 2; grid-row: 2; min-width: 0; max-width:780px; }
 .setup-stage { min-width: 0; padding:0 0 var(--sp-5); }
@@ -2585,7 +2585,7 @@
 .setup-progress-btn > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .setup-progress li.setup-progress-step.current { color: var(--t-text-strong); font-weight: 700; }
 .setup-progress li.setup-progress-step.current .setup-progress-btn { background: var(--t-accent-quiet); border-color: color-mix(in srgb, var(--t-accent) 32%, transparent); }
-.setup-progress li.setup-progress-step.current .setup-progress-marker { border-color: var(--t-accent); color: var(--t-accent); }
+.setup-progress li.setup-progress-step.current .setup-progress-marker { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .setup-progress li.setup-progress-step.complete .setup-progress-marker { border-color: var(--t-ok); color: var(--t-ok-ink); background: var(--t-ok-quiet); }
 
 .setup-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: var(--sp-2) 0; }
@@ -2817,6 +2817,11 @@
   }
   .setup-progress li.setup-progress-step.complete .setup-progress-btn {
     border-color: color-mix(in srgb, var(--t-ok) 38%, var(--t-line));
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .setup-progress-btn {
+    min-height: 44px;
   }
 }
 @media (max-width: 600px) {

@@ -616,22 +616,35 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     return None
 
 
-def _template_list_items(raw: dict[str, Any]) -> dict[str, Any]:
-    """Flatten ``templates.<name>.items`` of a template_list node into leaf children.
+def _template_list_aliases(raw: dict[str, Any]) -> list[str]:
+    """Harvest visible template names and subfield keys/labels into parent search aliases."""
+    aliases: list[str] = []
+    seen: set[str] = set()
 
-    template_list rows render these subfields in the host config UI, so they are
-    the real searchable leaves; on duplicate keys across templates the first wins.
-    """
-    items: dict[str, Any] = {}
+    def _add(text: Any) -> None:
+        if not isinstance(text, str):
+            return
+        val = text.strip()
+        if val and val not in seen:
+            seen.add(val)
+            aliases.append(val)
+
     templates = raw.get("templates")
     if not isinstance(templates, dict):
-        return items
+        return aliases
     for template in templates.values():
-        if not isinstance(template, dict) or not isinstance(template.get("items"), dict):
+        if not isinstance(template, dict) or template.get("invisible") is True:
             continue
-        for child_key, child_raw in template["items"].items():
-            items.setdefault(child_key, child_raw)
-    return items
+        _add(template.get("name"))
+        items = template.get("items")
+        if not isinstance(items, dict):
+            continue
+        for child_key, child_raw in items.items():
+            if not isinstance(child_raw, dict) or child_raw.get("invisible") is True:
+                continue
+            _add(child_raw.get("description") or child_raw.get("title"))
+            _add(child_key)
+    return aliases
 
 
 def _walk_schema_leaves(
@@ -669,19 +682,6 @@ def _walk_schema_leaves(
                 out=out,
             )
             continue
-        if field_type == "template_list":
-            template_items = _template_list_items(raw)
-            if template_items:
-                _walk_schema_leaves(
-                    template_items,
-                    prefix=path,
-                    section=current_section,
-                    section_title=str(raw.get("description") or raw.get("title") or key),
-                    section_hint=str(raw.get("hint") or section_hint or ""),
-                    expose_invisible_sections=expose_invisible_sections,
-                    out=out,
-                )
-                continue
         entry: dict[str, Any] = {
             "path": path,
             "section": current_section,
@@ -703,6 +703,10 @@ def _walk_schema_leaves(
             for opt in raw_options:
                 if isinstance(opt, str) and opt.strip() and opt.strip() not in aliases:
                     aliases.append(opt.strip())
+        if field_type == "template_list":
+            for alias in _template_list_aliases(raw):
+                if alias not in aliases:
+                    aliases.append(alias)
         meta = resolve_plugin_config_meta(path)
         if meta is not None:
             if meta.aliases:
@@ -759,29 +763,25 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
                 next_title = str(raw.get("description") or raw.get("title") or key)
                 visit(raw["items"], path, next_group, next_title)
                 continue
-            if field_type == "template_list":
-                template_items = _template_list_items(raw)
-                if template_items:
-                    if not group_id:
-                        next_group, next_title = _live_group(key) if ext_id == "live" else ("general", "基本设置")
-                    else:
-                        next_group, next_title = group_id, group_title
-                    visit(template_items, path, next_group, next_title)
-                    continue
             if "type" not in raw:
                 continue
             if not group_id:
                 gid, gtitle = _live_group(key) if ext_id == "live" else ("general", "基本设置")
             else:
                 gid, gtitle = group_id, group_title
-            items.append({
+            item_entry: dict[str, Any] = {
                 "path": path,
                 "group": gid,
                 "group_title": gtitle,
                 "label": str(raw.get("description") or raw.get("title") or key),
                 "hint": str(raw.get("hint") or ""),
                 "type": str(field_type or "string"),
-            })
+            }
+            if field_type == "template_list":
+                tpl_aliases = _template_list_aliases(raw)
+                if tpl_aliases:
+                    item_entry["aliases"] = tpl_aliases
+            items.append(item_entry)
 
     visit(schema, "", "", "")
     return items

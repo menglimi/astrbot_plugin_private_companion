@@ -716,7 +716,7 @@ const THIRD_PARTY = {
   hint_dismissed: false,
 };
 
-test("memory companion hint keeps third_party_unmanaged state, never warns, and shows external memory name", () => {
+test("memory companion hint keeps third_party_unmanaged out of install banners and explains coexistence", () => {
   const {hint} = hintHarness();
   const seeded = hint.seed(THIRD_PARTY);
   assert.equal(seeded.state, "third_party_unmanaged");
@@ -728,12 +728,12 @@ test("memory companion hint keeps third_party_unmanaged state, never warns, and 
   assert.equal(hint.shouldShowBanner(seeded), false);
   assert.equal(hint.renderCard(THIRD_PARTY, { compact: true, allowDismiss: true, context: "home" }), "");
 
-  // Where the status card is shown explicitly (setup step / ready hub), it is an info-style ok card.
+  // Show a coexistence warning in setup without recommending a second plugin.
   const card = hint.renderCard(THIRD_PARTY, { allowDismiss: true, showWhenConnected: true, context: "setup-step-3" });
-  assert.match(card, /mc-hint-card is-ok/);
+  assert.match(card, /mc-hint-card is-warn/);
   assert.match(card, /data-mc-hint-state="third_party_unmanaged"/);
-  assert.match(card, /已检测到第三方记忆插件〈LivingMemory〉接管/);
-  assert.match(card, /第三方接管/);
+  assert.match(card, /LivingMemory/);
+  assert.match(card, /第三方并行未托管/);
   assert.doesNotMatch(card, /当前仅启用轻量内置记忆/);
   assert.doesNotMatch(card, /强烈建议安装/);
   assert.doesNotMatch(card, /data-mc-hint-action="dismiss-permanent"/);

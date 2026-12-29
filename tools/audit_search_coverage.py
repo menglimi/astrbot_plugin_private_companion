@@ -63,24 +63,6 @@ def _independent_walk_leaves(
                 )
             )
             continue
-        if raw.get("type") == "template_list" and isinstance(raw.get("templates"), dict):
-            template_items: dict[str, Any] = {}
-            for template in raw["templates"].values():
-                if not isinstance(template, dict) or not isinstance(template.get("items"), dict):
-                    continue
-                for child_key, child_raw in template["items"].items():
-                    template_items.setdefault(child_key, child_raw)
-            if template_items:
-                leaves.extend(
-                    _independent_walk_leaves(
-                        template_items,
-                        dotted,
-                        require_type=require_type,
-                        expose_invisible_sections=expose_invisible_sections,
-                        root_section=current_section,
-                    )
-                )
-                continue
         if require_type and "type" not in raw:
             continue
         leaves.append({"path": dotted, "type": str(raw.get("type") or "string")})

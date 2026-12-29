@@ -897,7 +897,12 @@ window.CompanionSetup = (() => {
         context,
       });
     }
-    const connected = info.state === "connected" || info.state === "external_other" || info.state === "third_party_unmanaged";
+    if (info.state === "third_party_unmanaged") {
+      const name = info.external_name || "第三方记忆插件";
+      const summary = `检测到第三方记忆插件〈${name}〉并行运行；当前内置记忆仍在注入，无需安装「${info.display_name || "我会牢牢记住你"}」，请在「事实与经历 → 整理策略」将记忆归属模式设为 external_passthrough。`;
+      return `<section class="mc-hint-card is-warn" data-mc-hint-card data-mc-hint-state="${escape(info.state)}"><div class="mc-hint-head"><strong class="mc-hint-title">检测到第三方记忆插件并行未托管</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
+    }
+    const connected = info.state === "connected" || info.state === "external_other";
     const summary = connected
       ? (info.state === "third_party_unmanaged"
         ? `已检测到第三方记忆插件〈${info.external_name || "第三方记忆插件"}〉接管，长期记忆由它提供。`
@@ -1784,7 +1789,9 @@ window.CompanionSetup = (() => {
     if (mountGeneration !== activeGeneration) return;
     profileState = latest;
     profileSelected = new Set();
+    for (const name of Object.keys(changes)) delete profileFieldDrafts[name];
     notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
+    return true;
   }
 
   async function saveModelTask(kind) {
@@ -2045,6 +2052,7 @@ window.CompanionSetup = (() => {
     render();
     try {
       let initDeferred = false;
+      let preservedActionNotice = "";
       if (action === "confirm-binding") {
         const result = await api("POST", "/binding/confirm", {});
         await refreshDirectoryQuietly();
@@ -2114,8 +2122,9 @@ window.CompanionSetup = (() => {
           }
         }
         if (!initDeferred && action === "complete-step" && ["knowledge", "relationships"].includes(step)) {
-          await saveProfileDraft({ifChanged: true});
+          const saved = await saveProfileDraft({ifChanged: true});
           if (mountGeneration !== activeGeneration || currentStep() !== step) return;
+          if (saved) preservedActionNotice = notice;
         }
         if (!initDeferred && action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
@@ -2203,10 +2212,11 @@ window.CompanionSetup = (() => {
         fallbackModelTouched = false;
         visionModelDraft = "";
         visionModelTouched = false;
-        if (result.ready && !initDeferred && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        if (result.ready && !preservedActionNotice && !initDeferred && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
         const preservedDeferredNotice = initDeferred ? notice : "";
         await loadStepData(result);
         if (preservedDeferredNotice) notice = preservedDeferredNotice;
+        else if (preservedActionNotice && !notice) notice = preservedActionNotice;
         render();
         if (result?.proactive_test?.state === "started") void watchProactive();
       }
@@ -2397,6 +2407,15 @@ window.CompanionSetup = (() => {
         if (disabled) saveBtn.setAttribute?.("disabled", "");
         else saveBtn.removeAttribute?.("disabled");
       }
+      return;
+    }
+    if (event.target.dataset?.profileField) {
+      profileFieldDrafts[event.target.dataset.profileField] = event.target.value;
+      return;
+    }
+    if (event.target.dataset?.profileSupplement !== undefined) {
+      const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
+      profileSupplement[target] = event.target.value;
       return;
     }
   }

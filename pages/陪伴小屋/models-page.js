@@ -8313,6 +8313,7 @@ window.CompanionModelsPage = (() => {
   }
   function imageSchemaBlock(i, config = null) {
     if (!imageSchema?.sd_webui || !config?.sd_webui) return "";
+    const disabled = Boolean(i.configSaving || i.configLoading || i.endpointTesting);
     const active = imageSchemaKinds(i);
     const ordered = active.includes("sd_webui") ? ["sd_webui"] : [];
     const probe = i.localProbes?.sd_webui;
@@ -8341,7 +8342,7 @@ window.CompanionModelsPage = (() => {
           ?? config.sd_webui.parameters?.[name] ?? spec.default ?? "";
         const attrs = `${spec.min !== undefined ? ` min="${spec.min}"` : ""}${spec.max !== undefined ? ` max="${spec.max}"` : ""}${spec.step !== undefined ? ` step="${spec.step}"` : spec.kind === "integer" ? ' step="1"' : ""}`;
         if (spec.kind === "boolean") {
-          return `<label class="model-img-field model-img-inline"><span>${esc(spec.label || name)}</span><span><input type="checkbox" data-img-config-field="${esc(fieldPath)}"${current ? " checked" : ""}><code>${esc(name)}</code></span></label>`;
+          return `<label class="model-img-field model-img-inline"><span>${esc(spec.label || name)}</span><span><input type="checkbox" data-img-config-field="${esc(fieldPath)}"${disabled ? " disabled" : ""}${current ? " checked" : ""}><code>${esc(name)}</code></span></label>`;
         }
         const liveChoices = probedLists[name];
         if (Array.isArray(liveChoices) && liveChoices.length) {
@@ -8353,18 +8354,22 @@ window.CompanionModelsPage = (() => {
             ...liveChoices.map(choice => `<option value="${esc(choice)}"${curStr === choice ? " selected" : ""}>${esc(choice)}</option>`),
             ...(curStr && !hasCur ? [`<option value="${esc(curStr)}" selected>${esc(curStr)}（已填）</option>`] : []),
           ].join("");
-          return `<label class="model-img-field"><span>${esc(spec.label || name)} <em class="model-img-probed-pill">实时探测</em></span><select data-img-config-field="${esc(fieldPath)}">${opts}</select><small><code>${esc(name)}</code></small></label>`;
+          return `<label class="model-img-field"><span>${esc(spec.label || name)} <em class="model-img-probed-pill">实时探测</em></span><select data-img-config-field="${esc(fieldPath)}"${disabled ? " disabled" : ""}>${opts}</select><small><code>${esc(name)}</code></small></label>`;
         }
-        if (spec.kind === "select") return `<label class="model-img-field"><span>${esc(spec.label || name)}</span><select data-img-config-field="${esc(fieldPath)}">${(spec.choices || []).map(choice => `<option value="${esc(choice)}"${current === choice ? " selected" : ""}>${esc(choice)}</option>`).join("")}</select><code>${esc(name)}</code></label>`;
+        if (spec.kind === "select") return `<label class="model-img-field"><span>${esc(spec.label || name)}</span><select data-img-config-field="${esc(fieldPath)}"${disabled ? " disabled" : ""}>${(spec.choices || []).map(choice => `<option value="${esc(choice)}"${current === choice ? " selected" : ""}>${esc(choice)}</option>`).join("")}</select><code>${esc(name)}</code></label>`;
         const type = spec.kind === "integer" || spec.kind === "number" ? "number" : "text";
-        return imageConfigField(spec.label || name, fieldPath, current, type, attrs, `<code>${esc(name)}</code>`);
+        return imageConfigField(spec.label || name, fieldPath, current, type, attrs, `<code>${esc(name)}</code>`, disabled);
       };
       const forms = [...groups].map(([group, fields]) => {
         const content = `<div class="model-img-route-grid">${fields.map(renderField).join("")}</div>`;
         if (["hires", "inpaint", "extensions"].includes(group)) {
-          return `<details class="model-img-subpanel"><summary>${groupLabels[group] || esc(group)}</summary>${content}</details>`;
+          const subId = `models.image-sd-subpanel:${operation}:${group}`;
+          const openAttr = window.CompanionCollapsibleState?.openAttr
+            ? window.CompanionCollapsibleState.openAttr(subId, false)
+            : "";
+          return `<details class="model-img-subpanel" data-collapsible-id="${esc(subId)}"${openAttr}><summary>${esc(groupLabels[group] || group)}</summary>${content}</details>`;
         }
-        return `<fieldset class="model-schema-group"><legend>${groupLabels[group] || esc(group)}</legend>${content}</fieldset>`;
+        return `<fieldset class="model-schema-group"><legend>${esc(groupLabels[group] || group)}</legend>${content}</fieldset>`;
       }).join("");
       return forms ? `<section class="model-schema-provider"><h4>${esc(entry.label || kind)}</h4>${forms}</section>` : "";
     }).join("");
@@ -10056,6 +10061,9 @@ window.CompanionModelsPage = (() => {
     const el = event?.target;
     if (!el || String(el.tagName || "").toUpperCase() !== "DETAILS") return;
     if (!el.matches?.(DETAILS_REVEAL_SELECTOR)) return;
+    if (el.dataset?.collapsibleId || el.getAttribute?.("data-collapsible-id")) {
+      window.CompanionCollapsibleState?.syncElement?.(el);
+    }
     if (el.open) {
       el.classList?.add?.("is-just-opened");
     } else {
@@ -10620,6 +10628,7 @@ window.CompanionModelsPage = (() => {
       return;
     }
     if (event.type === "dragleave") {
+      if (event.relatedTarget && zone.contains?.(event.relatedTarget)) return;
       zone.classList?.remove?.("is-dragover");
       return;
     }

@@ -305,6 +305,31 @@ class LocalProbeServerTests(unittest.IsolatedAsyncioTestCase):
                 url2, key2, _ = api._resolved_local_connection("comfyui", {"base_url": "http://192.168.1.99:8188"})
                 self.assertEqual(url2, "http://192.168.1.99:8188")
                 self.assertEqual(key2, "", "must NEVER forward saved API key to a different unsaved URL")
+
+                url3, key3, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": ""}
+                )
+                self.assertEqual(url3, "http://127.0.0.1:8188")
+                self.assertEqual(key3, "", "explicit empty api_key override must NOT resurrect saved API key")
+
+                url4, key4, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": "   "}
+                )
+                self.assertEqual(url4, "http://127.0.0.1:8188")
+                self.assertEqual(key4, "", "explicit whitespace api_key override must NOT resurrect saved API key")
+
+                url5, key5, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "clear_api_key": True}
+                )
+                self.assertEqual(url5, "http://127.0.0.1:8188")
+                self.assertEqual(key5, "", "explicit clear_api_key=True must NOT resurrect saved API key")
+
+                url6, key6, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": "override-secret-key"}
+                )
+                self.assertEqual(url6, "http://127.0.0.1:8188")
+                self.assertEqual(key6, "override-secret-key")
+
                 current = api.output_configuration()
                 draft = current["settings"]["comfyui"]
                 draft["clear_api_key"] = True

@@ -331,7 +331,7 @@ window.CompanionQuickstartWizard = (() => {
       state.ecosystem.memory = { state: "ok", label: `已连接就绪 · ${extName}`, detail: extName };
     } else if (mc?.state === "third_party_unmanaged") {
       const extName = mc.external_name || "第三方记忆插件";
-      state.ecosystem.memory = { state: "ok", label: `第三方接管 · ${extName}`, detail: extName };
+      state.ecosystem.memory = { state: "warn", label: `检测到并行 · ${extName}`, detail: extName };
     } else if (mc?.state === "disabled") {
       state.ecosystem.memory = { state: "warn", label: "已安装但未启用", detail: "" };
     } else if (mc?.state === "bridge_disabled") {

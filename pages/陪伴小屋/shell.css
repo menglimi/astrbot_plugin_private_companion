@@ -948,6 +948,15 @@
   .shell-panel-head { padding: var(--sp-3); gap: var(--sp-2); }
   .shell-panel-head p { font-size: var(--fs-micro); }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .shell-panel-head .reply-diagnostics-link,
+  .shell-panel-head .shell-panel-secondary-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+  }
+}
 @media (max-width: 720px) {
   .shell-panel-head {
     flex-wrap: wrap;

@@ -434,12 +434,12 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
 
     def test_template_list_children_are_searchable_in_the_static_catalog(self):
         catalog = build_static_cold_search_catalog()
-        paths = {item["path"] for item in catalog["plugin_config"]}
+        aliases = {item["path"]: item.get("aliases", []) for item in catalog["plugin_config"]}
         fields = {"extension_id", "role_id", "user_id", "window_id"}
-        self.assertTrue({f"cep_v2_activity_grants.{field}" for field in fields}.issubset(paths))
-        self.assertNotIn("cep_v2_activity_grants", paths)
+        self.assertTrue(fields.issubset(aliases["cep_v2_activity_grants"]))
         live = next(item for item in catalog["native_extensions"] if item["id"] == "live")
-        self.assertIn("l2d_hotkeys.hotkey_id", {item["path"] for item in live["items"]})
+        hotkeys = next(item for item in live["items"] if item["path"] == "l2d_hotkeys")
+        self.assertIn("hotkey_id", hotkeys["aliases"])
 
     def test_tier1_static_cold_catalog_fresh_and_secret_free(self) -> None:
         # Must stay in sync with tools/sync_framework_page.py --check

@@ -425,7 +425,7 @@ window.CompanionNativeExtensionPanel = (() => {
       if (kind === "template_list") {
         const templateNames = Object.keys(field.templates || {}), rows = Array.isArray(value) ? value : [];
         const templateSelector = templateNames.length > 1 ? `<select aria-label="新增条目类型" data-native-template-kind="${escape(keyOf(path))}">${templateNames.map(name => `<option value="${escape(name)}">${escape(field.templates[name].name || name)}</option>`).join("")}</select>` : "";
-        return `<fieldset class="native-extension-templates" data-native-field-label="${escape(title)}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
+        return `<fieldset class="native-extension-templates" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
           const templateName = field.templates?.[row.__template_key] ? row.__template_key : templateNames[0];
           const template = field.templates?.[templateName] || {items:{}};
           return `<section class="native-extension-template"><header><strong>${escape(row.name || template.name || "条目")} <span>${index + 1}</span></strong><button class="button small" type="button" data-native-remove="${escape(keyOf([...path, index]))}" aria-label="移除第 ${index + 1} 个${escape(title)}">移除</button></header>${Object.entries(template.items || {}).map(([child, descriptor]) =>
