@@ -571,18 +571,12 @@ class SoulWebAPI:
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 now = application.now()
                 # Strictly pure read-only: ZERO SQLite writes on GET.
-                profile, revision, _store_token, needs_refresh = store.preview_for_persona(
-                    owner_key, persona_text, role_id=effective_role_id, observed_at=now,
-                )
                 profile_enabled, cfg_rev = read_soul_profile_config_state(
                     getattr(application, "configuration", None), context,
                 )
-                edit_token = self._api_edit_token(
-                    owner_key,
-                    profile,
-                    revision,
-                    profile_enabled=profile_enabled,
-                    config_revision=cfg_rev,
+                profile, revision, edit_token, needs_refresh = store.preview_for_persona(
+                    owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                    profile_enabled=profile_enabled, config_revision=cfg_rev,
                 )
                 return self._profile_payload(
                     profile,
@@ -669,16 +663,10 @@ class SoulWebAPI:
                             observed_at=now,
                         ))
                         if reserved.replayed:
-                            cur_profile, cur_rev, _, _ = store.preview_for_persona(
-                                owner_key, persona_text, role_id=effective_role_id, observed_at=now,
-                            )
                             cur_enabled, cur_cfg_rev = read_soul_profile_config_state(configuration, context)
-                            cur_token = self._api_edit_token(
-                                owner_key,
-                                cur_profile,
-                                cur_rev,
-                                profile_enabled=cur_enabled,
-                                config_revision=cur_cfg_rev,
+                            cur_profile, cur_rev, cur_token, _ = store.preview_for_persona(
+                                owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                                profile_enabled=cur_enabled, config_revision=cur_cfg_rev,
                             )
                             return self._profile_payload(
                                 cur_profile,
@@ -705,7 +693,8 @@ class SoulWebAPI:
                             "soul profile was updated concurrently; refresh and retry",
                         )
 
-                    if updates or not has_enabled_update:
+                    wrote_profile = bool(updates) or not has_enabled_update
+                    if wrote_profile:
                         profile, revision, _ = store.update_manual_checked(
                             owner_key,
                             updates,
@@ -741,7 +730,7 @@ class SoulWebAPI:
 
                     next_token = self._api_edit_token(
                         owner_key,
-                        profile,
+                        profile if wrote_profile else current_profile,
                         revision,
                         profile_enabled=profile_enabled,
                         config_revision=cfg_rev,

@@ -1048,6 +1048,8 @@ class PersonaSoulProfileStore:
         *,
         role_id: str = "",
         observed_at: datetime | None = None,
+        profile_enabled: bool | None = None,
+        config_revision: int | None = None,
     ) -> tuple[PersonaSoulProfile, int, str, bool]:
         """Pure read-only projection for ``GET /soul/profile`` (strictly 0 SQLite writes).
 
@@ -1058,7 +1060,11 @@ class PersonaSoulProfileStore:
         normalized = normalize_persona_text(persona_text)
         current_hash = persona_text_hash(normalized)
         found = self.get_with_revision(owner_key)
-        if found is None:
+        stored, revision = found if found is not None else (None, 0)
+        version_key = soul_profile_edit_token(
+            owner_key, stored, revision, profile_enabled=profile_enabled, config_revision=config_revision,
+        )
+        if stored is None:
             compiled_card = self._lookup_compiled_card(
                 owner_key,
                 current_hash,
@@ -1071,13 +1077,10 @@ class PersonaSoulProfileStore:
                 observed_at=observed_at,
                 compiled_card=compiled_card,
             )
-            token = soul_profile_edit_token(owner_key, None, 0)
-            return preview, 0, token, bool(normalized)
+            return preview, 0, version_key, bool(normalized)
 
-        stored, revision = found
-        token = soul_profile_edit_token(owner_key, stored, revision)
         if stored.manual_override_lock:
-            return stored, revision, token, False
+            return stored, revision, version_key, False
         effective_role_id = role_id or stored.role_id
         if not normalized or stored.persona_hash == current_hash:
             if stored.source == "heuristic":
@@ -1097,8 +1100,8 @@ class PersonaSoulProfileStore:
                     )
                     if not normalized and stored.persona_hash:
                         upgraded = replace(upgraded, persona_hash=stored.persona_hash)
-                    return upgraded, revision, token, True
-            return stored, revision, token, False
+                    return upgraded, revision, version_key, True
+            return stored, revision, version_key, False
         compiled_card = self._lookup_compiled_card(
             owner_key,
             current_hash,
@@ -1111,7 +1114,7 @@ class PersonaSoulProfileStore:
             observed_at=observed_at,
             compiled_card=compiled_card,
         )
-        return preview, revision, token, True
+        return preview, revision, version_key, True
 
     def save_checked(
         self,
