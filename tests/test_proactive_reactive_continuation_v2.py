@@ -307,14 +307,15 @@ class ReactiveContinuationWireAndProviderTests(NativeFixture, unittest.IsolatedA
         self.assertIn("【角色稳定档案】", wire.messages[0]["content"])
         self.assertEqual(wire.messages[1], {"role": "user", "content": "嗨"})
         self.assertEqual(wire.messages[2], {"role": "assistant", "content": "在呢"})
-        self.assertEqual(wire.messages[3], {"role": "user", "content": "刚才在听一张老唱片"})
-        self.assertEqual(wire.messages[4], {"role": "assistant", "content": "哪一张呀？"})
+        self.assertIn("[Begin Dialogs End]", wire.messages[3]["content"])
+        self.assertEqual(wire.messages[5], {"role": "user", "content": "刚才在听一张老唱片"})
+        self.assertEqual(wire.messages[6], {"role": "assistant", "content": "哪一张呀？"})
         # When trailing history ends on user, merge ephemeral tail onto trailing user turn
         # instead of fabricating synthetic "（……）" assistant turns that models may imitate.
-        self.assertEqual(len(wire.messages), 6)
-        self.assertEqual(wire.messages[5]["role"], "user")
-        self.assertTrue(wire.messages[5]["content"].startswith("还没来得及说名字\n\n<proactive_moment>"))
-        self.assertTrue(wire.messages[5]["content"].endswith("</proactive_moment>"))
+        self.assertEqual(len(wire.messages), 8)
+        self.assertEqual(wire.messages[-1]["role"], "user")
+        self.assertTrue(wire.messages[-1]["content"].startswith("还没来得及说名字\n\n<proactive_moment>"))
+        self.assertTrue(wire.messages[-1]["content"].endswith("</proactive_moment>"))
         self.assertFalse(any("（……）" in str(m.get("content", "")) for m in wire.messages))
         self.assertNotIn("JSON", wire.messages[0]["content"])
 

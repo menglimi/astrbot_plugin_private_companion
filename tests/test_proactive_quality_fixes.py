@@ -185,13 +185,14 @@ class ProactiveBeginDialogsTests(unittest.TestCase):
 
         wire = build_wire(ModelEnvelope(shared_req, "", 512, "tok-1"))
         _assert_strict_alternation(self, wire.messages)
-        # system + 6 example turns + 2 history turns + 1 trailing proactive user doc = 10
-        self.assertEqual(len(wire.messages), 10)
+        # system + 6 examples + 2 boundary turns + 2 history turns + proactive tail
+        self.assertEqual(len(wire.messages), 12)
+        self.assertIn("[Begin Dialogs End]", wire.messages[7]["content"])
         self.assertEqual(wire.messages[1], {"role": "user", "content": "好困啊"})
         self.assertEqual(wire.messages[2], {"role": "assistant", "content": "困"})
         self.assertEqual(wire.messages[4], {"role": "assistant", "content": "刚练完琴\n手腕酸死了想偷懒"})
-        self.assertEqual(wire.messages[7], {"role": "user", "content": "刚回来"})
-        self.assertEqual(wire.messages[8], {"role": "assistant", "content": "嗯，歇会儿"})
+        self.assertEqual(wire.messages[9], {"role": "user", "content": "刚回来"})
+        self.assertEqual(wire.messages[10], {"role": "assistant", "content": "嗯，歇会儿"})
 
         # Also verify assistant-only history after begin_dialogs stays strictly alternating.
         shared_asst_only = apply_cache_sharing(
