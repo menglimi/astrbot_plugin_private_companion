@@ -332,6 +332,26 @@ class CepV25PureDomainTests(IsolatedAsyncioTestCase):
         self.assertEqual(summary2["extensions"][0]["status"], "incompatible")
         self.assertEqual(len(summary2["extensions"][0]["issues"]), 2)
 
+    async def test_reused_activity_session_is_local_to_its_conversation(self):
+        bus = ActivityEventBus()
+        self.addCleanup(bus.close)
+        session = {"extension_id": "ext_game", "domain": "game", "session_id": "round-1"}
+        for first, second in (
+            ({"window_id": "w1"}, {"window_id": "w2"}),
+            ({"user_id": "u1", "role_id": "r1"}, {"user_id": "u2", "role_id": "r1"}),
+            ({"user_id": "u1", "role_id": "r1"}, {"user_id": "u1", "role_id": "r2"}),
+        ):
+            with self.subTest(first=first, second=second):
+                bus.publish(**session, **first, phase="start", summary="第一局")
+                await bus.apublish(**session, **second, phase="start", summary="第二局")
+                self.assertEqual(len(bus.list_active_activities()), 2)
+                bus.publish(**session, **first, phase="update", summary="第一局更新")
+                await bus.apublish(**session, **first, phase="end")
+                remaining = bus.list_active_activities(**second)
+                self.assertEqual([item["summary"] for item in remaining], ["第二局"])
+                bus.publish(**session, **second, phase="end")
+                self.assertEqual(bus.list_active_activities(), [])
+
     async def test_activity_event_bus_lifecycle_consumer_expiry_and_hot_reload(self):
         bus = ActivityEventBus()
         seen_events: list[dict] = []
@@ -2750,6 +2770,13 @@ class CepV25HostAdapterAndHttpTests(IsolatedAsyncioTestCase):
             user_id=grant_rw["user_id"],
         )
         self.assertTrue(rw_star_res["ok"], rw_star_res)
+        ended = await self.api.apublish_activity_event(
+            extension_id="ext_ro_star_r6", extension_token=tok_ro_star,
+            domain="game", phase="end", session_id="rw-star-1",
+            user_id=grant_rw["user_id"], role_id=grant_rw["role_id"],
+        )
+        self.assertTrue(ended["ok"], ended)
+        self.assertEqual(self.api.activity_events.list_active_activities(window_id=grant_rw["window_id"]), [])
 
         # 3. Reloaded Star registering contributions/panels/services BEFORE register_extension() keeps fresh resources!
         old_star = object()

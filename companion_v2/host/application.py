@@ -775,6 +775,9 @@ class CompanionApplication:
             else:
                 cleared["image_narration_window_captions"] = len(window_captions)
                 window_captions.clear()
+        clear_vision = getattr(self, "clear_extension_vision_cache", None)
+        if callable(clear_vision):
+            cleared["cep_vision_captions"] = clear_vision()
         reports = getattr(getattr(self, "diagnostics", None), "_reports", None)
         if isinstance(reports, dict):
             cleared["diagnostics"] = len(reports)

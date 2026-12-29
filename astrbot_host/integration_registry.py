@@ -11,6 +11,7 @@ from collections.abc import Mapping
 import inspect
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -2270,6 +2271,8 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
                     return False, "account_not_authorized", None, None
                 if ev_user and grant.get("user_id") and grant.get("user_id") != ev_user:
                     return False, "account_not_authorized", None, None
+                if not ev_win:
+                    parsed_ev = replace(parsed_ev, window_id=grant["window_id"])
             else:
                 grant = self._extension_bus.extensions.get_grant(entry.extension_id)
                 if grant is None or not (

@@ -310,8 +310,8 @@ class ActivityEventBus:
         self._clock = clock if callable(clock) else time.time
         self._closed = False
         self._subscribers: dict[str, _ActivitySubscriber] = {}
-        # Keyed by (extension_id, domain, session_id)
-        self._active_states: dict[tuple[str, str, str], _ActiveActivityState] = {}
+        # Keyed by (extension_id, domain, session_id, conversation)
+        self._active_states: dict[tuple[str, str, str, tuple[str, ...]], _ActiveActivityState] = {}
         self._consumer: CompanionActivityConsumer | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
 
@@ -534,7 +534,10 @@ class ActivityEventBus:
         self.prune_expired(now=host_now)
         clamped_ts = min(event.occurred_at, host_now + 300.0)
         bounded_ttl = max(MIN_ACTIVITY_TTL_SECONDS, min(MAX_ACTIVITY_TTL_SECONDS, float(event.ttl_seconds)))
-        state_key = (event.extension_id, event.domain, event.session_id)
+        # A provider can reuse a session ID in different conversations. Windowless
+        # providers identify their conversation by the user and role instead.
+        target = (event.window_id,) if event.window_id else (event.user_id, event.role_id)
+        state_key = (event.extension_id, event.domain, event.session_id, target)
         afterglow_payload: dict[str, Any] | None = None
         state_snapshot: dict[str, Any] | None = None
 

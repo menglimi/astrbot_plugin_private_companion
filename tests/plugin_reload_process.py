@@ -110,6 +110,9 @@ async def run():
                 await asyncio.sleep(0.025)
             assert controller._accepting, controller.last_failure
             assert controller.session.application.state == "running"
+            api = metadata.star_cls.extension_api
+            assert api.negotiate_cep(client_versions=("cep.v2.5",))["ok"]
+            assert controller.session.application.clear_extension_vision_cache == api.extension_bus.vision_captions.clear
             await controller.session.account_recovery.refresh(wait=True)
             assert metadata.module is sys.modules[entry_name]
             assert metadata.star_cls_type is metadata.module.PrivateCompanionV2StagingPlugin

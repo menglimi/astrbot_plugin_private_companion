@@ -42,6 +42,7 @@ from companion_v2.cep.capabilities import (
     EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE,
     EXTENSION_CAPABILITY_MEDIA_VISION_READ,
     EXTENSION_CAPABILITY_MEDIA_VISION_WRITE,
+    VisionCaptionCache,
 )
 
 
@@ -6799,6 +6800,7 @@ class CompanionExtensionBus:
         # CEP v2.5 pure-domain registries (standalone-ready, zero host coupling)
         self.contributions = CepContributionRegistry(host_active=self.is_live)
         self.activity_events = ActivityEventBus(host_active=self.is_live)
+        self.vision_captions = VisionCaptionCache()
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -8069,15 +8071,7 @@ class CompanionExtensionBus:
         self.service_providers.close()
         self.contributions.close()
         self.activity_events.close()
-        shared_vision = getattr(self, "_cep_shared_vision_cache", None)
-        if isinstance(shared_vision, tuple) and len(shared_vision) == 3:
-            lock, lru, idx = shared_vision
-            try:
-                with lock:
-                    lru.clear()
-                    idx.clear()
-            except Exception:
-                pass
+        self.vision_captions.clear()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
@@ -8093,6 +8087,13 @@ def extension_bus_for(host_context: Any) -> CompanionExtensionBus | None:
     if isinstance(bus, CompanionExtensionBus) and bus.is_live():
         return bus
     return None
+
+
+def bind_extension_vision_cache(controller: Any, application: Any) -> None:
+    """Clear only the cache owned by the controller that loaded this session."""
+    bus = extension_bus_for(controller.context)
+    if bus is not None and bus.owner is controller:
+        application.clear_extension_vision_cache = bus.vision_captions.clear
 
 
 def shared_extension_bus(

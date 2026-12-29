@@ -22,6 +22,7 @@ from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.capabilities.screen_access import PACKAGE_ID as SCREEN_PACKAGE_ID
 from companion_v2.screen import SCREEN_EXTENSION, SCREEN_PROCESS
+from .extension_bus import bind_extension_vision_cache
 from .integration_registry import IntegrationRegistry
 from companion_v2.model_gateway.routing import CONSUMER
 from companion_v2.storage.runtime import StorageRuntime
@@ -594,6 +595,7 @@ class AstrBotStagingController:
         self.session = loaded.unwrap()
         self.session.application.group_roster = self._group_roster
         self.session.application.host_context = self.context
+        bind_extension_vision_cache(self, self.session.application)
         from .core_reply_perception import eager_append_background_delivery_to_conversation
         self.session.application.on_background_delivery_confirmed = (
             lambda delivery: eager_append_background_delivery_to_conversation(

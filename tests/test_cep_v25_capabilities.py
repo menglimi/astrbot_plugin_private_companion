@@ -56,7 +56,7 @@ from astrbot_host.extension_bus import (
 )
 from astrbot_host.multi_settings import PrivateTarget
 from astrbot_host.native_extensions.image_native.owner import NativeImageOwner
-from astrbot_host.native_extensions.image_native.types import BackendResult
+from astrbot_host.native_extensions.image_native.types import BackendResult, NativeImageError
 from companion_v2.cep.capabilities import (
     DECISION_INFER_SCHEMA_VERSION,
     DecisionInferRequest,
@@ -1303,6 +1303,63 @@ class CepV25CapabilitiesTests(IsolatedAsyncioTestCase):
         deleted_dec = await self.api.decision_infer("ext_stale_win", token, {"head_id": "h1", "prompt": "hi"})
         self.assertFalse(deleted_dec["ok"])
         self.assertEqual(deleted_dec["error_code"], ERROR_UNAUTHORIZED)
+
+    async def test_distinct_captions_in_one_message_and_maintenance_clear(self):
+        from astrbot_host.extension_bus import bind_extension_vision_cache
+        from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+        from companion_v2.host.application import CompanionApplication
+
+        caps = (EXTENSION_CAPABILITY_MEDIA_VISION_READ, EXTENSION_CAPABILITY_MEDIA_VISION_WRITE)
+        ext = "ext_multi_photo"
+        token, _ = self._register_star_plugin(ext, caps)
+        target = self._grant_window_caps(ext, token, list(caps))
+        reader = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+        shared = {"message_id": "two-images"}
+
+        async def lookup(**keys):
+            return await reader.lookup_vision_caption(ext, token, keys, **target)
+
+        images = (("a" * 64, "1" * 32, "猫"), ("b" * 64, "2" * 32, "狗"))
+        for sha, md5, text in images:
+            payload = {**shared, "image_sha256": sha, "md5": md5, "caption": text}
+            saved = await self.api.publish_vision_caption(ext, token, payload, **target)
+            self.assertTrue(saved["stored"], saved)
+        for sha, md5, text in images:
+            self.assertEqual((await lookup(**shared, sha256=sha))["caption"], text)
+            self.assertEqual((await lookup(**shared, md5=md5))["caption"], text)
+        self.assertFalse((await lookup(**shared))["hit"])
+        self.assertFalse((await lookup(**shared, sha256="c" * 64))["hit"])
+        bind_extension_vision_cache(self.controller, self.application)
+        cleared = CompanionApplication.clear_caches(self.application)
+        self.assertEqual(cleared["cep_vision_captions"], 2)
+        for sha, md5, _ in images:
+            self.assertFalse((await lookup(sha256=sha))["hit"])
+            self.assertFalse((await lookup(md5=md5))["hit"])
+
+    async def test_concurrent_image_replay_reserves_quota_only_for_dispatch(self):
+        from companion_v2.conversation.media.quota import ImageQuotaGate
+
+        ext = "ext_image_retry"
+        caps = (EXTENSION_CAPABILITY_IMAGE_GENERATE,)
+        token, _ = self._register_star_plugin(ext, caps)
+        target = self._grant_window_caps(ext, token, list(caps))
+        quota = ImageQuotaGate(NS(runtime=self.runtime, timezone_name="UTC"))
+        self.application.messages = NS(image_quota=quota)
+        _, backend = self._attach_image_owner()
+        request = {
+            "role_id": "role-alpha", "scene_prompt": "window", "preferred_route": "official",
+            "request_id": "same-request", "attempt": 1, "include_identity_refs": True,
+        }
+
+        async def generate():
+            return await self.api.generate_role_image(ext, token, request, **target)
+
+        first, replay = await asyncio.gather(generate(), generate())
+        self.assertTrue(first["ok"] and replay["ok"], (first, replay))
+        self.assertTrue(first["artifact_id"])
+        self.assertEqual(first["artifact_id"], replay["artifact_id"])
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(quota._used(self.context, quota._classify_context(self.context), NOW), 1)
 
     async def test_shared_vision_lru_across_facades_and_character_plus_extra_refs_merge(self):
         from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
@@ -3077,6 +3134,10 @@ class CepV25CapabilitiesTests(IsolatedAsyncioTestCase):
         json.dumps(miss_a, ensure_ascii=False)
         self.assertFalse(miss_a["hit"], "Multi-image turn must not index individual sha256 A")
         self.assertFalse(miss_b["hit"], "Multi-image turn must not index individual sha256 B")
+        mixed = await self.api.lookup_vision_caption(
+            "ext_vis_multi_check", tok_vis, {"image_sha256": sha_multi_a, "message_id": "msg-multi-1"}, **auth_vis,
+        )
+        self.assertFalse(mixed["hit"], "A turn caption must not stand in for one of its images")
         # Turn-level message_id lookup still resolves the combined narration cleanly
         hit_msg_multi = await self.api.lookup_vision_caption("ext_vis_multi_check", tok_vis, {"message_id": "msg-multi-1"}, **auth_vis)
         self.assertTrue(hit_msg_multi["hit"], hit_msg_multi)
@@ -3304,6 +3365,7 @@ class CepV25CapabilitiesTests(IsolatedAsyncioTestCase):
         )
         self.assertFalse(unknown_res["ok"], unknown_res)
         self.assertEqual(unknown_res["status"], "unknown")
+        self.assertEqual(unknown_res["error_code"], "provider_timeout_unconfirmed")
         # Limit=2 is now consumed (1 succeeded + 1 unknown) -> next fresh call MUST be exhausted!
         unknown_owner.backend.execute = orig_backend_exec
         third_after_unknown = await self.api.generate_role_image(

@@ -25,6 +25,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, requir
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, SubjectKind, SubjectRef
+from .extension_bus import bind_extension_vision_cache
 from .integration_registry import IntegrationRegistry
 from companion_v2.storage.runtime import StorageRuntime
 from companion_v2.proactive.search_settings import SearchSettingsStore
@@ -1309,6 +1310,7 @@ class AstrBotMultiController:
         from .host_fault_notice import notify_host_fault
 
         session = self.session
+        bind_extension_vision_cache(self, session.application)
         session.application.on_driver_fault = lambda detail: notify_host_fault(self, session, detail)
         phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)
         await asyncio.to_thread(self.session.application.phone_settings.adopt_role_aliases, phone_roles, self.now())

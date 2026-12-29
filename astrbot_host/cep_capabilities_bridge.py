@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
@@ -32,7 +31,6 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
-import threading
 import time
 from time import monotonic, perf_counter
 from typing import Any
@@ -68,6 +66,7 @@ from companion_v2.cep.capabilities import (
     RoleImageGenerateRequest,
     RoleImageGenerateResult,
     VISION_CAPTION_SCHEMA_VERSION,
+    VisionCaptionCache,
     VisionCaptionLookupRequest,
     VisionCaptionPublishRequest,
     VisionCaptionResult,
@@ -126,7 +125,6 @@ _ALLOWED_EXTRA_REF_ROLES: frozenset[str] = _VALID_REFERENCE_ROLES - {"identity",
 
 logger = logging.getLogger(__name__)
 
-_VISION_CACHE_MAX_ENTRIES = 512
 _IMAGE_413_RETRY_STAGES: tuple[tuple[int, int], ...] = (
     (640, 72),
     (384, 60),
@@ -793,15 +791,7 @@ class CepCapabilitiesBridge:
         self._vision_cache_resolver = vision_cache_resolver
         self._image_owner_resolver = image_owner_resolver
         bus = getattr(api, "_extension_bus", None)
-        shared_store = getattr(bus, "_cep_shared_vision_cache", None) if bus is not None else None
-        if not isinstance(shared_store, tuple) or len(shared_store) != 3:
-            shared_store = (threading.RLock(), OrderedDict(), {})
-            if bus is not None:
-                try:
-                    setattr(bus, "_cep_shared_vision_cache", shared_store)
-                except Exception:
-                    pass
-        self._vision_lock, self._vision_lru, self._vision_index = shared_store
+        self._vision_cache = getattr(bus, "vision_captions", None) or VisionCaptionCache()
 
     @property
     def controller(self) -> Any:
@@ -1889,81 +1879,6 @@ class CepCapabilitiesBridge:
             user_id=user_id,
         )
 
-    def _vision_cache_keys(
-        self,
-        *,
-        effective_scope: str,
-        sha256: str = "",
-        md5: str = "",
-        message_id: str = "",
-    ) -> list[str]:
-        scope = str(effective_scope or "").strip()
-        if not scope:
-            return []
-        keys: list[str] = []
-        if sha256:
-            keys.append(f"scope:{scope}:sha256:{sha256.lower()}")
-        if md5:
-            keys.append(f"scope:{scope}:md5:{md5.lower()}")
-        if message_id:
-            keys.append(f"scope:{scope}:msg:{message_id}")
-        return keys
-
-    def _lookup_local_vision_lru(
-        self,
-        req: VisionCaptionLookupRequest,
-        *,
-        effective_scope: str,
-    ) -> VisionCaptionResult | None:
-        keys = self._vision_cache_keys(
-            effective_scope=effective_scope,
-            sha256=req.image_sha256,
-            md5=req.md5,
-            message_id=req.message_id,
-        )
-        with self._vision_lock:
-            for key in keys:
-                canonical = self._vision_index.get(key)
-                if canonical and canonical in self._vision_lru:
-                    self._vision_lru.move_to_end(canonical)
-                    return self._vision_lru[canonical]
-        return None
-
-    def _store_local_vision_lru(
-        self,
-        result: VisionCaptionResult,
-        *,
-        effective_scope: str,
-        message_id: str = "",
-    ) -> None:
-        scope = str(effective_scope or "").strip()
-        if not scope:
-            return
-        canonical = (
-            f"scope:{scope}:sha256:{result.sha256}"
-            if result.sha256
-            else f"scope:{scope}:md5:{result.md5}"
-            if result.md5
-            else f"scope:{scope}:asset:{result.asset_id or uuid4().hex}"
-        )
-        index_keys = self._vision_cache_keys(
-            effective_scope=scope,
-            sha256=result.sha256,
-            md5=result.md5,
-            message_id=message_id,
-        )
-        index_keys.append(canonical)
-        with self._vision_lock:
-            self._vision_lru[canonical] = result
-            self._vision_lru.move_to_end(canonical)
-            for k in index_keys:
-                self._vision_index[k] = canonical
-            while len(self._vision_lru) > _VISION_CACHE_MAX_ENTRIES:
-                evicted_key, _ = self._vision_lru.popitem(last=False)
-                stale_aliases = [alias for alias, target in self._vision_index.items() if target == evicted_key]
-                for alias in stale_aliases:
-                    self._vision_index.pop(alias, None)
-
     async def lookup_vision_caption(
         self,
         extension_id: str,
@@ -2046,7 +1961,7 @@ class CepCapabilitiesBridge:
                     )
                     if isinstance(nar_hit, Mapping) and self._observation_matches_scope(nar_hit, n_key):
                         parsed = VisionCaptionResult.from_cep_observation(nar_hit)
-                        if parsed.hit:
+                        if req.matches(parsed):
                             return parsed
                 except Exception as exc:
                     logger.debug("[CEP v2.5] image_narration.lookup_window_caption failed: %s", type(exc).__name__)
@@ -2065,8 +1980,8 @@ class CepCapabilitiesBridge:
                             raw = await raw
                     if isinstance(raw, Mapping) and self._observation_matches_scope(raw, effective_scope):
                         parsed = VisionCaptionResult.from_cep_observation(raw)
-                        if parsed.hit:
-                            self._store_local_vision_lru(
+                        if req.matches(parsed):
+                            self._vision_cache.store(
                                 parsed,
                                 effective_scope=effective_scope,
                                 message_id=req.message_id,
@@ -2113,8 +2028,8 @@ class CepCapabilitiesBridge:
                                     "cached_at": getattr(asset, "received_at", ""),
                                 }
                                 parsed = VisionCaptionResult.from_cep_observation(merged)
-                                if parsed.hit:
-                                    self._store_local_vision_lru(
+                                if req.matches(parsed):
+                                    self._vision_cache.store(
                                         parsed,
                                         effective_scope=effective_scope,
                                         message_id=req.message_id,
@@ -2167,8 +2082,8 @@ class CepCapabilitiesBridge:
                     raw = await _invoke_with_timeout(cb, *cb_args, timeout_seconds=3.0)
                     if isinstance(raw, Mapping) and self._observation_matches_scope(raw, effective_scope):
                         parsed = VisionCaptionResult.from_cep_observation(raw)
-                        if parsed.hit:
-                            self._store_local_vision_lru(
+                        if req.matches(parsed):
+                            self._vision_cache.store(
                                 parsed,
                                 effective_scope=effective_scope,
                                 message_id=req.message_id,
@@ -2178,7 +2093,7 @@ class CepCapabilitiesBridge:
                     continue
 
         # 4. Fallback to bridge's strictly scope-isolated shared LRU cache.
-        local_hit = self._lookup_local_vision_lru(req, effective_scope=effective_scope)
+        local_hit = self._vision_cache.lookup(req, effective_scope=effective_scope)
         if local_hit is not None and local_hit.hit:
             return local_hit
 
@@ -2266,7 +2181,7 @@ class CepCapabilitiesBridge:
                 group_id=req.group_id,
                 scope_key=effective_scope,
             )
-            existing = self._lookup_local_vision_lru(lookup_req, effective_scope=effective_scope)
+            existing = self._vision_cache.lookup(lookup_req, effective_scope=effective_scope)
             if existing is not None and existing.hit and existing.caption:
                 can_read_existing = bool(target.get("host_authorized"))
                 if not can_read_existing:
@@ -2333,7 +2248,7 @@ class CepCapabilitiesBridge:
             dhash64=req.dhash64,
             caption_status="ready",
         )
-        self._store_local_vision_lru(
+        self._vision_cache.store(
             result,
             effective_scope=effective_scope,
             message_id=req.message_id,
@@ -2846,7 +2761,7 @@ class CepCapabilitiesBridge:
                 raise NativeImageError("unsupported_image_operation", unconfirmed=False)
 
             if want_character:
-                if supports_edit and self._can_invoke_image_action(target, owner, "image.edit", check_quota=not is_idempotent_replay):
+                if supports_edit and self._can_invoke_image_action(target, owner, "image.edit", check_quota=False):
                     char_refs, char_tags = await asyncio.to_thread(
                         _load_role_character_references,
                         target,
@@ -2886,7 +2801,7 @@ class CepCapabilitiesBridge:
                     target,
                     owner,
                     action,
-                    check_quota=not is_idempotent_replay,
+                    check_quota=False,
                 )
 
             ref_roles = tuple(item.role for item in all_refs)
@@ -2960,7 +2875,7 @@ class CepCapabilitiesBridge:
         quota_state: dict[str, Any] = {"reserved": False, "reservation": None}
 
         def _reserve_quota_once() -> None:
-            if quota_state["reserved"] or is_idempotent_replay:
+            if quota_state["reserved"]:
                 return
             if image_quota is None or context is None:
                 return
@@ -3025,15 +2940,9 @@ class CepCapabilitiesBridge:
             )
 
         state = str(record.get("state") or "") if isinstance(record, Mapping) else ""
-        # Keep the reserved quota slot for confirmed success, in-flight states, AND "unknown"
-        # (possibly-billed post-dispatch errors). Only refund on definitively non-executed failures.
-        if state in ("succeeded", "prepared", "dispatching", "pending", "unknown"):
-            if not is_idempotent_replay and not quota_state["reserved"]:
-                try:
-                    _reserve_quota_once()
-                except TaskError:
-                    pass
-        else:
+        # Only the fresh operation runs before_dispatch. A concurrent replay may
+        # have missed by_request before loading references and owns no reservation.
+        if state not in ("succeeded", "prepared", "dispatching", "pending", "unknown"):
             _release_quota_slot()
         receipt = record.get("receipt") if isinstance(record, Mapping) and isinstance(record.get("receipt"), Mapping) else {}
         backend_info = receipt.get("backend") if isinstance(receipt.get("backend"), Mapping) else {}

@@ -14,6 +14,7 @@ Unified capabilities defined here:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
@@ -21,6 +22,7 @@ import math
 import numbers
 import re
 import struct
+from threading import RLock
 from typing import Any
 
 
@@ -974,6 +976,16 @@ class VisionCaptionLookupRequest:
             schema_version=raw.get("schema_version") or VISION_CAPTION_SCHEMA_VERSION,
         ).validate()
 
+    def matches(self, result: VisionCaptionResult) -> bool:
+        """A message may contain several images. Never substitute a sibling's caption."""
+        if not result.hit:
+            return False
+        if self.image_sha256 and result.sha256 != self.image_sha256:
+            return False
+        if self.md5 and (not self.image_sha256 or result.md5):
+            return self.md5 == result.md5
+        return True
+
     def to_cep_query(self) -> dict[str, Any]:
         """Convert to the host ``vision.caption.lookup`` query dictionary."""
         return {
@@ -1189,6 +1201,71 @@ class VisionCaptionResult:
             thumb_path=raw_thumb,
             caption_status=status or "ready",
         )
+
+
+_VisionKey = tuple[str, str, str]
+
+
+class VisionCaptionCache:
+    """Bounded per-host cache shared by the extension API facades."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._entries: OrderedDict[_VisionKey, VisionCaptionResult] = OrderedDict()
+        self._aliases: OrderedDict[_VisionKey, _VisionKey | None] = OrderedDict()
+
+    @staticmethod
+    def _key(scope: str, sha256: str, md5: str, message_id: str) -> _VisionKey:
+        if sha256:
+            return scope, "sha256", sha256
+        if md5:
+            return scope, "md5", md5
+        return scope, "message", message_id
+
+    def lookup(self, req: VisionCaptionLookupRequest, *, effective_scope: str) -> VisionCaptionResult | None:
+        key = self._key(effective_scope, req.image_sha256, req.md5, req.message_id)
+        with self._lock:
+            # An explicit message-level summary takes precedence over a single-image alias.
+            if key not in self._entries:
+                key = self._aliases.get(key)
+            if key is None:
+                return None
+            result = self._entries.get(key)
+            if result is None or not req.matches(result):
+                return None
+            self._entries.move_to_end(key)
+            return result
+
+    def store(self, result: VisionCaptionResult, *, effective_scope: str, message_id: str = "") -> None:
+        if not effective_scope or not (result.sha256 or result.md5 or message_id):
+            return
+        key = self._key(effective_scope, result.sha256, result.md5, message_id)
+        with self._lock:
+            self._entries[key] = result
+            self._entries.move_to_end(key)
+            if result.sha256 and result.md5:
+                alias = (effective_scope, "md5", result.md5)
+                self._aliases[alias] = key
+                self._aliases.move_to_end(alias)
+            if message_id and key[1] != "message":
+                alias = (effective_scope, "message", message_id)
+                # Multiple distinct images make a message-only lookup ambiguous.
+                previous = self._aliases.get(alias, key)
+                self._aliases[alias] = key if previous == key else None
+                self._aliases.move_to_end(alias)
+            while len(self._entries) > 512:
+                expired, _ = self._entries.popitem(last=False)
+                for alias in [a for a, target in self._aliases.items() if target == expired]:
+                    del self._aliases[alias]
+            while len(self._aliases) > 1024:
+                self._aliases.popitem(last=False)
+
+    def clear(self) -> int:
+        with self._lock:
+            count = len(self._entries)
+            self._entries.clear()
+            self._aliases.clear()
+            return count
 
 
 # ---------------------------------------------------------------------------

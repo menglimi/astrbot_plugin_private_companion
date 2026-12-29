@@ -389,7 +389,7 @@ class PrivateImageNarrationService:
         candidates = []
         if clean_sha:
             candidates.append((clean_window, f"sha256:{clean_sha}"))
-        if clean_msg:
+        elif clean_msg:
             candidates.append((clean_window, f"msg:{clean_msg}"))
         with self._window_captions_lock:
             for key in candidates:
