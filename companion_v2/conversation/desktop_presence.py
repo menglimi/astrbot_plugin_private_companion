@@ -398,6 +398,15 @@ def project_desktop_presence(
         is_private = privacy_redacted or raw_category == "private"
         is_locked_or_off = effective_state in ("locked", "screen_off") or display_power == "off"
 
+        if type(presence.idle_seconds) is int and presence.idle_seconds >= 0:
+            idle_seconds = min(presence.idle_seconds, MAX_IDLE_SECONDS)
+        else:
+            idle_seconds = None
+        if type(presence.physical_idle_seconds) is int and presence.physical_idle_seconds >= 0:
+            physical_idle_seconds = min(presence.physical_idle_seconds, MAX_IDLE_SECONDS)
+        else:
+            physical_idle_seconds = None
+
         if is_private:
             app_category = "private"
             app_name = None
@@ -409,24 +418,20 @@ def project_desktop_presence(
             app_name = None
             window_title = None
             media_doc = _project_media(presence.media, playing_only=True)
-            media_active = presence.media_active is True
+            non_playing_media = isinstance(presence.media, DesktopMediaInfo) and media_doc is None
+            media_active = False if non_playing_media else (presence.media_active is True)
         else:
             app_category = raw_category
             app_name = _optional_telemetry_text(presence.app_name)
             window_title = None if app_category == "chat" else _optional_telemetry_text(presence.window_title)
-            media_doc = _project_media(presence.media, playing_only=False)
-            media_active = presence.media_active is True
+            media_doc = _project_media(presence.media, playing_only=True)
+            non_playing_media = isinstance(presence.media, DesktopMediaInfo) and media_doc is None
+            media_active = False if non_playing_media else (presence.media_active is True)
+            if non_playing_media and effective_state == "watching_media":
+                eff_idle = physical_idle_seconds if physical_idle_seconds is not None else idle_seconds
+                effective_state = "afk" if (eff_idle is not None and eff_idle >= 900) else "idle"
 
-        if type(presence.idle_seconds) is int and presence.idle_seconds >= 0:
-            idle_seconds = min(presence.idle_seconds, MAX_IDLE_SECONDS)
-        else:
-            idle_seconds = None
         power_doc = _project_power(presence.power)
-
-        if type(presence.physical_idle_seconds) is int and presence.physical_idle_seconds >= 0:
-            physical_idle_seconds = min(presence.physical_idle_seconds, MAX_IDLE_SECONDS)
-        else:
-            physical_idle_seconds = None
         input_source = (
             presence.input_source if presence.input_source in ALLOWED_INPUT_SOURCES else "unknown"
         ) if presence.input_source is not None else None

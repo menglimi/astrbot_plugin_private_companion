@@ -103,10 +103,10 @@ def project_phone_context(snapshot, *, observed_at, scope_kind="private"):
         result["category"] = category
     if title:
         result["title"] = title
-    if playing:
-        result["music"] = _text(music.get("source"), MAX_LABEL) or "正在播放"
     raw_np = activity.get("now_playing")
-    if isinstance(raw_np, dict):
+    np_explicitly_paused = isinstance(raw_np, dict) and raw_np.get("is_playing") is False
+    now_playing_out = None
+    if isinstance(raw_np, dict) and not stale and bool(raw_np.get("is_playing", True)):
         np_title = _text(raw_np.get("title"), 100)
         np_artist = _text(raw_np.get("artist"), 80)
         np_app = _text(raw_np.get("app"), 40)
@@ -114,14 +114,22 @@ def project_phone_context(snapshot, *, observed_at, scope_kind="private"):
             now_playing_out = {
                 "title": np_title,
                 "artist": np_artist,
-                "is_playing": bool(raw_np.get("is_playing", True)),
+                "is_playing": True,
             }
             if np_app:
                 now_playing_out["app"] = np_app
             np_album = _text(raw_np.get("album"), 80)
             if np_album:
                 now_playing_out["album"] = np_album
-            result["now_playing"] = now_playing_out
+    if (
+        playing
+        and not stale
+        and not np_explicitly_paused
+        and (category != "private" or now_playing_out is not None)
+    ):
+        result["music"] = _text(music.get("source"), MAX_LABEL) or "正在播放"
+    if now_playing_out is not None:
+        result["now_playing"] = now_playing_out
     routine_signal = _text(activity.get("routine_signal"), 32).lower()
     if routine_signal in ROUTINE_SIGNAL_LABELS:
         result["routine_signal"] = routine_signal

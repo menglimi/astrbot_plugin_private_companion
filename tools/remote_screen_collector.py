@@ -2665,6 +2665,9 @@ _WASAPI_RENDER_EXCLUDED_PROCESSES = frozenset((
     "ctfmon", "dwm", "lockapp", "runtimebroker", "systemsettings",
     "mstsc", "parsec", "parsecd", "sunshine", "moonlight",
     "todesk", "sunloginclient", "anydesk", "teamviewer",
+    "rtkauduservice64", "nvcontainer",
+    "nvidia broadcast", "nvidia_broadcast",
+    "voicemeeter", "voicemeeterpro", "voicemeeter8",
 ))
 _WASAPI_CAPTURE_EXCLUDED_PROCESSES = frozenset((
     "audiodg", "svchost", "rtkauduservice64", "nvcontainer",
@@ -2867,7 +2870,9 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None, bool]:
                             finally:
                                 ole32.CoTaskMemFree(sid_ptr.value)
 
-                if raw_proc and _is_excluded_wasapi_render_process(raw_proc):
+                # Fail closed when process identity cannot be resolved so anonymous
+                # system/driver sessions cannot bypass exclusions or spoof media.
+                if not raw_proc or _is_excluded_wasapi_render_process(raw_proc):
                     continue
 
                 peak = ctypes.c_float(0.0)
@@ -3306,24 +3311,21 @@ def _probe_windows_media_once() -> tuple[bool, dict | None]:
             combase.RoUninitialize()
 
     smtc_status = smtc_media.get("status") if isinstance(smtc_media, dict) else None
-    media_active = bool(wasapi_active or (smtc_status == "playing" and not master_muted))
+    attributed_wasapi = bool(wasapi_active and wasapi_source)
+    media_active = bool(attributed_wasapi or (smtc_status == "playing" and not master_muted))
 
-    media_info = smtc_media
-    if wasapi_active and smtc_status != "playing":
-        if wasapi_source:
-            media_info = {
-                "status": "playing",
-                "title": None,
-                "artist": None,
-                "source_app": wasapi_source,
-            }
-        elif media_info is None:
-            media_info = {
-                "status": "playing",
-                "title": None,
-                "artist": None,
-                "source_app": None,
-            }
+    if smtc_status == "playing":
+        media_info = smtc_media
+    elif attributed_wasapi:
+        # Never cross-wire active WASAPI audio onto stale non-playing SMTC metadata.
+        media_info = {
+            "status": "playing",
+            "title": None,
+            "artist": None,
+            "source_app": wasapi_source,
+        }
+    else:
+        media_info = None
     return (media_active, media_info)
 
 
@@ -4122,6 +4124,8 @@ def probe_presence(config=None, *, now=None, schema_version: int = 1) -> dict:
             )
             if share_media else None
         )
+        if media is not None and (media["status"] != "playing" or not media_active):
+            media = None
     elif locked or state in ("locked", "screen_off") or display_power == "off":
         app_name = None
         window_title = None
@@ -4134,7 +4138,7 @@ def probe_presence(config=None, *, now=None, schema_version: int = 1) -> dict:
             )
             if share_media else None
         )
-        if media is not None and media["status"] != "playing":
+        if media is not None and (media["status"] != "playing" or not media_active):
             media = None
     else:
         app_name = (
@@ -4167,6 +4171,8 @@ def probe_presence(config=None, *, now=None, schema_version: int = 1) -> dict:
             )
             if share_media else None
         )
+        if media is not None and (media["status"] != "playing" or not media_active):
+            media = None
 
     power = _sanitize_power_info(raw.get("power")) if share_power else None
     reported_idle = physical_idle_seconds if physical_idle_seconds is not None else idle_seconds

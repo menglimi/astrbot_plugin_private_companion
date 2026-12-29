@@ -101,6 +101,73 @@ class PhoneProjectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             project_phone_context(_mobile_snapshot(), observed_at=AT.replace(tzinfo=None))
 
+    def test_projection_suppresses_paused_stale_and_private_unverified_music(self):
+        # 1. Paused now_playing must NEVER emit now_playing, music, or "正在听："
+        snap_paused = _mobile_snapshot()
+        snap_paused["activity"]["music"] = {"playing": True, "source": "网易云音乐"}
+        snap_paused["activity"]["now_playing"] = {
+            "title": "夜曲", "artist": "周杰伦", "app": "网易云音乐", "is_playing": False,
+        }
+        res_paused = project_phone_context(snap_paused, observed_at=AT)
+        self.assertIsNotNone(res_paused)
+        self.assertNotIn("now_playing", res_paused)
+        self.assertNotIn("music", res_paused)
+        self.assertNotIn("正在听", res_paused["summary"])
+
+        # 2. Stale (>5 min) activity must NOT emit active music or "正在听："
+        snap_stale = _mobile_snapshot()
+        snap_stale["activity"]["age_seconds"] = 600
+        snap_stale["activity"]["music"] = {"playing": True, "source": "QQ音乐"}
+        snap_stale["activity"]["now_playing"] = {
+            "title": "晴天", "artist": "周杰伦", "app": "QQ音乐", "is_playing": True,
+        }
+        res_stale = project_phone_context(snap_stale, observed_at=AT)
+        self.assertIsNotNone(res_stale)
+        self.assertTrue(res_stale["stale"])
+        self.assertNotIn("now_playing", res_stale)
+        self.assertNotIn("music", res_stale)
+        self.assertNotIn("正在听", res_stale["summary"])
+        self.assertIn("未更新", res_stale["summary"])
+
+        # 3. Private app with music.playing=True but no active now_playing omits "music"
+        snap_priv = _mobile_snapshot()
+        snap_priv["activity"].update(category="private", app_label="私密应用", display_title="私密应用")
+        snap_priv["activity"]["music"] = {"playing": True, "source": ""}
+        res_priv = project_phone_context(snap_priv, observed_at=AT)
+        self.assertIsNotNone(res_priv)
+        self.assertNotIn("music", res_priv)
+        self.assertNotIn("now_playing", res_priv)
+
+        # 4. Private app WITH fresh active now_playing keeps music and "正在听："
+        snap_priv_music = _mobile_snapshot()
+        snap_priv_music["activity"].update(category="private", app_label="私密应用", display_title="私密应用")
+        snap_priv_music["activity"]["music"] = {"playing": True, "source": "网易云音乐"}
+        snap_priv_music["activity"]["now_playing"] = {
+            "title": "晴天", "artist": "周杰伦", "app": "网易云音乐", "is_playing": True,
+        }
+        res_priv_music = project_phone_context(snap_priv_music, observed_at=AT)
+        self.assertIsNotNone(res_priv_music)
+        self.assertEqual(res_priv_music["music"], "网易云音乐")
+        self.assertEqual(res_priv_music["now_playing"]["title"], "晴天")
+        self.assertIn("正在听：晴天 - 周杰伦", res_priv_music["summary"])
+
+        # 5. render_companion_scene omits stale phone_context / offline desktop_presence
+        from astrbot_host.core_reply_zone_c_delta import render_companion_scene
+        scene = render_companion_scene({
+            "conversation": {
+                "phone_context": {
+                    "app": "网易云音乐", "stale": True,
+                    "summary": "网易云音乐；已超过 5 分钟未更新",
+                },
+                "desktop_presence": {
+                    "app_name": "QQ音乐", "online": False, "stale": True,
+                    "status_text": "电脑离线或状态已过期",
+                },
+            }
+        })
+        self.assertNotIn("网易云音乐", scene)
+        self.assertNotIn("QQ音乐", scene)
+
 
 class PhonePromptTests(unittest.TestCase):
     def _application(self):

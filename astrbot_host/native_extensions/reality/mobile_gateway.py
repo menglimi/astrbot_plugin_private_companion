@@ -4724,14 +4724,25 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if any((marker in display_title.lower() for marker in MOBILE_ACTIVITY_LABEL_BLOCKLIST)):
             display_title = '其他应用'
         from .mobile_life_signals_helper import normalize_now_playing, normalize_routine_signal
-        now_playing = normalize_now_playing(payload.get('now_playing'))
-        if was_redacted and not (now_playing and now_playing.get('is_playing') and music_playing):
-            now_playing = None
+        raw_now_playing = normalize_now_playing(payload.get('now_playing'))
+        now_playing_active = (
+            isinstance(raw_now_playing, dict)
+            and raw_now_playing.get('is_playing') is True
+            and (not was_redacted or music_playing)
+        )
+        now_playing_paused = isinstance(raw_now_playing, dict) and raw_now_playing.get('is_playing') is False
+        now_playing = raw_now_playing if now_playing_active else None
+        if now_playing_paused:
+            music_playing = False
+            music_source = ''
+        elif (was_redacted or category in ('private', 'video', 'game')) and not now_playing_active:
+            music_playing = False
+            music_source = ''
         if category != 'music' and not now_playing:
             music_source = ''
-        elif category == 'music' and not music_source and isinstance(now_playing, dict):
-            music_source = now_playing.get('app') or app_label
-        if isinstance(now_playing, dict) and now_playing.get('is_playing'):
+        elif not music_source and isinstance(now_playing, dict):
+            music_source = now_playing.get('app') or (app_label if category == 'music' else '')
+        if now_playing_active:
             music_playing = True
         routine_signal = normalize_routine_signal(payload.get('routine_signal'))
         item: dict[str, Any] = {'app_id': app_id, 'app_label': app_label or '其他应用', 'display_title': display_title or app_label or '其他应用', 'category': category, 'app_state': _clean(payload.get('app_state'), 24).lower() or 'foreground', 'privacy_mode': privacy_mode, 'music_playing': music_playing, 'music_source': music_source, 'captured_at': captured_at, 'received_at': now}
