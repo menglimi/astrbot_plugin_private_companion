@@ -120,7 +120,7 @@ class WeatherSourceSettingsTests(unittest.IsolatedAsyncioTestCase):
         response = await self.save({"api_host": HOST, "credential": token})
         self.assertEqual(response["status"], "ok", response)
         self.assertNotIn(token, json.dumps(response))
-        credential = self.application.calendar_planning.weather_port.port._credentials
+        credential = self.application.calendar_planning.weather_port.port.primary._credentials
         self.assertEqual(credential.headers(datetime.now(timezone.utc)), {"Authorization": "Bearer " + token})
         with patch.dict(os.environ, {"QWEATHER_API_HOST": "env.re.qweatherapi.com", "QWEATHER_API_KEY": KEY}):
             cleared = await self.save({"clear_credentials": True})

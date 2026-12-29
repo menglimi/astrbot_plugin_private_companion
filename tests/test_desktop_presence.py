@@ -2533,7 +2533,11 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(originals_dir.exists())
 
     async def test_on_agent_begin_attaches_temp_parts_strips_history_and_guards_modalities_and_isolation(self):
-        from astrbot.core.agent.message import ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+        from astrbot.core.agent.message import ImageURLPart, Message, TextPart
+        try:
+            from astrbot.core.agent.message import dump_messages
+        except ImportError:
+            from astrbot.core.agent.message import dump_messages_with_checkpoints as dump_messages
 
         ctx, role, _, scope = _seed_screen_runtime(
             self.runtime,
@@ -2632,7 +2636,7 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(user_msg.content), 3)
 
         # Real AstrBot history serialization drops BOTH temp parts (0 screenshot bytes, 0 tags)!
-        dumped = dump_messages_with_checkpoints([user_msg])
+        dumped = dump_messages([user_msg])
         self.assertEqual(dumped, [{"role": "user", "content": [{"type": "text", "text": "看看我屏幕"}]}])
 
         # A revocation or disconnect during capture keeps the input text-only.
