@@ -2880,7 +2880,10 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
                                priority=COMPANION_INTAKE_PRIORITY)
     async def receive_companion_message(self, event: AstrMessageEvent):
-        if _is_host_wakeup_event(event) or is_notice_event(event):
+        if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
+            return
+        if is_notice_event(event):
             return
         competing = competing_command_handler(event, own_module=__name__)
         if competing is not None:
@@ -4464,6 +4467,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_waiting_llm_request(priority=-1000000)
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
             from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
@@ -4488,6 +4492,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_request(priority=250000)
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         # The built-in empty-mention handler can reach this hook before companion intake.
         native_bare_mention = prefer_group_mention_continuation(event, req)
@@ -5270,6 +5275,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
@@ -5706,9 +5712,47 @@ class PrivateCompanionV2StagingPlugin(Star):
                 coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
             )
 
+    @staticmethod
+    def _install_host_wakeup_protocol_floor(event: AstrMessageEvent) -> None:
+        """Install only the outbound protocol floor on host wakeup turns without claiming them."""
+        try:
+            from .astrbot_host.wakeup_protocol_floor import install_wakeup_protocol_floor
+            install_wakeup_protocol_floor(event)
+        except Exception:
+            pass
+
+    def _enforce_host_wakeup_protocol_floor(self, event: AstrMessageEvent) -> None:
+        """Keep wakeup isolation while stripping any leaked companion protocol tags before delivery."""
+        self._install_host_wakeup_protocol_floor(event)
+        try:
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            if result is None:
+                return
+            from .astrbot_host.wakeup_protocol_floor import sanitize_wakeup_result_chain
+            stripped = 0
+            for owner in (result, getattr(result, "result_chain", None)):
+                stripped += sanitize_wakeup_result_chain(owner)
+            if stripped:
+                logger.info("[CompanionV2] 唤醒外发边界清理内部标签 chars=%d", stripped)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sanitize_host_wakeup_response(response) -> None:
+        """Purify internal companion tags from wakeup LLM responses before history persistence."""
+        try:
+            from .astrbot_host.wakeup_protocol_floor import sanitize_wakeup_llm_response
+            stripped = sanitize_wakeup_llm_response(response)
+            if stripped:
+                logger.info("[CompanionV2] 唤醒回复历史边界清理内部标签 chars=%d", stripped)
+        except Exception:
+            pass
+
     @filter.on_decorating_result(priority=-1000000)
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
+            self._enforce_host_wakeup_protocol_floor(event)
             return
         if group_courtesy_reason(event) and managed_turn(event) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
             getter = getattr(event, "get_result", None)
@@ -5946,6 +5990,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
         if _is_host_wakeup_event(event):
+            self._sanitize_host_wakeup_response(response)
             return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
