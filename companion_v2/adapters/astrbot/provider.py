@@ -5,12 +5,15 @@ outer ten-attempt loop and disables the SDK retry layer on a private client view
 The V2 gateway alone owns tool execution, fallback and durable accounting.
 """
 
+from collections import OrderedDict
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable, signature
 from logging import DEBUG, getLogger
 import json
 import re
+import threading
+from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -49,6 +52,70 @@ STRUCTURED_TOOL = "emit_json"
 logger = getLogger(__name__)
 _MEDIA_KEYS = frozenset(("url", "image_url", "data", "data_base64", "video_data", "input_audio"))
 _SECRET_KEYS = frozenset(("api_key", "access_token", "authorization", "password", "secret", "token"))
+_PROMPT_CACHE_KEY_UNSUPPORTED_TTL_SECONDS = 1800.0
+_PROMPT_CACHE_KEY_MAX_ENTRIES = 128
+_PROMPT_CACHE_KEY_LOCK = threading.Lock()
+_PROMPT_CACHE_KEY_UNSUPPORTED: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+
+def _prompt_cache_key_negatively_cached(provider_id: str, model: str) -> bool:
+    key = (provider_id, model)
+    now = monotonic()
+    with _PROMPT_CACHE_KEY_LOCK:
+        expires = _PROMPT_CACHE_KEY_UNSUPPORTED.get(key)
+        if expires is None:
+            return False
+        if now >= expires:
+            _PROMPT_CACHE_KEY_UNSUPPORTED.pop(key, None)
+            return False
+        _PROMPT_CACHE_KEY_UNSUPPORTED.move_to_end(key)
+        return True
+
+
+def _mark_prompt_cache_key_unsupported(provider_id: str, model: str) -> None:
+    key = (provider_id, model)
+    expires = monotonic() + _PROMPT_CACHE_KEY_UNSUPPORTED_TTL_SECONDS
+    with _PROMPT_CACHE_KEY_LOCK:
+        _PROMPT_CACHE_KEY_UNSUPPORTED[key] = expires
+        _PROMPT_CACHE_KEY_UNSUPPORTED.move_to_end(key)
+        while len(_PROMPT_CACHE_KEY_UNSUPPORTED) > _PROMPT_CACHE_KEY_MAX_ENTRIES:
+            _PROMPT_CACHE_KEY_UNSUPPORTED.popitem(last=False)
+
+
+def _background_prompt_cache_key(envelope) -> str | None:
+    """Build a deterministic role-level ``prompt_cache_key`` for background tasks.
+
+    Background tasks (state maintenance, diary, expression learning, planning)
+    share the role's ~14K stable profile prefix across runs; pinning them to a
+    stable role-level key lets OpenAI-compatible multi-node relays route calls
+    to warm KV-cache nodes without exposing raw role IDs.
+    """
+    original = getattr(envelope, "original", None)
+    if original is None or getattr(original, "output_format", "conversation") == "conversation":
+        return None
+    role_binding = getattr(original, "role_binding", None)
+    role_ref = getattr(role_binding, "role", None)
+    role_key = getattr(role_ref, "key", None) or getattr(role_ref, "role_id", None)
+    if not isinstance(role_key, str) or not role_key.strip():
+        subject_id = getattr(role_ref, "subject_id", None)
+        if isinstance(subject_id, str) and subject_id.strip():
+            inst_id = str(getattr(role_ref, "installation_id", "") or "").strip()
+            kind_raw = getattr(role_ref, "kind", None)
+            kind_val = str(getattr(kind_raw, "value", kind_raw) or "").strip()
+            role_key = f"{inst_id}:{kind_val}:{subject_id.strip()}"
+    if not isinstance(role_key, str) or not role_key.strip():
+        return None
+    return "pc-bg:" + digest(["bg_prompt_cache_v1", role_key.strip()])[:24]
+
+
+def _prompt_cache_key_unsupported(error: BaseException) -> bool:
+    text = f"{type(error).__name__}: {error}".casefold()
+    if "prompt_cache_key" not in text:
+        return False
+    if isinstance(error, TypeError):
+        return True
+    status = extract_error_status_code(error)
+    return status in (400, 422)
 
 
 def _developer_content(value):
@@ -966,6 +1033,8 @@ class AstrBotTextProvider:
     def _response_format_unsupported(error):
         """Whether the provider rejected only the optional structured-output field."""
         message = str(error).casefold()
+        if "prompt_cache_key" in message:
+            return False
         if isinstance(error, TypeError):
             return ("response_format" in message or "response_mime_type" in message
                     or "unexpected keyword" in message or "unexpected argument" in message)
@@ -1204,6 +1273,8 @@ class AstrBotTextProvider:
         if not keys:
             return False
         message = str(error).casefold()
+        if "prompt_cache_key" in message:
+            return False
         tokens = tuple(key.casefold() for key in keys) + (
             "thinking", "enable_thinking", "reasoning_effort", "reasoning",
             "thinking_config", "thinking_level", "thinking_budget", "budget_tokens",
@@ -1485,6 +1556,13 @@ class AstrBotTextProvider:
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
                     payload["temperature"] = temperature
+                bg_cache_key = _background_prompt_cache_key(envelope)
+                if (
+                    bg_cache_key
+                    and "prompt_cache_key" not in payload
+                    and not _prompt_cache_key_negatively_cached(self.provider_id, str(target_model or ""))
+                ):
+                    payload["prompt_cache_key"] = bg_cache_key
             else:
                 from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
 
@@ -1673,6 +1751,7 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
+            prompt_cache_key_downgraded = False
             empty_stream_nonstream_retried = False
             while True:
                 try:
@@ -1713,9 +1792,27 @@ class AstrBotTextProvider:
                     )
                     if stream_active:
                         raise
-                    # A relay or native SDK may reject optional structured-output or
-                    # reasoning-control fields before generation begins. Allow at most
-                    # one downgrade retry per field class so requests remain bounded.
+                    # A relay or native SDK may reject optional structured-output,
+                    # reasoning-control, or prompt_cache_key fields before generation
+                    # begins. Check the strict prompt_cache_key matcher FIRST so broader
+                    # response_format / reasoning TypeError/400 heuristics never shadow it.
+                    if (not prompt_cache_key_downgraded and "prompt_cache_key" in payload
+                            and _prompt_cache_key_unsupported(error)):
+                        logger.info(
+                            "[CompanionV2] 后台模型协议不接受 prompt_cache_key，剥离重试并记入 30m 负缓存 provider=%s",
+                            self.provider_id,
+                        )
+                        payload.pop("prompt_cache_key", None)
+                        _mark_prompt_cache_key_unsupported(
+                            self.provider_id,
+                            str(payload.get("model", envelope.model_override or self.model) or ""),
+                        )
+                        prompt_cache_key_downgraded = True
+                        if transcript is not None and transcript.stream is None:
+                            transcript = StreamTranscript(transcript.client, transcript.on_content)
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
                     if (not format_downgraded_retry and "response_format" in payload
                             and self._response_format_unsupported(error)):
                         logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",
