@@ -78,6 +78,7 @@ export function createYsmRig(root, module) {
   const scale = 1.9 / Math.max(.001, box.max.y - box.min.y);
   const feet = -box.min.y * scale;
   const hips = joints.get("Waist").node.getWorldPosition(new THREE.Vector3());
+  const hipHeight = hips.y * scale + feet;
   group.scale.setScalar(scale);
   group.position.set(-hips.x * scale, feet, -hips.z * scale);
   group.visible = false;
@@ -111,16 +112,24 @@ export function createYsmRig(root, module) {
     const swing = Math.sin(step) * walking;
     const breathing = reduced ? 0 : Math.sin(time * 2) * .014;
     const leaning = reading ? sitting : 0;
-    group.position.y = feet + sitting * (.76 - hips.y * scale - feet) + Math.abs(swing) * .032;
+    // Lower the hip as the supporting leg angles away from vertical.
+    const stride = .54 * swing;
+    const drop = hipHeight * (1 - Math.cos(stride));
+    group.position.y = feet + sitting * (.76 - hipHeight) + Math.abs(swing) * .032 - drop;
     turnJoint("Body", leaning * .12 + breathing);
     turnJoint("AllHead", leaning * .19 + gazePitch * wave, THREE.MathUtils.clamp(gazeYaw, -.65, .65) * wave);
+    // Optional split skirts hinge forward over the knees and clear the seat.
+    turnJoint("SkirtFront", -.75 * sitting - .18 * Math.abs(swing));
+    turnJoint("SkirtRear", .21 * sitting + .09 * Math.abs(swing));
+    // Aim the greeting in front of the hair, including models with splayed arms.
+    const waveAngle = -2.32 - (joints.get("RightArm")?.rest.z || 0) + Math.sin(time * 7) * .21;
     for (const side of ["Right", "Left"]) {
       const forward = side === "Right" ? swing : -swing;
       const greeting = side === "Right" ? wave : 0;
-      turnJoint(side + "Leg", -.54 * forward - sitting * 1.46);
+      turnJoint(side + "Leg", (side === "Right" ? -stride : stride) - sitting * 1.46);
       turnJoint(side + "Shin", .48 * Math.max(0, -forward) + sitting * 1.38);
-      turnJoint(side + "Arm", (.48 * forward - sitting * .92) * (1 - greeting) - greeting * .28,
-        0, greeting * (-2.3 + Math.sin(time * 7) * .28));
+      turnJoint(side + "Arm", (.48 * forward - sitting * .92) * (1 - greeting) - greeting * .72,
+        0, greeting * waveAngle);
       turnJoint(side + "Hand", -.22 * leaning, 0, greeting * Math.sin(time * 7) * .22);
     }
     const redraw = dirty || !reduced;
