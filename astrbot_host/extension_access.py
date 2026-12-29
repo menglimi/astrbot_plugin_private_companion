@@ -108,7 +108,27 @@ WINDOW_CAPABILITIES = frozenset({
     "room_state.sync", "media_moment.submit", "proactive.signal", "artifacts.read",
     "album.write", "device_context.read", "memory.sync", "role_context.read", "role_activities.read",
     "image.generate", "scene_chat.reply", "scene_chat.deliver", "afterglow.record",
+    "decision.infer", "media.vision.read", "media.vision.write",
 })
+
+# Legacy capability aliases normalized into canonical WINDOW_CAPABILITIES so users
+# never see duplicate consent checkboxes for overlapping capabilities.
+_WINDOW_CAPABILITY_ALIASES = {
+    "media.image.generate": "image.generate",
+}
+
+
+def canonical_window_capability(capability: str) -> str:
+    clean = str(capability or "").strip()
+    return _WINDOW_CAPABILITY_ALIASES.get(clean, clean)
+
+
+def _canonical_window_caps(capabilities) -> set[str]:
+    return {
+        canonical_window_capability(cap)
+        for cap in (capabilities or ())
+        if isinstance(cap, str) and cap.strip()
+    }
 
 # Suggested checkboxes only. A private window grants access on explicit save.
 DEFAULT_SYNC_CAPABILITIES = frozenset({
@@ -128,6 +148,7 @@ _PRIVATE_EVENTS = {
     "role.state_changed": "role_context.read", "activity.interaction": "role_activities.read",
     "media.generated": "artifacts.read", "room.state_synced": "room_state.sync",
     "device.context_updated": "device_context.read", "moment.created": "artifacts.read",
+    "vision.caption.ready": "media.vision.read",
 }
 
 
@@ -734,8 +755,8 @@ class WindowGrants:
     def _entry_view(self, plugin_id, identity_hash, entry, saved):
         same_window = saved.get("identity") == identity_hash
         reviewed = same_window and saved.get("grant_source") != "auto_default"
-        enabled = saved.get("capabilities", []) if reviewed else []
-        requested = sorted(entry.capabilities & WINDOW_CAPABILITIES) if entry else []
+        enabled = sorted(_canonical_window_caps(saved.get("capabilities", [])) & WINDOW_CAPABILITIES) if reviewed else []
+        requested = sorted(_canonical_window_caps(entry.capabilities) & WINDOW_CAPABILITIES) if entry else []
         recommended = sorted(DEFAULT_SYNC_CAPABILITIES & set(requested))
         meta = _resolve_plugin_metadata(self.api.controller, plugin_id)
         explicit_name = (
@@ -787,12 +808,14 @@ class WindowGrants:
 
     def update(self, selection, *, extension_id, capabilities, context_key, edit_token):
         _check(_bounded(extension_id) and type(capabilities) is list
-               and len(capabilities) <= len(WINDOW_CAPABILITIES)
-               and all(_bounded(c) for c in capabilities)
-               and len(capabilities) == len(set(capabilities)), "invalid_permissions")
+               and all(_bounded(c) for c in capabilities), "invalid_permissions")
+        canon_caps = [canonical_window_capability(c) for c in capabilities]
+        _check(len(canon_caps) <= len(WINDOW_CAPABILITIES)
+               and len(canon_caps) == len(set(canon_caps))
+               and set(canon_caps) <= WINDOW_CAPABILITIES, "invalid_permissions")
         entry = self._plugins().get(extension_id)
         key = _key(extension_id, selection)
-        sorted_caps = sorted(capabilities)
+        sorted_caps = sorted(canon_caps)
         with self.runtime.transaction() as connection:
             identity, _ = private_window(self.api, selection)
             _check(context_key == digest(identity))
@@ -800,7 +823,7 @@ class WindowGrants:
             saved = json.loads(row["value"]) if row else {}
             view = self._entry_view(extension_id, context_key, entry, saved)
             _check(view["edit_token"] == edit_token)
-            _check((entry is not None or saved) and set(capabilities) <= set(view["requested"]),
+            _check((entry is not None or saved) and set(sorted_caps) <= set(view["requested"]),
                    "capability_denied")
             # Keep the revocation revision. A stale editor opened before an entire grant/revoke
             # cycle must never see the original empty version become current again.
@@ -886,15 +909,16 @@ class WindowGrants:
                 continue
             if any(value and identity.get(key) != value for key, value in ids.items()):
                 continue
-            allowed = entry.capabilities & WINDOW_CAPABILITIES & set(row["capabilities"])
+            allowed = _canonical_window_caps(entry.capabilities) & WINDOW_CAPABILITIES & _canonical_window_caps(row["capabilities"])
             if allowed:
                 matches.append((identity, resolved, row["version"], sorted(allowed)))
         _check(matches, "authorization_changed" if version or stale else "account_not_authorized")
         _check(len(matches) == 1, "ambiguous_target")
         identity, resolved, current, allowed = matches[0]
         if capability:
+            canon_cap = canonical_window_capability(capability)
             _check(version == current)
-            _check(capability in allowed, "capability_denied")
+            _check(canon_cap in allowed, "capability_denied")
         receipt = {**identity, "authorization_version": current, "capabilities": allowed}
         return {**resolved, "entry": entry, "authorization_version": current}, receipt
 
