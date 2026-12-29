@@ -39,6 +39,7 @@ MODULES = {
     "person.learning": "companion_v2.memory.person.configuration:learning_configuration_fields",
     # 私聊用户权限的默认值与拒绝文案；按人的权限本身是 grant，不在这张表里。
     "private_access": "companion_v2.relationships.private_access",
+    "group_access": "companion_v2.relationships.group_access",
     "role_growth": "companion_v2.role_work.growth.configuration",
     # 拆分出来的技能组要单列，而且必须指到它自己的字段提供函数：该模块的
     # `configuration_fields()` 只返回权限组，用它比对会把两个权限开关当成

@@ -101,6 +101,10 @@ PRIVATE_PROMPT = (
 
 
 def segmentation_instruction(event, request=None):
+    from .group_scope_resolver import get_frozen_group_decision
+    decision = get_frozen_group_decision(event)
+    if decision is not None and not decision.allow_segmentation:
+        return ""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     segment = (core.get("_reply_segmentation") or core.get("_group_segmentation")
                if isinstance(core, dict) else None)
@@ -1244,7 +1248,10 @@ async def _send_part(event, state, part, args=(), kwargs=None):
 
 
 def activate_core_reply_segmentation(event):
+    from .core_reply import _is_core_reply_result, is_core_reply_delivery_closed
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not _is_core_reply_result(event) or is_core_reply_delivery_closed(event):
+        return
     state = (core.get("_reply_segmentation") or core.get("_group_segmentation")
              if isinstance(core, dict) else None)
     if state:

@@ -20,7 +20,7 @@ from companion_v2.conversation.quotes.forward_models import CapturedQuoteMedia, 
 from .native import (NativeAudioLocator, NativeConversationInput, NativePrivateBridge, NativeVideoLocator,
                      MEDIA_PREPARE_TIMEOUT, account_number, event_account_id, event_group_id,
                      event_peer_id, event_session_id, event_native_client, native_client_connected, native_id, native_user_subject_id,
-                     route_id, supported_platform_name)
+                     platform_client_matches, route_id, supported_platform_name)
 from .quotes import NativeQuoteLocator, image_locator
 from .forwards import NativeForwardLocator, resource_id
 from .group_mentions import group_message_parts, group_message_text, current_mention_text
@@ -165,7 +165,7 @@ class NativeGroupBridge(NativePrivateBridge):
         return client
 
     def _connection_current(self, account, client, connection):
-        return (client is self.platforms[account.platform_id][1]
+        return (platform_client_matches(self.platforms[account.platform_id][0], client)
                 and self.account_connected(account, client)
                 and self._connection(client, account.self_id) is connection)
 
@@ -386,7 +386,8 @@ class NativeGroupBridge(NativePrivateBridge):
             self.connections.assert_current(lease)
             scope = ScopeRef(self.installation_id, route.platform_id, ScopeKind.GROUP, route.group_id,
                              account.bot_id, route.account_id, cid, route.session_id)
-            if event_client is not self.client(scope) or not self.account_connected(account, event_client):
+            self.client(scope)
+            if not platform_client_matches(self.platform(scope), event_client) or not self.account_connected(account, event_client):
                 raise TaskError("host_client_mismatch", "group event did not originate from the connected account client")
             speaker = SubjectRef(self.installation_id, SubjectKind.HUMAN,
                 native_user_subject_id(route.platform_name, route.sender_id))
@@ -627,7 +628,8 @@ class NativeGroupBridge(NativePrivateBridge):
             self.connections.assert_current(lease)
             scope = ScopeRef(self.installation_id, route.platform_id, ScopeKind.GROUP, route.group_id,
                              account.bot_id, route.account_id, cid, route.session_id)
-            if event_client is not self.client(scope) or not self.account_connected(account, event_client):
+            self.client(scope)
+            if not platform_client_matches(self.platform(scope), event_client) or not self.account_connected(account, event_client):
                 raise TaskError("host_client_mismatch", "group event did not originate from the connected account client")
             connection = self._connection(event_client, route.account_id)
             subject_id = native_user_subject_id(route._platform_name, route.sender_id)
@@ -719,7 +721,8 @@ class NativeGroupBridge(NativePrivateBridge):
                 if await self._role(account, route.session_id) != (cid, role, instruction):
                     raise TaskError("host_persona_changed", "group role changed while preparing attachments")
                 self.connections.assert_current(lease)
-                if (event_client is not self.client(scope)
+                self.client(scope)
+                if (not platform_client_matches(self.platform(scope), event_client)
                         or not self._connection_current(account, event_client, connection)):
                     raise TaskError("host_client_mismatch", "original group account connection changed")
             speaker = SubjectRef(self.installation_id, SubjectKind.HUMAN, subject_id)
@@ -732,7 +735,8 @@ class NativeGroupBridge(NativePrivateBridge):
                     if await self._role(account, route.session_id) != (cid, role, instruction):
                         raise TaskError("host_persona_changed", "group role changed while preparing attachments")
                     self.connections.assert_current(lease)
-                    if (event_client is not self.client(scope)
+                    self.client(scope)
+                    if (not platform_client_matches(self.platform(scope), event_client)
                             or not self._connection_current(account, event_client, connection)):
                         raise TaskError("host_client_mismatch", "original group account connection changed")
                     return Outcome.success(fallback_input)

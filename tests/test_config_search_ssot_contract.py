@@ -130,6 +130,7 @@ def _build_full_field_registry() -> FieldRegistry:
             *app_mod.qzone_configuration_fields(),
             *app_mod.phone_configuration_fields(),
             *app_mod.private_access_configuration_fields(),
+            *app_mod.group_access_configuration_fields(),
             *app_mod.relay_configuration_fields(),
             *app_mod.system_prompt_configuration_fields(),
             *app_mod.content_authoring_configuration_fields(),

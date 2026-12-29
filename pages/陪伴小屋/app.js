@@ -6688,7 +6688,7 @@ function renderIdentityPageOriginal(){
     [
     ['关系网','统一查看私聊成员、群成员与群内互动。熟人卡在人物资料中维护；成员线索只辅助识别发言者。',`${networkSettings}${renderIdentity()}`,
      'identity-network'],
-    ['访问规则','管理新私聊成员的默认权限；逐人权限可在成员详情中调整。',`${configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限')}${configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true)}${configEditors('relayConfigWorkspace',['relay'],'跨窗口递话')}`,
+    ['访问规则','管理新私聊成员的默认权限、未加白名单的私聊与群聊规则，以及跨窗口递话；逐人权限可在成员详情中调整。',`${configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限')}${configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true)}${configEditors('nonWhitelistedGroupAccessWorkspace',['group_access'],'非白名单群规则','', '/astrbot_plugin_private_companion/config',true)}${configEditors('relayConfigWorkspace',['relay'],'跨窗口递话')}`,
      'identity-access'],
     ['关系与情感','它对你和对别人的理解，以及它自己的感觉。待确认的先过你这一关才生效。',product.workspace('relationships'),
      'identity-feelings'],
@@ -7085,6 +7085,8 @@ function renderConfigEditors(){
   /* 兼容旧的访问规则深链接仍保留挂载；正式入口由用户页标题按钮打开弹窗。 */
   if($('#privateAccessWorkspace'))configEditorMounts.push(mountConfigEditor('privateAccessWorkspace',['private_access']));
   if($('#strangerAccessWorkspace'))configEditorMounts.push(mountConfigEditor('strangerAccessWorkspace',['private_access_installation']));
+  if($('#nonWhitelistedGroupAccessWorkspace'))configEditorMounts.push(mountConfigEditor('nonWhitelistedGroupAccessWorkspace',['group_access'],{group_access:{onStatus:syncNonwlGroupPolicyCache}}));
+  if($('#identityGroupsNonwlPolicy'))refreshIdentityGroupsNonwlSummary();
   /* 跨窗口递话是窗口级设置：谁能通过本窗口让 bot 带话给白名单私聊。
      与私聊默认权限同页，缺挂载点会让这组字段在页面上完全点不到。 */
   if($('#relayConfigWorkspace'))configEditorMounts.push(mountConfigEditor('relayConfigWorkspace',['relay']));
@@ -7516,14 +7518,14 @@ const allFeatureDomainSections={
   'QQ 空间互动':['qzone'],
   '图像、穿搭与创作':['image.output','image_review','quota','photo.reference','wardrobe','content.authoring'],
   '学习与成长':['expression.learning','role.growth.skills','memory_extra','self_review_extra'],
-  '用户关系与准入':['person','private_access','private_access_installation','role_profile','relationship_profile'],
+  '用户关系与准入':['person','private_access','private_access_installation','group_access','role_profile','relationship_profile'],
   '理解、知识与感知':['web_understanding','recall','screen','knowledge','device.phone','reply_understanding','perception_native_extra','host_forward_extra'],
   '全局检索与预算':['reaction','budget','plugin_global_extra'],
 };
 const allFeatureDomainOf=Object.fromEntries(
   Object.entries(allFeatureDomainSections).flatMap(([domain,sections])=>sections.map(section=>[section,domain]))
 );
-const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation']);
+const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation','group_access']);
 const ALL_FEATURE_NATIVE_EXTENSIONS=[
   {id:'live',name:'直播与表演',icon:'mic-vocal',desc:'VTube Studio、Live2D、OBS 与字幕表演',defaultBoolCount:59,detail:'cap-live'},
   {id:'reality',name:'现实触及',icon:'radio-tower',desc:'本机语音叫醒、摄像头、米家家居与手机端',defaultBoolCount:19,detail:'cap-reality'},
@@ -8364,15 +8366,41 @@ function renderIdentityPage(){return renderIdentityWorkspacePage('network');}
 function renderIdentityPeoplePage(){
   return `<div class="identity-directory-page identity-people-page">${renderIdentityWorkspacePage('people')}</div>`;
 }
+const NONWL_POLICY_LABELS={
+  off:'严格遵循白名单（默认）',
+  admin_split_voice:'管理员触发：仅分段与语音',
+  admin_full_companion:'管理员触发：完整陪伴（推荐）',
+};
+let cachedNonwlGroupPolicy='off';
+function syncNonwlGroupPolicyCache(status){
+  const val=status?.settings?.non_whitelisted_policy;
+  if(typeof val==='string'&&Object.hasOwn(NONWL_POLICY_LABELS,val)){
+    cachedNonwlGroupPolicy=val;
+    const el=$('#identityGroupsNonwlPolicy');
+    if(el)el.textContent=NONWL_POLICY_LABELS[val];
+  }
+}
+function refreshIdentityGroupsNonwlSummary(){
+  const labelEl=$('#identityGroupsNonwlPolicy');
+  if(!labelEl)return;
+  labelEl.textContent=NONWL_POLICY_LABELS[cachedNonwlGroupPolicy]||NONWL_POLICY_LABELS.off;
+  if(typeof product?.request!=='function')return;
+  Promise.resolve(product.request('GET','config',{sections:'group_access'})).then(payload=>{
+    syncNonwlGroupPolicyCache(payload?.sections?.group_access);
+  }).catch(()=>{});
+}
 function renderIdentityGroupsPage(){
-  return `<div class="identity-directory-page identity-groups-page">${renderIdentityWorkspacePage('groups')}</div>`;
+  const summary=`<aside class="identity-nonwl-summary" role="status" aria-label="非白名单群策略摘要"><div class="identity-nonwl-summary-copy"><span>未加入白名单群目标的群聊当前策略：</span><strong id="identityGroupsNonwlPolicy">${escapeHTML(NONWL_POLICY_LABELS[cachedNonwlGroupPolicy]||NONWL_POLICY_LABELS.off)}</strong></div><button type="button" class="identity-nonwl-summary-jump" data-go="manage" data-manage="identity-access" data-page-anchor="identity-nonwl-groups">前往「访问规则」调整 →</button></aside>`;
+  return `<div class="identity-directory-page identity-groups-page">${summary}${renderIdentityWorkspacePage('groups')}</div>`;
 }
 function renderIdentityAccessPage(){
-  return pageSections('访问规则','管理新私聊成员的默认权限，以及跨窗口与跨群递话。',[
+  return pageSections('访问规则','管理新私聊成员的默认权限、未加白名单的私聊与群聊规则，以及跨窗口与跨群递话。',[
     ['私聊默认权限','新用户进入目录时使用的默认准入规则。',configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限'),'identity-access'],
     ['陌生号处理','没有绑定的账号使用插件安装全局设置。',configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true),'identity-strangers'],
+    ['非白名单群规则','未加入「账号与会话 → 群聊目标」的群，在管理员 @ 或引用机器人时的处理方式；保存即生效。',configEditors('nonWhitelistedGroupAccessWorkspace',['group_access'],'非白名单群规则','', '/astrbot_plugin_private_companion/config',true),'identity-nonwl-groups'],
     ['跨窗口与跨群递话','设置递话目标、确认规则与成员权限。',configEditors('relayConfigWorkspace',['relay'],'跨窗口与跨群递话'),'identity-relay'],
   ],[['identity-access','shield-check','私聊默认权限'],['identity-strangers','user-x','陌生号处理'],
+     ['identity-nonwl-groups','messages-square','非白名单群规则'],
      ['identity-relay','corner-up-right','跨窗口递话']]);
 }
 function renderIdentityFeelingsPage(){
@@ -8383,6 +8411,7 @@ const identitySettingsSpecs={
   person:{title:'用户默认资料',intro:'新用户会从这里继承默认资料；已经登记的用户仍以用户详情里的资料为准。',id:'identityPersonSettingsWorkspace',kinds:['person']},
   'private-access':{title:'私聊用户权限',intro:'这里只设置新私聊用户的默认准入。已有用户的单独权限仍在用户详情中调整。',id:'identityPrivateAccessSettingsWorkspace',kinds:['private_access']},
   'stranger-access':{title:'陌生号处理',intro:'这组设置对插件安装内所有未绑定的私聊账号生效。',id:'identityStrangerAccessSettingsWorkspace',kinds:['private_access_installation'],endpoint:'/astrbot_plugin_private_companion/config'},
+  'group-access':{title:'非白名单群规则',intro:'这组设置对插件安装内所有未加入「群聊目标」的群聊生效，保存后立即生效。',id:'identityGroupAccessSettingsWorkspace',kinds:['group_access'],endpoint:'/astrbot_plugin_private_companion/config',views:{group_access:{onStatus:syncNonwlGroupPolicyCache}}},
   'group-clues':{title:'群成员线索',intro:'为群聊提供已登记成员的线索，辅助理解发言来源，不自动确认身份或授予权限。',id:'identityMemberClueSettingsWorkspace',kinds:['knowledge'],views:{knowledge:{sectionIds:['members'],title:'群聊成员线索',note:'按账号读取群成员的人物描述、相处边界与重要印象；群范围资料只用于对应群。'}}},
 };
 function identitySettingsTarget(kind,field='',section=''){
@@ -8713,7 +8742,10 @@ function manageHeadingActions(){
     actions.push(button(I('shield-check')+'<span>私聊用户权限</span>','data-identity-settings="private-access" aria-haspopup="dialog"','small'));
     actions.push(button(I('user-x')+'<span>陌生号处理</span>','data-identity-settings="stranger-access" aria-haspopup="dialog"','small'));
   }
-  if(manageTab==='identity-groups')actions.push(button(I('users-round')+'<span>群成员线索</span>','data-identity-settings="group-clues" aria-haspopup="dialog"','small'));
+  if(manageTab==='identity-groups'){
+    actions.push(button(I('users-round')+'<span>群成员线索</span>','data-identity-settings="group-clues" aria-haspopup="dialog"','small'));
+    actions.push(button(I('shield-check')+'<span>非白名单群规则</span>','data-go="manage" data-manage="identity-access" data-page-anchor="identity-nonwl-groups"','small'));
+  }
   actions.push(button(I('house')+'<span>回到小屋</span>','data-go="life"','small'));
   return `<div class="page-actions">${actions.join('')}</div>`;
 }
@@ -9241,6 +9273,7 @@ const configSearchLocations={
   person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace',scopeRequirement:'private',scopeHint:'人物与私聊授权为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace',scopeRequirement:'private',scopeHint:'私聊访问规则为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
+  group_access:{next:'manage',tab:'identity-access',root:'#nonWhitelistedGroupAccessWorkspace',pageAnchor:'identity-nonwl-groups'},
   relay:{next:'manage',tab:'identity-access',root:'#relayConfigWorkspace'},
   'role.growth.skills':{next:'manage',tab:'learning',subtab:'strategy',root:'#growthConfigWorkspace'},
   'expression.learning':{next:'manage',tab:'learning',subtab:'strategy',root:'#expressionLearningConfigWorkspace'},

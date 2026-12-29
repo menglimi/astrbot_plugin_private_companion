@@ -841,6 +841,84 @@ window.CompanionConfigEditors = (() => {
            "denied_reply", "notice_cooldown_seconds"]},
       ],
     },
+    group_access: {
+      title: "非白名单群规则",
+      note: "插件安装全局生效、保存即生效，适用于未加入「账号与会话 → 群聊目标」的群聊。白名单群仍按原设置完整运行。",
+      labels: {
+        non_whitelisted_policy: "未加白名单群的管理员触发策略",
+        non_whitelisted_admin_scope: "可触发的管理员范围",
+        non_whitelisted_memory_mode: "非白名单群的记忆写入方式",
+      },
+      helps: {
+        non_whitelisted_policy: "当管理员借助 AstrBot「管理员可忽略群白名单」在未勾选群目标的群里 @ 机器人、引用回复或唤醒时的处理方式。",
+        non_whitelisted_admin_scope: "默认与 AstrBot「管理员可忽略群白名单」保持一致；多管理员共用同一 Bot 时可收紧为仅陪伴核心主人。",
+        non_whitelisted_memory_mode: "仅在同时安装「记忆伴侣」时生效；未安装记忆伴侣时保持默认即可。",
+      },
+      choices: {
+        non_whitelisted_policy: {
+          off: "严格遵循白名单（默认）",
+          admin_split_voice: "管理员触发：仅分段与语音",
+          admin_full_companion: "管理员触发：完整陪伴（推荐）",
+        },
+        non_whitelisted_admin_scope: {
+          astrbot_admin_or_core: "AstrBot 管理员及核心主人（默认）",
+          core_only: "仅陪伴核心主人",
+        },
+        non_whitelisted_memory_mode: {
+          read_only_isolated: "仅回忆，不写入长期记忆（默认）",
+          follow_memory_plugin: "跟随记忆伴侣设置",
+        },
+      },
+      fieldNotes: {
+        non_whitelisted_policy: value => {
+          if (value === "admin_full_companion") {
+            return '<div class="wb-nonwl-callout is-full-companion" role="status" data-nonwl-policy="admin_full_companion">'
+              + '<div class="wb-nonwl-callout-title">当前已自动启用公共群安全护栏</div>'
+              + '<ul class="wb-nonwl-callout-list">'
+              + '<li>仅响应管理员的 @ / 引用 / 唤醒，陌生群友不会触发</li>'
+              + '<li>完整享有分段、语音、人设感知、表情、本条与引用看图及工具能力（临时群自动关闭群记忆写入、黑话学习与后台研究工具）</li>'
+              + '<li>自动锁定：不自主插话 · 不复读 · 不戳一戳 · 不后台给全群识图</li>'
+              + '<li>以临时路由运行，不写入常驻「群聊目标」与「关系网 → 群聊」目录</li>'
+              + '</ul></div>';
+          }
+          if (value === "admin_split_voice") {
+            return '<div class="wb-nonwl-callout is-split-voice" role="status" data-nonwl-policy="admin_split_voice">'
+              + '<div class="wb-nonwl-callout-title">轻量分段与语音通道（零落盘）</div>'
+              + '<ul class="wb-nonwl-callout-list">'
+              + '<li>仅响应管理员的 @ / 引用 / 唤醒，自动继承当前角色的分段与语音设置</li>'
+              + '<li>不注入人设感知与工具，不写入群旁听、群档案或目录</li>'
+              + '<li>全链路出站防标签泄漏底线强制开启，流式与非流式均零内部标记残留</li>'
+              + '</ul></div>';
+          }
+          return '<div class="wb-nonwl-callout is-off" role="status" data-nonwl-policy="off">'
+            + '<div class="wb-nonwl-callout-title">严格遵循群聊白名单（兼容默认）</div>'
+            + '<ul class="wb-nonwl-callout-list">'
+            + '<li>未加入「群聊目标」的群交还 AstrBot 原生处理，不启用陪伴分段与语音</li>'
+            + '<li>全链路出站防标签泄漏硬底线仍强制开启，绝不会向群里漏出原始分段或语音标记</li>'
+            + '</ul></div>';
+        },
+      },
+      searchAliases: {
+        non_whitelisted_policy: [
+          "非白名单群", "未加白名单群", "非白名单群规则", "管理员触发",
+          "管理员忽略白名单", "非白名单群分段", "非白名单群语音", "公共群护栏",
+        ],
+        non_whitelisted_admin_scope: ["可触发管理员范围", "仅核心主人", "AstrBot管理员"],
+        non_whitelisted_memory_mode: ["非白名单群记忆", "仅回忆不写入", "记忆伴侣隔离"],
+      },
+      order: [
+        "non_whitelisted_policy",
+        "non_whitelisted_admin_scope",
+        "non_whitelisted_memory_mode",
+      ],
+      navigationLimit: 0,
+      sections: [
+        {id: "policy", title: "非白名单群触发策略",
+         fields: ["non_whitelisted_policy"]},
+        {id: "advanced_scope", title: "进阶范围与记忆边界", collapsible: true,
+         fields: ["non_whitelisted_admin_scope", "non_whitelisted_memory_mode"]},
+      ],
+    },
     "expression.learning": {
       title: "表达学习策略",
       note: "",
@@ -2527,7 +2605,7 @@ window.CompanionConfigEditors = (() => {
    * 一次抛错会让**整条面板挂载链**中断：这一页的配置分区没有，后面所有
    * 工作区也全都不会挂上。用户看到的就是「这些页面完全无法使用」。
    * 读不到就返回 null，由调用方渲染等待态，而不是把整页一起带走。 */
-  const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation"]);
+  const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation", "group_access"]);
   const SETUP_ENDPOINT = PREFIX + "setup/config";
   const groupOnlyUnavailable = (product, kind, override) => !(typeof override === "string" && override.endsWith("/reply/participation"))
     && product?.roleTarget?.()?.scope_kind === "group" && kind !== "system.prompts"

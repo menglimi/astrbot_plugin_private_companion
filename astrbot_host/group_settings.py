@@ -6,7 +6,7 @@ from companion_v2.adapters.astrbot.native import HostAccount, account_number, ro
 from .settings import HostControlError, PROFILE_PATTERN, _text
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class GroupTarget:
     target_id: str
     platform_id: str
@@ -14,9 +14,58 @@ class GroupTarget:
     bot_id: str
     group_id: str
 
+    def __new__(
+        cls,
+        target_id: str,
+        platform_id: str,
+        account_id: str,
+        bot_id: str,
+        group_id: str,
+        *,
+        ephemeral: bool = False,
+    ):
+        if cls is GroupTarget and ephemeral:
+            return object.__new__(EphemeralGroupTarget)
+        return object.__new__(cls)
+
+    def __init__(
+        self,
+        target_id: str,
+        platform_id: str,
+        account_id: str,
+        bot_id: str,
+        group_id: str,
+        *,
+        ephemeral: bool = False,
+    ):
+        object.__setattr__(self, "target_id", target_id)
+        object.__setattr__(self, "platform_id", platform_id)
+        object.__setattr__(self, "account_id", account_id)
+        object.__setattr__(self, "bot_id", bot_id)
+        object.__setattr__(self, "group_id", group_id)
+
+    @property
+    def ephemeral(self) -> bool:
+        return False
+
     @property
     def route_key(self):
         return self.platform_id, self.account_id, self.group_id
+
+
+@dataclass(frozen=True, init=False)
+class EphemeralGroupTarget(GroupTarget):
+    """Runtime-only group target for admin-triggered non-whitelisted turns.
+
+    Keeps the exact 5 dataclass fields of :class:`GroupTarget` so persisted
+    ``GroupTarget`` ``asdict()`` / ``binding_contract`` hashes stay 100%
+    unchanged while ephemeral targets are unambiguously distinguishable via
+    ``target.ephemeral is True``.
+    """
+
+    @property
+    def ephemeral(self) -> bool:
+        return True
 
 
 def group_session_matches(session_id, group_id):

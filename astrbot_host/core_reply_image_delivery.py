@@ -333,6 +333,26 @@ async def remember_returned_generated_images(event):
     delivery = core.get("_generated_image_delivery") if isinstance(core, dict) else None
     if not delivery or core.get("recall_aborted"):
         return
+    prepared = core.get("prepared") if isinstance(core, dict) else None
+    decision = (
+        prepared.get("group_capability_decision")
+        if isinstance(prepared, Mapping)
+        else None
+    )
+    if decision is None:
+        from .group_scope_resolver import get_frozen_group_decision
+        decision = get_frozen_group_decision(event)
+    if decision is not None:
+        from companion_v2.conversation.group_scope_policy import NonWhitelistedMemoryMode
+        if (
+            not getattr(decision, "persist_in_group_directory", True)
+            or (
+                getattr(decision, "is_admin_bypass", False)
+                and getattr(decision, "non_whitelisted_memory_mode", None)
+                is NonWhitelistedMemoryMode.READ_ONLY_ISOLATED
+            )
+        ):
+            return
     caption = delivery.get("caption")
     if not caption or not delivery.get("returned_artifacts"):
         return

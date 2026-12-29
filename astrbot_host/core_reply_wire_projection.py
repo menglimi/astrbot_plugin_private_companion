@@ -670,6 +670,44 @@ def _strip_read_tool_result_tool(req: Any) -> bool:
     return True
 
 
+def _compaction_blocked_for_non_whitelisted_group(event: Any) -> bool:
+    """Return True when *event* is a lightweight or non-persistent non-whitelisted group turn.
+
+    - ``admin_split_voice`` (``lightweight_presentation_only=True`` or
+      ``allow_companion_prompt_and_tools=False``) must never receive injected
+      companion tools (``companion_v2_read_tool_result``) or persist CAS files.
+    - ``admin_full_companion`` (``persist_in_group_directory=False``) must not
+      write persistent CAS files to ``data_root/tool_result_cas/`` on disk.
+    """
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return False
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        from .group_scope_resolver import get_frozen_group_decision
+
+        core = getter(CORE_REPLY_CONTEXT_EXTRA)
+        prepared = core.get("prepared") if isinstance(core, Mapping) else None
+        if isinstance(prepared, Mapping) and prepared.get("lightweight_presentation_only") is True:
+            return True
+        decision = (
+            prepared.get("group_capability_decision")
+            if isinstance(prepared, Mapping)
+            else None
+        ) or get_frozen_group_decision(event)
+        if decision is not None and (
+            getattr(decision, "lightweight_presentation_only", False)
+            or not getattr(decision, "allow_companion_prompt_and_tools", True)
+            or not getattr(decision, "persist_in_group_directory", True)
+        ):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def inject_read_tool_result_tool(
     event: Any,
     req: Any,
@@ -678,6 +716,10 @@ def inject_read_tool_result_tool(
     session_key: str,
 ) -> bool:
     """Register ``companion_v2_read_tool_result`` onto ``req.func_tool`` for managed turns."""
+    if _compaction_blocked_for_non_whitelisted_group(event):
+        if req is not None:
+            _strip_read_tool_result_tool(req)
+        return False
     if event is None or req is None or runtime is None or not _is_companion_turn(event):
         return False
     tool_set = getattr(req, "func_tool", None)
@@ -927,7 +969,7 @@ def attach_core_reply_wire_compaction(
     from .core_reply_perception import is_group_banter_zero_tool_mode
 
     setter = getattr(event, "set_extra", None)
-    if is_group_banter_zero_tool_mode(event):
+    if is_group_banter_zero_tool_mode(event) or _compaction_blocked_for_non_whitelisted_group(event):
         if req is not None:
             _strip_read_tool_result_tool(req)
         if callable(setter):
@@ -974,7 +1016,7 @@ def _resolve_compaction_binding(
 ) -> tuple[RuntimeCompactionSettings, WireCompactionRuntime | None, str]:
     from .core_reply_perception import is_group_banter_zero_tool_mode
 
-    if is_group_banter_zero_tool_mode(event):
+    if is_group_banter_zero_tool_mode(event) or _compaction_blocked_for_non_whitelisted_group(event):
         return RuntimeCompactionSettings(), None, ""
     attached: dict[str, Any] | None = None
     getter = getattr(event, "get_extra", None) if event is not None else None

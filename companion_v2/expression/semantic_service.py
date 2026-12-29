@@ -325,14 +325,20 @@ class SemanticService:
         self.check(context, action="proactive.contact")
         return True
 
-    def validate_item(self, item, context, *, action="conversation.reply"):
+    def validate_item(self, item, context, *, action="conversation.reply", read_only=False):
         cfg = self.store.settings()
         if not cfg["enabled"] or not cfg["slang_enabled" if item["kind"] == "slang" else "reactions_enabled"]:
             return False
         if context is not None:
             self.check(context, action=action)
-            expected_owner = (self.ensure_reaction_catalog(context) if item["kind"] == "reaction"
-                              else self.owner(context))
+            if item["kind"] == "reaction":
+                expected_owner = (
+                    self.reaction_owner(context)
+                    if read_only
+                    else self.ensure_reaction_catalog(context)
+                )
+            else:
+                expected_owner = self.owner(context)
             if item["owner"] != expected_owner:
                 return False
             if item["kind"] == "reaction" and not self.reaction_enabled(context, cfg):
@@ -417,45 +423,78 @@ class SemanticService:
         run.validate()
         return {"state": "succeeded", "effect": "committed" if call.action == "slang.learn" else "none", "payload": payload}
 
-    async def execute_native(self, context, turn_id, call_id, action, args):
+    async def execute_native(
+        self,
+        context,
+        turn_id,
+        call_id,
+        action,
+        args,
+        *,
+        read_only=False,
+        explicit_request=False,
+    ):
+        if read_only and action not in ("reaction.search", "slang.search"):
+            raise TaskError("semantic_action_unavailable", "write semantic actions are disabled in read-only mode")
         if action not in {tool.action for tool in self.catalog_for(context, turn_id, mount_stable=True)}:
             raise TaskError("semantic_action_unavailable", "semantic action is disabled or unauthorized")
         self.validate_arguments(action, args)
         if action == "reaction.search":
-            payload = await self.reactions.search_native(context, turn_id, call_id, args["intent"])
+            payload = await self.reactions.search_native(
+                context,
+                turn_id,
+                call_id,
+                args["intent"],
+                explicit_request=explicit_request,
+                persist_offer=not read_only,
+            )
         elif action == "slang.search":
-            payload = {"kind": "slang", **await self.slang.search(context, args["query"])}
-            self.store.offer(turn_id, call_id, self.owner(context), payload)
-        else:
+            payload = {"kind": "slang", **await self.slang.search(context, args["query"], read_only=read_only)}
+            if not read_only:
+                self.store.offer(turn_id, call_id, self.owner(context), payload)
+        elif action == "slang.learn":
             item = self.slang.learn(context, turn_id, **args)
             payload = {"kind": "slang", "items": [{key: item[key] for key in ("id", "revision", "payload")}]}
             self.store.offer(turn_id, call_id, self.owner(context), payload)
+        else:
+            raise TaskError("semantic_action_unavailable", "unknown semantic action")
         self.check(context)
         return {"state": "succeeded", "effect": "committed" if action == "slang.learn" else "none", "payload": payload}
 
-    def validate_native(self, context, turn_id, call_id, action, result):
+    def validate_native(self, context, turn_id, call_id, action, result, *, read_only=False):
         validated, _ = self.validate({"state": result["state"], "action": action,
-            "batch_id": turn_id, "tool_call_id": call_id}, context, result)
+            "batch_id": turn_id, "tool_call_id": call_id}, context, result, read_only=read_only)
         return validated
 
-    def validate(self, row, context, result):
+    def validate(self, row, context, result, *, read_only=False):
         self.check(context)
         if row["state"] != "succeeded":
             return result, None
-        offer_owner = (self.ensure_reaction_catalog(context) if row["action"] == "reaction.search"
-                       else self.owner(context))
-        saved = dict(self.store.offers(row["batch_id"], offer_owner)).get(row["tool_call_id"])
-        if saved != result.get("payload"):
-            raise TaskError("semantic_result_changed", "original semantic result is unavailable")
+        if row["action"] == "reaction.search":
+            offer_owner = (
+                self.reaction_owner(context)
+                if read_only
+                else self.ensure_reaction_catalog(context)
+            )
+        else:
+            offer_owner = self.owner(context)
+        if read_only:
+            saved = result.get("payload")
+            if not isinstance(saved, dict) or "kind" not in saved:
+                raise TaskError("semantic_result_changed", "original semantic result is unavailable")
+        else:
+            saved = dict(self.store.offers(row["batch_id"], offer_owner)).get(row["tool_call_id"])
+            if saved != result.get("payload"):
+                raise TaskError("semantic_result_changed", "original semantic result is unavailable")
         kind = saved["kind"]
         changed = self.changed_slang(row["batch_id"])
         for offered in saved.get("items", []):
             item = self.store.get(offer_owner, kind, offered["id"])
             if kind == "slang" and item["revision"] != offered["revision"] and offered["id"] in changed:
-                if not self.validate_item(item, context):
+                if not self.validate_item(item, context, read_only=read_only):
                     raise TaskError("semantic_result_changed", "updated vocabulary evidence is unavailable")
                 return {"state": "superseded", "effect": result["effect"], "reason": "changed_by_this_turn"}, None
-            if item["revision"] != offered["revision"] or not self.validate_item(item, context):
+            if item["revision"] != offered["revision"] or not self.validate_item(item, context, read_only=read_only):
                 raise TaskError("semantic_result_changed", "original semantic evidence changed")
         return result, None
 

@@ -1552,9 +1552,12 @@ class NativeVoiceReply:
                      prosody_language="",
                      prosody_tidy=False,
                      prosody_shape=None, prosody_controls=False, prosody_extension=None):
-        scope = task_context.scope
-        kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
-        umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
+        scope = getattr(task_context, "scope", None)
+        if scope is not None:
+            kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
+            umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
+        else:
+            umo = singing_umo or ""
         try:
             if singing:
                 config_umo = umo if singing_config_umo is None else singing_config_umo

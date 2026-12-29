@@ -369,6 +369,9 @@ def mark_core_reply_inflight(event):
 
 def activate_core_reply_tracking(event):
     """Re-arm the optional observer after the core guard re-arms each result."""
+    from .core_reply import _is_core_reply_result, is_core_reply_delivery_closed
+    if not _is_core_reply_result(event) or is_core_reply_delivery_closed(event):
+        return
     state = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
     if not isinstance(state, dict):
         return

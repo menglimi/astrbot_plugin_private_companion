@@ -568,7 +568,7 @@ class GroupSlang:
                 return False
             raise
 
-    async def search(self, context, query, *, recent_texts=(), limit=5):
+    async def search(self, context, query, *, recent_texts=(), limit=5, read_only=False):
         """Keep literal terms from current group wording ahead of approximate recall."""
         self.service.check(context)
         self.memory.access.check(context, "group.memory.read")
@@ -630,7 +630,10 @@ class GroupSlang:
                         oldest = min(self._last_recall, key=self._last_recall.get)
                         self._last_recall.pop(oldest, None)
                     self._last_recall[owner] = now
-                    result = await self.service.search.search(owner, "slang", intent, context=context, limit=limit)
+                    result = await self.service.search.search(
+                        owner, "slang", intent, context=context, limit=limit,
+                        persist_vectors=not read_only,
+                    )
                     self._remember_recall(recall_key, result, now)
             self.service.check(context)
             self.memory.access.check(context, "group.memory.read")

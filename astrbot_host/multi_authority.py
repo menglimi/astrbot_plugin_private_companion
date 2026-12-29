@@ -43,6 +43,8 @@ class MultiAuthority:
         # 私聊权限默认值的读取器；由会话在应用装配好之后挂上。没挂上时保持旧行为
         # （配置能力表里有的就签发），不让"没挂"变成"新用户全都没权限"。
         self.private_access = None
+        self.group_access = None
+        self._ephemeral_target_check = None
         from .group_authority import GroupAuthority
         self.groups = GroupAuthority(self)
         from .group_delivery import GroupDeliveryAuthority
@@ -50,6 +52,45 @@ class MultiAuthority:
 
     def attach_private_access(self, settings):
         self.private_access = settings
+
+    def attach_group_access(self, settings):
+        self.group_access = settings
+
+    def attach_ephemeral_target_check(self, checker):
+        self._ephemeral_target_check = checker
+
+    def ephemeral_group_target_active(self, target) -> bool:
+        checker = getattr(self, "_ephemeral_target_check", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(target))
+        except Exception:
+            return False
+
+    def non_whitelisted_group_bypass_enabled(self) -> bool:
+        reader = self.group_access
+        installation_id = getattr(self.runtime, "installation_id", None)
+        if reader is None or not installation_id:
+            return False
+        try:
+            from companion_v2.conversation.group_scope_policy import NonWhitelistedGroupPolicy
+            info = reader.policy_for_installation(installation_id)
+            return info.get("policy") is not NonWhitelistedGroupPolicy.OFF
+        except Exception:
+            return False
+
+    def non_whitelisted_full_companion_enabled(self) -> bool:
+        reader = self.group_access
+        installation_id = getattr(self.runtime, "installation_id", None)
+        if reader is None or not installation_id:
+            return False
+        try:
+            from companion_v2.conversation.group_scope_policy import NonWhitelistedGroupPolicy
+            info = reader.policy_for_installation(installation_id)
+            return info.get("policy") is NonWhitelistedGroupPolicy.ADMIN_FULL_COMPANION
+        except Exception:
+            return False
 
     def _defaults(self, context):
         if self.private_access is None:

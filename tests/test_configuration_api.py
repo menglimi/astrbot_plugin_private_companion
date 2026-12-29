@@ -228,12 +228,12 @@ class ConfigurationWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             installation_route = "/astrbot_plugin_private_companion/config"
             installation_status = (await call(handlers[installation_route]))["data"]["sections"]
             self.assertEqual(set(installation_status), {"budget", "proactive.contact", "reaction",
-                                                       "private_access_installation"})
+                                                       "private_access_installation", "group_access"})
             self.assertTrue({"budget", "proactive.contact", "reaction"}.isdisjoint(status))
             status.update(installation_status)
             expected_sections = {"budget", "busy_gate", "group_participation", "image_review",
                                  "knowledge", "library", "life", "person", "photo.reference",
-                                 "private_access", "private_access_installation", "quota", "reaction", "recall",
+                                 "private_access", "private_access_installation", "group_access", "quota", "reaction", "recall",
                                  "content.authoring",
                                  "expression.learning", "role.growth.skills",
                                  # qzone 是真实配置分区（companion_v2/qzone/configuration.py:18
@@ -271,6 +271,7 @@ class ConfigurationWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["reaction"]["scope"], "installation")
             self.assertEqual(status["private_access"]["scope"], "role")
             self.assertEqual(status["private_access_installation"]["scope"], "installation")
+            self.assertEqual(status["group_access"]["scope"], "installation")
             # 原文回溯和屏幕材料保留私有窗口范围。
             for name in ("recall", "screen"):
                 self.assertEqual(status[name]["scope"], "window", name)
@@ -316,7 +317,7 @@ class ConfigurationWebAPITests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(section["group_id"].split(".")[0] in
                                 ("conversation", "expression", "model", "screen", "person",
                                  "role", "knowledge", "library", "photo", "wardrobe",
-                                 "proactive", "private_access", "relationship", "content",
+                                 "proactive", "private_access", "group_access", "relationship", "content",
                                  "qzone", "system", "device"), name)
             # The workbench renders its layer rail from these, so every section
             # must publish the chain and a per-field source, not just its values.
