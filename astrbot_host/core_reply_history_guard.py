@@ -124,8 +124,12 @@ def _current_turn_start(messages, current_prompt=None):
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         # AstrBot can attach tool-generated images and reminders as user-role
-        # messages inside the current tool turn.
-        if _value(message, "role") != "user" or _value(message, "_turn_continuation", False):
+        # messages inside the current tool turn, and prepend static begin_dialogs.
+        if (
+            _value(message, "role") != "user"
+            or _value(message, "_turn_continuation", False)
+            or _value(message, "_is_begin_dialog", False)
+        ):
             continue
         last_user_index = index
         if not prompt:
@@ -326,6 +330,12 @@ def repair_run_context_history(
     if not _is_companion_turn(event):
         return ToolPairingRepair()
     messages = getattr(run_context, "messages", None)
+    if isinstance(messages, list) and messages:
+        from .core_reply_wire_projection import _project_ensure_begin_dialogs_boundary
+
+        bounded, _inserted = _project_ensure_begin_dialogs_boundary(messages)
+        if bounded is not messages:
+            messages[:] = bounded
     try:
         from .core_reply_tool_dispatch import active_core_runner
         runner = active_core_runner(event, run_context)

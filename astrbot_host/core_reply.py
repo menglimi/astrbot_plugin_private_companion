@@ -3564,6 +3564,9 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
     if not isinstance(state, dict):
         return
 
+    from .core_reply_wire_projection import ensure_foreground_begin_dialogs_system_prompt
+
+    ensure_foreground_begin_dialogs_system_prompt(req)
     prepared = state.get("prepared")
     system_prompt = getattr(req, "system_prompt", "") or ""
     # AstrBot already constructs the selected persona and its example dialogs.
