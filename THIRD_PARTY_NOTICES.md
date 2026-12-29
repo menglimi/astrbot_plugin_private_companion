@@ -65,3 +65,16 @@ compatible with third-party open-source audio specifications and libraries.
   awareness streams. All code, data structures, and prompt wording in
   `companion_v2` and `astrbot_host` are original clean-room implementations; no
   GPL-3.0 source files or prompt templates are copied verbatim.
+
+## YSM AI Engine
+
+The Cottage uses the image analysis, Bedrock geometry builder, validator,
+packaging and Blockbench export modules in `astrbot_host/ysm_engine/`.
+Upstream revision [51ec9f5](https://github.com/chenx5452321/ysm-ai-engine/tree/51ec9f534fa2cb5a52d2dcadea39184a769bc21e).
+
+```text
+"THE BEER-WARE LICENSE" (Revision 42):
+chenx5452321 wrote this file. As long as you retain this notice you
+can do whatever you want with this stuff. If we meet some day, and you think
+this stuff is worth it, you can buy me a beer in return.       chenx5452321
+```

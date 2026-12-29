@@ -212,6 +212,7 @@ class PageWebAPI:
         self.controller = controller
         self._display_preferences_lock = asyncio.Lock()
         self._animation_lock = asyncio.Lock()
+        self._ysm_builder = asyncio.Semaphore(1)
         self._animation_exports = {}
         self._modules = CottageModules()
 
@@ -251,6 +252,8 @@ class PageWebAPI:
                  "Read a Cottage animation library document"),
                 (PREFIX + "/page/room-animation", self.save_room_animation, ["POST"],
                  "Save a versioned Cottage animation library document"),
+                (PREFIX + "/page/room-animation/ysm", self.build_room_ysm, ["POST"],
+                 "Build and validate a YSM resident from a three-view reference"),
                 (PREFIX + "/page/room-animation/export", self.stage_room_animation, ["POST"],
                  "Prepare a temporary animation export for Dashboard download"),
                 (PREFIX + "/page/room-animation/export", self.download_room_animation, ["GET"],
@@ -653,22 +656,50 @@ class PageWebAPI:
     @staticmethod
     def _animation_document(path):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            document = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {"version": "", "value": None}
+        if (not isinstance(document, dict) or not isinstance(document.get("version"), str)
+                or not isinstance(document.get("value"), dict)):
+            raise ValueError("invalid animation document")
+        return document
+
+    @staticmethod
+    def _ysm_resident(value):
+        # Legacy atlases stay on disk, out of the 3D room's startup payload.
+        if not isinstance(value, dict) or not isinstance(value.get("ysm"), dict):
+            return None
+        module = value["ysm"]
+        atlas = module.get("atlas")
+        if (module.get("format") != "cottage.ysm.v1" or not isinstance(atlas, str)
+                or not atlas.startswith("data:image/png;base64,")
+                or not isinstance(value.get("name"), str) or not value["name"].strip()
+                or not isinstance(value.get("id"), str) or not value["id"]
+                or not isinstance(value.get("enabled"), bool)):
+            return None
+        from .room_ysm_import import validate_geometry
+
+        try:
+            validate_geometry(module.get("geometry"))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return {k: value[k] for k in ("id", "name", "enabled", "ysm")}
 
     async def room_animation(self):
         from .web_api import outcome_response
 
         try:
-            username = self._display_preferences_identity(query_fields=("scope", "key"))
-            path = self._animation_path(username, request.query.get("scope"), request.query.get("key"))
+            username = self._display_preferences_identity(query_fields=("scope", "key", "view"))
+            key = request.query.get("key")
+            path = self._animation_path(username, request.query.get("scope"), key)
             document = await asyncio.to_thread(self._animation_document, path)
+            if key == "resident" and request.query.get("view") == "ysm":
+                document["value"] = await asyncio.to_thread(self._ysm_resident, document["value"])
             return json_response(outcome_response(Outcome.success(document)), headers={"Cache-Control": "no-store"})
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (OSError, ValueError, OverflowError, RecursionError):
-            return outcome_response(Outcome.failed("room_animation_unavailable", "无法读取角色动画"))
+            return outcome_response(Outcome.failed("room_animation_unavailable", "无法读取小屋角色"))
 
     async def save_room_animation(self):
         from .web_api import outcome_response
@@ -685,21 +716,84 @@ class PageWebAPI:
             version = uuid4().hex
 
             def save():
-                if self._animation_document(path)["version"] != body.get("version"):
+                current = self._animation_document(path)
+                if current["version"] != body.get("version"):
                     return False
-                payload = json.dumps({"version": version, "value": body["value"]}, ensure_ascii=False,
+                value = body["value"]
+                if body.get("key") == "resident" and body.get("view") == "ysm":
+                    value = self._ysm_resident(value)
+                    if value is None:
+                        raise ValueError("invalid YSM resident")
+                    previous = current["value"] or {}
+                    legacy = previous.get("paper") if previous.get("ysm") else previous
+                    if legacy:
+                        value["paper"] = legacy
+                payload = json.dumps({"version": version, "value": value}, ensure_ascii=False,
                                      allow_nan=False, separators=(",", ":")).encode("utf-8")
+                if len(payload) > 96 * 1024 * 1024:
+                    raise ValueError("combined resident document too large")
                 self._write_room_layout(path, payload)
                 return True
 
             async with self._animation_lock:
                 if not await asyncio.to_thread(save):
-                    return outcome_response(Outcome.failed("room_animation_conflict", "其他页面刚更新了动画，请重新打开工作台"))
+                    return outcome_response(Outcome.failed("room_animation_conflict", "其他页面刚更新了角色，请重新打开工作台"))
             return outcome_response(Outcome.success({"version": version}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (OSError, ValueError, OverflowError, RecursionError):
-            return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查草稿大小和数据目录"))
+            return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查模型大小和数据目录"))
+
+    def _stage_animation_bytes(self, username, content):
+        ticket = uuid4().hex
+        self._animation_exports[(username, ticket)] = content
+        asyncio.get_running_loop().call_later(120, self._animation_exports.pop, (username, ticket), None)
+        return {"ticket": ticket}
+
+    async def build_room_ysm(self):
+        from .web_api import outcome_response
+        from .image_material_api import MAX_UPLOAD_BODY
+
+        try:
+            username = self._display_preferences_identity()
+            raw = await request.body()
+            if len(raw) > 44 * 1024 * 1024:
+                raise ValueError("request too large")
+            payload = json.loads(raw.decode("utf-8"))
+            if type(payload) is not dict:
+                raise ValueError("invalid request")
+            self._room_layout_path(username, payload.pop("scope", None))
+            action = payload.pop("action", None)
+            if action != "import" and len(raw) > MAX_UPLOAD_BODY:
+                raise ValueError("image too large")
+            async with self._ysm_builder:
+                from .room_ysm import SheetError, agent_handoff, build_resident
+                from .room_ysm_import import PackError, PublishedPackError, import_resident
+                try:
+                    if action == "import" and set(payload) == {"zip"}:
+                        module = await asyncio.to_thread(import_resident, payload["zip"])
+                        result = {"module": module}
+                    elif action == "handoff" and set(payload) == {"data_url", "face_right"}:
+                        content = await asyncio.to_thread(agent_handoff, **payload)
+                        result = self._stage_animation_bytes(username, content)
+                    elif action == "preview" and set(payload) == {"data_url", "head_percent", "face_right"}:
+                        result = await asyncio.to_thread(build_resident, **payload)
+                    else:
+                        raise ValueError("unknown workshop request")
+                except (SheetError, PackError) as error:
+                    code = "room_ysm_sheet_invalid" if isinstance(error, SheetError) else "room_ysm_pack_invalid"
+                    if isinstance(error, PublishedPackError):
+                        code = "room_ysm_published"
+                    return outcome_response(Outcome.failed(code, str(error), details={"hint": str(error)}))
+            return json_response(outcome_response(Outcome.success(result)), headers={"Cache-Control": "no-store"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except ImportError:
+            return outcome_response(Outcome.failed("room_ysm_unavailable", "请检查本机 NumPy 和 Pillow 依赖"))
+        except (ValueError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("room_ysm_invalid", "请选择 12 MiB 以内的三视图或 32 MiB 以内的模型包"))
+        except OSError:
+            return outcome_response(Outcome.failed("room_ysm_unavailable", "请检查临时目录空间与访问权限"))
 
     async def stage_room_animation(self):
         from .web_api import outcome_response
@@ -713,10 +807,7 @@ class PageWebAPI:
             if type(payload) is not dict or type(payload.get("data")) is not str:
                 raise ValueError("invalid export")
             content = await asyncio.to_thread(base64.b64decode, payload["data"], validate=True)
-            ticket = uuid4().hex
-            self._animation_exports[(username, ticket)] = content
-            asyncio.get_running_loop().call_later(120, self._animation_exports.pop, (username, ticket), None)
-            return outcome_response(Outcome.success({"ticket": ticket}))
+            return outcome_response(Outcome.success(self._stage_animation_bytes(username, content)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, OverflowError, RecursionError):
@@ -730,7 +821,7 @@ class PageWebAPI:
             username = self._display_preferences_identity(query_fields=("ticket",))
             content = self._animation_exports.pop((username, request.query.get("ticket")), None)
             if content is None:
-                raise TaskError("room_animation_export_expired", "请重新导出动画")
+                raise TaskError("room_animation_export_expired", "下载已过期，请重新导出")
             return stream_response(iter([content]), content_type="application/octet-stream",
                                    headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"})
         except TaskError as error:

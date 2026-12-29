@@ -1,6 +1,5 @@
 import * as THREE from "../vendor/three.module.min.js";
-import { createResidentRig } from "./home-room-resident-rig.source.js";
-import { createPaperRig } from "./home-room-paper-rig.source.js";
+import { createYsmRig } from "./home-room-ysm-rig.source.js";
 import { isRoomPointFree, nearestRoomPoint, roomRoute, roomSegmentFree } from "./home-room-navigation.mjs";
 
 // Appearance and animation consume a presentation intent, never a model task.
@@ -16,14 +15,14 @@ export function createRoomResident(scene, getWorld, changed) {
     const previousHeight = height;
     rig?.dispose(); height = value.height || 1; radius = .25 * height;
     root.scale.setScalar(height);
-    rig = context?.presentation?.mode === "paper" ? createPaperRig(root, context.presentation.module) : createResidentRig(root, value);
+    rig = createYsmRig(root, context.presentation.module);
     if (height !== previousHeight) worldKey = "";
   }
   function status() {
     return { phase, goal, blocked, facing: root.rotation.y, position: { ...position }, target: route.at(-1) || null,
-      visible: root.visible, label: !context ? "正在读取角色" : blocked ? world?.desk ? "在空处等一会儿，书桌前暂时过不去" : "书桌收起了，先在小屋里歇一会儿" : held ? "被轻轻抱起了" : phase === "seated" ? `在书桌旁翻看${context.work ? "「" + context.work.title + "」" : "手账"}` : phase === "walking" ? goal === "desk" ? "走向书桌" : "在屋里走走" : "在小屋里歇一会儿",
+      visible: root.visible, label: !context ? "当前没有入屋角色" : blocked ? world?.desk ? "在空处等一会儿，书桌前暂时过不去" : "书桌收起了，先在小屋里歇一会儿" : held ? "被轻轻抱起了" : phase === "seated" ? `在书桌旁翻看${context.work ? "「" + context.work.title + "」" : "手账"}` : phase === "walking" ? goal === "desk" ? "走向书桌" : "在屋里走走" : "在小屋里歇一会儿",
       ref: context?.work?.ref || null, appearance: appearanceKey ? JSON.parse(appearanceKey) : null,
-      presentation: context?.presentation?.mode || "voxel", paperReady: rig?.ready ?? null, paperFailed: rig?.failed ?? false };
+      presentation: context?.presentation?.mode || null, modelReady: rig?.ready ?? null, modelFailed: rig?.failed ?? false };
   }
   function notify() { const value = status(), key = JSON.stringify([value.phase, value.goal, value.blocked, value.label, value.visible]); if (key !== statusKey) { statusKey = key; changed?.(value); } }
   function plan() {
@@ -55,10 +54,16 @@ export function createRoomResident(scene, getWorld, changed) {
     plan();
   }
   function setContext(value) {
+    if (value?.presentation?.mode !== "ysm") value = null;
     const previous = context, key = value ? JSON.stringify(value.appearance) : "";
     context = value;
+    if (!value && previous) {
+      rig?.dispose();
+      rig = null;
+      presentationKey = "";
+    }
     if (!value) { held = false; heldLift = 0; landingTime = 0; interactionDelay = 0; root.rotation.z = 0; root.visible = false; route = []; phase = "idle"; goal = "idle"; worldKey = ""; salute = 0; speed = 0; viewer = null; seating = 0; notify(); return; }
-    const nextPresentation = value.presentation?.mode === "paper" ? value.presentation.id : "voxel";
+    const nextPresentation = value.presentation.id;
     if (key !== appearanceKey || nextPresentation !== presentationKey) { appearanceKey = key; presentationKey = nextPresentation; rebuild(value.appearance); }
     goal = value.work ? "desk" : "idle";
     const changedIntent = goal !== (previous?.work ? "desk" : "idle") || JSON.stringify(previous?.work?.ref) !== JSON.stringify(value.work?.ref);
@@ -85,7 +90,7 @@ export function createRoomResident(scene, getWorld, changed) {
     if (!root.visible) { notify(); return visible; }
     if (!held && !reduced && interactionDelay > 0) {
       interactionDelay = Math.max(0, interactionDelay - dt);
-      if (interactionDelay === 0 && canGreet(phase === "seated")) salute = 3.2;
+      if (interactionDelay === 0) salute = 3.2;
     }
     if (phase === "idle" && goal !== "desk" && !reduced && !held) {
       rest -= dt;
@@ -144,11 +149,6 @@ export function createRoomResident(scene, getWorld, changed) {
     notify();
     return visible !== root.visible || traveled > 0 || posed || previousSeating !== seating;
   }
-  function canGreet(sitting = false) {
-    if (!context) return false;
-    return context.presentation?.mode !== "paper"
-      || Boolean(context.presentation.module.actions?.[sitting ? "wave_seated" : "wave"]);
-  }
   return {
     setContext, tick, getState: status, get meshes() { return rig?.meshes || []; },
     canPickUp() { return Boolean(context && root.visible && !blocked && !held); },
@@ -168,13 +168,13 @@ export function createRoomResident(scene, getWorld, changed) {
     putDown(target) {
       if (!held) return false;
       held = false; heldLift = Math.max(heldLift, .36 * height); landingTime = .46;
-      phase = "idle"; rest = 14; interactionDelay = canGreet(false) ? .62 : 0;
+      phase = "idle"; rest = 14; interactionDelay = .62;
       if (target) viewer = { x: target.x, y: target.y, z: target.z };
       if (goal === "desk") plan();
       notify();
       return true;
     },
-    greet(target) { if (target) viewer = { x: target.x, y: target.y, z: target.z }; if (canGreet(phase === "seated")) salute = 3.2; },
+    greet(target) { if (target) viewer = { x: target.x, y: target.y, z: target.z }; if (context) salute = 3.2; },
     dispose() { root.removeFromParent(); rig?.dispose(); },
   };
 }

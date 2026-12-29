@@ -137,16 +137,15 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - 使用官方发布的完整交付包 ZIP 在 AstrBot WebUI 中选择「从本地上传」安装。
 - 手动安装时，将完整插件目录放入 AstrBot 插件目录，并确保目录名为 `astrbot_plugin_private_companion`（例如 `C:\Users\<用户名>\.astrbot\data\plugins\astrbot_plugin_private_companion`）。
 
-#### 小屋角色与可选模块
+#### YSM 小屋角色
 
-> **陪伴小屋的角色功能尚处于探索阶段，目前效果不佳。**
+在「陪伴小屋 → 角色」打开 YSM 工作台。已有模型时可直接进入「导入试住」，选择含 `ysm.json`、模型、贴图和动作的普通 ZIP（32 MiB 以内）。如果拿到的是 YSGP 发布版 `.ysm`，请向作者索取源 ZIP。
 
-在「陪伴小屋 → 外观与设置 → 可选模块」或「角色工坊 → 管理模块」中，可以单独下载、更新和移除模块。
+1. **准备三视图**。上传正面、侧面、背面横排的三视图，或从小屋参考图库选择角色图，确认改图模型后生成。也可以复制提示词到绘图工具。检查三个视角等高、头脚完整，并选对侧面朝向。
+2. **交给 Agent 建模**。下载并解压任务包，用支持看图和 Python 的 Codex 或 Claude Code 打开解压目录，粘贴建模提示词。核对白模、上色和动作效果图。想先看比例，可以用本地粗模试动作。
+3. **导入试住**。选择 Agent 交付的 `delivery/resident.zip`。旋转查看模型，试试走路、坐下和挥手，满意后确认入屋。小屋使用首张贴图和标准骨骼驱动动作，长按角色可以抱起。每个小屋角色各自保存当前模型，换装前请保留原模型 ZIP。
 
-- **角色动画工作台**用于选择动作模板、生成角色和服装形象、审核结果。小屋可以直接展示已保存的形象，长按角色可将其抱起，松手放下。
-- **MiSans 字体**提供常规和半粗字重。小屋默认使用系统字体。
-
-AstrBot 按 Dashboard 账号保存模块，逐文件校验大小和 SHA-256 后更新。移除工作台会保留模板、角色和草稿。[模块仓库](https://github.com/menglimi/astrbot_plugin_private_companion_modules)
+「外观与设置 → 小屋字体」可下载、更新或移除 MiSans。字体按 AstrBot 管理面板账号保存，默认使用系统字体。[字体模块仓库](https://github.com/menglimi/astrbot_plugin_private_companion_modules)
 
 #### 低配浏览与性能调优
 

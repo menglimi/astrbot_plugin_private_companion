@@ -18,12 +18,6 @@ from companion_v2.execution.models import TaskError, digest
 
 REPOSITORY = "menglimi/astrbot_plugin_private_companion_modules"
 REQUIRED_FILES = {
-    "role-animation-studio": {
-        "studio.html", "studio/editor.css", "studio/library.css", "studio/room.webp",
-        "studio/assets.js", "studio/editor.js", "studio/sheets.js", "studio/tasks.js",
-        "studio/modules.js", "studio/library.js", "studio/vendor/lucide.min.js",
-        "studio/pngjs.js", "studio/jszip.min.js",
-    },
     "misans-fonts": {"MiSans-Regular.woff2", "MiSans-Demibold.woff2", "MiSans-license.pdf"},
 }
 MAX_MODULE_BYTES = 64 * 1024 * 1024
