@@ -465,3 +465,191 @@ test("MiHome allow button persists the alias and enables control through the set
   assert.equal(configure.body.revision, "synthetic-revision");
   manager.stop();
 });
+
+test("MiHome records observedAt after power confirmation and status read so stale polls cannot roll back", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.devices = [{did:"123", name:"灯", online:true, aliases:["lamp"]}];
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  mi.tool_settings.control_tool.allowed_devices = ["lamp"];
+  const staleAt = Date.now() / 1000 - 30;
+  window.CompanionProduct = {
+    request: async (_method, _endpoint, body) => {
+      const response = structuredClone(record);
+      if (body.action === "mihome_device_status") {
+        response.management.mihome.devices[0].power_state = {on:false, observed_at:staleAt};
+        return {...response, result:{available:true, properties:{on:true}}};
+      }
+      if (body.action === "mihome_control_power") {
+        response.management.mihome.devices[0].power_state = {on:!body.payload.is_on, observed_at:staleAt};
+        return {...response, result:{confirmed:true, is_on:body.payload.is_on}};
+      }
+      return response;
+    },
+  };
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record:structuredClone(record),
+  });
+  try {
+    await manager.run("mihome_device_status", {alias:"lamp"});
+    assert.equal(manager.mihomeStatus.lamp.properties.on, true);
+    assert.equal(typeof manager.mihomeStatus.lamp.observedAt, "number");
+    assert.match(root.innerHTML, /aria-checked="true"/);
+
+    await manager.run("mihome_control_power", {alias:"lamp", is_on:false});
+    assert.equal(manager.mihomeStatus.lamp.properties.on, false);
+    assert.equal(typeof manager.mihomeStatus.lamp.observedAt, "number");
+    assert.match(root.innerHTML, /aria-checked="false"/);
+
+    // An older polling snapshot arriving afterwards must not revert the confirmed state.
+    const stalePoll = structuredClone(record);
+    stalePoll.management.mihome.devices[0].power_state = {on:true, observed_at:staleAt};
+    manager.update(stalePoll);
+    assert.equal(manager.mihomeStatus.lamp.properties.on, false);
+    assert.match(root.innerHTML, /aria-checked="false"/);
+
+    // A genuinely newer polling snapshot still updates the switch normally.
+    const freshPoll = structuredClone(record);
+    freshPoll.management.mihome.devices[0].power_state = {on:true, observed_at:(Date.now() + 5000) / 1000};
+    manager.update(freshPoll);
+    assert.equal(manager.mihomeStatus.lamp.properties.on, true);
+    assert.match(root.innerHTML, /aria-checked="true"/);
+  } finally {
+    manager.stop();
+  }
+});
+
+test("MiHome adopts server observed_at so HTTP RTT and clock skew preserve stale flags and physical toggles", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.devices = [{did:"123", name:"灯", online:true, aliases:["lamp"]}];
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  mi.tool_settings.control_tool.allowed_devices = ["lamp"];
+  // Simulate a server clock 10 seconds behind the browser (covers both 50ms RTT and cross-host skew).
+  const serverT0 = Date.now() / 1000 - 10;
+  window.CompanionProduct = {
+    request: async (_method, _endpoint, body) => {
+      const response = structuredClone(record);
+      response.management.mihome.devices[0].power_state = {on:body.payload.is_on, observed_at:serverT0, stale:false};
+      return {...response, result:{confirmed:true, is_on:body.payload.is_on}};
+    },
+  };
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record:structuredClone(record),
+  });
+  try {
+    await manager.run("mihome_control_power", {alias:"lamp", is_on:true});
+    assert.equal(manager.mihomeStatus.lamp.observedAt, serverT0 * 1000);
+    assert.equal(manager.mihomeStatus.lamp.observedSource, "server");
+    assert.equal(manager.mihomeStatus.lamp.stale, false);
+
+    // Partial refresh failure returns the same server observed_at with stale:true; must not be swallowed.
+    const partialFail = structuredClone(record);
+    partialFail.management.mihome.devices[0].power_state = {on:true, observed_at:serverT0, stale:true};
+    manager.update(partialFail);
+    assert.equal(manager.mihomeStatus.lamp.stale, true);
+    assert.match(root.innerHTML, /上次开/);
+
+    // Physical toggle at serverT0 + 5s (still 5s behind client Date.now()) must be accepted.
+    const physicalToggle = structuredClone(record);
+    physicalToggle.management.mihome.devices[0].power_state = {on:false, observed_at:serverT0 + 5, stale:false};
+    manager.update(physicalToggle);
+    assert.equal(manager.mihomeStatus.lamp.properties.on, false);
+    assert.equal(manager.mihomeStatus.lamp.stale, false);
+    assert.match(root.innerHTML, /aria-checked="false"/);
+  } finally {
+    manager.stop();
+  }
+});
+
+test("MiHome 30s refresh patches switch controls in place and skips unchanged unreadable controls", async () => {
+  const {window, sandbox} = context(), record = extensionRecord(), root = fakeRoot();
+  let timer;
+  sandbox.setTimeout = (run, delay) => (timer = {run, delay});
+  sandbox.clearTimeout = handle => { if (handle === timer) timer = undefined; };
+  const mi = record.management.mihome;
+  mi.devices = [
+    {did:"1", name:"客厅灯", online:true, aliases:["lamp"],
+     power_state:{on:true, observed_at:Date.now() / 1000}},
+    {did:"2", name:"老插座", online:true, aliases:["plug"],
+     power_state:{readable:false, writable:true, stale:true}},
+  ];
+  record.settings.mihome.control_tool.allowed_devices = ["lamp", "plug"];
+  mi.tool_settings.control_tool.allowed_devices = ["lamp", "plug"];
+
+  let pollStep = 0;
+  window.CompanionProduct = {
+    request: async () => {
+      pollStep++;
+      const response = structuredClone(record);
+      const nextOn = pollStep === 1;
+      response.management.mihome.devices[0].power_state = {
+        on:nextOn, observed_at:(Date.now() + pollStep * 1000) / 1000,
+        ...(pollStep === 3 ? {writable:false} : {}),
+      };
+      response.management.mihome.devices[1].power_state = {readable:false, writable:true, stale:true};
+      return {...response, result:{updated:1}};
+    },
+  };
+
+  let lampRebuilds = 0, plugRebuilds = 0;
+  const lampText = {textContent:"开"};
+  const lampBtn = {
+    attrs:{"aria-checked":"true"},
+    setAttribute(name, value) { this.attrs[name] = value; },
+    querySelector: sel => sel === ".mihome-switch-text" ? lampText : null,
+  };
+  const lampControl = {
+    dataset:{powerSig:"switch:true:0"},
+    querySelector: sel => sel.includes('role="switch"') ? lampBtn : null,
+    get innerHTML() { return ""; },
+    set innerHTML(_v) { lampRebuilds++; },
+  };
+  const plugControl = {
+    dataset:{powerSig:"segment"},
+    querySelector: () => null,
+    get innerHTML() { return ""; },
+    set innerHTML(_v) { plugRebuilds++; },
+  };
+  const lampCard = {
+    dataset:{tone:"on", nativeMihomeAlias:"lamp", power:"true"},
+    querySelector: sel => sel === ".mihome-readout" ? {innerHTML:""} : sel === "[data-native-mihome-switch]" ? lampControl : null,
+  };
+  const plugCard = {
+    dataset:{tone:"unknown", nativeMihomeAlias:"plug", power:"true"},
+    querySelector: sel => sel === ".mihome-readout" ? {innerHTML:""} : sel === "[data-native-mihome-switch]" ? plugControl : null,
+  };
+  root.querySelector = sel => sel === ".mihome-home" ? {getClientRects:() => [{}]} : null;
+  root.querySelectorAll = sel => sel === "[data-native-mihome-row]" ? [lampCard, plugCard] : [];
+
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record:structuredClone(record),
+  });
+  try {
+    await timer.run();
+    assert.equal(lampRebuilds, 0);
+    assert.equal(plugRebuilds, 0);
+    assert.equal(lampBtn.attrs["aria-checked"], "true");
+
+    await timer.run();
+    assert.equal(lampRebuilds, 0, "switch flip should patch aria-checked in place");
+    assert.equal(plugRebuilds, 0, "unreadable power device should never rebuild segmented buttons");
+    assert.equal(lampBtn.attrs["aria-checked"], "false");
+    assert.equal(lampText.textContent, "关");
+    assert.equal(lampControl.dataset.powerSig, "switch:false:0");
+
+    // If a device becomes non-writable while still having a boolean power state, rebuild to clear switch control.
+    lampControl.dataset.powerSig = "switch:false:0";
+    let clearedHtml = null;
+    Object.defineProperty(lampControl, "innerHTML", {
+      get() { return ""; },
+      set(v) { lampRebuilds++; clearedHtml = v; },
+    });
+    await timer.run();
+    assert.equal(lampRebuilds, 1);
+    assert.equal(clearedHtml, "");
+    assert.equal(lampControl.dataset.powerSig, "none");
+  } finally {
+    manager.stop();
+  }
+});

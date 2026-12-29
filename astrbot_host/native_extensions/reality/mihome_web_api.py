@@ -17,6 +17,7 @@ import hmac
 import inspect
 import io
 import json
+import math
 import re
 import time
 from copy import deepcopy
@@ -55,6 +56,7 @@ from .mihome_device_profiles import (
     get_device_help_examples,
     get_device_help_hints,
     get_device_prop_map,
+    get_device_property_value_aliases,
     get_device_property_value_map,
     get_device_val_map,
     get_device_value_display_map,
@@ -669,6 +671,7 @@ class MiHomeWebAPI:
         action_keys = [key for key in get_device_detail_actions(model=model, category=category)
                        if key not in DENIED_CROSS_DEVICE_ACTIONS]
         reverse_props = get_reverse_prop_map(model=model, category=category)
+        forward_props = get_device_prop_map(model=model, category=category)
         reverse_actions = get_reverse_action_map(model=model, category=category)
         display = get_device_display_map(model=model, category=category)
         examples = get_device_help_examples(model=model, category=category)
@@ -679,20 +682,28 @@ class MiHomeWebAPI:
         writable = []
         for key in writable_keys:
             name = reverse_props.get(key, display.get(key, key))
+            alias_names = [name, *(label for label, mapped in forward_props.items() if mapped == key and label != name)]
             choices = get_device_property_value_map(model, category, key)
-            options = [str(item) for item in choices or examples.get(name, [])]
-            hint = str(hints.get(name, ""))
-            numeric = key in ranges or key in ("brightness", "color_temperature", "target_temperature")
-            if options and key not in ranges:
-                numeric = all(re.fullmatch(r"\d+", item) for item in options)
+            example_values = next((examples[label] for label in alias_names if examples.get(label)), [])
+            options = [str(item) for item in choices or example_values]
+            hint = str(next((hints[label] for label in alias_names if hints.get(label)), ""))
             bounds = re.search(r"(\d+)\s*[~-]\s*(\d+)", hint)
+            numeric = key in ranges or key in ("brightness", "color_temperature", "target_temperature") or (not options and bool(bounds))
+            if options and key not in ranges:
+                numeric = all(re.fullmatch(r"\d+(?:\.\d+)?", item) for item in options)
             low, high, step, unit = None, None, 1, ""
             if key in ranges:
                 low, high, step, unit = ranges[key]
+            elif numeric and bounds:
+                low, high = int(bounds.group(1)), int(bounds.group(2))
+                step_match = re.search(r"步进\s*(\d+(?:\.\d+)?)", hint)
+                if step_match:
+                    raw_step = step_match.group(1)
+                    parsed_step = float(raw_step) if "." in raw_step else int(raw_step)
+                    if parsed_step > 0:
+                        step = parsed_step
             elif numeric and key in ("brightness", "color_temperature"):
                 low, high = 1, 100
-            elif bounds:
-                low, high = int(bounds.group(1)), int(bounds.group(2))
             labels = {str(value): label for value, label in value_labels.get(key, {}).items()}
             if not numeric:
                 for option in options:
@@ -1119,24 +1130,173 @@ class MiHomeWebAPI:
         return self.extension_care_status()
 
 
-    def _device_value(self, *, model: str, category: str, key: str, value: Any) -> Any:
+    @staticmethod
+    def _typed_value(value: Any) -> tuple[type, Any]:
+        return (bool, value) if isinstance(value, bool) else (type(value), value)
+
+    @staticmethod
+    def _parse_bool_value(value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            text = value.strip()
+            lowered = text.lower()
+            if lowered in {"true", "1", "on"} or text in {"开", "开启"}:
+                return True
+            if lowered in {"false", "0", "off"} or text in {"关", "关闭"}:
+                return False
+        return None
+
+    def _is_bool_select_field(
+        self,
+        *,
+        model: str,
+        category: str,
+        key: str,
+        field: dict[str, Any] | None,
+    ) -> bool:
+        if key == "on":
+            return True
+        if not field or field.get("kind") != "select":
+            return False
+        if get_device_property_value_map(model=model, category=category, property_key=key):
+            return False
+        options = field.get("options") or []
+        if not options:
+            return False
+        return all(
+            isinstance(
+                self._device_value(model=model, category=category, key=key, value=option),
+                bool,
+            )
+            for option in options
+        )
+
+    def _device_value(
+        self,
+        *,
+        model: str,
+        category: str,
+        key: str,
+        value: Any,
+        allow_float: bool = False,
+        is_number: bool = False,
+        is_bool: bool = False,
+    ) -> Any:
         """Fold the Chinese value from a profile into what the cloud property wants."""
         if isinstance(value, bool):
             return value
+        if isinstance(value, float) and not math.isfinite(value):
+            raise WebAPIError("该属性取值无效。", 400)
         text = "" if value is None else str(value).strip()
         if not text or len(text) > 256:
             raise WebAPIError("该属性取值无效。", 400)
+        if is_bool or key == "on":
+            parsed_bool = self._parse_bool_value(value)
+            if parsed_bool is not None:
+                return parsed_bool
         property_map = get_device_property_value_map(model=model, category=category, property_key=key)
+        alias_map = get_device_property_value_aliases(model=model, category=category, property_key=key)
         if text in property_map:
             return property_map[text]
-        value_map = get_device_val_map(model=model, category=category)
-        if text in value_map:
-            return value_map[text]
-        if re.fullmatch(r"-?\d+", text):
+        if text in alias_map:
+            return alias_map[text]
+        if not property_map and not is_number and not is_bool and key != "on":
+            value_map = get_device_val_map(model=model, category=category)
+            if text in value_map:
+                return value_map[text]
+        if re.fullmatch(r"[+-]?\d+", text):
             return int(text)
-        if key in resolve_profile(model, category).get("numeric_ranges", {}) and re.fullmatch(r"-?\d+\.\d+", text):
+        if (allow_float or is_number or key in resolve_profile(model, category).get("numeric_ranges", {})) and re.fullmatch(r"[+-]?\d+\.\d+", text):
             return float(text)
         return text
+
+    def _validate_profile_property_value(
+        self,
+        profile: dict[str, Any],
+        key: str,
+        folded: Any,
+    ) -> Any:
+        """Enforce power support, numeric bounds, and enum allowlists from the profile."""
+        if key == "on":
+            if not profile.get("power_supported", True):
+                raise WebAPIError("该型号没有可直接控制的电源开关，请使用设备调节项。", 400)
+            if not isinstance(folded, bool):
+                raise WebAPIError("电源开关需要开/关或布尔取值。", 400)
+            return folded
+
+        field = next(
+            (item for item in profile.get("writable_properties", []) if item.get("key") == key),
+            None,
+        )
+        if field is None:
+            raise WebAPIError("该设备档案未声明此属性可写。", 403)
+
+        model = profile.get("model", "")
+        category = profile.get("category", CATEGORY_NONE)
+        has_model = bool(profile.get("has_model_profile"))
+        kind = field.get("kind")
+
+        if kind == "number":
+            if isinstance(folded, bool) or not isinstance(folded, (int, float)):
+                raise WebAPIError("该属性需要有效的数值取值。", 400)
+            if not math.isfinite(folded):
+                raise WebAPIError("该属性需要有效的数值取值。", 400)
+            if not has_model:
+                if isinstance(folded, float) and folded.is_integer():
+                    return int(folded)
+                return folded
+            ranges = resolve_profile(model, category).get("numeric_ranges", {})
+            step = field.get("step", 1)
+            if key in ranges:
+                low, high, step, _unit = ranges[key]
+            else:
+                low, high = field.get("minimum"), field.get("maximum")
+            if isinstance(step, int) and not isinstance(step, bool) and isinstance(folded, float):
+                if not folded.is_integer():
+                    raise WebAPIError("该属性需要整数取值。", 400)
+                folded = int(folded)
+            if low is not None and high is not None:
+                if not low <= folded <= high:
+                    raise WebAPIError(f"该属性取值需要在 {low}~{high} 之间。", 400)
+            elif low is not None and folded < low:
+                raise WebAPIError(f"该属性取值不能小于 {low}。", 400)
+            elif high is not None and folded > high:
+                raise WebAPIError(f"该属性取值不能大于 {high}。", 400)
+            if (
+                low is not None
+                and isinstance(step, (int, float))
+                and not isinstance(step, bool)
+                and step > 0
+            ):
+                quotient = (folded - low) / step
+                if not math.isclose(quotient, round(quotient), rel_tol=0.0, abs_tol=1e-9):
+                    raise WebAPIError(f"该属性取值需按 {step} 步进调节。", 400)
+            return folded
+
+        if kind == "select":
+            choices = get_device_property_value_map(model=model, category=category, property_key=key)
+            if choices:
+                allowed = {self._typed_value(raw) for raw in choices.values()}
+                if self._typed_value(folded) in allowed:
+                    return folded
+                # Generic category profiles are non-exhaustive fallbacks: allow raw integer
+                # MIoT enum codes so unlisted devices can still be controlled while real
+                # runtime spec validation enforces exact bounds in MiHomeClient.
+                if not has_model and isinstance(folded, int) and not isinstance(folded, bool):
+                    return folded
+                raise WebAPIError("该属性取值不在设备档案允许的选项中。", 400)
+            # Without an explicit property_value_map, help_examples are illustrative
+            # rather than exhaustive—except boolean switch examples (e.g. ["开", "关"]),
+            # where every example folds to a boolean and non-boolean input is invalid.
+            if self._is_bool_select_field(model=model, category=category, key=key, field=field):
+                if not isinstance(folded, bool):
+                    raise WebAPIError("该属性取值不在设备档案允许的选项中。", 400)
+            return folded
+
+        return folded
 
     def extension_device_actions(self, alias: str) -> dict[str, Any]:
         """List the verbs and profile action names this exact device declares."""
@@ -1185,12 +1345,11 @@ class MiHomeWebAPI:
         if prop in ("brightness", "color_temperature"):
             if not isinstance(value, int) or isinstance(value, bool):
                 raise WebAPIError("该属性需要整数取值。", 400)
-            if field["kind"] == "number" and not field["minimum"] <= value <= field["maximum"]:
-                raise WebAPIError(f'该属性取值需要在 {field["minimum"]}~{field["maximum"]} 之间。', 400)
         elif prop == "mode":
             if not isinstance(value, str) or not value.strip() or len(value) > 60:
                 raise WebAPIError("该属性需要字符串取值。", 400)
             value = self._device_value(model=profile["model"], category=profile["category"], key=prop, value=value)
+        value = self._validate_profile_property_value(profile, prop, value)
         did = self.extension_control_preflight(alias, native=native, actor=actor)
         self._ensure_operation_available()
         async with self._operation_lock:
@@ -1217,11 +1376,26 @@ class MiHomeWebAPI:
         target = self.extension_device_target(alias, native=native, actor=actor)
         if binding_revision and str(binding_revision) != target["binding_revision"]:
             raise WebAPIError("设备绑定已变更，请按当前绑定重新发起。", 409)
-        key = prop_map.get(action, action if action in writable else None)
+        key = prop_map.get(action, action if (action in writable or action == "on") else None)
         if key is not None:
+            profile = self.extension_device_profile(alias)
+            if key == "on" and not profile["power_supported"]:
+                raise WebAPIError("该型号没有可直接控制的电源开关，请使用设备调节项。", 400)
             if key not in writable:
                 raise WebAPIError("该设备档案未声明此属性可写。", 403)
-            folded = self._device_value(model=model, category=category, key=key, value=value)
+            field = next((item for item in profile["writable_properties"] if item["key"] == key), None)
+            is_number = bool(field and field.get("kind") == "number")
+            is_bool = self._is_bool_select_field(model=model, category=category, key=key, field=field)
+            folded = self._device_value(
+                model=model,
+                category=category,
+                key=key,
+                value=value,
+                allow_float=is_number,
+                is_number=is_number,
+                is_bool=is_bool,
+            )
+            folded = self._validate_profile_property_value(profile, key, folded)
             did = self.extension_control_preflight(alias, native=native, actor=actor)
             self._ensure_operation_available()
             async with self._operation_lock:
@@ -1318,9 +1492,28 @@ class MiHomeWebAPI:
         """Save aliases and explicit permission edits together, with one configuration write."""
         if not isinstance(mappings, list):
             raise WebAPIError("设备映射必须是数组。")
-        new_device_map, new_category_map = self._parse_mapping_rows({"mappings": mappings})
-        edits = {item.get("alias"): item["allowed"] for item in mappings if "allowed" in item}
-        if any(alias not in new_device_map or type(value) is not bool for alias, value in edits.items()):
+        normalized_mappings = [
+            {**item, "alias": item["alias"].strip()}
+            if isinstance(item, dict) and isinstance(item.get("alias"), str)
+            else item
+            for item in mappings
+        ]
+        new_device_map, new_category_map = self._parse_mapping_rows({"mappings": normalized_mappings})
+        edits: dict[str, bool] = {}
+        for item in normalized_mappings:
+            if "allowed" not in item:
+                continue
+            allowed = item["allowed"]
+            if type(allowed) is not bool:
+                raise WebAPIError("设备控制权限必须对应有效的别名和开关值。")
+            raw_alias = item.get("alias")
+            alias = raw_alias.strip() if isinstance(raw_alias, str) else ""
+            if not alias:
+                if allowed:
+                    raise WebAPIError("设备控制权限必须对应有效的别名和开关值。")
+                continue
+            edits[alias] = allowed
+        if any(alias not in new_device_map for alias in edits):
             raise WebAPIError("设备控制权限必须对应有效的别名和开关值。")
         async with self._operation_lock:
             if revision is not None or edits:
