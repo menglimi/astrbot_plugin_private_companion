@@ -163,6 +163,267 @@ test("MiHome device rows expose status and power only after control policy permi
   allowed.manager.stop();
 });
 
+function mihomePanel(reply, readonly = true) {
+  const {window} = context(), root = fakeRoot(), record = extensionRecord();
+  const calls = [];
+  record.settings.mihome.enable_readonly_tool = readonly;
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  record.management.mihome.tool_settings.enable_readonly_tool = readonly;
+  record.management.mihome.tool_settings.control_tool.allowed_devices = ["lamp"];
+  record.management.mihome.devices = [{name:"灯", online:true, aliases:["alias", "lamp"]}];
+  window.CompanionProduct = {
+    request: async (method, endpoint, body) => {
+      assert.equal(endpoint, "extensions/action");
+      calls.push(structuredClone(body));
+      return {...structuredClone(record), result:reply(body.action, body.payload)};
+    },
+  };
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record,
+  });
+  return {manager, calls, root};
+}
+
+test("MiHome reads unknown power first and updates the next toggle on confirmation", async () => {
+  const {manager, calls, root} = mihomePanel((action, payload) => action === "mihome_device_status"
+    ? {available:true, properties:{on:"True"}}
+    : {confirmed:true, is_on:payload.is_on});
+  assert.match(root.innerHTML, /data-native-mihome-power-toggle="lamp"/);
+  await manager.toggleMihomePower("lamp");
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  await manager.toggleMihomePower("lamp");
+  assert.match(root.innerHTML, /aria-checked="true"/);
+  assert.deepEqual(calls.map(call => call.payload), [
+    {alias:"lamp"}, {alias:"lamp", is_on:false}, {alias:"lamp", is_on:true},
+  ]);
+  manager.stop();
+});
+
+test("MiHome does not guess power when the read fails or the gateway never confirms", async () => {
+  const {manager, calls, root} = mihomePanel(() => ({available:false, properties:{}}));
+  await manager.toggleMihomePower("lamp");
+  assert.deepEqual(calls.map(call => call.action), ["mihome_device_status"]);
+  assert.match(root.innerHTML, /data-native-mihome-power="false"/);
+  assert.match(root.innerHTML, /data-native-mihome-power="true"/);
+  manager.stop();
+
+  const manual = mihomePanel(() => ({confirmed:false}), false);
+  assert.match(manual.root.innerHTML, /data-native-mihome-power="false"/);
+  await manual.manager.run("mihome_control_power", {alias:"lamp", is_on:true});
+  assert.match(manual.root.innerHTML, /暂未确认/);
+  assert.doesNotMatch(manual.root.innerHTML, /aria-checked="true"/);
+  assert.equal(manual.calls.length, 1);
+  manual.manager.stop();
+});
+
+test("MiHome adjustments use the property field and retain the confirmed setting", async () => {
+  const {manager, calls, root} = mihomePanel((action) => {
+    if (action === "mihome_device_profile") return {writable_properties:[{key:"brightness", name:"亮度", kind:"number"}]};
+    if (action === "mihome_device_status") return {available:true, properties:{on:false, brightness:20}};
+    return {confirmed:true, value:35};
+  });
+  await manager.toggleMihomeCard("lamp");
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  await manager.applyMihomeProperty("lamp", "brightness", "35");
+  assert.deepEqual(calls.at(-1), {extension_id:"reality", action:"mihome_device_action",
+    payload:{alias:"lamp", property:"brightness", value:"35"}});
+  assert.match(root.innerHTML, /亮度已调至 35/);
+  assert.match(root.innerHTML, /data-native-mihome-prop="brightness" value="35"/);
+  manager.stop();
+});
+
+test("MiHome shows model-specific units, retains a draft through other adjustments and labels numeric modes", async () => {
+  const {manager, calls, root} = mihomePanel(action => {
+    if (action === "mihome_device_profile") return {writable_properties:[
+      {key:"mode", name:"模式", kind:"select", options:["制冷", "制热"], value_labels:{"0":"制冷", "1":"制热"}},
+      {key:"target_temperature", name:"温度", kind:"number", minimum:16, maximum:31, step:0.5, unit:"°C"},
+    ]};
+    if (action === "mihome_device_status") return {available:true, properties:{on:true, mode:0, target_temperature:26}};
+    return {confirmed:true, value:1};
+  });
+  await manager.toggleMihomeCard("lamp");
+  assert.match(root.innerHTML, /aria-pressed="true" class="is-active" data-native-mihome-set="mode"[^>]*>制冷/);
+  assert.match(root.innerHTML, /min="16" max="31" step="0.5"/);
+  const editor = {value:"26", dataset:{nativeMihomeProp:"target_temperature"}};
+  const slider = {value:"25.5", closest:() => ({
+    closest:() => ({dataset:{nativeMihomeAlias:"lamp"}}),
+    querySelector:selector => selector.includes("range") ? slider : editor,
+  })};
+  manager.mihomeInput(slider);
+  assert.equal(editor.value, "25.5");
+  assert.equal(calls.length, 2);
+  await manager.applyMihomeProperty("lamp", "mode", "制热");
+  assert.match(root.innerHTML, /模式已调至 制热/);
+  assert.match(root.innerHTML, /data-native-mihome-prop="target_temperature" value="25.5"/);
+  manager.stop();
+});
+
+test("MiHome filters locally by room or alias without dropping other aliases when saving", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.tool_settings.control_tool.allowed_devices = ["音箱"];
+  mi.devices = [{did:"123", name:"小爱音箱", aliases:["音箱","小爱"], room_name:"书房",
+                 power_supported:false, adjustable:true}];
+  mi.mappings = mi.devices[0].aliases.map(alias => ({did:"123", alias, category:"音箱类别"}));
+  const requests = [];
+  window.CompanionProduct = {request:async (_method, _url, body) => {
+    requests.push(structuredClone(body));
+    return structuredClone(record);
+  }};
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record,
+  });
+  assert.doesNotMatch(root.innerHTML, /data-native-mihome-power-toggle|0 台在线/);
+  assert.match(root.innerHTML, /data-native-mihome-detail="音箱"/);
+  const row = {dataset:{nativeMihomeAlias:"音箱", did:"123", search:"小爱 书房", allowed:"true", tone:"unknown"},
+    querySelector:selector => ({value:selector.includes("alias-input") ? "音箱" : "音箱类别"})};
+  const group = {querySelectorAll:() => [row], querySelector:() => ({})};
+  root.querySelector = selector => selector === "[data-mihome-no-results]" ? {} : null;
+  root.querySelectorAll = selector => ({".mihome-room":[group], "[data-native-mihome-row]":[row]})[selector] || [];
+  for (const [query, hidden] of [["小爱",false], ["客厅",true], ["书房",false]]) {
+    manager.mihomeInput({hasAttribute:() => true, value:query});
+    assert.equal(group.hidden, hidden);
+  }
+  manager.mihomeFilter = "on";
+  manager.filterMihome();
+  assert.equal(row.hidden, true);
+  assert.equal(requests.length, 0);
+  manager.toggleMihomeManage();
+  await manager.saveMihomeMappings();
+  assert.deepEqual(requests[0].payload.mappings, mi.mappings);
+  manager.stop();
+});
+
+test("MiHome management stages only visible aliases and drops drafts on cancel", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  const mi = record.management.mihome;
+  mi.mapping_revision = "original";
+  mi.devices = [{did:"1", aliases:["主灯","吊灯"], room_name:"客厅"}, {did:"2", aliases:["卧室灯"], room_name:"卧室"}];
+  mi.mappings = mi.devices.flatMap(device => device.aliases.map(alias => ({alias, did:device.did, category:"灯"})));
+  mi.categories = ["无类别", "灯"];
+  mi.tool_settings.control_tool.allowed_devices = ["主灯"];
+  const saves = [];
+  window.CompanionProduct = {request:async (_method, _route, body) => {
+    saves.push(structuredClone(body));
+    return structuredClone(record);
+  }};
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {extensionId:"reality", device:"mihome", record});
+  assert.match(root.innerHTML, /data-mihome-room/);
+  assert.match(root.innerHTML, /data-mihome-view="list"/);
+  manager.toggleMihomeManage();
+  assert.equal((root.innerHTML.match(/data-mihome-grant/g) || []).length, 3);
+  assert.doesNotMatch(root.innerHTML, /data-native-mihome-power-toggle/);
+  const rows = mi.mappings.map(({did, alias, category}) => {
+    const grant = {checked:alias === "主灯"};
+    const input = {value:alias};
+    return {dataset:{did, nativeMihomeAlias:alias, originalCategory:category, allowed:String(grant.checked), canGrant:"true"},
+      hidden:did === "2", querySelector:selector => selector === "[data-mihome-grant]" ? grant
+        : selector === "[data-native-mihome-alias-input]" ? input : {value:category}};
+  });
+  root.querySelectorAll = selector => selector === ".mihome-edit" ? rows : [];
+  manager.batchMihomeAccess(true);
+  assert.equal(manager.mihomeEdits.size, 1);
+  manager.toggleMihomeManage();
+  assert.equal(manager.mihomeEdits.size, 0);
+  assert.equal(saves.length, 0);
+  manager.toggleMihomeManage();
+  rows[1].querySelector("[data-mihome-grant]").checked = false;
+  manager.batchMihomeAccess(true);
+  rows[0].querySelector("[data-native-mihome-alias-input]").value = "主灯新别名";
+  manager.editMihomeRow(rows[0]);
+  assert.equal(rows[0].querySelector("[data-mihome-grant]").checked, false);
+  await manager.saveMihomeMappings();
+  assert.deepEqual(saves, [{extension_id:"reality", action:"mihome_save_mappings", payload:{
+    mapping_revision:"original", mappings:[{...mi.mappings[0], alias:"主灯新别名"},
+      {...mi.mappings[1], allowed:true}, mi.mappings[2]],
+  }}]);
+  manager.stop();
+});
+
+test("MiHome restores confirmed power after remount and sync, but drops a rebound alias", async () => {
+  const {window} = context(), record = extensionRecord(), root = fakeRoot();
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  const mi = record.management.mihome;
+  mi.tool_settings.control_tool.allowed_devices = ["lamp"];
+  mi.devices = [{did:"123.s2", name:"灯", online:true, aliases:["lamp"],
+    power_state:{on:false, observed_at:Date.now() / 1000}}];
+  const mount = () => window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record:structuredClone(record),
+  });
+  window.CompanionProduct = {request:async () => structuredClone(record)};
+  let manager = mount();
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  manager.stop();
+  manager = mount();
+  delete mi.devices[0].power_state;
+  await manager.run("mihome_sync_devices", {});
+  assert.match(root.innerHTML, /aria-checked="false"/);
+  mi.devices[0].did = "123.s3";
+  manager.update(structuredClone(record));
+  assert.doesNotMatch(root.innerHTML, /aria-checked=/);
+  mi.devices[0].power_state = {on:true, observed_at:Date.now() / 1000 - 100};
+  manager.update(structuredClone(record));
+  assert.match(root.innerHTML, /上次开/);
+  assert.doesNotMatch(root.innerHTML, /aria-checked=/);
+  mi.tool_settings.control_tool.allowed_devices = [];
+  manager.update(structuredClone(record));
+  assert.match(root.innerHTML, /待授权/);
+  assert.doesNotMatch(root.innerHTML, /上次开|上次确认/);
+  mi.tool_settings.control_tool.allowed_devices = ["lamp"];
+  mi.devices[0].power_state = {readable:false, writable:false, stale:true};
+  manager.update(structuredClone(record));
+  assert.match(root.innerHTML, /设备不支持读取开关状态/);
+  assert.doesNotMatch(root.innerHTML, /data-native-mihome-power[=-]/);
+  manager.stop();
+});
+
+test("MiHome refreshes visible cards, retains the last reading on failure and never toggles from it", async () => {
+  const {window, sandbox} = context(), record = extensionRecord(), root = fakeRoot();
+  let timer;
+  sandbox.setTimeout = (run, delay) => (timer = {run, delay});
+  sandbox.clearTimeout = handle => { if (handle === timer) timer = undefined; };
+  const mi = record.management.mihome;
+  mi.devices = [{did:"123.s2", name:"灯", online:true, aliases:["lamp"]}];
+  record.settings.mihome.control_tool.allowed_devices = ["lamp"];
+  mi.tool_settings.control_tool.allowed_devices = ["lamp"];
+  const calls = [];
+  window.CompanionProduct = {request:async (method, _url, body) => {
+    calls.push(body?.action ?? method);
+    if (method === "GET") return {extensions:{reality:structuredClone(record)}};
+    if (calls.length > 1) throw new Error("timeout");
+    const response = structuredClone(record);
+    response.management.mihome.devices[0].power_state = {on:true, observed_at:Date.now() / 1000};
+    return response;
+  }};
+  const readout = {};
+  const card = {dataset:{tone:"unknown", nativeMihomeAlias:"lamp"},
+    querySelector:selector => selector === ".mihome-readout" ? readout : null};
+  root.querySelector = selector => selector === ".mihome-home" ? {getClientRects:() => [{}]} : null;
+  root.querySelectorAll = selector => selector === "[data-native-mihome-row]" ? [card] : [];
+  const manager = window.CompanionNativeExtensionManagement.mount(root, {
+    extensionId:"reality", device:"mihome", record,
+  });
+  try {
+    assert.equal(timer.delay, 300);
+    sandbox.document.hidden = true;
+    await timer.run();
+    assert.deepEqual(calls, []);
+    sandbox.document.hidden = false;
+    await timer.run();
+    assert.equal(card.dataset.tone, "on");
+    assert.match(readout.innerHTML, />开</);
+    assert.equal(timer.delay, 30000);
+    await timer.run();
+    assert.match(readout.innerHTML, /上次开/);
+    await manager.toggleMihomePower("lamp");
+    assert.deepEqual(calls, ["mihome_refresh_states", "mihome_refresh_states", "mihome_device_status", "GET"]);
+    assert.match(root.innerHTML, /上次开/);
+  } finally {
+    manager.stop();
+  }
+  assert.equal(timer, undefined);
+});
+
 test("MiHome allow button persists the alias and enables control through the settings API", async () => {
   const {window} = context(), root = fakeRoot(), record = extensionRecord();
   record.settings.mihome.control_tool.enable = false;

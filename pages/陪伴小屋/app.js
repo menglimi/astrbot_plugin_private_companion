@@ -2858,6 +2858,14 @@ function mountPanelWorkspaces(){
         guarded('现实触及设置',()=>window.CompanionNativeExtensionPanel?.mount(nativeHost,{extensionId:'reality'}));
       }
     }
+    const mihomeHost=$('#mihomeStatusWorkspace');
+    if(mihomeHost&&!isHiddenPerceptionHost(mihomeHost)&&!mountedPerceptionHosts.has(mihomeHost)){
+      mountedPerceptionHosts.add(mihomeHost);
+      guarded('米家设备管理',()=>window.CompanionNativeExtensionPanel?.mount(mihomeHost,{
+        extensionId:'reality',device:'mihome',
+        onApplied:()=>window.CompanionPerceptionOverviewPage?.refreshDevice?.('device-mihome'),
+      }));
+    }
     const huaweiHost=$('#huaweiHealthWorkspace');
     if(huaweiHost){
       if(!isHiddenPerceptionHost(huaweiHost)&&!mountedPerceptionHosts.has(huaweiHost)){
@@ -4471,7 +4479,7 @@ function renderPerceptionOriginal(){
         </div>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
-      ${['camera','location','phone','health','mihome'].map(device=>
+      ${['camera','location','phone','health'].map(device=>
         `<div id="perception-editor-device-${device}" class="perception-device-editor" data-perception-device="${device}" hidden></div>`).join('')}
     <div class="perception-config-panels">
       <section class="perception-config-page" id="perception-page-environment" role="tabpanel" aria-labelledby="perception-tab-environment" data-perception-page="config-environment" hidden>
@@ -4574,8 +4582,8 @@ function renderPerceptionOriginal(){
             </section>
             <section class="reality-config-pane" id="reality-panel-home" role="tabpanel" aria-labelledby="reality-tab-home" data-reality-panel="home" hidden>
               <details class="perception-subpanel perception-mihome-subpanel" id="perception-detail-mihome" open>
-                <summary><span><strong>米家设备状态</strong></span>${I('chevron-down')}</summary>
-                <div class="perception-subpanel-body"><div id="mihomeStatusWorkspace" class="perception-mihome-workspace" aria-live="polite"></div></div>
+                <summary><span><strong>米家设备控制与管理</strong></span>${I('chevron-down')}</summary>
+                <div class="perception-subpanel-body"><div id="mihomeStatusWorkspace" class="perception-device-editor" data-mihome-console></div></div>
               </details>
             </section>
           </div>

@@ -6,10 +6,12 @@ window.CompanionHuaweiHealthPage = (() => {
   const cookieNames = ["CASTGC", "sid", "hwid_cas_sid", "HuaweiID_CAS_ISCASLOGIN", "CASLOGINSITE", "LOGINACCSITE"];
   const labels = {
     bound: "已绑定", unbound: "未绑定", cookie: "Cookie", token: "访问令牌",
-    IDLE: "未开始", STARTING: "正在启动浏览器", WAITING: "等待登录", NEED_SMS: "等待手机验证码",
+    IDLE: "未开始", LAUNCHING: "正在启动浏览器", SUBMITTING: "正在验证", FINALIZING: "正在保存登录状态",
+    NEED_SMS: "等待手机验证码",
     NEED_CRED: "等待账号密码", NEED_TRUST: "等待信任选择", DONE: "登录成功", FAILED: "登录失败",
   };
-  let root = null, status = null, perception = null, perceptionError = "", busy = false, notice = "", generation = 0, pollTimer = null, pollInFlight = false;
+  let root = null, status = null, perception = null, perceptionError = "", busy = false, notice = "", generation = 0;
+  let pollTimer = null, pollGeneration = 0;
   let cachedStatus = null;
   const draft = {
     account: "", password: "", cookieFields: {}, cookieJson: "", sms: "",
@@ -30,6 +32,8 @@ window.CompanionHuaweiHealthPage = (() => {
       huawei_health_cookie_failed: "Cookie 导入失败，请核对格式后重试。",
       huawei_health_credentials_failed: "账号密码保存失败；请确认当前 Windows 用户可以使用本机凭据加密。",
       huawei_health_login_failed: "运动健康登录暂时无法启动，请检查浏览器与凭据。",
+      huawei_health_auth_required: "请先完成华为账号验证。若登录已失效，请重新登录或导入 Cookie。",
+      huawei_health_no_data: "华为云端暂无可用记录，请先在手机的运动健康 App 中同步数据。",
       huawei_health_fetch_failed: "运动健康取数失败，请重新登录或稍后重试。",
       huawei_health_private_required: "请选择一个已绑定的私聊角色后再绑定运动健康。",
       bridge_timeout: "请求超时；浏览器登录可能需要较长时间，请刷新状态核对。",
@@ -44,30 +48,45 @@ window.CompanionHuaweiHealthPage = (() => {
     return result;
   }
   async function call(method, path, body, timeoutMs = 15000) {
-    const payload = method === "POST" ? {...(body || {}), ...selectedScope()} : body;
+    const binding = ["credentials", "cookie/import", "login/start"].includes(path);
+    const payload = binding ? {...body, ...selectedScope()} : body;
     try {
       return await product.request(method, "huawei-health/" + path, payload, {timeoutMs});
     } catch (failure) { throw new Error(errorText(failure)); }
   }
+  async function readStatus(ticket) {
+    const next = await call("GET", "status", {refresh: "1"});
+    if (!active(ticket)) return null;
+    cachedStatus = next;
+    return next;
+  }
   function setNotice(text) { notice = String(text || ""); render(); }
   function perceptionApiPath() {
     if (!product.hosted?.()) return "perception-native";
-    const path = product.role?.()?.perception_native_api;
-    return path ? product.relative(path) : "";
+    const target = product.target?.();
+    if (product.target && (target?.scope_kind !== "private" || target.participant_id === "*")) return "";
+    const role = product.windowRole ? product.windowRole() : product.role?.();
+    const path = role?.perception_native_api;
+    return path ? product.relative?.(path) || path : "";
+  }
+  function cachedPerception(path) {
+    const cached = path && window.CompanionNativePerceptionPage?.cachedStatus?.(path);
+    if (!cached?.model?.settings || cached.model.configuration_layer === "role") return null;
+    return cached;
   }
   async function loadPerception(ticket, {force = false} = {}) {
     const path = perceptionApiPath();
     if (!path) return;
     if (!force) {
-      const cached = window.CompanionNativePerceptionPage?.cachedStatus?.(path);
-      if (cached?.model?.settings) {
+      const cached = cachedPerception(path);
+      if (cached) {
         perception = cached;
         perceptionError = "";
         return;
       }
     }
     try {
-      const next = await product.request("GET", path);
+      const next = await product.request("GET", path, {layer: "window"}, {bypassCache: force});
       if (active(ticket) && path === perceptionApiPath()) {
         perception = next;
         perceptionError = "";
@@ -83,17 +102,25 @@ window.CompanionHuaweiHealthPage = (() => {
     const path = perceptionApiPath();
     if (!path) throw new Error("请选择一个私聊角色。");
     if (!active(ticket)) return false;
-    const current = await product.request("GET", path);
+    const current = await product.request("GET", path, {layer: "window"}, {bypassCache: true});
     if (!active(ticket) || path !== perceptionApiPath()) return false;
-    await product.request("POST", path + "/configure", {
+    const response = await product.request("POST", path + "/configure", {
       section: "model",
+      layer: "window",
       command: {
-        operation_key: crypto.randomUUID(),
+        operation_key: globalThis.crypto?.randomUUID?.() || `health-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         edit_token: current.model.edit_token,
         changes,
       },
     }, {timeoutMs: 15000});
-    if (active(ticket) && path === perceptionApiPath()) await loadPerception(ticket, {force: true});
+    if (!active(ticket) || path !== perceptionApiPath()) return false;
+    if (response.status?.model?.settings) {
+      perception = response.status;
+      window.CompanionNativePerceptionPage?.hydrate?.(perception, path);
+    } else {
+      await loadPerception(ticket, {force: true});
+    }
+    window.CompanionPerceptionOverviewPage?.invalidateCache?.();
     return true;
   }
   async function ensureHealthPerception(ticket) {
@@ -115,8 +142,10 @@ window.CompanionHuaweiHealthPage = (() => {
   }
   function tokenState() {
     const token = status?.token || {};
-    return token.cached ? `有效 · 剩余 ${fmtLeft(token.left)}` : "无有效令牌";
+    if (!token.cached) return "无有效令牌";
+    return tokenValid() ? `有效 · 剩余 ${fmtLeft(token.left)}` : "已过期，拉取时重新验证";
   }
+  const tokenValid = () => status?.token?.valid ?? (status?.token?.cached === true && Number(status.token.left) > 0);
   function perceptionMarkup() {
     const settings = perception?.model?.settings;
     if (!settings) {
@@ -163,8 +192,11 @@ window.CompanionHuaweiHealthPage = (() => {
   }
   function summaryMarkup() {
     const latest = status?.latest || {};
+    const date = new Date(latest.observed_at);
+    const observed = Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", {hour12: false}) : "尚未拉取";
+    const stale = latest.summary && status?.summary_available === false;
     return `<div class="hw-health-summary">
-      <div class="hw-health-summary-head"><strong>最近健康摘要</strong><span>${latest.observed_at ? esc(latest.observed_at.replace("T", " ").slice(0, 19)) : "尚未拉取"}</span></div>
+      <div class="hw-health-summary-head"><strong>${stale ? "历史摘要 · 已过期" : "最近健康摘要"}</strong><span>${esc(observed)}</span></div>
       <pre>${esc(latest.summary || "绑定后点「拉取最新健康数据」，这里会显示运动健康中的睡眠、静息心率、HRV 和运动记录。")}</pre>
       <button class="button small primary" type="button" data-hw-action="refresh" ${busy || !status?.bound ? "disabled" : ""}>拉取最新健康数据</button>
     </div>`;
@@ -182,6 +214,7 @@ window.CompanionHuaweiHealthPage = (() => {
     const snap = status?.mobile_snapshots || {};
     const sources = Array.isArray(snap.sources) ? snap.sources : [];
     const hasData = snap.available === true && sources.length > 0;
+    const fresh = hasData && snap.fresh !== false;
     const sourceText = hasData
       ? sources.map(item => `${sourceLabels[item.source] || item.source}（${Number(item.days) || 0} 天）`).join("、")
       : "尚未收到手机端快照";
@@ -190,7 +223,7 @@ window.CompanionHuaweiHealthPage = (() => {
       <div><h5>手机端同步</h5>
       <p>配对手机 App 后开启「健康数据投递」，可按天同步 Apple 健康、Android Health Connect、小米运动健康等数据。</p></div>
       <div class="hw-health-status">
-        <div><span>同步状态</span><strong class="${hasData ? "is-ok" : "is-warn"}">${hasData ? "已接收手机端快照" : "等待手机端上报"}</strong></div>
+        <div><span>同步状态</span><strong class="${fresh ? "is-ok" : "is-warn"}">${fresh ? "已接收手机端快照" : hasData ? "快照已过期，等待同步" : "等待手机端上报"}</strong></div>
         <div><span>已接入数据源</span><strong>${esc(sourceText)}</strong></div>
         <div><span>最近日期</span><strong>${esc(snap.latest_date || "—")}</strong></div>
         <div><span>最近上报</span><strong>${esc(latestTime)}</strong></div>
@@ -203,8 +236,8 @@ window.CompanionHuaweiHealthPage = (() => {
       root.innerHTML = `<p class="memory-notice" role="status">正在读取运动健康状态…</p>`;
       return;
     }
-    const mobileReady = status?.mobile_snapshots?.available === true;
-    const huaweiReady = Boolean(status.token?.cached);
+    const mobileReady = status?.mobile_snapshots?.available === true && status.mobile_snapshots.fresh !== false;
+    const huaweiReady = tokenValid();
     const badgeOk = mobileReady || huaweiReady;
     const badgeText = mobileReady && huaweiReady ? "手机端 + 华为已连接" : mobileReady ? "手机端已同步" : huaweiReady ? "华为云端已连接" : status.bound ? "华为待验证" : "未接入";
     root.innerHTML = `<section class="hw-health-card">
@@ -314,18 +347,18 @@ window.CompanionHuaweiHealthPage = (() => {
     const ticket = ++generation;
     if (cachedStatus && !status) {
       status = cachedStatus;
-      const path = perceptionApiPath();
-      const cachedPerception = path ? window.CompanionNativePerceptionPage?.cachedStatus?.(path) : null;
-      if (cachedPerception?.model?.settings) perception = cachedPerception;
+      perception = cachedPerception(perceptionApiPath());
       render();
     }
     try {
-      const next = await call("GET", "status");
-      if (!active(ticket)) return;
+      const next = await readStatus(ticket);
+      if (!next) return;
       status = next;
-      cachedStatus = next;
       await loadPerception(ticket);
-      if (active(ticket)) render();
+      if (active(ticket)) {
+        render();
+        if (loginPending()) startPolling();
+      }
     } catch (failure) {
       if (!active(ticket)) return;
       if (!status) {
@@ -338,13 +371,16 @@ window.CompanionHuaweiHealthPage = (() => {
   }
   async function run(action, choice = "") {
     if (busy) return;
+    if (action === "status" && !status) return load();
     captureDraft();
-    busy = true; notice = ""; render();
+    busy = true;
+    notice = action === "refresh" ? "正在拉取运动健康数据，首次验证可能需要约 30 秒…" : "";
+    render();
     const ticket = generation;
+    const path = perceptionApiPath();
     try {
       if (action === "status") {
-        const next = await call("GET", "status");
-        if (active(ticket)) status = next;
+        await loadPerception(ticket, {force: true});
       } else if (action === "cookie-import") {
         const fields = {};
         for (const name of cookieNames) fields[name] = draft.cookieFields[name] || "";
@@ -377,53 +413,73 @@ window.CompanionHuaweiHealthPage = (() => {
         } else if (draft.preferAuto && status?.credentials?.state !== "ok") {
           throw new Error("使用无头自动登录前，请先填写并保存运动健康账号密码。");
         }
-        await call("POST", "login/start", {
+        if (!active(ticket)) return;
+        const login = await call("POST", "login/start", {
           auto_trust: draft.autoTrust,
           prefer_auto: draft.preferAuto,
           visible_fallback: draft.visibleFallback,
         });
+        if (!active(ticket)) return;
+        if (login.state) status = {...status, login};
         notice = "登录浏览器已启动。若需要验证码，请在本卡下方提交。";
-        startPolling();
+        startPolling(path);
       } else if (action === "login-cancel") {
         await call("POST", "login/cancel", {});
+        if (!active(ticket)) return;
+        stopPolling();
         notice = "已取消登录。";
       } else if (action === "login-sms") {
         const code = draft.sms.trim();
         if (!code) throw new Error("请先填写手机验证码。");
         await call("POST", "login/sms", {code});
+        if (!active(ticket)) return;
         draft.sms = "";
         notice = "验证码已提交。";
-        startPolling();
+        startPolling(path);
       } else if (action === "login-trust") {
         if (!["true", "false", "later"].includes(choice)) throw new Error("信任选择无效，请刷新后重试。");
         await call("POST", "login/trust", {choice});
+        if (!active(ticket)) return;
         notice = "信任选择已提交。";
-        startPolling();
+        startPolling(path);
       } else if (action === "refresh") {
-        notice = "正在通过运动健康取数，首次可能需要 30 秒完成 OAuth…";
         const result = await call("POST", "refresh", {}, 120000);
-        if (active(ticket)) status = result.status || status;
-        const enabled = await ensureHealthPerception(ticket);
-        notice = enabled ? "运动健康摘要已更新，并已打开健康感知。" : "运动健康摘要已更新；请打开上方「健康感知」开关。";
+        if (!active(ticket)) return;
+        status = {...status, ...result.status, latest: result.latest || result.status?.latest};
+        cachedStatus = status;
+        window.CompanionPerceptionOverviewPage?.invalidateCache?.();
+        const enabled = path && path === perceptionApiPath() && await ensureHealthPerception(ticket);
+        notice = enabled ? "运动健康摘要已更新，当前私聊已开启健康感知。" : "摘要已更新。请在所选私聊开启健康感知。";
       }
-      if (action === "status" || action === "cookie-import" || action === "cookie-clear" ||
-          action === "credential-save" || action === "credential-clear" || action === "login-cancel" ||
-          action === "refresh") {
-        const next = await call("GET", "status");
-        if (active(ticket)) status = next;
+      if (!active(ticket)) return;
+      if (["status", "cookie-import", "cookie-clear", "credential-save", "credential-clear", "login-cancel"].includes(action)) {
+        const next = await readStatus(ticket);
+        if (!next) return;
+        status = next;
+        if (loginPending()) startPolling();
       }
-      if (active(ticket)) render();
     } catch (failure) {
-      if (active(ticket)) { notice = failure.message; render(); }
+      if (!active(ticket)) return;
+      notice = failure.message;
+      if (action === "refresh") {
+        const next = await readStatus(ticket).catch(() => null);
+        if (next) {
+          status = next;
+          if (loginPending()) startPolling(path);
+        }
+      }
     } finally {
       if (active(ticket)) { busy = false; render(); }
     }
+  }
+  function loginPending() {
+    return ["LAUNCHING", "SUBMITTING", "NEED_CRED", "NEED_SMS", "NEED_TRUST", "FINALIZING"].includes(status?.login?.state);
   }
   function loginStructureKey(value) {
     const login = value?.login || {}, need = login.need || {};
     return JSON.stringify([
       Boolean(value?.bound),
-      Boolean(value?.token?.cached),
+      Boolean(value?.token?.cached && value.token.left > 0),
       Boolean(value?.cookie?.exists),
       Number(value?.cookie?.count) || 0,
       value?.credentials?.state || "",
@@ -452,26 +508,25 @@ window.CompanionHuaweiHealthPage = (() => {
   }
   function stopPolling() {
     if (pollTimer != null) { clearTimeout(pollTimer); pollTimer = null; }
-    pollInFlight = false;
+    pollGeneration++;
   }
-  function startPolling() {
+  function startPolling(refreshPath = null) {
     stopPolling();
     const ticket = generation;
-    let count = 0;
+    const poll = pollGeneration;
+    let errors = 0;
     const scheduleNext = () => {
-      if (!active(ticket) || count >= 90) { stopPolling(); return; }
+      if (!active(ticket) || poll !== pollGeneration) return;
       pollTimer = setTimeout(tick, 2000);
     };
     const tick = async () => {
       pollTimer = null;
-      if (!active(ticket) || count >= 90) { stopPolling(); return; }
-      if (pollInFlight) { scheduleNext(); return; }
-      pollInFlight = true;
-      count += 1;
+      if (!active(ticket) || poll !== pollGeneration) return;
+      if (busy) { scheduleNext(); return; }
       try {
-        const next = await call("GET", "status");
-        if (!active(ticket)) return;
-        const resolved = next?.status || next;
+        const resolved = await readStatus(ticket);
+        if (!resolved || poll !== pollGeneration) return;
+        errors = 0;
         const unchanged = status && loginStructureKey(status) === loginStructureKey(resolved);
         status = resolved;
         if (!(unchanged && syncPollingCopy())) {
@@ -479,17 +534,23 @@ window.CompanionHuaweiHealthPage = (() => {
           render();
         }
         const state = status.login?.state;
-        if (state === "DONE" || state === "FAILED" || state === "IDLE") {
+        if (!loginPending()) {
           stopPolling();
-          if (state === "DONE") {
-            const enabled = await ensureHealthPerception(ticket);
-            if (active(ticket)) setNotice(enabled ? "登录成功，健康感知已打开。" : "登录成功。");
+          if (state === "DONE" && tokenValid()) {
+            if (refreshPath === perceptionApiPath()) await run("refresh");
+            else setNotice("登录成功。请在目标私聊拉取最新健康数据。");
+          } else if (state === "FAILED") {
+            setNotice("登录未完成，请按上方提示重新验证。");
           }
           return;
         }
-      } catch (_) { /* keep polling until the bounded count expires */ }
-      finally {
-        pollInFlight = false;
+      } catch (failure) {
+        if (!active(ticket) || poll !== pollGeneration) return;
+        if (++errors >= 3) {
+          stopPolling();
+          setNotice(failure.message + " 请刷新状态。");
+          return;
+        }
       }
       scheduleNext();
     };

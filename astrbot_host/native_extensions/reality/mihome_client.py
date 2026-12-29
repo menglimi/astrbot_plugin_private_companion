@@ -76,6 +76,7 @@ except ImportError:
         pass
 
 from .mihome_data_manager import MiHomeDataManager  # noqa: E402
+from .mihome_device_profiles import supports_power  # noqa: E402
 
 LOGIN_IDLE = "idle"
 LOGIN_RUNNING = "running"
@@ -129,6 +130,8 @@ class MiHomeClient:
         self._pending_login_state: Optional[Dict[str, Any]] = None
         self._pending_login_state_baseline: Optional[Dict[str, Any]] = None
         self._prepared_device_cache = OrderedDict()
+        self._power_states: dict[str, dict] = {}
+        self._power_channels: dict[tuple[str, str, str], list[str]] = {}
         self._worker_script = os.path.join(os.path.dirname(__file__), "_mihome_login_worker.py")
         self._spec_worker_script = os.path.join(
             os.path.dirname(__file__),
@@ -180,6 +183,8 @@ class MiHomeClient:
 
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
+        self._power_states.clear()
+        self._power_channels.clear()
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
@@ -455,11 +460,10 @@ class MiHomeClient:
         return False, False
 
     @staticmethod
-    def _validate_action_response(response: Any) -> bool:
-        """校验动作结果；返回 False 表示网关已接收但结果无法确认。"""
+    def _action_response_code(response: Any) -> int | None:
+        """0 表示执行成功，1 表示网关接收，缺少回执时保持未知。"""
 
-        confirmed = True
-        saw_code = False
+        result_code = None
         candidates: List[Any] = [response]
         if isinstance(response, dict):
             nested = response.get("result")
@@ -473,16 +477,17 @@ class MiHomeClient:
         for item in candidates:
             if not isinstance(item, dict) or "code" not in item:
                 continue
-            try:
-                code = int(item["code"])
-            except (TypeError, ValueError):
+            raw_code = item["code"]
+            if type(raw_code) is not int and not (
+                isinstance(raw_code, str) and re.fullmatch(r"-?\d+", raw_code.strip())
+            ):
                 continue
-            saw_code = True
-            if code == 1:
-                confirmed = False
-            elif code != 0:
+            code = int(raw_code)
+            if code not in (0, 1):
                 raise MiHomeControlError(f"cloud_rejected:{code}")
-        return confirmed if saw_code else False
+            if result_code is None or code == 1:
+                result_code = code
+        return result_code
 
     def _build_property_method(
         self,
@@ -811,13 +816,25 @@ class MiHomeClient:
         if not matches:
             raise DeviceNotFoundError(did)
 
-        device_row = matches[0]
+        device = self._device_from_row(matches[0])
+        cache[target_did] = (time.monotonic(), self.api, device)
+        cache.move_to_end(target_did)
+        while len(cache) > PREPARED_DEVICE_CACHE_MAX_SIZE:
+            cache.popitem(last=False)
+        return device
+
+    def _device_from_row(self, device_row: dict):
+        target_did = str(device_row["did"]).strip()
         model = str(device_row.get("model", "")).strip()
         spec = self._load_or_fetch_device_spec(model)
 
+        # 米家把多路面板的每个按键列为 <主设备>.s<服务编号>。
+        # 仅在目录精确命中该子设备后，才将请求发给主设备的对应服务。
+        channel = re.fullmatch(r"([0-9]+)\.s([1-9][0-9]*)", target_did)
+        service_id = int(channel.group(2)) if channel else None
         device = object.__new__(mijiaDevice)
         device.api = self.api
-        device.did = str(did)
+        device.did = channel.group(1) if channel else target_did
         device.model = model
         device.name = (
             str(device_row.get("name", "")).strip()
@@ -829,6 +846,8 @@ class MiHomeClient:
         for prop in spec.get("properties", []):
             if not isinstance(prop, dict) or not prop.get("name"):
                 continue
+            if channel and prop["method"]["siid"] != service_id:
+                continue
             try:
                 prop_obj = DevProp(prop)
             except (KeyError, TypeError, ValueError) as exc:
@@ -839,6 +858,11 @@ class MiHomeClient:
                 )
                 continue
             base_name = str(prop["name"])
+            if base_name == "on" and not supports_power(model):
+                continue
+            if channel and re.fullmatch(r"(?:switch-)?on(?:-\d+){0,2}", base_name):
+                # mijiaAPI 4.4 会给不同服务的同名属性附加编号。
+                base_name = "on"
             prop_name = base_name
             if prop_name in device.prop_list:
                 method = dict(prop.get("method", {}) or {})
@@ -857,6 +881,8 @@ class MiHomeClient:
         skipped_actions = 0
         for action in spec.get("actions", []):
             if not isinstance(action, dict) or not action.get("name"):
+                continue
+            if channel and action["method"]["siid"] != service_id:
                 continue
             try:
                 action_obj = DevAction(action)
@@ -884,10 +910,6 @@ class MiHomeClient:
                 f"actions={skipped_actions}"
             )
 
-        cache[target_did] = (time.monotonic(), self.api, device)
-        cache.move_to_end(target_did)
-        while len(cache) > PREPARED_DEVICE_CACHE_MAX_SIZE:
-            cache.popitem(last=False)
         return device
 
     def _normalize_scene_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -1109,6 +1131,8 @@ class MiHomeClient:
                     "本地登录凭证移除失败，请检查文件权限后重试"
                 )
             self._clear_pending_login_state()
+            self._power_states.clear()
+            self._power_channels.clear()
             previous_api = self.api
             self.api = None
             previous_session = getattr(previous_api, "session", None)
@@ -1134,6 +1158,7 @@ class MiHomeClient:
                 scene_cache_updated_at="",
                 did_to_name={},
                 did_to_model={},
+                did_to_room={},
             )
             if state_cleared is False:
                 raise MiHomeClientError(
@@ -1317,6 +1342,41 @@ class MiHomeClient:
                     login_generation,
                 )
 
+    def _resolve_rooms(self, devices: dict[str, dict]) -> dict[str, str]:
+        """仅同步目录时补齐房间。房间编号只在各自家庭内有效。"""
+        rooms = {}
+        for did, row in devices.items():
+            name = row.get("room_name") or row.get("roomName")
+            if isinstance(name, str) and name.strip():
+                rooms[did] = name.strip()
+        getter = getattr(self.api, "get_homes_list", None)
+        if not callable(getter) or not any(row.get("home_id") and did not in rooms for did, row in devices.items()):
+            return rooms
+        try:
+            homes = getter()
+        except (RequestException, APIError, LoginError, TimeoutError, KeyError, ValueError) as exc:
+            logger.debug("[MiHome] 房间列表暂不可用: %s", type(exc).__name__)
+            return rooms
+        by_room = {}
+        for home in homes if isinstance(homes, list) else []:
+            if not isinstance(home, dict) or not isinstance(home.get("roomlist"), list):
+                continue
+            for room in home["roomlist"]:
+                if not isinstance(room, dict) or not room.get("name"):
+                    continue
+                name = str(room["name"]).strip()
+                if room.get("id") is not None:
+                    by_room[str(home.get("id")), str(room["id"])] = name
+                if isinstance(room.get("dids"), list):
+                    for did in room["dids"]:
+                        if str(did) in devices:
+                            rooms.setdefault(str(did), name)
+        for did, row in devices.items():
+            key = str(row.get("home_id")), str(row.get("room_id", row.get("roomid")))
+            if key in by_room:
+                rooms.setdefault(did, by_room[key])
+        return rooms
+
     async def get_devices(self) -> List[Dict[str, Any]]:
         self._check_idle()
         self._check_api()
@@ -1356,10 +1416,16 @@ class MiHomeClient:
                         did_to_name[did_str] = str(d.get("name", "未知设备")).strip() or "未知设备"
                         did_to_model[did_str] = str(d.get("model", "")).strip()
 
+                rooms = await self._run_sync_call(
+                    self._resolve_rooms, merged, warn_after=10.0, operation="同步房间名称",
+                )
+                for did, row in merged.items():
+                    row["room_name"] = rooms.get(did) or rooms.get(did.partition(".s")[0], "")
                 state_updates = dict(
                     last_shared_error=shared_error,
                     did_to_name=did_to_name,
                     did_to_model=did_to_model,
+                    did_to_room={did: row["room_name"] for did, row in merged.items() if row["room_name"]},
                 )
                 previous_login_error = str(
                     self.data_manager.load_state().get(
@@ -1583,6 +1649,140 @@ class MiHomeClient:
         except Exception as e:
             return {"__error__": f"接口异常:{type(e).__name__}"}
 
+    @staticmethod
+    def _property_id(item: dict) -> tuple[str, str, str]:
+        return str(item["did"]), str(item["siid"]), str(item["piid"])
+
+    async def _read_properties(self, requests: list[dict]) -> dict:
+        """只有整批查询同一设备时，才可补全回执省略的 DID。"""
+        response = await self._run_sync_call(
+            self.api.get_devices_prop, requests, warn_after=15.0, operation="读取设备属性",
+        )
+        values = {}
+        device_ids = {item["did"] for item in requests}
+        items = response if isinstance(response, list) else [response]
+        for item in items:
+            if not isinstance(item, dict) or item.get("code") not in (0, "0"):
+                continue
+            if "siid" in item and "piid" in item and item.get("value") is not None:
+                if "did" not in item:
+                    if len(device_ids) != 1:
+                        continue
+                    item = {**item, "did": requests[0]["did"]}
+                values[self._property_id(item)] = item["value"]
+        return values
+
+    def _record_power(self, did: str, value: Any, method: dict | None = None) -> None:
+        # 主机和子卡片可能指向同一个按键，仅同步 DID、服务和属性均吻合的通道。
+        targets = self._power_channels.get(self._property_id(method), []) if method else []
+        if did not in targets:
+            targets = [did]
+        if isinstance(value, bool):
+            state = {"on": value, "observed_at": time.time(), "stale": False}
+            for target in targets:
+                self._power_states[target] = state
+        else:
+            for target in targets:
+                self._power_states[target] = {**self._power_states.get(target, {}), "stale": True}
+
+    def power_snapshot(self, did: str) -> dict | None:
+        state = self._power_states.get(did)
+        return dict(state) if state else None
+
+    def _power_queries(self, rows: list[dict]) -> tuple[dict, dict]:
+        # 复用已同步的云端目录和规格，避免为每张卡片再拉一次全屋设备列表。
+        queries = {}
+        skipped = {}
+        failed_models = set()
+        for row in rows:
+            did = row["did"]
+            model = row["model"]
+            if model in failed_models:
+                skipped[did] = {}
+                continue
+            try:
+                device = self._device_from_row(row)
+            except MiHomeClientError as exc:
+                logger.debug("[MiHome] 无法读取开关规格: %s", type(exc).__name__)
+                failed_models.add(model)
+                skipped[did] = {}
+                continue
+            prop = device.prop_list.get("on")
+            readable, writable = self._parse_rw_field(prop.rw) if prop and prop.type == "bool" else (False, False)
+            if not readable:
+                skipped[did] = {"readable": False, "writable": writable}
+                continue
+            method = {**prop.method, "did": device.did}
+            key = self._property_id(method)
+            _, _, targets = queries.setdefault(key, (method, prop, []))
+            targets.append(did)
+        return queries, skipped
+
+    async def refresh_power_states(self, rows: list[dict]) -> int:
+        """只读批量查询。规格准备不占用控制锁，也不填充写操作的设备缓存。"""
+        self._check_idle()
+        self._check_api()
+        api = self.api
+        started = time.time()
+        queries, skipped = await self._run_sync_call(
+            self._power_queries, rows, warn_after=15.0, operation="准备开关状态",
+        )
+        if self.api is not api:
+            return 0
+        self._power_channels = {key: targets for key, (_, _, targets) in queries.items() if len(targets) > 1}
+        for did, capabilities in skipped.items():
+            previous = self._power_states.get(did, {})
+            if previous.get("observed_at", 0) <= started:
+                self._power_states[did] = {**previous, **capabilities, "stale": True}
+        keys = list(queries)
+        updated = 0
+        for start in range(0, len(keys), 10):
+            batch = keys[start:start + 10]
+            async with self._api_lock:
+                if self.api is not api:
+                    return 0
+                try:
+                    values = await self._read_properties([queries[key][0] for key in batch])
+                except (RequestException, APIError, LoginError, DeviceGetError, ValueError, TimeoutError) as exc:
+                    logger.warning("[MiHome] 开关状态刷新失败: %s", type(exc).__name__)
+                    values = {}
+                for key in batch:
+                    _, prop, targets = queries[key]
+                    value = self._property_value(prop, values.get(key))
+                    for did in targets:
+                        if self._power_states.get(did, {}).get("observed_at", 0) > started:
+                            continue
+                        self._record_power(did, value)
+                        if value is not None:
+                            updated += 1
+        return updated
+
+    @staticmethod
+    def _property_value(prop_info: DevProp, value: Any) -> Any:
+        if prop_info.type == "bool":
+            return {"true": True, "false": False, "1": True, "0": False}.get(
+                str(value).strip().lower()
+            )
+        return value
+
+    async def _confirm_pending_property(self, prop_info: DevProp, method: dict) -> bool:
+        """网关接收后只回读目标属性，绝不重新发送写请求。"""
+        readable, _ = self._parse_rw_field(prop_info.rw)
+        if not readable:
+            return False
+        query = {key: method[key] for key in ("did", "siid", "piid")}
+        for delay in (0.4, 1.0):
+            await asyncio.sleep(delay)
+            try:
+                values = await self._read_properties([query])
+            except Exception as exc:
+                logger.warning("[MiHome] 属性已下发，回读失败: %s", type(exc).__name__)
+                return False
+            observed = self._property_value(prop_info, values.get(self._property_id(query)))
+            if observed == method["value"]:
+                return True
+        return False
+
     async def get_device_props(
         self,
         did: str,
@@ -1671,53 +1871,26 @@ class MiHomeClient:
                             result["readable_keys"].append(norm_k)
                             continue
 
-                        method["did"] = did
+                        method["did"] = device.did
                         requests.append(method)
                         request_meta.append((norm_k, prop_info, method))
 
                     if requests:
-                        response = await self._run_sync_call(
-                            self.api.get_devices_prop,
-                            requests,
-                            warn_after=15.0,
-                            operation="批量读取设备状态",
-                        )
-                        response_items = (
-                            response if isinstance(response, list) else [response]
-                        )
-                        response_map = {
-                            (
-                                str(item.get("did", did)),
-                                item.get("siid"),
-                                item.get("piid"),
-                            ): item
-                            for item in response_items
-                            if isinstance(item, dict)
-                        }
-
+                        values = await self._read_properties(requests)
                         for norm_k, prop_info, method in request_meta:
-                            item = response_map.get(
-                                (
-                                    str(method["did"]),
-                                    method["siid"],
-                                    method["piid"],
-                                )
-                            )
-                            if (
-                                not isinstance(item, dict)
-                                or item.get("code") != 0
-                                or item.get("value") is None
-                            ):
+                            val = self._property_value(prop_info, values.get(self._property_id(method)))
+                            if norm_k == "on":
+                                self._record_power(did, val, method)
+                            if val is None:
                                 result["readable_keys"].append(norm_k)
                                 continue
 
-                            val = item["value"]
                             if isinstance(val, float):
                                 val = round(val, 2)
-                            unit_str = self._unit_suffix(
-                                getattr(prop_info, "unit", "")
-                            )
-                            result["readable"][norm_k] = f"{val}{unit_str}"
+                            unit = self._unit_suffix(getattr(prop_info, "unit", ""))
+                            if unit and norm_k not in seen_writable:
+                                val = f"{val}{unit}"
+                            result["readable"][norm_k] = val
 
                     return result
 
@@ -1779,7 +1952,7 @@ class MiHomeClient:
                 )
                 method = self._build_property_method(
                     device,
-                    did,
+                    device.did,
                     prop,
                     value,
                 )
@@ -1789,10 +1962,21 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="下发属性控制",
                 )
-                confirmed = self._validate_action_response(response)
-            self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
+                code = self._action_response_code(response)
+                confirmed = code == 0
+                if code == 1:
+                    confirmed = await self._confirm_pending_property(device.prop_list[prop], method)
+                if prop == "on":
+                    self._record_power(did, method["value"] if confirmed else None, method)
+            error = ""
+            if not confirmed:
+                error = "网关已接收，回读未确认目标状态" if code == 1 else "缺少有效控制回执"
+                logger.warning("[MiHome] %s，属性=%s", error, prop)
+            self.data_manager.update_state(last_control_error=error, last_control_device=device_name or did)
             return confirmed
         except Exception as e:
+            if prop == "on":
+                self._record_power(did, None)
             self._handle_control_exception(e, device_name or did)
 
     async def run_action(
@@ -1822,14 +2006,14 @@ class MiHomeClient:
                 method = dict(getattr(action_info, "method", {}) or {})
                 if not method:
                     raise MiHomeControlError(f"action_schema_missing:{action}")
-                method["did"] = did
+                method["did"] = device.did
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,
                     warn_after=15.0,
                     operation="下发设备动作",
                 )
-                confirmed = self._validate_action_response(response)
+                confirmed = self._action_response_code(response) == 0
             self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
             return confirmed
         except Exception as e:
@@ -1866,7 +2050,7 @@ class MiHomeClient:
                 method = dict(getattr(action_info, "method", {}) or {})
                 if not method:
                     raise MiHomeControlError(f"action_schema_missing:{action}")
-                method["did"] = did
+                method["did"] = device.did
                 method["in"] = in_params
                 response = await self._run_sync_call(
                     self.api.run_action,
@@ -1874,7 +2058,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="下发带参动作",
                 )
-                confirmed = self._validate_action_response(response)
+                confirmed = self._action_response_code(response) == 0
             self.data_manager.update_state(
                 last_control_error="",
                 last_control_device=device_name or did,
@@ -1991,4 +2175,6 @@ class MiHomeClient:
                         f"[MiHome] 关闭云端会话失败: {type(exc).__name__}"
                     )
             self._clear_prepared_device_cache()
+            self._power_states.clear()
+            self._power_channels.clear()
             self.api = None

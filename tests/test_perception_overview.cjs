@@ -95,6 +95,7 @@ function harness({windowKind="private",balanceSource=null,runtimeWeatherState="a
       if (route.endsWith("/image")) return {actions:[{action:"image.generate",enabled:true,
         owner:"Image 扩展",provider_id:imageProviderId,state:"ready"}],preferred_image:imagePreferred};
       if (route === "huawei-health/status") return {bound:huaweiBound,latest:huaweiLatest,mobile_snapshots:mobileHealthSnapshots,
+        summary_available:huaweiLatest?.available,
         token:{cached:false,left:0},cookie:{exists:false,count:0},credentials:{state:huaweiBound?"ok":"absent"},
         login:{state:"IDLE"},browser:{found:true}};
       if (route === "reply/recalls") return {enabled:recallEnabled,entries:recallEntries};
@@ -329,6 +330,19 @@ test("dashboard prefers an actual Huawei health summary when the account is boun
   assert.match(preview, /health-preview-section/);
   assert.match(preview, /昨晚睡了 7 小时 12 分/);
   assert.match(preview, /静息心率/);
+  page.page.unmount();
+});
+
+test("expired Huawei and mobile snapshots yield to the authorized phone reading", async () => {
+  const page = harness({
+    huaweiBound:true, huaweiLatest:{available:false, observed_at:"2026-09-01T07:00:00Z", summary:"历史健康数据"},
+    mobileHealthSnapshots:{available:true, fresh:false, latest_source:"healthkit", total_days:3},
+  });
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const preview = page.page.preview("device-health");
+  assert.doesNotMatch(preview, /历史健康数据|华为已同步|手机跨平台/);
+  assert.match(preview, /心率 72/);
   page.page.unmount();
 });
 

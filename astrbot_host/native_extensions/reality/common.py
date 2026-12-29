@@ -68,11 +68,38 @@ class RealityMiHomeExtensionAPI:
         web_api = self._plugin.mihome_web_api
         if web_api is None:
             raise ValueError(self._plugin.mihome_unavailable_reason())
-        handlers = {'start_login': lambda: web_api.extension_start_login(), 'login_status': lambda: web_api.extension_login_status((payload or {}).get('qr_revision', '')), 'sync_devices': web_api.extension_sync_devices, 'logout': web_api.extension_logout, 'save_mappings': lambda: web_api.extension_save_mappings((payload or {}).get('mappings', [])), 'device_status': lambda: web_api.extension_read_device_status(str((payload or {}).get('alias') or '')), 'control_power': lambda: web_api.extension_control_power(str((payload or {}).get('alias') or ''), bool((payload or {}).get('is_on')))}
-        handler = handlers.get(action)
-        if handler is None:
+        alias = payload.get('alias')
+        if action == 'start_login':
+            result = await web_api.extension_start_login()
+        elif action == 'login_status':
+            result = await web_api.extension_login_status(payload.get('qr_revision', ''))
+        elif action == 'sync_devices':
+            result = await web_api.extension_sync_devices()
+        elif action == 'refresh_states':
+            result = await web_api.extension_refresh_states()
+        elif action == 'logout':
+            result = await web_api.extension_logout()
+        elif action == 'save_mappings':
+            result = await web_api.extension_save_mappings(
+                payload.get('mappings'), revision=payload.get('mapping_revision'),
+            )
+        elif action == 'device_status':
+            result = await web_api.extension_read_device_status(alias)
+        elif action == 'control_power':
+            if type(payload.get('is_on')) is not bool:
+                raise ValueError('请选择开启或关闭')
+            result = await web_api.extension_control_power(alias, payload['is_on'])
+        elif action == 'device_profile':
+            result = web_api.extension_device_profile(alias)
+        elif action == 'device_action':
+            # 页面只提交属性名，保留 action 字段给宿主路由，避免调用其他设备动作。
+            key = payload.get('property')
+            profile = web_api.extension_device_profile(alias)
+            if key not in {item['key'] for item in profile['writable_properties']}:
+                raise ValueError('该设备未声明此属性可写')
+            result = await web_api.extension_device_action(alias, key, payload.get('value'))
+        else:
             raise ValueError('不支持的米家页面操作')
-        result = await handler()
         return {'ok': True, 'result': result, 'data': web_api.extension_snapshot()}
 
 class RealityExtensionAPI:

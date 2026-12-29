@@ -37,14 +37,13 @@ class MobileSnapshot:
         self.device_calls = []
         self.mihome_web_api = self
 
-    def extension_control_preflight(self, alias, *, native=False):
-        if not native or alias != "desk-lamp":
+    def extension_control_preflight(self, alias, *, native=False, actor=None):
+        if not native or alias != "desk-lamp" or not actor or not actor.get("subject_id"):
             raise ValueError("device alias or native policy mismatch")
         return "private-device-id"
 
-    async def extension_control_power(self, alias, is_on, *, native=False):
-        if not native:
-            raise ValueError("native policy required")
+    async def extension_control_power(self, alias, is_on, *, native=False, actor=None):
+        self.extension_control_preflight(alias, native=native, actor=actor)
         self.device_calls.append((alias, is_on))
         return {"alias": alias, "is_on": is_on, "confirmed": True}
 
@@ -375,11 +374,13 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         path = PREFIX + CAPABILITY_PATHS[action]
         initial = (await request_api(self.native, path))["data"]
         self.assertFalse(initial["invokable"])
+        initial_actions = {tool.action for tool in self.app.external.catalog_for(self.context)}
+        self.assertFalse(any(name.startswith("reality.") for name in initial_actions))
         enabled = await request_api(self.native, path, body=command(initial, True, "enable-device-control"))
         self.assertTrue(enabled["data"]["status"]["invokable"], enabled)
         self.assertFalse((await request_api(self.native, PREFIX))["data"]["consented"])
         self.assertFalse((await request_api(self.native, PREFIX + "/camera"))["data"]["consented"])
-        self.assertEqual([tool.action for tool in self.app.external.catalog_for(self.context)], [action])
+        self.assertEqual({tool.action for tool in self.app.external.catalog_for(self.context)}, initial_actions | {action})
 
         event, req = await self.core_request("打开书桌灯", "device-control-event")
         arguments = {"alias": "desk-lamp", "is_on": True}
@@ -397,7 +398,7 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         current = (await request_api(self.native, path))["data"]
         revoked = await request_api(self.native, path, body=command(current, False, "revoke-device-control"))
         self.assertFalse(revoked["data"]["status"]["invokable"])
-        self.assertEqual(self.app.external.catalog_for(self.context), ())
+        self.assertEqual({tool.action for tool in self.app.external.catalog_for(self.context)}, initial_actions)
         denied = await self.call_core(event, req, action, arguments, "revoked-device-switch")
         self.assertEqual(denied["state"], "failed", denied)
         self.assertEqual(self.mobile.device_calls, [("desk-lamp", True)])
@@ -513,10 +514,10 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         same = await self.call_core(event, req, action, arguments, "device-unknown")
         self.assertEqual(same, unknown)
         another = await self.call_core(event, req, action, arguments, "device-unknown-new-id")
-        self.assertEqual(another["code"], "external_effect_unresolved", another)
+        self.assertEqual(another, {**unknown, "replayed": True})
         event, req = await self.core_request("再打开书桌灯", "device-unknown-new-event")
         another = await self.call_core(event, req, action, arguments, "device-unknown-new-event-id")
-        self.assertEqual(another["code"], "external_effect_unresolved", another)
+        self.assertEqual(another, {**unknown, "replayed": True})
         transport.assert_awaited_once()
         self.assert_core_only()
 
