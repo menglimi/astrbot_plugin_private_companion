@@ -1136,21 +1136,24 @@ async def review_image_bytes_for_group_gate(
                 reason = resolve_error or "未找到可用的图片审核视觉模型"
             else:
                 try:
-                    for pid, inst in selected:
-                        answer = await _invoke_vision_classifier(
-                            pid, inst, prompt_text, data_url, timeout_seconds=timeout_seconds
-                        )
-                        conf = float(answer["confidence"])
-                        if answer["label"] == "uncertain":
-                            reason = "审核模型未能确认画面"
-                            break
-                        if not math.isfinite(conf) or conf < threshold:
-                            reason = f"审核置信度 {conf:.2f} 低于阈值 {threshold:.2f}"
-                            break
-                        answers.append(answer)
-                        providers_used.append(pid)
-                        if mode == "single" or answer["label"] == "disallowed":
-                            break
+                    from .token_cache_api import telemetry_storage_scope
+
+                    with telemetry_storage_scope(runtime=getattr(application, "runtime", None)):
+                        for pid, inst in selected:
+                            answer = await _invoke_vision_classifier(
+                                pid, inst, prompt_text, data_url, timeout_seconds=timeout_seconds
+                            )
+                            conf = float(answer["confidence"])
+                            if answer["label"] == "uncertain":
+                                reason = "审核模型未能确认画面"
+                                break
+                            if not math.isfinite(conf) or conf < threshold:
+                                reason = f"审核置信度 {conf:.2f} 低于阈值 {threshold:.2f}"
+                                break
+                            answers.append(answer)
+                            providers_used.append(pid)
+                            if mode == "single" or answer["label"] == "disallowed":
+                                break
                 except asyncio.CancelledError:
                     raise
                 except TimeoutError:

@@ -680,6 +680,56 @@ class DesktopPresenceProjectionTests(unittest.TestCase):
         self.assertEqual(proj_chat["app_name"], "QQ")
         self.assertNotIn("window_title", proj_chat)
 
+        # 5. Unlocked desktop drops non-playing (paused/stopped/unknown) media and downgrades
+        #    contradictory watching_media state from unpatched collectors.
+        for bad_status in ("paused", "stopped", "unknown"):
+            with self.subTest(unlocked_non_playing=bad_status):
+                proj_active = project_desktop_presence(
+                    _sample(
+                        state="active",
+                        idle_seconds=10,
+                        app_category="coding",
+                        app_name="VS Code",
+                        media_active=False,
+                        media=DesktopMediaInfo(status=bad_status, title="Old Song", artist="Artist", source_app="QQ音乐"),
+                    ),
+                    observed_at=AT + timedelta(seconds=5),
+                )
+                self.assertNotIn("media", proj_active)
+                self.assertNotIn("media_active", proj_active)
+                self.assertEqual(proj_active["state"], "active")
+
+                proj_contradictory = project_desktop_presence(
+                    _sample(
+                        state="watching_media",
+                        idle_seconds=552,
+                        physical_idle_seconds=552,
+                        app_category="unknown",
+                        media_active=True,
+                        media=DesktopMediaInfo(status=bad_status, title="Stale Track", artist="Artist", source_app="QQ音乐"),
+                    ),
+                    observed_at=AT + timedelta(seconds=5),
+                )
+                self.assertNotIn("media", proj_contradictory)
+                self.assertNotIn("media_active", proj_contradictory)
+                self.assertEqual(proj_contradictory["state"], "idle")
+                self.assertNotIn("听歌", proj_contradictory["status_text"])
+
+        proj_contradictory_afk = project_desktop_presence(
+            _sample(
+                state="watching_media",
+                idle_seconds=1000,
+                physical_idle_seconds=1000,
+                app_category="unknown",
+                media_active=True,
+                media=DesktopMediaInfo(status="unknown", title="Stale Track", artist="Artist", source_app="QQ音乐"),
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(proj_contradictory_afk["state"], "afk")
+        self.assertNotIn("media", proj_contradictory_afk)
+        self.assertNotIn("听歌", proj_contradictory_afk["status_text"])
+
     def test_poll_aware_staleness_and_expiry_clearing(self):
         self.assertEqual(presence_staleness_thresholds(60), (PRESENCE_STALE_SECONDS, PRESENCE_MAX_AGE_SECONDS))
         stale_300, max_300 = presence_staleness_thresholds(300)
@@ -2483,7 +2533,11 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(originals_dir.exists())
 
     async def test_on_agent_begin_attaches_temp_parts_strips_history_and_guards_modalities_and_isolation(self):
-        from astrbot.core.agent.message import ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+        from astrbot.core.agent.message import ImageURLPart, Message, TextPart
+        try:
+            from astrbot.core.agent.message import dump_messages
+        except ImportError:
+            from astrbot.core.agent.message import dump_messages_with_checkpoints as dump_messages
 
         ctx, role, _, scope = _seed_screen_runtime(
             self.runtime,
@@ -2582,7 +2636,7 @@ class DesktopLiveCaptureWave2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(user_msg.content), 3)
 
         # Real AstrBot history serialization drops BOTH temp parts (0 screenshot bytes, 0 tags)!
-        dumped = dump_messages_with_checkpoints([user_msg])
+        dumped = dump_messages([user_msg])
         self.assertEqual(dumped, [{"role": "user", "content": [{"type": "text", "text": "看看我屏幕"}]}])
 
         # A revocation or disconnect during capture keeps the input text-only.

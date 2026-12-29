@@ -31,7 +31,12 @@ logger = logging.getLogger(__name__)
 
 from .discovery import discover
 from .image_native.references import EDIT_REFERENCE_ROLES
-from .image_native.types import DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, NativeImageError
+from .image_native.types import (
+    DAILY_OUTFIT_CALL_ID,
+    MAX_REFERENCE_IMAGES,
+    NativeImageError,
+    normalize_preferred_route,
+)
 from .images import IMAGE_ACTIONS, ImageReferenceLease, image_result_handler
 from .image_settings import read_image_settings
 from .content import ACTIONS as CONTENT_ACTIONS, ContentConsumer
@@ -531,6 +536,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
+            proactive_images.read_proactive_image = self.read_proactive_image
         # The real V2 application always exposes ``tasks.identity``.  Keep
         # registry attachment tolerant of a lightweight host fixture (or a
         # partially constructed application) and defer the Screen consumer
@@ -744,17 +750,22 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
-    def image_prompt_backend_info(self, context=None, *, operation="generate"):
+    def image_prompt_backend_info(self, context=None, *, operation="generate", preferred_route=None):
         """Read-only summary of whether the active image route is tag-based or natural-language."""
         from companion_v2.references.prompt_authoring import (
             _profile_from_backend_object,
             _profile_from_output_configuration,
         )
 
+        cleaned_route = preferred_route.strip() if isinstance(preferred_route, str) and preferred_route.strip() else None
         api = self.image_extension_api()
         if api is not None and callable(getattr(api, "output_configuration", None)):
             try:
-                profile = _profile_from_output_configuration(api.output_configuration(), operation=operation)
+                profile = _profile_from_output_configuration(
+                    api.output_configuration(),
+                    operation=operation,
+                    preferred_route=cleaned_route,
+                )
                 if profile is not None:
                     return {
                         "mode": profile.mode,
@@ -768,7 +779,11 @@ class NativeExtensionRegistry(AstrBotToolPort):
             if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             backend = getattr(getattr(lease.port, "owner", None), "backend", None)
-            profile = _profile_from_backend_object(backend, operation=operation)
+            profile = _profile_from_backend_object(
+                backend,
+                operation=operation,
+                preferred_route=cleaned_route,
+            )
             if profile is not None:
                 return {
                     "mode": profile.mode,
@@ -790,15 +805,33 @@ class NativeExtensionRegistry(AstrBotToolPort):
             raise TaskError("work_cover_invalid", "the task is not a work cover request")
         return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID)
 
-    def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, load_content=True):
+    def read_proactive_image(self, spec, operation_id, receipt_ref, *, contact_id=None, load_content=True):
+        from companion_v2.proactive.generated_images import CALL_ID
+        from companion_v2.proactive.persona_judge import KIND as JUDGE_KIND
+        from companion_v2.proactive.service import CONTACT_KIND
+
+        if spec.kind == CONTACT_KIND:
+            invocation_id = "contact-" + digest(spec.task_id)
+        elif spec.kind == JUDGE_KIND:
+            invocation_id = getattr(spec, "idempotency_key", None)
+            if not isinstance(invocation_id, str) or not invocation_id.strip():
+                raise TaskError("proactive_image_invalid", "proactive judge task lacks idempotency key")
+        else:
+            raise TaskError("proactive_image_invalid", "the task is not a proactive image request")
+        if contact_id is not None and contact_id != invocation_id:
+            raise TaskError("proactive_image_invalid", "proactive contact binding mismatch")
+        return self._read_background_image(spec, operation_id, receipt_ref, CALL_ID,
+                                           invocation_id=invocation_id, load_content=load_content)
+
+    def _read_background_image(self, spec, operation_id, receipt_ref, call_id, *, load_content=True, invocation_id=None):
         for declaration, lease in self._entries.values():
             if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             read = getattr(lease.port, "read_background_original", None)
             if callable(read):
                 return read(json.loads(encode(spec.context)), origin_key=spec.context.key,
-                            task_id=spec.task_id, invocation_id=spec.request_ref, call_id=call_id,
-                            operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
+                            task_id=spec.task_id, invocation_id=spec.request_ref if invocation_id is None else invocation_id,
+                            call_id=call_id, operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
         return None
 
     @staticmethod
@@ -931,7 +964,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
         return None
 
     async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
-                                  on_dispatch=None, subject_mode=None, extra_references=()):
+                                  on_dispatch=None, subject_mode=None, extra_references=(),
+                                  preferred_route=None):
         context = run.task.spec.context
         normalized_extra = self._normalize_extra_references(extra_references, identity=identity)
         route_anchor = identity or (normalized_extra[0][0] if normalized_extra else None)
@@ -940,6 +974,18 @@ class NativeExtensionRegistry(AstrBotToolPort):
             code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
+        if preferred_route is not None and preferred_route != "":
+            try:
+                cleaned_route = normalize_preferred_route(preferred_route)
+            except NativeImageError as exc:
+                logger.debug(
+                    "[CompanionV2] 忽略无效的指定生图路线并回退全局队列 preferred_route=%r reason=%s",
+                    preferred_route,
+                    exc,
+                )
+                cleaned_route = ""
+            if cleaned_route:
+                arguments["preferred_route"] = cleaned_route
         effective_subject_mode = subject_mode
         if (effective_subject_mode is None and not identity and normalized_extra
                 and call_id == DAILY_OUTFIT_CALL_ID):

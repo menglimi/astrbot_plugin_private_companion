@@ -956,11 +956,52 @@ class ReactionLibrary:
                                           frames=frames, enabled=enabled)
             if fp is not None:
                 self.store.upsert_reaction_fingerprint(owner, created_item["id"], fp, updated_at=now)
+            if enabled and collection_source in ("private_capture", "group_capture"):
+                max_active = int(cfg.get("reactions_max_active_limit", 0) or 0)
+                if max_active > 0:
+                    grace_days = int(cfg.get("reactions_eviction_grace_days", 14) or 0)
+                    from .reaction_eviction import enforce_reaction_library_capacity
+
+                    enforce_reaction_library_capacity(
+                        self.store,
+                        owner,
+                        max_active=max_active,
+                        now=now,
+                        grace_days=grace_days,
+                        exclude_ids=(created_item["id"],),
+                    )
             return created_item, True
         except TaskError as error:
             if error.code != "semantic_conflict":
                 raise
             return self.store.get(owner, "reaction", identifier), False
+
+    def set_locked(self, owner, item_id, *, locked: bool):
+        """Lock or unlock a favorite reaction sticker against capacity soft-eviction."""
+        return self.store.set_reaction_locked(owner, item_id, locked=bool(locked), now=self._now_timestamp())
+
+    def is_locked(self, owner, item_id) -> bool:
+        return self.store.is_reaction_locked(owner, item_id)
+
+    def restore_archived(self, owner, item_id):
+        """Restore a soft-archived reaction sticker back to enabled state."""
+        return self.store.restore_archived_reaction(owner, item_id, now=self._now_timestamp())
+
+    def enforce_capacity(self, owner, *, max_active: int | None = None, grace_days: int | None = None, exclude_ids=()):
+        """Enforce sticker library soft-eviction cap while protecting locked favorites."""
+        from .reaction_eviction import enforce_reaction_library_capacity
+
+        cfg = self.store.settings()
+        cap = int(cfg.get("reactions_max_active_limit", 0) or 0) if max_active is None else int(max_active)
+        grace = int(cfg.get("reactions_eviction_grace_days", 14) or 0) if grace_days is None else int(grace_days)
+        return enforce_reaction_library_capacity(
+            self.store,
+            owner,
+            max_active=cap,
+            now=self._now_timestamp(),
+            grace_days=grace,
+            exclude_ids=exclude_ids,
+        )
 
     def captured(self, item):
         descriptor = image_descriptor(item["payload"]["descriptor"])
@@ -1217,13 +1258,29 @@ class ReactionLibrary:
         explicit_request=False,
         laya_service=None,
         llm_caller=None,
+        persist_offer=True,
     ):
-        if not await asyncio.to_thread(self.service.reaction_available, context, turn_id):
+        def _turn_available_sync():
+            if not persist_offer and explicit_request:
+                if not self.service.reaction_capable(context):
+                    return False
+                prefs = getattr(self.service, "reaction_preferences", None)
+                allowed_fn = getattr(prefs, "allowed", None)
+                return True if not callable(allowed_fn) else bool(allowed_fn(context, turn_id))
+            return self.service.reaction_available(context, turn_id)
+
+        if not await asyncio.to_thread(_turn_available_sync):
             raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
+        read_only = not persist_offer
+        validate_fn = (
+            (lambda item, current: self.service.validate_item(item, current, read_only=True))
+            if read_only
+            else self.service.validate_item
+        )
         accepted, result = await self._select(
             context,
             intent,
-            self.service.validate_item,
+            validate_fn,
             self.service.check,
             review_reply=review_reply,
             gate_checked=gate_checked,
@@ -1235,28 +1292,35 @@ class ReactionLibrary:
             explicit_request=explicit_request,
             laya_service=laya_service,
             llm_caller=llm_caller,
+            read_only=read_only,
         )
         payload = {"kind": "reaction", "items": accepted,
                    "retrieval": {key: value for key, value in result.items() if key != "items"}}
 
         def _commit_offer_sync():
-            if not self.service.reaction_available(context, turn_id):
+            if not _turn_available_sync():
                 raise TaskError("reaction_unavailable", "reaction search is unavailable for this turn")
-            self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
+            if persist_offer:
+                self.store.offer(turn_id, call_id, self.service.ensure_reaction_catalog(context), payload)
 
         await asyncio.to_thread(_commit_offer_sync)
         return payload
 
-    def native_images(self, context, turn_id, call_id, payload):
+    def native_images(self, context, turn_id, call_id, payload, *, verify_offer=True):
         self.service.check(context)
         self.service.reaction_preferences.require_allowed(context, turn_id)
-        owner = self.service.ensure_reaction_catalog(context)
-        if dict(self.store.offers(turn_id, owner)).get(call_id) != payload:
-            raise TaskError("reaction_changed", "the original native reaction offer changed")
+        if verify_offer:
+            owner = self.service.ensure_reaction_catalog(context)
+            if dict(self.store.offers(turn_id, owner)).get(call_id) != payload:
+                raise TaskError("reaction_changed", "the original native reaction offer changed")
+        else:
+            owner = self.service.reaction_owner(context)
         images = []
         for offered in payload["items"]:
             item = self.store.get(owner, "reaction", offered["id"])
-            if item["revision"] != offered["revision"] or not self.service.validate_item(item, context):
+            if item["revision"] != offered["revision"] or not self.service.validate_item(
+                item, context, read_only=not verify_offer
+            ):
                 raise TaskError("reaction_changed", "the original reaction was revised or disabled")
             images.append(self.captured(item))
         return tuple(images)
@@ -1356,6 +1420,7 @@ class ReactionLibrary:
         query_content_vector=None,
         use_softmax=None,
         rng=None,
+        read_only=False,
     ):
         await asyncio.to_thread(check, context)
         if not gate_checked:
@@ -1383,7 +1448,11 @@ class ReactionLibrary:
                 )
                 return [], {"items": [], "gate": gate.to_dict()}
         def _prepare_lookup_sync():
-            owner_val = self.service.ensure_reaction_catalog(context)
+            owner_val = (
+                self.service.reaction_owner(context)
+                if read_only
+                else self.service.ensure_reaction_catalog(context)
+            )
             settings_val, config_rev = self.service.reaction_settings(context)
             cache_k = (self._cache_key(owner_val, intent, config_rev)
                        if settings_val.low_latency_enabled else None)
@@ -1393,7 +1462,8 @@ class ReactionLibrary:
         owner, settings, cache_key, result = await asyncio.to_thread(_prepare_lookup_sync)
         # Vector upkeep is scheduled from the retrieval path (V1 did the same at
         # llm_tool_actions.py:7199-7213) and is throttled by its own interval.
-        self.service.schedule_reaction_backfill(context, settings)
+        if not read_only:
+            self.service.schedule_reaction_backfill(context, settings)
         logger.debug("[CompanionV2][media-cache] media=reaction_lookup state=%s",
                      "hit" if result is not None else "miss" if cache_key is not None else "disabled")
         if result is None:
@@ -1433,7 +1503,8 @@ class ReactionLibrary:
                 relevance_floor_delta=RELEVANCE_FLOOR_DELTA,
                 minimum_relevance=MINIMUM_RELEVANCE,
                 shared_clusters=_scoped_shared_clusters,
-                query_terms_fn=reaction_lexicon.query_terms)
+                query_terms_fn=reaction_lexicon.query_terms,
+                persist_vectors=not read_only)
             await asyncio.to_thread(check, context)
             if cache_key is not None:
                 self._remember_lookup(cache_key, result)
@@ -1631,9 +1702,43 @@ class ReactionLibrary:
         if len(need_review_indices) < 2:
             return None
 
+        def _compress_sticker_thumb(raw_mime: str, raw_b64: str, max_raw_bytes: int) -> tuple[str, str]:
+            """Fit a sticker review thumbnail inside Laya's 512 KiB HTTP ceiling."""
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=False)
+            except Exception:
+                return raw_mime, raw_b64
+            if len(raw_bytes) <= max_raw_bytes or _PILImage is None:
+                return raw_mime, raw_b64
+            try:
+                with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
+                    frame = opened.convert("RGBA")
+                    canvas = _PILImage.new("RGB", frame.size, (255, 255, 255))
+                    canvas.paste(frame, mask=frame.split()[3])
+                best_bytes: bytes | None = None
+                for max_edge in (320, 256, 192, 144):
+                    scaled = canvas.copy()
+                    scaled.thumbnail((max_edge, max_edge))
+                    for quality in (78, 62, 48):
+                        buf = io.BytesIO()
+                        scaled.save(buf, format="JPEG", quality=quality, optimize=True)
+                        encoded = buf.getvalue()
+                        best_bytes = encoded
+                        if len(encoded) <= max_raw_bytes:
+                            return "image/jpeg", base64.b64encode(encoded).decode("ascii")
+                if best_bytes is not None and len(best_bytes) < len(raw_bytes):
+                    return "image/jpeg", base64.b64encode(best_bytes).decode("ascii")
+            except Exception:
+                pass
+            return raw_mime, raw_b64
+
         def _prepare_batch_images_sync():
             prepared_imgs: list[dict] = []
             meta_sections: list[str] = []
+            # Keep every candidate <= 48 KiB raw and the whole batch <= 200 KiB raw
+            # (~267 KiB base64) so JSON envelope + state + questions always stay well
+            # below Laya's 512 KiB HTTP request body limit.
+            per_image_budget = min(48 * 1024, (200 * 1024) // max(1, len(need_review_indices)))
             for slot, idx in enumerate(need_review_indices):
                 _cand, item, _sec = batch[idx]
                 captured = self.captured(item)
@@ -1649,6 +1754,7 @@ class ReactionLibrary:
                     mime = header[5:].strip() or "image/png"
                 if not b64:
                     raise ValueError("missing sticker image data")
+                mime, b64 = _compress_sticker_thumb(mime, b64, per_image_budget)
                 prepared_imgs.append({
                     "type": "image",
                     "mime_type": mime,

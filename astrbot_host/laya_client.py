@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from dataclasses import replace
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -810,6 +812,68 @@ def is_retryable_payload_limit_error(error: BaseException, *, question_count: in
             "context length",
         )
     )
+
+
+def _is_http_413_error(error: BaseException) -> bool:
+    if not isinstance(error, LayaClientError):
+        return False
+    if error_http_status(error) == 413:
+        return True
+    reason = str(getattr(error, "reason", "") or "").lower()
+    return bool(re.search(r"\b413\b", reason) or "payload too large" in reason or "exceeds 512" in reason)
+
+
+def _shrink_laya_images_budget(
+    images: Sequence[Mapping[str, Any]] | None,
+    *,
+    max_per_image_bytes: int = 24 * 1024,
+    max_total_bytes: int = 120 * 1024,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Re-compress base64 image payloads down to a tighter budget after HTTP 413."""
+    if not images:
+        return [], False
+    try:
+        from PIL import Image as _PILImage
+    except Exception:
+        return [dict(item) for item in images if isinstance(item, Mapping)], False
+    per_budget = min(max_per_image_bytes, max(8 * 1024, max_total_bytes // max(1, len(images))))
+    shrunk: list[dict[str, Any]] = []
+    changed = False
+    for item in images:
+        if not isinstance(item, Mapping):
+            continue
+        copy = dict(item)
+        raw_b64 = copy.get("data")
+        if isinstance(raw_b64, str) and raw_b64:
+            try:
+                raw_bytes = base64.b64decode(raw_b64, validate=False)
+                if len(raw_bytes) > per_budget:
+                    with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
+                        frame = opened.convert("RGBA")
+                        canvas = _PILImage.new("RGB", frame.size, (255, 255, 255))
+                        canvas.paste(frame, mask=frame.split()[3])
+                    best: bytes | None = None
+                    for edge in (224, 160, 128):
+                        scaled = canvas.copy()
+                        scaled.thumbnail((edge, edge))
+                        for quality in (60, 45, 35):
+                            buf = io.BytesIO()
+                            scaled.save(buf, format="JPEG", quality=quality, optimize=True)
+                            encoded = buf.getvalue()
+                            best = encoded
+                            if len(encoded) <= per_budget:
+                                break
+                        if best is not None and len(best) <= per_budget:
+                            break
+                    if best is not None and len(best) < len(raw_bytes):
+                        copy["mime_type"] = "image/jpeg"
+                        copy["data"] = base64.b64encode(best).decode("ascii")
+                        copy["resolution"] = "low"
+                        changed = True
+            except Exception:
+                pass
+        shrunk.append(copy)
+    return shrunk, changed
 
 
 def _is_question_count_limit_error(error: BaseException, *, question_count: int = 1) -> bool:
@@ -1938,7 +2002,20 @@ def _decision_from_result(document: dict, enabled_fields=None) -> LayaDecision:
     # Laya's calibrated action probability is transport metadata, not a new
     # decision field. Prefer `answer_confidence`; the strict SystemOne wire
     # contract may retain only the full `probabilities` map for choice answers.
-    return replace(decision, action_confidence=_action_answer_confidence(answers.get("action")))
+    extra_kwargs: dict[str, Any] = {"action_confidence": _action_answer_confidence(answers.get("action"))}
+    raw_reply_now = answers.get("reply_now")
+    rn_choice = _extract_choice_value(raw_reply_now)
+    if rn_choice in ("reply_now", "stay_silent"):
+        extra_kwargs["reply_now"] = rn_choice
+        rn_conf: float | None = None
+        if isinstance(raw_reply_now, dict):
+            probs = raw_reply_now.get("probabilities")
+            if isinstance(probs, dict) and "reply_now" in probs:
+                rn_conf = _real_probability(probs.get("reply_now"))
+        if rn_conf is None and rn_choice == "reply_now":
+            rn_conf = _action_answer_confidence(raw_reply_now)
+        extra_kwargs["reply_now_confidence"] = rn_conf
+    return replace(decision, **extra_kwargs)
 
 
 _FLOAT32_PROB_EDGE_EPS = 1e-4
@@ -2390,7 +2467,8 @@ class LayaDecisionClient:
                  breaker_failure_threshold: int = _BREAKER_FAILURE_THRESHOLD,
                  breaker_cooldown_seconds: int = int(_BREAKER_BACKOFF_STEPS[0]),
                  max_retries: int = 0,
-                 custom_headers: Mapping[str, str] | None = None):
+                 custom_headers: Mapping[str, str] | None = None,
+                 telemetry_storage_dir: Path | str | None = None):
         # Same enumeration as the settings store: MODE_MODELS is the single
         # source of truth. Do not write a literal set of allowed modes here --
         # a subset silently refuses backends the settings layer accepts.
@@ -2481,7 +2559,72 @@ class LayaDecisionClient:
                 if isinstance(k, str) and isinstance(v, str) and k.strip() and "\r" not in v and "\n" not in v:
                     cleaned_headers[k.strip()] = v.strip()
         self.custom_headers = cleaned_headers
+        self.telemetry_storage_dir = Path(telemetry_storage_dir) if telemetry_storage_dir is not None else None
         self.last_trace = {}
+
+    def _emit_laya_telemetry(
+        self,
+        *,
+        elapsed_ms: int,
+        raw_body: str | None = None,
+        status: str = "ok",
+        lane: str = "",
+    ) -> None:
+        """Passively record one Laya decision call into token_cache_telemetry (<0.2ms, never raises)."""
+        try:
+            from .token_cache_api import observe_llm_token_cache
+
+            provider_id = ""
+            model_id = str(self.model or "").strip()
+            if self.mode == "astrbot":
+                resolved = resolve_astrbot_decision_provider(
+                    self.astrbot_context, self.astrbot_provider_id or None,
+                )
+                if resolved is not None:
+                    r_pid, r_model, _ = _decision_provider_meta(resolved)
+                    provider_id = r_pid or self.astrbot_provider_id or "astrbot_decision"
+                    model_id = r_model or model_id
+                else:
+                    provider_id = self.astrbot_provider_id or "astrbot_decision"
+            elif self.mode == "local":
+                provider_id = "laya:local"
+            else:
+                provider_id = f"laya:{self.mode}"
+
+            usage_payload: Any = None
+            if isinstance(raw_body, str) and raw_body.strip():
+                try:
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, Mapping):
+                        if any(k in parsed for k in ("usage", "usage_metadata", "usageMetadata")):
+                            usage_payload = parsed
+                except ValueError:
+                    pass
+            if usage_payload is None:
+                from companion_v2.telemetry.token_cache_telemetry import ExtractedTokenUsage
+                proto = "gemini" if ("gemini" in model_id.lower() or self.mode == "gemini_decision") else "normalized"
+                usage_payload = ExtractedTokenUsage(
+                    protocol=proto,
+                    input_tokens=None,
+                    output_tokens=None,
+                    cached_input_tokens=None,
+                    cache_field_present=False,
+                )
+
+            observe_llm_token_cache(
+                usage=usage_payload,
+                session_key=f"laya:{lane or self.lane}:{self.mode}",
+                provider_id=provider_id,
+                model_id=model_id,
+                task_kind="decision_laya",
+                prompt_cache_key_present=False,
+                latency_ms=max(0, int(elapsed_ms)),
+                status=status,
+                storage_dir=self.telemetry_storage_dir,
+                use_default_fallback=self.telemetry_storage_dir is None,
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def question_limit(values: dict, context=None) -> int | None:
@@ -3088,6 +3231,7 @@ class LayaDecisionClient:
                 raise LayaClientError("laya_initializing", "Laya 本地模型正在预热，本轮继续普通回复流程")
             if source not in _LOCAL_READY:
                 await asyncio.to_thread(_require_cuda)
+            local_started = perf_counter()
             try:
                 self.last_trace["request"]["sent"] = True
                 options = {"local_model_path": self.local_model_path} if self.local_model_path.strip() else {}
@@ -3096,7 +3240,17 @@ class LayaDecisionClient:
                     timeout=effective_timeout,
                 )
             except asyncio.TimeoutError as error:
+                self._emit_laya_telemetry(
+                    elapsed_ms=round((perf_counter() - local_started) * 1000),
+                    status="error",
+                    lane=resolved_lane,
+                )
                 raise LayaClientError("laya_inference_timeout", timeout_label) from error
+            self._emit_laya_telemetry(
+                elapsed_ms=round((perf_counter() - local_started) * 1000),
+                status="ok",
+                lane=resolved_lane,
+            )
             self.last_trace["response"] = {
                 "format": "python_object",
                 "body": _diagnostic_response_text(raw_result),
@@ -3155,28 +3309,50 @@ class LayaDecisionClient:
         lane_sem = self._lane_semaphore(resolved_lane)
         deadline = monotonic() + effective_timeout
 
-        async def _dispatch_single_chunk(chunk_questions: dict, call_timeout: float) -> tuple[dict, str, str | None]:
+        active_images = images
+
+        async def _dispatch_single_chunk(
+            chunk_questions: dict,
+            call_timeout: float,
+            *,
+            override_images: Any = ...,
+        ) -> tuple[dict, str, str | None]:
+            effective_images = active_images if override_images is ... else override_images
+            chunk_started = perf_counter()
             if self.mode == "astrbot" or (self.astrbot_context is not None and self.transport is None):
                 self.last_trace["request"]["sent"] = True
                 self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
                 ask_opts: dict[str, Any] = {
                     "timeout_seconds": call_timeout,
-                    "images": images,
+                    "images": effective_images,
                     "allow_partial": allow_partial,
                 }
                 if image_resolution is not None:
                     ask_opts["image_resolution"] = image_resolution
-                result = await self._astrbot_ask(
-                    rendered_state,
-                    chunk_questions,
-                    **ask_opts,
+                try:
+                    result = await self._astrbot_ask(
+                        rendered_state,
+                        chunk_questions,
+                        **ask_opts,
+                    )
+                except Exception:
+                    self._emit_laya_telemetry(
+                        elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                        status="error",
+                        lane=resolved_lane,
+                    )
+                    raise
+                self._emit_laya_telemetry(
+                    elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                    status="ok",
+                    lane=resolved_lane,
                 )
                 return result, "astrbot_decision", None
             self.last_trace["request"]["sent"] = True
             if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
                 post_opts: dict[str, Any] = {
                     "timeout_seconds": call_timeout,
-                    "images": images,
+                    "images": effective_images,
                 }
                 if image_resolution is not None:
                     post_opts["image_resolution"] = image_resolution
@@ -3190,16 +3366,50 @@ class LayaDecisionClient:
             try:
                 raw_body = await asyncio.wait_for(post_coro, timeout=call_timeout)
             except asyncio.TimeoutError as error:
+                self._emit_laya_telemetry(
+                    elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                    status="error",
+                    lane=resolved_lane,
+                )
                 raise LayaClientError("laya_inference_timeout", timeout_label) from error
+            except Exception:
+                self._emit_laya_telemetry(
+                    elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                    status="error",
+                    lane=resolved_lane,
+                )
+                raise
             self.last_trace["response"] = {"format": "json", "body": raw_body}
-            result = self._parse_body(
-                raw_body,
-                questions=chunk_questions if parse_with_questions else None,
-                allow_partial=allow_partial,
+            try:
+                result = self._parse_body(
+                    raw_body,
+                    questions=chunk_questions if parse_with_questions else None,
+                    allow_partial=allow_partial,
+                )
+            except Exception:
+                self._emit_laya_telemetry(
+                    elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                    raw_body=raw_body,
+                    status="error",
+                    lane=resolved_lane,
+                )
+                raise
+            self._emit_laya_telemetry(
+                elapsed_ms=round((perf_counter() - chunk_started) * 1000),
+                raw_body=raw_body,
+                status="ok",
+                lane=resolved_lane,
             )
             return result, "json", raw_body
 
-        async def _run_chunk_with_bisection(chunk_questions: dict, depth: int = 0) -> tuple[dict, str, str | None]:
+        async def _run_chunk_with_bisection(
+            chunk_questions: dict,
+            depth: int = 0,
+            *,
+            override_images: Any = ...,
+            image_retry_stage: int = 0,
+        ) -> tuple[dict, str, str | None]:
+            effective_images = active_images if override_images is ... else override_images
             try:
                 if lane_sem is not None:
                     wait_budget = max(0.01, deadline - monotonic())
@@ -3212,15 +3422,42 @@ class LayaDecisionClient:
                         if remaining_timeout <= 0.0:
                             raise LayaClientError("laya_inference_timeout", timeout_label)
                         chunk_stats["chunks_executed"] += 1
-                        return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+                        return await _dispatch_single_chunk(
+                            chunk_questions, remaining_timeout, override_images=effective_images
+                        )
                     finally:
                         lane_sem.release()
                 remaining_timeout = deadline - monotonic()
                 if remaining_timeout <= 0.0:
                     raise LayaClientError("laya_inference_timeout", timeout_label)
                 chunk_stats["chunks_executed"] += 1
-                return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+                return await _dispatch_single_chunk(
+                    chunk_questions, remaining_timeout, override_images=effective_images
+                )
             except LayaClientError as error:
+                if _is_http_413_error(error) and effective_images:
+                    # HTTP 413 with attached images is caused by image payload bytes,
+                    # NOT question count: bisecting questions while resending the exact
+                    # same full images amplifies 1 failed call into 7x 413 storms.
+                    if image_retry_stage == 0:
+                        shrunk, changed = await asyncio.to_thread(_shrink_laya_images_budget, effective_images)
+                        if changed and shrunk:
+                            logger.info(
+                                "[CompanionV2] Laya HTTP 413 触发附图压缩重试 mode=%s images=%d",
+                                self.mode, len(shrunk),
+                            )
+                            return await _run_chunk_with_bisection(
+                                chunk_questions, depth, override_images=shrunk, image_retry_stage=1
+                            )
+                    if image_retry_stage <= 1 and rendered_state.strip():
+                        logger.info(
+                            "[CompanionV2] Laya HTTP 413 压缩后仍超限，降级纯文本元数据重试 mode=%s images=%d",
+                            self.mode, len(effective_images),
+                        )
+                        return await _run_chunk_with_bisection(
+                            chunk_questions, depth, override_images=None, image_retry_stage=2
+                        )
+                    raise
                 if (
                     len(chunk_questions) >= 2
                     and depth < MAX_ADAPTIVE_BISECTION_DEPTH
@@ -4079,6 +4316,30 @@ def _diagnostic_response_text(value):
         return repr(value)[:32768]
 
 
+class _BoundTelemetryClientFactory:
+    """Bind one runtime telemetry storage directory to LayaDecisionClient while proxying all attributes."""
+
+    def __init__(self, base_factory: Any, telemetry_storage_dir: Path | None) -> None:
+        self._base_factory = base_factory
+        self._telemetry_storage_dir = telemetry_storage_dir
+        try:
+            sig = inspect.signature(base_factory)
+            self._accepts_telemetry_dir = (
+                "telemetry_storage_dir" in sig.parameters
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._accepts_telemetry_dir = base_factory is LayaDecisionClient
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base_factory, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._accepts_telemetry_dir and self._telemetry_storage_dir is not None:
+            kwargs.setdefault("telemetry_storage_dir", self._telemetry_storage_dir)
+        return self._base_factory(*args, **kwargs)
+
+
 def build_laya_decision_service(
     data_root: Path | str,
     *,
@@ -4115,12 +4376,26 @@ def build_laya_decision_service(
             cfg = config() if callable(config) else config
             return bool(_onnx_readiness(cfg).get("ready"))
         onnx_available_fn = _default_onnx_available
+    resolved_data_root = Path(data_root).resolve()
+    telemetry_dir: Path | None = None
+    if runtime is not None:
+        try:
+            from .token_cache_api import resolve_telemetry_storage_dir
+            telemetry_dir = resolve_telemetry_storage_dir(runtime=runtime)
+        except Exception:
+            telemetry_dir = None
+    base_factory = LayaDecisionClient if client_factory is None else client_factory
+    effective_factory = (
+        _BoundTelemetryClientFactory(base_factory, telemetry_dir)
+        if (telemetry_dir is not None and base_factory is not None)
+        else base_factory
+    )
     return LayaDecisionService(
-        LayaSettingsStore(Path(data_root).resolve()),
+        LayaSettingsStore(resolved_data_root),
         runtime=runtime,
         origin_key=resolved_origin,
         scope=resolved_scope,
-        client_factory=LayaDecisionClient if client_factory is None else client_factory,
+        client_factory=effective_factory,
         astrbot_context=astrbot_context,
         onnx_available_fn=onnx_available_fn,
         record_ledger=record_ledger,

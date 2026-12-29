@@ -594,6 +594,92 @@ def should_attach_probabilistic_quote(
     return sample < prob, prob
 
 
+def private_burst_quote_probability(
+    *,
+    previous_burst: int,
+    target_distance: int,
+    reply_chars: int = 20,
+    prev_was_self: bool = False,
+    elapsed_seconds: float = 0.0,
+) -> float:
+    """Logistic probability for quoting a specific message inside a private multi-message burst.
+
+    - Single-message Q&A (``previous_burst <= 1`` and ``target_distance == 0``) stays
+      restrained (< 5%) so normal 1-to-1 private chat stays clean and clutter-free.
+    - When the user sent a multi-message burst (``>= 3`` messages) and the reply targets
+      an earlier line (``target_distance >= 1``), probability rises smoothly (>= 60%) so
+      the user immediately knows which thought is being answered.
+    """
+    burst = max(1, int(previous_burst))
+    dist = max(0, int(target_distance))
+    chars = max(0, int(reply_chars))
+    elapsed = max(0.0, float(elapsed_seconds))
+    if prev_was_self and dist == 0:
+        return 0.01
+    if burst <= 1 and dist == 0:
+        return 0.02 if elapsed < 120.0 else 0.08
+    z = (
+        -2.9
+        + 0.85 * min(6, burst - 1)
+        + 1.35 * min(5, dist)
+        + (0.35 if elapsed >= 60.0 else 0.0)
+        - (0.35 if chars > 80 else 0.0)
+        - (0.60 if prev_was_self else 0.0)
+    )
+    prob = 1.0 / (1.0 + math.exp(-z))
+    return round(_clamp(prob, 0.01, 0.95), 4)
+
+
+def should_attach_private_burst_quote(
+    *,
+    seed_key: str,
+    target_id: str,
+    previous_burst: int,
+    target_distance: int,
+    reply_chars: int = 20,
+    prev_was_self: bool = False,
+    elapsed_seconds: float = 0.0,
+) -> tuple[bool, float]:
+    """Deterministically decide whether to attach ``Reply(id)`` on a private multi-message burst."""
+    prob = private_burst_quote_probability(
+        previous_burst=previous_burst,
+        target_distance=target_distance,
+        reply_chars=reply_chars,
+        prev_was_self=prev_was_self,
+        elapsed_seconds=elapsed_seconds,
+    )
+    if not str(target_id or "").strip():
+        return False, prob
+    token = digest([
+        "private-burst-quote.v1",
+        str(seed_key),
+        str(target_id),
+        int(max(1, previous_burst)),
+        int(max(0, target_distance)),
+        int(max(0, reply_chars)),
+    ])
+    sample = int(token[:16], 16) / float(1 << 64)
+    return sample < prob, prob
+
+
+def should_buffer_unmentioned_group_first_bubble(
+    *,
+    channel: str,
+    freshness_gate_enabled: bool,
+    voluntary_silence_enabled: bool = False,
+    is_directly_addressed: bool = False,
+) -> bool:
+    """Buffer group first bubble pre-TTS ONLY on unmentioned turns so stale/silent drafts emit 0 text & 0 voice.
+
+    Directly mentioned / quoted replies bypass buffering for snappy low-TTFB responsiveness.
+    """
+    if str(channel or "").strip().lower() != "group":
+        return False
+    if is_directly_addressed:
+        return False
+    return bool(freshness_gate_enabled or voluntary_silence_enabled)
+
+
 # ---------------------------------------------------------------------------
 # Unified chatroom transcript with immutable short ``mN`` message alias map
 # ---------------------------------------------------------------------------
@@ -718,7 +804,7 @@ def build_unified_group_transcript(
         order_idx += 1
 
     timeline.sort(key=lambda row: (row[0], row[1]))
-    cap = max(1, min(MAX_TRANSCRIPT_ENTRIES, int(max_entries)))
+    cap = max(1, min(60, int(max_entries)))
     trimmed = [row[2] for row in timeline[-cap:]]
 
     lines: list[str] = []
@@ -803,10 +889,13 @@ __all__ = [
     "deterministic_view_draw",
     "distance_quote_multiplier",
     "predict_next_silence_seconds",
+    "private_burst_quote_probability",
     "probabilistic_quote_probability",
     "regular_turn_budget",
     "resolve_short_message_alias",
     "resolve_talk_value",
+    "should_attach_private_burst_quote",
     "should_attach_probabilistic_quote",
+    "should_buffer_unmentioned_group_first_bubble",
     "view_probability",
 ]

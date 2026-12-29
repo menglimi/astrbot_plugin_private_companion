@@ -14,6 +14,7 @@ from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
 from .cadence import (DEFAULT_CADENCE_ENGINE, DEFAULT_EXPRESSION_STYLE,
                       normalize_cadence_engine, normalize_expression_style)
+from .reactive_continuation import DEFAULT_COMPOSE_PROTOCOL, normalize_compose_protocol
 from .news_sources import NewsSource, SOURCE_KINDS, news_uid, news_url
 from .prompt_templates import PROMPT_DEFAULTS, checked_template
 from .rhythm_configuration import (
@@ -42,6 +43,8 @@ DEDUP_POLICIES = frozenset({"semantic", "event_anchor", "event_revision", "conve
                            "daily_slot", "content_fingerprint", "life_event"})
 PURPOSE_GUIDANCE_MODES = frozenset({"default", "custom", "off"})
 MAX_PURPOSE_GUIDANCE_CHARS = 2000
+CROSS_PLATFORM_QUIET_SCOPES = frozenset({"off", "linked_only", "same_role_private"})
+DEFAULT_CROSS_PLATFORM_QUIET_SCOPE = "linked_only"
 # T38: the V1 hourly activity curve, one weight per local hour. A wrong length
 # falls back to this curve, a single unusable value falls back to 1.0 for that
 # hour, and every weight stays inside the same bounds V1 clamped to.
@@ -195,14 +198,24 @@ class ContactField(FieldDefinition):
                 return intensity_preset(value)
             if self.field_id.endswith(".generation_mode") and value not in ("single", "two_stage"):
                 raise ValueError("generation mode must be single or two_stage")
+            if self.field_id.endswith(".compose_protocol"):
+                return normalize_compose_protocol(value)
             if self.field_id.endswith(".proactive_expression_style"):
                 return normalize_expression_style(value)
             if self.field_id.endswith(".proactive_cadence_engine"):
                 return normalize_cadence_engine(value)
+            if self.field_id.endswith(".cross_platform_quiet_scope"):
+                normalized = value.strip().lower()
+                if normalized not in CROSS_PLATFORM_QUIET_SCOPES:
+                    raise ValueError("cross platform quiet scope must be off, linked_only, or same_role_private")
+                return normalized
             if self.field_id.endswith(".proactive_hour_activity_curve"):
                 return curve_text(value)
             if self.field_id.endswith(tuple(".greeting_" + name + "_window" for name in ANCHOR_WINDOW_NAMES)):
                 return anchor_window(value)
+            if self.field_id.endswith(".custom_anchor_windows"):
+                from .prospective import format_custom_anchor_windows
+                return format_custom_anchor_windows(value)
             if self.field_id.endswith(".proactive_persona_judge_exempt_purposes"):
                 return ",".join(judge_exempt_purposes(value))
             if self.field_id.endswith(".important_dates"):
@@ -252,7 +265,10 @@ class ContactField(FieldDefinition):
 
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
-                "generation_mode": "single", "quiet_enabled": False,
+                "generation_mode": "single",
+                "compose_protocol": DEFAULT_COMPOSE_PROTOCOL,
+                "quiet_enabled": False,
+                "cross_platform_quiet_scope": DEFAULT_CROSS_PLATFORM_QUIET_SCOPE,
                 "proactive_expression_style": DEFAULT_EXPRESSION_STYLE,
                 "proactive_cadence_engine": DEFAULT_CADENCE_ENGINE,
                 "quiet_start": "23:00", "quiet_end": "07:00", "quiet_timezone": "Asia/Shanghai",
@@ -293,6 +309,7 @@ def configuration_fields():
                 "enable_daily_greetings": False, "allow_insomnia_night_message": False,
                 "greeting_morning_window": "07:45-10:20", "greeting_noon_window": "12:05-13:35",
                 "greeting_evening_window": "20:10-21:20",
+                "custom_anchor_windows": "",
                 "insomnia_night_start": "23:00", "insomnia_night_end": "06:00",
                 "insomnia_require_sleep_state": False,
                 # Morning chain (T43): role wake greeting, routine learning and one
@@ -333,6 +350,7 @@ def configuration_fields():
             apply_mode=ApplyMode.IMMEDIATE, owner_id=GROUP)
         for name, default, minimum, maximum in (
             ("interval_seconds", 3600, 60, 604800), ("idle_seconds", 900, 0, 86400),
+            ("cross_platform_quiet_seconds", 0, 0, 86400),
             ("unanswered_slowdown_start", 1, 1, 10), ("unanswered_pause_after", 0, 0, 50),
             ("dedup_sent_window_minutes", 240, 0, 1440),
             ("dedup_last_message_window_minutes", 240, 0, 1440),
@@ -405,7 +423,7 @@ def configuration_fields():
         for name, default, minimum, maximum in (
             ("generation_history_limit", 8, 0, 64),
             ("history_max_chars", 8192, 0, 8192),
-            ("planning_history_material_limit", 3, 0, 24),
+            ("planning_history_material_limit", 8, 0, 24),
             ("writing_history_material_limit", 5, 0, 24),
             ("cache_sharing_history_turns", 8, 0, 24),
             ("official_alert_poll_minutes", 5, 1, 1440),

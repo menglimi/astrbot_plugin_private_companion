@@ -1,5 +1,6 @@
 'use strict';
 const product = window.CompanionProduct;
+const cepDiagnosticsRequest = (method, path, body, reqOpts) => product.request(method, path, body, reqOpts);
 // Purely client-side 3D cottage render toggle; never disables settings, workspaces, or Web APIs.
 let litePerformanceMode = document.documentElement?.dataset?.performanceMode === 'lite';
 /* 房间陈设的存储键。接上宿主后按「安装 + 会话对象 + 角色」隔离——同一份
@@ -639,14 +640,35 @@ function onModelsTabChange(tab){
   const href=navHref('manage','models',modelsPane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
 }
+let maintenanceCacheSurface='telemetry';
+function syncMaintenanceCacheSurface(view){
+  const isCache=view==='cache';
+  const page=$('.maintenance-page');
+  if(page)page.dataset.cacheSurface=isCache?maintenanceCacheSurface:'';
+  const switcher=$('#cacheSurfaceSwitch');
+  if(switcher){
+    switcher.hidden=!isCache;
+    for(const btn of $$('[data-cache-surface-btn]',switcher)){
+      const active=btn.dataset.cacheSurfaceBtn===maintenanceCacheSurface;
+      btn.setAttribute('aria-pressed',active?'true':'false');
+    }
+  }
+  const kvCompactionHost=$('#kvCompactionWorkspace');
+  if(kvCompactionHost)kvCompactionHost.hidden=!isCache;
+  const tokenCacheHost=$('#tokenCacheDashboardWorkspace');
+  if(tokenCacheHost){
+    const showTelemetry=isCache&&maintenanceCacheSurface==='telemetry';
+    tokenCacheHost.hidden=!showTelemetry;
+    window.CompanionTokenCachePanel?.setView?.(showTelemetry?'cache':'');
+  }
+}
 function onMaintenanceViewChange(view){
   if(route!=='manage'||manageTab!=='maintenance')return;
   maintenancePane=view==='overview'?'':view;
   const href=navHref('manage','maintenance',maintenancePane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
   $('#shellNav [data-shell-section="maintenance"]')?.setAttribute('aria-pressed','true');
-  const kvCompactionHost=$('#kvCompactionWorkspace');
-  if(kvCompactionHost)kvCompactionHost.hidden=view!=='cache';
+  syncMaintenanceCacheSurface(view);
 }
 function scrollToPageAnchor(id){
   if($$('[data-expression-panel]').some(panel=>panel.dataset.expressionPanel===id)){
@@ -1510,8 +1532,12 @@ function paintRouteLoadError(host,error){
   icons(host);
 }
 function retryCurrentRoute(){
-  if(window.CompanionShell?.furniture==='calendar')return chooseFurniture('calendar');
-  const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:'';
+  if(window.CompanionShell?.furniture)return chooseFurniture(window.CompanionShell.furniture);
+  const expressionSubtab=manageTab==='expression'
+    ?replyPane||({"expression-platform":"platform","expression-reaction":"reaction",
+      "expression-group":"group"}[expressionModule]||'')
+    :'';
+  const currentSubtab=route==='life'?lifeWorkspaceTab:manageTab==='data'?dataPane:manageTab==='models'?modelsPane:manageTab==='learning'?learningTab:manageTab==='maintenance'?maintenancePane:manageTab==='governance'?selfPane:manageTab==='memory'?memoryWorkspaceRoute:manageTab==='expression'?expressionSubtab:'';
   return navigate(route,route==='life'?lifeTab:manageTab,currentSubtab,{replace:true,scroll:false});
 }
 function openRoomEditorWhenReady(station=''){
@@ -2459,6 +2485,7 @@ function unmountNonPerceptionPanelWorkspaces(){
   window.CompanionMemoryPage?.unmount?.();
   window.CompanionMemorySettingsSection?.unmount?.();
   window.CompanionMaintenancePage?.unmount?.();
+  window.CompanionTokenCachePanel?.unmount?.();
   window.CompanionReplyDiagnostics?.unmount?.();
   window.CompanionDeliveryAuditPanel?.unmount?.();
   window.CompanionSoulSandboxPanel?.unmount?.();
@@ -2700,6 +2727,23 @@ function mountPanelWorkspaces(){
   guarded('治理与维护',()=>maintenanceHost
     ?window.CompanionMaintenancePage?.mount(maintenanceHost,{activeView:maintenancePane,onViewChange:onMaintenanceViewChange})
     :window.CompanionMaintenancePage?.unmount());
+  const cacheSwitchHost=$('#cacheSurfaceSwitch');
+  if(cacheSwitchHost&&!cacheSwitchHost.dataset.bound){
+    cacheSwitchHost.dataset.bound='1';
+    cacheSwitchHost.addEventListener('click',event=>{
+      const btn=event.target?.closest?.('[data-cache-surface-btn]');
+      if(!btn)return;
+      const next=btn.dataset.cacheSurfaceBtn==='ledger'?'ledger':'telemetry';
+      if(next!==maintenanceCacheSurface){
+        maintenanceCacheSurface=next;
+        syncMaintenanceCacheSurface(maintenancePane);
+      }
+    });
+  }
+  const tokenCacheHost=$('#tokenCacheDashboardWorkspace');
+  guarded('Token 与缓存诊断仪表盘',()=>tokenCacheHost
+    ?window.CompanionTokenCachePanel?.mount(tokenCacheHost,{view:maintenancePane==='cache'&&maintenanceCacheSurface==='telemetry'?'cache':''})
+    :window.CompanionTokenCachePanel?.unmount());
   const diagnosticsHost=$('#replyDiagnosticsWorkspace');
   guarded('本会话回复诊断',()=>diagnosticsHost
     ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
@@ -2899,6 +2943,7 @@ function mountPanelWorkspaces(){
   guarded('外部插件授权',()=>grants
     ?window.CompanionCepAuthorization?.mount(grants,{
       api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
+      diagnosticsApi:cepDiagnosticsRequest,
       getTarget:currentPermissionTarget,
       getPrivateWindows:concretePrivateWindowsForCep,
       selectPrivateWindow:win=>product.choose(win.target_id,win.role_id),
@@ -6577,7 +6622,7 @@ const SELF_PROFILE_SECTIONS=[
 ];
 /* 档案章节的页眉说明：章节切换时由 selectSelfProfileSection 就地更新。 */
 const SELF_CHAPTER_COPY={
-  identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。按角色供后台任务参考（生日也会用于对话日期感知）；日常对话的人格设定请在 AstrBot「人格设定」中维护。'],
+  identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。本页档案仅按角色供后台任务（日程、日记、主动规划、复盘与出图）使用，主对话只读取生日用于日期感知，绝不会与 AstrBot「人格设定」重复注入；填好后也可在页底一键整理为 AstrBot 人格文本复制使用。'],
   appearance:['第 02 章','外貌与识别','发型、瞳色、服饰与能稳定辨认角色的识别点；图像识别线索用于头像、截图和水印。'],
   personality:['第 03 章','性格与习惯','性格描述、日常习惯与稳定反应；写得越具体，角色在陌生场景里越不容易走样。'],
   voice:['第 04 章','表达口吻','自称、说话方式、情绪表达、口吻示例与日记/梦境专用的内心独白声线；内心声线只影响日记与复盘，不改动聊天缓存。'],
@@ -6682,7 +6727,7 @@ function renderIdentityPageOriginal(){
     [
     ['关系网','统一查看私聊成员、群成员与群内互动。熟人卡在人物资料中维护；成员线索只辅助识别发言者。',`${networkSettings}${renderIdentity()}`,
      'identity-network'],
-    ['访问规则','管理新私聊成员的默认权限；逐人权限可在成员详情中调整。',`${configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限')}${configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true)}${configEditors('relayConfigWorkspace',['relay'],'跨窗口递话')}`,
+    ['访问规则','管理新私聊成员的默认权限、未加白名单的私聊与群聊规则，以及跨窗口递话；逐人权限可在成员详情中调整。',`${configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限')}${configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true)}${configEditors('nonWhitelistedGroupAccessWorkspace',['group_access'],'非白名单群规则','', '/astrbot_plugin_private_companion/config',true)}${configEditors('relayConfigWorkspace',['relay'],'跨窗口递话')}`,
      'identity-access'],
     ['关系与情感','它对你和对别人的理解，以及它自己的感觉。待确认的先过你这一关才生效。',product.workspace('relationships'),
      'identity-feelings'],
@@ -6729,7 +6774,7 @@ function renderMaintenancePageOriginal(){
   if(maintenancePane==='delivery-audit')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">投递账本</button></nav><section id="deliveryAuditWorkspace" aria-label="投递状态审计账本"></section></div>`;
   if(maintenancePane==='soul-sandbox')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">灵性沙盒</button></nav><section id="soulSandboxWorkspace" aria-label="灵性提示词对比沙盒"></section></div>`;
   if(maintenancePane==='context-editor')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">上下文编辑器</button></nav><section id="contextEditorWorkspace" aria-label="可视化上下文编辑器"></section></div>`;
-  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
+  return `<div class="maintenance-page" data-cache-surface="${maintenancePane==='cache'?maintenanceCacheSurface:''}"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><div id="cacheSurfaceSwitch" class="tcd-surface-switch" role="group" aria-label="缓存诊断视图切换"${maintenancePane==='cache'?'':' hidden'}><button type="button" class="tcd-surface-btn" data-cache-surface-btn="telemetry" aria-pressed="${maintenanceCacheSurface==='telemetry'?'true':'false'}">四协议全链路缓存体检</button><button type="button" class="tcd-surface-btn" data-cache-surface-btn="ledger" aria-pressed="${maintenanceCacheSurface==='ledger'?'true':'false'}">V2 角色缓存账本</button></div><section id="tokenCacheDashboardWorkspace" class="maint-token-cache-workspace" aria-label="Token 与缓存诊断仪表盘"${(maintenancePane==='cache'&&maintenanceCacheSurface==='telemetry')?'':' hidden'}></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
 }
 function renderExpressionLearning(){
   return `<section id="expressionWorkspace" aria-label="表达学习设置">${consoleLoading('正在读取表达学习设置…')}</section>`;
@@ -7079,6 +7124,8 @@ function renderConfigEditors(){
   /* 兼容旧的访问规则深链接仍保留挂载；正式入口由用户页标题按钮打开弹窗。 */
   if($('#privateAccessWorkspace'))configEditorMounts.push(mountConfigEditor('privateAccessWorkspace',['private_access']));
   if($('#strangerAccessWorkspace'))configEditorMounts.push(mountConfigEditor('strangerAccessWorkspace',['private_access_installation']));
+  if($('#nonWhitelistedGroupAccessWorkspace'))configEditorMounts.push(mountConfigEditor('nonWhitelistedGroupAccessWorkspace',['group_access'],{group_access:{onStatus:syncNonwlGroupPolicyCache}}));
+  if($('#identityGroupsNonwlPolicy'))refreshIdentityGroupsNonwlSummary();
   /* 跨窗口递话是窗口级设置：谁能通过本窗口让 bot 带话给白名单私聊。
      与私聊默认权限同页，缺挂载点会让这组字段在页面上完全点不到。 */
   if($('#relayConfigWorkspace'))configEditorMounts.push(mountConfigEditor('relayConfigWorkspace',['relay']));
@@ -7121,7 +7168,14 @@ function renderConfigEditors(){
       role_profile:{presentation:'journal',sectionTabPrefix:'self-chapter-',initialSection:selfProfileSection,navigationLimit:9}
     });
     configEditorMounts.push(roleProfileConfigMount);
-    window.CompanionRoleProfileTransfer?.refresh?.();
+    window.CompanionRoleProfileTransfer?.refresh?.(()=>{
+      const instance=roleProfileConfigMount?.state?.instances?.find(item=>item.group==='role_profile');
+      if(!instance?.state?.draft||typeof instance.state.draft!=='object')return null;
+      return {
+        fields:{...instance.state.draft},
+        dirty:typeof instance.state.dirty==='function'?Boolean(instance.state.dirty()):false,
+      };
+    });
   }
   if($('#relationshipProfileConfigWorkspace')){
     mountSelfRelationshipEditor($('#relationshipProfileConfigWorkspace'));
@@ -7362,6 +7416,9 @@ document.addEventListener('companion:persona-mode-change',event=>{
   syncPersonaModeUI(mode);
 });
 document.addEventListener('companion:persona-handoff',()=>{
+  if(route!=='manage'||manageTab!=='governance'||selfPane!=='questionnaire'){
+    route='manage';manageTab='governance';selfPane='questionnaire';
+  }
   switchPersonaMode('questionnaire');
 });
 function renderHostWorkspace(){return product.workspace("host");}
@@ -7500,14 +7557,14 @@ const allFeatureDomainSections={
   'QQ 空间互动':['qzone'],
   '图像、穿搭与创作':['image.output','image_review','quota','photo.reference','wardrobe','content.authoring'],
   '学习与成长':['expression.learning','role.growth.skills','memory_extra','self_review_extra'],
-  '用户关系与准入':['person','private_access','private_access_installation','role_profile','relationship_profile'],
+  '用户关系与准入':['person','private_access','private_access_installation','group_access','role_profile','relationship_profile'],
   '理解、知识与感知':['web_understanding','recall','screen','knowledge','device.phone','reply_understanding','perception_native_extra','host_forward_extra'],
   '全局检索与预算':['reaction','budget','plugin_global_extra'],
 };
 const allFeatureDomainOf=Object.fromEntries(
   Object.entries(allFeatureDomainSections).flatMap(([domain,sections])=>sections.map(section=>[section,domain]))
 );
-const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation']);
+const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation','group_access']);
 const ALL_FEATURE_NATIVE_EXTENSIONS=[
   {id:'live',name:'直播与表演',icon:'mic-vocal',desc:'VTube Studio、Live2D、OBS 与字幕表演',defaultBoolCount:59,detail:'cap-live'},
   {id:'reality',name:'现实触及',icon:'radio-tower',desc:'本机语音叫醒、摄像头、米家家居与手机端',defaultBoolCount:19,detail:'cap-reality'},
@@ -8348,15 +8405,41 @@ function renderIdentityPage(){return renderIdentityWorkspacePage('network');}
 function renderIdentityPeoplePage(){
   return `<div class="identity-directory-page identity-people-page">${renderIdentityWorkspacePage('people')}</div>`;
 }
+const NONWL_POLICY_LABELS={
+  off:'严格遵循白名单（默认）',
+  admin_split_voice:'管理员触发：仅分段与语音',
+  admin_full_companion:'管理员触发：完整陪伴（推荐）',
+};
+let cachedNonwlGroupPolicy='off';
+function syncNonwlGroupPolicyCache(status){
+  const val=status?.settings?.non_whitelisted_policy;
+  if(typeof val==='string'&&Object.hasOwn(NONWL_POLICY_LABELS,val)){
+    cachedNonwlGroupPolicy=val;
+    const el=$('#identityGroupsNonwlPolicy');
+    if(el)el.textContent=NONWL_POLICY_LABELS[val];
+  }
+}
+function refreshIdentityGroupsNonwlSummary(){
+  const labelEl=$('#identityGroupsNonwlPolicy');
+  if(!labelEl)return;
+  labelEl.textContent=NONWL_POLICY_LABELS[cachedNonwlGroupPolicy]||NONWL_POLICY_LABELS.off;
+  if(typeof product?.request!=='function')return;
+  Promise.resolve(product.request('GET','config',{sections:'group_access'})).then(payload=>{
+    syncNonwlGroupPolicyCache(payload?.sections?.group_access);
+  }).catch(()=>{});
+}
 function renderIdentityGroupsPage(){
-  return `<div class="identity-directory-page identity-groups-page">${renderIdentityWorkspacePage('groups')}</div>`;
+  const summary=`<aside class="identity-nonwl-summary" role="status" aria-label="非白名单群策略摘要"><div class="identity-nonwl-summary-copy"><span>未加入白名单群目标的群聊当前策略：</span><strong id="identityGroupsNonwlPolicy">${escapeHTML(NONWL_POLICY_LABELS[cachedNonwlGroupPolicy]||NONWL_POLICY_LABELS.off)}</strong></div><button type="button" class="identity-nonwl-summary-jump" data-go="manage" data-manage="identity-access" data-page-anchor="identity-nonwl-groups">前往「访问规则」调整 →</button></aside>`;
+  return `<div class="identity-directory-page identity-groups-page">${summary}${renderIdentityWorkspacePage('groups')}</div>`;
 }
 function renderIdentityAccessPage(){
-  return pageSections('访问规则','管理新私聊成员的默认权限，以及跨窗口与跨群递话。',[
+  return pageSections('访问规则','管理新私聊成员的默认权限、未加白名单的私聊与群聊规则，以及跨窗口与跨群递话。',[
     ['私聊默认权限','新用户进入目录时使用的默认准入规则。',configEditors('privateAccessWorkspace',['private_access'],'私聊默认权限'),'identity-access'],
     ['陌生号处理','没有绑定的账号使用插件安装全局设置。',configEditors('strangerAccessWorkspace',['private_access_installation'],'陌生号处理','', '/astrbot_plugin_private_companion/config',true),'identity-strangers'],
+    ['非白名单群规则','未加入「账号与会话 → 群聊目标」的群，在管理员 @ 或引用机器人时的处理方式；保存即生效。',configEditors('nonWhitelistedGroupAccessWorkspace',['group_access'],'非白名单群规则','', '/astrbot_plugin_private_companion/config',true),'identity-nonwl-groups'],
     ['跨窗口与跨群递话','设置递话目标、确认规则与成员权限。',configEditors('relayConfigWorkspace',['relay'],'跨窗口与跨群递话'),'identity-relay'],
   ],[['identity-access','shield-check','私聊默认权限'],['identity-strangers','user-x','陌生号处理'],
+     ['identity-nonwl-groups','messages-square','非白名单群规则'],
      ['identity-relay','corner-up-right','跨窗口递话']]);
 }
 function renderIdentityFeelingsPage(){
@@ -8367,6 +8450,7 @@ const identitySettingsSpecs={
   person:{title:'用户默认资料',intro:'新用户会从这里继承默认资料；已经登记的用户仍以用户详情里的资料为准。',id:'identityPersonSettingsWorkspace',kinds:['person']},
   'private-access':{title:'私聊用户权限',intro:'这里只设置新私聊用户的默认准入。已有用户的单独权限仍在用户详情中调整。',id:'identityPrivateAccessSettingsWorkspace',kinds:['private_access']},
   'stranger-access':{title:'陌生号处理',intro:'这组设置对插件安装内所有未绑定的私聊账号生效。',id:'identityStrangerAccessSettingsWorkspace',kinds:['private_access_installation'],endpoint:'/astrbot_plugin_private_companion/config'},
+  'group-access':{title:'非白名单群规则',intro:'这组设置对插件安装内所有未加入「群聊目标」的群聊生效，保存后立即生效。',id:'identityGroupAccessSettingsWorkspace',kinds:['group_access'],endpoint:'/astrbot_plugin_private_companion/config',views:{group_access:{onStatus:syncNonwlGroupPolicyCache}}},
   'group-clues':{title:'群成员线索',intro:'为群聊提供已登记成员的线索，辅助理解发言来源，不自动确认身份或授予权限。',id:'identityMemberClueSettingsWorkspace',kinds:['knowledge'],views:{knowledge:{sectionIds:['members'],title:'群聊成员线索',note:'按账号读取群成员的人物描述、相处边界与重要印象；群范围资料只用于对应群。'}}},
 };
 function identitySettingsTarget(kind,field='',section=''){
@@ -8697,7 +8781,10 @@ function manageHeadingActions(){
     actions.push(button(I('shield-check')+'<span>私聊用户权限</span>','data-identity-settings="private-access" aria-haspopup="dialog"','small'));
     actions.push(button(I('user-x')+'<span>陌生号处理</span>','data-identity-settings="stranger-access" aria-haspopup="dialog"','small'));
   }
-  if(manageTab==='identity-groups')actions.push(button(I('users-round')+'<span>群成员线索</span>','data-identity-settings="group-clues" aria-haspopup="dialog"','small'));
+  if(manageTab==='identity-groups'){
+    actions.push(button(I('users-round')+'<span>群成员线索</span>','data-identity-settings="group-clues" aria-haspopup="dialog"','small'));
+    actions.push(button(I('shield-check')+'<span>非白名单群规则</span>','data-go="manage" data-manage="identity-access" data-page-anchor="identity-nonwl-groups"','small'));
+  }
   actions.push(button(I('house')+'<span>回到小屋</span>','data-go="life"','small'));
   return `<div class="page-actions">${actions.join('')}</div>`;
 }
@@ -9225,6 +9312,7 @@ const configSearchLocations={
   person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace',scopeRequirement:'private',scopeHint:'人物与私聊授权为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace',scopeRequirement:'private',scopeHint:'私聊访问规则为私聊专属设置；请切换到私聊窗口后编辑。'},
   private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
+  group_access:{next:'manage',tab:'identity-access',root:'#nonWhitelistedGroupAccessWorkspace',pageAnchor:'identity-nonwl-groups'},
   relay:{next:'manage',tab:'identity-access',root:'#relayConfigWorkspace'},
   'role.growth.skills':{next:'manage',tab:'learning',subtab:'strategy',root:'#growthConfigWorkspace'},
   'expression.learning':{next:'manage',tab:'learning',subtab:'strategy',root:'#expressionLearningConfigWorkspace'},
@@ -11292,10 +11380,12 @@ function nativePluginTitles(){
     const label=typeof title==='string'?title.trim():'';
     if(id&&label&&label!==id&&!dynamicTitles[id])dynamicTitles[id]=label;
   };
-  for(const list of [integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions]){
+  const cards=typeof product.extensionCards==='function'?product.extensionCards():[];
+  for(const list of [cards,integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions]){
     if(!Array.isArray(list))continue;
     for(const item of list){
-      registerTitle(item?.plugin_id||item?.provider_id||item?.extension_id,item?.display_name||item?.label||item?.title);
+      const routePlugin=parsePluginViewRoute(item?.route||item?.config_route||'')?.plugin;
+      registerTitle(item?.plugin_id||item?.provider_id||item?.extension_id||routePlugin,item?.display_name||item?.label||item?.title);
     }
   }
   const services=window.CompanionCepCapabilitySlots?.getServices?.();
@@ -11304,20 +11394,66 @@ function nativePluginTitles(){
       registerTitle(svc?.plugin_id||svc?.provider_id,svc?.display_name);
     }
   }
+  const panels=window.CompanionCepCapabilitySlots?.getPanels?.()
+    ||window.CompanionCepCapabilitySlots?.getSnapshot?.()?.panels;
+  if(Array.isArray(panels)){
+    for(const panel of panels){
+      registerTitle(panel?.plugin_id||panel?.provider_id,panel?.display_name||panel?.title);
+    }
+  }
   return {
-    ...dynamicTitles,
+    astrbot_plugin_memory_companion:'我会牢牢记住你',
+    astrbot_plugin_map_companion:'陪伴地图',
     ...Object.fromEntries((window.CompanionExperiencePresets?.ECOSYSTEM_UPGRADE_LINKS||[])
       .filter(card=>card.actionType==='plugin_config'&&card.plugin)
       .map(card=>[card.plugin,card.badge])),
+    ...dynamicTitles,
     astrbot_plugin_private_companion:'我会永远陪着你',
-    astrbot_plugin_memory_companion:'我会牢牢记住你',
-    astrbot_plugin_map_companion:'陪伴地图',
   };
 }
-const CROSS_PLUGIN_PANEL_TARGETS=Object.freeze({
+const LEGACY_CROSS_PLUGIN_PANEL_TARGETS=Object.freeze({
   astrbot_plugin_memory_companion:{page:'记忆面板',title:'记忆面板'},
   astrbot_plugin_map_companion:{page:'陪伴地图',title:'陪伴地图'},
 });
+function parsePluginViewRoute(route){
+  if(typeof route!=='string')return null;
+  const match=route.trim().match(/^(?:\/?#)?\/plugin-(?:page|view)\/([^/?#]+)\/([^?#]+)/);
+  if(!match)return null;
+  const safeDecode=part=>{try{return decodeURIComponent(part);}catch(_){return part;}};
+  const plugin=safeDecode(match[1]).trim();
+  const page=safeDecode(match[2]).trim().replace(/\/+$/,'');
+  return plugin&&page?{plugin,page}:null;
+}
+function resolveCrossPluginPanelTarget(plugin,fallbackLocation=null){
+  const cleanPlugin=typeof plugin==='string'?plugin.trim():'';
+  if(!cleanPlugin||cleanPlugin==='astrbot_plugin_private_companion')return null;
+  const explicitPage=typeof fallbackLocation?.panelPage==='string'?fallbackLocation.panelPage.trim():'';
+  if(explicitPage){
+    return {page:explicitPage,title:String(fallbackLocation?.panelTitle||explicitPage).trim()||explicitPage};
+  }
+  const cards=typeof product.extensionCards==='function'?product.extensionCards():[];
+  const panels=window.CompanionCepCapabilitySlots?.getPanels?.()
+    ||window.CompanionCepCapabilitySlots?.getSnapshot?.()?.panels;
+  const sources=[cards,panels,integrationSnapshot?.extensions,integrationSnapshot?.providers,product.manifest?.extensions];
+  for(const list of sources){
+    if(!Array.isArray(list))continue;
+    for(const item of list){
+      if(!item||typeof item!=='object')continue;
+      const itemPlugin=String(item.plugin_id||item.extension_id||item.provider_id||'').trim();
+      const parsedRoute=parsePluginViewRoute(item.route||item.config_route||'');
+      const matches=itemPlugin===cleanPlugin||(parsedRoute&&parsedRoute.plugin===cleanPlugin);
+      if(!matches)continue;
+      const page=String(item.panel_page||item.view_page||item.page||parsedRoute?.page||'').trim();
+      if(page){
+        const title=String(item.panel_title||item.title||item.display_name||page).trim()||page;
+        return {page,title};
+      }
+    }
+  }
+  return Object.prototype.hasOwnProperty.call(LEGACY_CROSS_PLUGIN_PANEL_TARGETS,cleanPlugin)
+    ? LEGACY_CROSS_PLUGIN_PANEL_TARGETS[cleanPlugin]
+    : null;
+}
 const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
 function dismissGlobalConfigBanner(){
   document.getElementById?.('globalConfigGuideBanner')?.remove?.();
@@ -11415,16 +11551,16 @@ async function openNearestWorkspaceForGlobalConfig(fallbackLocation,jump){
 }
 async function openNativeConfig({plugin,path},entry,jump,fallbackLocation=null){
   const titles=nativePluginTitles();
-  if(!Object.prototype.hasOwnProperty.call(titles,plugin)||!CONFIG_PATH_PATTERN.test(path))return false;
-  const title=titles[plugin]||'我会永远陪着你';
-  const panelTarget=CROSS_PLUGIN_PANEL_TARGETS[plugin]||null;
+  const panelTarget=resolveCrossPluginPanelTarget(plugin,fallbackLocation);
+  if((!Object.prototype.hasOwnProperty.call(titles,plugin)&&!panelTarget)||!CONFIG_PATH_PATTERN.test(path))return false;
+  const title=titles[plugin]||(plugin==='astrbot_plugin_private_companion'?'我会永远陪着你':panelTarget?.title||plugin);
   const route=`AstrBot → 插件 → ${title} → 插件配置`;
   const bridge=window.AstrBotPluginPage;
   const ticket=navigationIntent;
   let ready;
   try{ready=await bridge?.ready?.();}catch{}
   if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
-  /* 1. 优先跨插件面板深链直达（如 记忆面板 367 项 / 陪伴地图 5 项，直接高亮对应可视化控件）。 */
+  /* 1. 优先通过已注册 CEP 扩展卡片或面板清单动态深链直达对应可视化控件。 */
   if(panelTarget&&typeof bridge?.navigatePluginView==='function'){
     if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
     try{
@@ -11506,9 +11642,9 @@ window.CompanionSettings={
       toast('配置路径格式无效，请检查后重试。');
       return false;
     }
-    await ensureRouteAssets(['search'],{styles:false});
+    await ensureRouteAssets(['search','shared'],{styles:false});
     const entry={label:label||cleanPath};
-    if(Object.prototype.hasOwnProperty.call(nativePluginTitles(),cleanPlugin)){
+    if(Object.prototype.hasOwnProperty.call(nativePluginTitles(),cleanPlugin)||Boolean(resolveCrossPluginPanelTarget(cleanPlugin))){
       const jump=++tokenTaskSettingsJump;
       return openNativeConfig({plugin:cleanPlugin,path:cleanPath},entry,jump);
     }

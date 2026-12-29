@@ -57,7 +57,7 @@ TRAILING_META_STATIC_INSTRUCTION_NO_BOUNDARY = (
     'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊玩梗可标 false）、'
     'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣或评述他人不填）、'
     'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
-    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}或结束时{"done":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时长的活动时填写；私聊亲口答应结束后主动回来联系对方时设 callback=true，普通闲聊省略）。'
+    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}，临时停下来聊天填{"pause":true}，聊完继续原事填{"resume":true}，结束或取消填{"done":true}；仅当本轮明确说明自己正在/正准备进行有自然持续时长的活动或暂停/恢复原活动时填写；私聊亲口答应结束后主动回来联系对方时设 callback=true，普通闲聊省略）。'
 )
 
 TRAILING_META_STATIC_INSTRUCTION = (
@@ -71,7 +71,7 @@ TRAILING_META_STATIC_INSTRUCTION = (
     + 'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、'
     'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、'
     'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
-    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}或结束时{"done":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写；私聊亲口答应忙完主动回来联系对方时设 callback=true，普通闲聊省略）。'
+    'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}，临时停下来聊天填{"pause":true}，聊完继续原事填{"resume":true}，结束或取消填{"done":true}；仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动或暂停/恢复原活动时填写；私聊亲口答应忙完主动回来联系对方时设 callback=true，普通闲聊省略）。'
 )
 
 

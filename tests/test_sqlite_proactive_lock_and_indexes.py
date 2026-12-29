@@ -368,7 +368,8 @@ class SqliteIndexesAndQueryOptimizationTests(ContactFixture, unittest.IsolatedAs
             (ctx_hash, stamp(NOW - timedelta(hours=24)), stamp(NOW)),
         )
         self.assertTrue(
-            "idx_native_obs_context_hash" in plan_hashed or "idx_native_obs_input_observed" in plan_hashed,
+            "idx_native_obs_kind_hash_obs_delivery" in plan_hashed
+            or "idx_native_obs_context_hash" in plan_hashed or "idx_native_obs_input_observed" in plan_hashed,
             plan_hashed,
         )
         self.assertIn("observed_at>", plan_hashed)
@@ -383,7 +384,8 @@ class SqliteIndexesAndQueryOptimizationTests(ContactFixture, unittest.IsolatedAs
             (stamp(NOW - timedelta(hours=24)), stamp(NOW)),
         )
         self.assertTrue(
-            "idx_native_obs_context_hash" in plan_legacy_unhashed
+            "idx_native_obs_kind_hash_obs_delivery" in plan_legacy_unhashed
+            or "idx_native_obs_context_hash" in plan_legacy_unhashed
             or "idx_native_obs_input_observed" in plan_legacy_unhashed,
             plan_legacy_unhashed,
         )
@@ -403,6 +405,18 @@ class SqliteIndexesAndQueryOptimizationTests(ContactFixture, unittest.IsolatedAs
         body_clock = RoleBodyClock(app.tasks, app.role_life)
         # Mixed hashed + unhashed count = 2.
         self.assertTrue(has_unhashed_context_rows(runtime, "conversation_native_observations", kind="input"))
+        self.assertEqual(body_clock.workload(context, now=NOW), 2)
+
+        # A rapid follow-up in a partially migrated minute does not add another unit.
+        with runtime.transaction() as conn:
+            conn.execute("""INSERT INTO conversation_native_observations
+                (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
+                 kind, delivery_state, context_json, source_json, content_hash, observed_at, effective_at,
+                 scope_kind, role_binding_key, context_hash)
+                SELECT 'obs-bridge', context_key, memory_owner, conversation_owner, 't-next', 'e-next',
+                       kind, delivery_state, ?, source_json, 'h-next', observed_at, effective_at,
+                       scope_kind, role_binding_key, ''
+                FROM conversation_native_observations WHERE observation_id = 'obs-hashed-1'""", (raw_ctx,))
         self.assertEqual(body_clock.workload(context, now=NOW), 2)
 
         # After dedup migrates all legacy rows, count remains 2 and legacy fallback is skipped.

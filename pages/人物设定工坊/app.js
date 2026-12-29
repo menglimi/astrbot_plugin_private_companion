@@ -992,11 +992,14 @@
     $("source-text").value = handoff.text;
     activeStep = 1;
     paintPasteCount(); paintSourceMode(); paintFlow(); persist();
+    const sourceName = (typeof handoff.sourceLabel === "string" && handoff.sourceLabel.trim())
+      ? handoff.sourceLabel.trim()
+      : "新的她";
     const maxSource = limitOf("source_chars"), used = count(handoff.text);
     if (used > maxSource) {
-      notice(`已完整带入来自「新的她」的草稿（${used.toLocaleString("zh-CN")} 字），但已超出 ${maxSource.toLocaleString("zh-CN")} 字上限，请精简后再开始整理。`, true);
+      notice(`已完整带入来自「${sourceName}」的草稿（${used.toLocaleString("zh-CN")} 字），但已超出 ${maxSource.toLocaleString("zh-CN")} 字上限，请精简后再开始整理。`, true);
     } else {
-      notice("已从「新的她」带入人设草稿，选好整理强度后点「一键开始整理」即可逐段规范核对。");
+      notice(`已从「${sourceName}」带入人设草稿，选好整理强度后点「一键开始整理」即可逐段规范核对。`);
     }
   }
 

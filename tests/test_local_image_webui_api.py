@@ -28,6 +28,14 @@ from tests import test_astrbot_staging_host as support
 
 
 class LocalProbeServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_url_is_omitted_from_local_probe_diagnostics(self):
+        url = "http://example:private-value@localhost:8188"
+        for probe in (probe_comfyui, probe_sd_webui):
+            result = await probe(url)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["base_url"], "")
+            self.assertNotIn("private-value", json.dumps(result))
+
     async def test_probe_comfyui_returns_vram_queue_models_and_missing_nodes_without_full_object_info(self):
         full_hits = 0
         free_hits = 0
@@ -280,6 +288,7 @@ class LocalProbeServerTests(unittest.IsolatedAsyncioTestCase):
                             "base_url": "http://127.0.0.1:8188",
                             "api_key": "saved-secret-key",
                             "timeout_seconds": 300,
+                            "workflows": {"generate": get_builtin_template("flux_txt2img")["route"]},
                         },
                     },
                 }
@@ -289,10 +298,44 @@ class LocalProbeServerTests(unittest.IsolatedAsyncioTestCase):
                 url1, key1, _ = api._resolved_local_connection("comfyui", {"base_url": "http://127.0.0.1:8188"})
                 self.assertEqual(url1, "http://127.0.0.1:8188")
                 self.assertEqual(key1, "saved-secret-key")
+                cleared = api._resolved_local_connection("comfyui", {"clear_api_key": True})
+                self.assertEqual(cleared[1], "")
+                self.assertEqual(api._resolved_local_connection("comfyui")[1], key1)
 
                 url2, key2, _ = api._resolved_local_connection("comfyui", {"base_url": "http://192.168.1.99:8188"})
                 self.assertEqual(url2, "http://192.168.1.99:8188")
                 self.assertEqual(key2, "", "must NEVER forward saved API key to a different unsaved URL")
+
+                url3, key3, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": ""}
+                )
+                self.assertEqual(url3, "http://127.0.0.1:8188")
+                self.assertEqual(key3, "", "explicit empty api_key override must NOT resurrect saved API key")
+
+                url4, key4, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": "   "}
+                )
+                self.assertEqual(url4, "http://127.0.0.1:8188")
+                self.assertEqual(key4, "", "explicit whitespace api_key override must NOT resurrect saved API key")
+
+                url5, key5, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "clear_api_key": True}
+                )
+                self.assertEqual(url5, "http://127.0.0.1:8188")
+                self.assertEqual(key5, "", "explicit clear_api_key=True must NOT resurrect saved API key")
+
+                url6, key6, _ = api._resolved_local_connection(
+                    "comfyui", {"base_url": "http://127.0.0.1:8188", "api_key": "override-secret-key"}
+                )
+                self.assertEqual(url6, "http://127.0.0.1:8188")
+                self.assertEqual(key6, "override-secret-key")
+
+                current = api.output_configuration()
+                draft = current["settings"]["comfyui"]
+                draft["clear_api_key"] = True
+                api.save_output_configuration(current["revision"], {"comfyui": draft})
+                self.assertFalse(api.output_configuration()["settings"]["comfyui"]["api_key_set"])
+                self.assertEqual(api._resolved_local_connection("comfyui")[1], "")
             finally:
                 api.close()
 
@@ -390,6 +433,20 @@ class ModelWebAPILocalImageRoutesTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(free_resp["status"], "ok", free_resp)
         self.assertTrue(free_resp["data"]["ok"])
+
+        for route, data in (
+            ("local/probe", {"backend": "comfyui"}),
+            ("local/free-vram", {"backend": "sd_webui"}),
+            ("comfyui/import-workflow", {"workflow": raw_sdxl, "probe_nodes": True}),
+        ):
+            response = await self.call(PREFIX + "/image/" + route,
+                                       payload=json.dumps({**data, "clear_api_key": True}).encode())
+            self.assertEqual(response["status"], "ok", route)
+            self.assertEqual(fake_calls[-1][-1], {"clear_api_key": True})
+        for invalid in ({"clear_api_key": "false"}, {"clear_api_key": True, "api_key": "example"}):
+            bad = await self.call(PREFIX + "/image/local/probe",
+                                  payload=json.dumps({"backend": "comfyui", **invalid}).encode())
+            self.assertEqual(bad["message"], "model_request_invalid")
 
         # 5. Auth check rejects api_key:* identity on probe
         denied = await self.call(

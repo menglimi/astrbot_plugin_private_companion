@@ -24,6 +24,7 @@ import re
 import secrets
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
@@ -198,10 +199,14 @@ def _derive_stay_context(
 MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS = 4.0
 MOBILE_GAME_CREATE_TIMEOUT_SECONDS = 60.0
 MOBILE_AMAP_NOTIFY_WAIT_SECONDS = 5.0
+MOBILE_PROXY_SOCK_READ_TIMEOUT_SECONDS = 330.0
 MOBILE_MAX_SESSIONS_PER_USER = 8
 MOBILE_STATE_FILENAME = 'mobile_gateway_state.json'
+MOBILE_COOKIE_SEED_FILENAME = 'mobile_gateway_cookie.key'
 MOBILE_STATE_SCHEMA_VERSION = MOBILE_STATE_SCHEMA_VERSION_V2
 MOBILE_PROXY_MAX_WS_BYTES = 16 * 1024 * 1024
+MOBILE_GAME_PROXY_PREFIX = '/game-proxy'
+MOBILE_GAME_PROXY_ROOM_PREFIX = '/game-proxy/s'
 MOBILE_PROXY_ALLOWED_EXACT: dict[str, tuple[str, ...]] = {
     'together': ('/avatar',),
     'game': (),
@@ -308,7 +313,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         self._mobile_amap_inflight: dict[str, asyncio.Task] = {}
         self._mobile_proxy_session: Any | None = None
         self._mobile_room_upstream_cache: dict[str, str] = {}
-        self._mobile_cookie_seed = secrets.token_hex(32)
+        self._mobile_cookie_seed = ''
+        self._mobile_cookie_seed_path = ''
         self._mobile_revoked_session_keys: dict[str, float] = {}
         self._mobile_user_cookie_epoch: dict[str, int] = {}
         self._mobile_life_signals: dict[str, dict[str, Any]] = {}
@@ -331,11 +337,52 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             pass
         return extension_bus_for(getattr(self, 'context', None))
 
+    def _mobile_cookie_seed_file(self) -> Path | None:
+        state_file = getattr(self, '_mobile_state_file', None)
+        state_path = state_file() if callable(state_file) else None
+        if not isinstance(state_path, Path):
+            return None
+        return state_path.with_name(MOBILE_COOKIE_SEED_FILENAME)
+
+    def _mobile_load_or_create_cookie_seed(self) -> str:
+        seed_path = self._mobile_cookie_seed_file()
+        path_key = str(seed_path) if seed_path is not None else ''
+        lock = getattr(self, '_mobile_state_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._mobile_state_lock = lock
+        with lock:
+            current = getattr(self, '_mobile_cookie_seed', '')
+            cached_path = getattr(self, '_mobile_cookie_seed_path', '')
+            if current and cached_path == path_key:
+                return current
+            if seed_path is not None:
+                try:
+                    if seed_path.is_file():
+                        stored = seed_path.read_text(encoding='utf-8').strip()
+                        if len(stored) >= 32 and all(ch in '0123456789abcdefABCDEF' for ch in stored):
+                            self._mobile_cookie_seed = stored
+                            self._mobile_cookie_seed_path = path_key
+                            return stored
+                except OSError:
+                    pass
+                new_seed = current if (current and not cached_path) else secrets.token_hex(32)
+                try:
+                    seed_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._mobile_write_state_file(seed_path, new_seed)
+                except OSError as exc:
+                    logger.warning('[RealityCompanion] 移动端 Cookie 签名密钥持久化失败: %s', _clean(exc, 120))
+                self._mobile_cookie_seed = new_seed
+                self._mobile_cookie_seed_path = path_key
+                return new_seed
+            if not current:
+                current = secrets.token_hex(32)
+                self._mobile_cookie_seed = current
+            self._mobile_cookie_seed_path = ''
+            return current
+
     def _mobile_cookie_secret(self) -> bytes:
-        seed = getattr(self, '_mobile_cookie_seed', '')
-        if not seed:
-            seed = secrets.token_hex(32)
-            self._mobile_cookie_seed = seed
+        seed = self._mobile_load_or_create_cookie_seed()
         token = ''
         try:
             token = self._mobile_pairing_token()
@@ -3782,7 +3829,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not isinstance(result, dict) or not result.get("url"):
             return self._mobile_json_error("游戏 Provider 没有返回可用房间链接", 503)
         result = dict(result)
-        result["url"] = self._mobile_room_url_via_gateway(str(result.get("url") or ""))
+        result["url"] = self._mobile_game_room_url_via_gateway(str(result.get("url") or ""))
         result["room_url"] = result["url"]
         result.setdefault("room_id", str(result.get("game_id") or ""))
         result.setdefault("game_type", game_type)
@@ -3846,7 +3893,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not isinstance(result, dict) or not result.get('url'):
             return self._mobile_json_error('游戏伴侣没有返回新一局链接', 503)
         result = dict(result)
-        result['url'] = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
+        result['url'] = self._mobile_game_room_url_via_gateway(str(result.get('url') or ''))
         return ({'ok': True, 'data': result}, 200)
 
     async def mobile_leave_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
@@ -3989,7 +4036,19 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     def _mobile_room_proxy_headers(self, aio_request: Any, upstream: str) -> dict[str, str]:
         """Forward browser headers while satisfying the upstream origin check."""
         forward_headers: dict[str, str] = {}
-        for key in ('Range', 'Content-Type', 'Accept', 'Authorization', 'Referer', 'User-Agent', 'X-Together-Room', 'X-Together-Resume'):
+        for key in (
+            'Range',
+            'Content-Type',
+            'Accept',
+            'Accept-Encoding',
+            'If-None-Match',
+            'If-Modified-Since',
+            'Authorization',
+            'Referer',
+            'User-Agent',
+            'X-Together-Room',
+            'X-Together-Resume',
+        ):
             value = aio_request.headers.get(key)
             if value:
                 forward_headers[key] = value
@@ -4016,6 +4075,38 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return f'{base.scheme}://{base.netloc}{path}{query}'
         except Exception:
             return fallback
+
+    def _mobile_game_room_url_via_gateway(self, room_url: str) -> str:
+        """Rewrite game room URLs under ``/game-proxy/s/room/...`` to isolate static assets."""
+        fallback = self._mobile_rewrite_room_url(room_url)
+        if not self._mobile_proxy_rooms_enabled():
+            return fallback
+        try:
+            parsed = urlsplit(str(room_url or ''))
+            if not parsed.path:
+                return fallback
+            external_origin = self._mobile_external_origin()
+            if not external_origin:
+                return fallback
+            base = urlsplit(external_origin)
+            target_path = parsed.path
+            if target_path.startswith('/room/') and not target_path.startswith(f'{MOBILE_GAME_PROXY_PREFIX}/'):
+                target_path = f'{MOBILE_GAME_PROXY_ROOM_PREFIX}{target_path}'
+            path = f"{base.path.rstrip('/')}{target_path}"
+            query = f'?{parsed.query}' if parsed.query else ''
+            return f'{base.scheme}://{base.netloc}{path}{query}'
+        except Exception:
+            return fallback
+
+    @staticmethod
+    def _strip_mobile_game_proxy_prefix(path_only: str) -> str:
+        """Map isolated ``/game-proxy(/s)?/*`` paths back to upstream ``/*`` paths."""
+        for prefix in (MOBILE_GAME_PROXY_ROOM_PREFIX, MOBILE_GAME_PROXY_PREFIX):
+            if path_only.startswith(f'{prefix}/'):
+                stripped = path_only[len(prefix):]
+                if stripped.startswith(('/room/', '/api/room/', '/assets/')):
+                    return stripped
+        return path_only
 
     @staticmethod
     def _validate_mobile_proxy_path(aio_request: Any, service: str) -> tuple[str | None, str | None, int]:
@@ -4045,10 +4136,24 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return None, None, 400
         if any(segment in ('.', '..') for segment in decoded_path.split('/')):
             return None, None, 400
-        normalized = posixpath.normpath(decoded_path)
+        upstream_raw_path = (
+            MobileGatewayMixin._strip_mobile_game_proxy_prefix(raw_path_only)
+            if service in ('game', 'ext_game')
+            else raw_path_only
+        )
+        upstream_decoded_path = (
+            MobileGatewayMixin._strip_mobile_game_proxy_prefix(decoded_path)
+            if service in ('game', 'ext_game')
+            else decoded_path
+        )
+        normalized = posixpath.normpath(upstream_decoded_path)
         if not normalized.startswith('/') or normalized.startswith('//'):
             return None, None, 400
-        normalized_with_slash = f'{normalized}/' if decoded_path.endswith('/') and normalized != '/' else normalized
+        normalized_with_slash = (
+            f'{normalized}/'
+            if upstream_decoded_path.endswith('/') and normalized != '/'
+            else normalized
+        )
         exact_allowed = MOBILE_PROXY_ALLOWED_EXACT.get(service, ())
         prefix_allowed = MOBILE_PROXY_ALLOWED_PREFIXES.get(service, ())
         if normalized not in exact_allowed and not any(
@@ -4056,7 +4161,69 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             for prefix in prefix_allowed
         ):
             return None, None, 403
-        return raw_path_only, raw_query, 0
+        return upstream_raw_path, raw_query, 0
+
+    @staticmethod
+    def _decode_mobile_proxy_error_body(
+        raw_body: bytes,
+        content_encoding: str,
+        max_bytes: int,
+    ) -> tuple[bytes, str | None]:
+        """Safely decode or pass through bounded upstream 4xx/5xx error payloads.
+
+        When ``auto_decompress=False`` is active on the proxy request, slicing raw
+        compressed bytes without ``Content-Encoding`` delivers binary garbage to
+        the client. Decompress ``gzip``/``deflate``/``br`` with a strict output
+        ceiling (``max_bytes``) so decompression bombs cannot allocate unbounded
+        memory; for unknown/corrupt encodings, only preserve ``Content-Encoding``
+        when the payload fits unsliced within ``max_bytes``.
+        """
+        enc = str(content_encoding or '').strip().lower()
+        if not enc or enc == 'identity':
+            return raw_body[:max_bytes], None
+        if enc in ('gzip', 'x-gzip'):
+            try:
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return decompressor.decompress(raw_body, max_bytes), None
+            except zlib.error:
+                return (raw_body, enc) if len(raw_body) <= max_bytes else (b'', None)
+        if enc == 'deflate':
+            for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+                try:
+                    decompressor = zlib.decompressobj(wbits)
+                    return decompressor.decompress(raw_body, max_bytes), None
+                except zlib.error:
+                    continue
+            return (raw_body, enc) if len(raw_body) <= max_bytes else (b'', None)
+        if enc == 'br':
+            try:
+                import brotli  # type: ignore[import-not-found]
+                decompressor_cls = getattr(brotli, 'Decompressor', None)
+                if callable(decompressor_cls):
+                    decompressor = decompressor_cls()
+                    out = bytearray()
+                    view = memoryview(raw_body)
+                    step = 4096
+                    for offset in range(0, len(view), step):
+                        remaining = max_bytes - len(out)
+                        if remaining <= 0:
+                            break
+                        chunk_in = bytes(view[offset:offset + step])
+                        try:
+                            piece = decompressor.process(chunk_in, output_buffer_limit=remaining)
+                        except TypeError:
+                            piece = decompressor.process(chunk_in)
+                        if piece:
+                            out.extend(piece[:remaining])
+                        if len(out) >= max_bytes:
+                            break
+                    return bytes(out[:max_bytes]), None
+                if len(raw_body) <= max_bytes:
+                    return brotli.decompress(raw_body)[:max_bytes], None
+                return b'', None
+            except Exception:
+                return (raw_body, enc) if len(raw_body) <= max_bytes else (b'', None)
+        return (raw_body, enc) if len(raw_body) <= max_bytes else (b'', None)
 
     async def _mobile_room_proxy(self, aio_request: Any, service: str) -> Any:
         if web is None or aiohttp is None:
@@ -4087,7 +4254,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             session = shared_session
             close_session = False
         else:
-            session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
+            session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    connect=10.0,
+                    sock_connect=10.0,
+                    sock_read=MOBILE_PROXY_SOCK_READ_TIMEOUT_SECONDS,
+                )
+            )
             close_session = True
         stream = None
         prepared = False
@@ -4098,15 +4272,49 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 headers=forward_headers,
                 data=body,
                 allow_redirects=False,
+                auto_decompress=False,
             ) as response:
                 if response.status >= 400:
                     error_body = await response.read()
-                    return web.Response(status=response.status, body=error_body[:MOBILE_MAX_BODY_BYTES], content_type=response.content_type or 'text/plain')
-                stream = web.StreamResponse(status=response.status, reason=response.reason)
-                for header in ('Content-Type', 'Content-Range', 'Accept-Ranges', 'Cache-Control', 'Content-Disposition'):
+                    decoded_body, preserved_encoding = self._decode_mobile_proxy_error_body(
+                        error_body,
+                        response.headers.get('Content-Encoding') or '',
+                        MOBILE_MAX_BODY_BYTES,
+                    )
+                    error_headers = {'Content-Encoding': preserved_encoding} if preserved_encoding else None
+                    return web.Response(
+                        status=response.status,
+                        body=decoded_body,
+                        content_type=response.content_type or 'text/plain',
+                        headers=error_headers,
+                    )
+                passthrough_headers: dict[str, str] = {}
+                for header in (
+                    'Content-Type',
+                    'Content-Range',
+                    'Accept-Ranges',
+                    'Cache-Control',
+                    'Content-Disposition',
+                    'ETag',
+                    'Last-Modified',
+                    'Content-Encoding',
+                    'Vary',
+                ):
                     value = response.headers.get(header)
                     if value:
-                        stream.headers[header] = value
+                        passthrough_headers[header] = value
+                if response.status == 204:
+                    passthrough_headers.pop('Content-Type', None)
+                    passthrough_headers.pop('Content-Encoding', None)
+                if response.status in (204, 304) or str(getattr(aio_request, 'method', '') or '').upper() == 'HEAD':
+                    return web.Response(
+                        status=response.status,
+                        reason=response.reason,
+                        headers=passthrough_headers,
+                    )
+                stream = web.StreamResponse(status=response.status, reason=response.reason)
+                for header, value in passthrough_headers.items():
+                    stream.headers[header] = value
                 await stream.prepare(aio_request)
                 prepared = True
                 async for chunk in response.content.iter_chunked(64 * 1024):
@@ -4157,9 +4365,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     @staticmethod
     def _extract_mobile_game_leave_token(raw_target: Any) -> str:
-        if not isinstance(raw_target, str) or not raw_target.startswith('/api/room/'):
+        if not isinstance(raw_target, str):
             return ''
         path_only, _, _ = raw_target.partition('?')
+        path_only = MobileGatewayMixin._strip_mobile_game_proxy_prefix(path_only)
+        if not path_only.startswith('/api/room/'):
+            return ''
         parts = [seg for seg in path_only.split('/') if seg]
         if len(parts) != 4 or parts[0] != 'api' or parts[1] != 'room' or parts[3] != 'leave':
             return ''
@@ -4221,14 +4432,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if 200 <= status < 300:
                 if explicit_release or response_released or not is_beacon:
                     self._mobile_game_end_by_token(leave_token, reason=leave_reason)
-            elif status == 404 and (explicit_release or not is_beacon):
+            elif status in (404, 410) and (explicit_release or not is_beacon):
                 self._mobile_game_end_by_token(leave_token, reason='proxy_leave_gone')
         return response
 
+    async def _mobile_game_assets_proxy(self, aio_request: Any) -> Any:
+        """Dedicated game static assets route isolated from together room assets."""
+        service = 'ext_game' if self._mobile_room_upstream('ext_game') else 'game'
+        return await self._mobile_room_proxy(aio_request, service)
+
     async def _mobile_room_assets_proxy(self, aio_request: Any) -> Any:
         referer = str(aio_request.headers.get("Referer") or "")
-        if "/room/" in referer:
-            return await self._mobile_room_proxy(aio_request, "ext_game")
+        if "/game-proxy/" in referer or "/room/" in referer:
+            service = "ext_game" if self._mobile_room_upstream("ext_game") else "game"
+            return await self._mobile_room_proxy(aio_request, service)
         if "/join/" in referer:
             return await self._mobile_room_proxy(aio_request, "together")
         first = await self._mobile_room_proxy(aio_request, "together")
@@ -4403,7 +4620,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if web is None or aiohttp is None:
             return web.Response(status=503, text='aiohttp unavailable', content_type='text/plain')
         referer = str(aio_request.headers.get('Referer') or '')
-        service = 'ext_game' if '/room/' in referer and self._mobile_room_upstream('ext_game') else 'together'
+        service = (
+            'ext_game'
+            if ('/game-proxy/' in referer or '/room/' in referer) and self._mobile_room_upstream('ext_game')
+            else 'together'
+        )
         upstream = self._mobile_room_upstream(service)
         if not upstream:
             return web.Response(status=503, text='together 房间服务不可用', content_type='text/plain')
@@ -4724,14 +4945,25 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if any((marker in display_title.lower() for marker in MOBILE_ACTIVITY_LABEL_BLOCKLIST)):
             display_title = '其他应用'
         from .mobile_life_signals_helper import normalize_now_playing, normalize_routine_signal
-        now_playing = normalize_now_playing(payload.get('now_playing'))
-        if was_redacted and not (now_playing and now_playing.get('is_playing') and music_playing):
-            now_playing = None
+        raw_now_playing = normalize_now_playing(payload.get('now_playing'))
+        now_playing_active = (
+            isinstance(raw_now_playing, dict)
+            and raw_now_playing.get('is_playing') is True
+            and (not was_redacted or music_playing)
+        )
+        now_playing_paused = isinstance(raw_now_playing, dict) and raw_now_playing.get('is_playing') is False
+        now_playing = raw_now_playing if now_playing_active else None
+        if now_playing_paused:
+            music_playing = False
+            music_source = ''
+        elif (was_redacted or category in ('private', 'video', 'game')) and not now_playing_active:
+            music_playing = False
+            music_source = ''
         if category != 'music' and not now_playing:
             music_source = ''
-        elif category == 'music' and not music_source and isinstance(now_playing, dict):
-            music_source = now_playing.get('app') or app_label
-        if isinstance(now_playing, dict) and now_playing.get('is_playing'):
+        elif not music_source and isinstance(now_playing, dict):
+            music_source = now_playing.get('app') or (app_label if category == 'music' else '')
+        if now_playing_active:
             music_playing = True
         routine_signal = normalize_routine_signal(payload.get('routine_signal'))
         item: dict[str, Any] = {'app_id': app_id, 'app_label': app_label or '其他应用', 'display_title': display_title or app_label or '其他应用', 'category': category, 'app_state': _clean(payload.get('app_state'), 24).lower() or 'foreground', 'privacy_mode': privacy_mode, 'music_playing': music_playing, 'music_source': music_source, 'captured_at': captured_at, 'received_at': now}
@@ -5735,10 +5967,32 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         for path in ('/snapshot', *(f'{route_prefix}/snapshot' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, functools.partial(self._mobile_aiohttp_dispatch, handler=self.mobile_snapshot))
         if self._mobile_proxy_rooms_enabled() and aiohttp is not None:
-            proxy_routes = (('*', '/join/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('GET', '/media/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('GET', '/avatar', functools.partial(self._mobile_room_proxy, service='together')), ('*', '/api/novels/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')), ('*', '/assets/{name}', self._mobile_room_assets_proxy), ('*', '/api/room/{tail:.*}', self._mobile_game_room_proxy), ('GET', '/room/{access_token}', self._mobile_game_room_proxy), ('GET', '/ws', self._mobile_room_ws_proxy))
+            proxy_routes = (
+                ('*', '/join/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
+                ('GET', '/media/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
+                ('GET', '/avatar', functools.partial(self._mobile_room_proxy, service='together')),
+                ('*', '/api/novels/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
+                ('*', '/assets/{name}', self._mobile_room_assets_proxy),
+                ('*', '/game-proxy/assets/{name:.+}', self._mobile_game_assets_proxy),
+                ('*', '/game-proxy/s/assets/{name:.+}', self._mobile_game_assets_proxy),
+                ('*', '/game-proxy/api/room/{tail:.*}', self._mobile_game_room_proxy),
+                ('*', '/game-proxy/s/api/room/{tail:.*}', self._mobile_game_room_proxy),
+                ('GET', '/game-proxy/s/room/{access_token}', self._mobile_game_room_proxy),
+                ('GET', '/game-proxy/room/{access_token}', self._mobile_game_room_proxy),
+                ('*', '/api/room/{tail:.*}', self._mobile_game_room_proxy),
+                ('GET', '/room/{access_token}', self._mobile_game_room_proxy),
+                ('GET', '/ws', self._mobile_room_ws_proxy),
+            )
             for method, path, handler in proxy_routes:
                 app.router.add_route(method, path, handler)
-            self._mobile_proxy_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
+            self._mobile_proxy_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    connect=10.0,
+                    sock_connect=10.0,
+                    sock_read=MOBILE_PROXY_SOCK_READ_TIMEOUT_SECONDS,
+                )
+            )
             logger.info('[RealityCompanion] 移动网关已启用统一房间代理')
         app.router.add_route('*', '/{ext_path:.*}', self._mobile_extension_dispatch)
         runner = web.AppRunner(app, access_log=None)

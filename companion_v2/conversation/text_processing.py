@@ -295,6 +295,7 @@ _CONTROL_TAG_SPECS = (
     ("think", False, ()),
     ("timer", False, ()),
     ("private_companion_context", False, ()),
+    ("proactive_moment", False, ()),
     ("core_memory", False, ()),
     ("reference_data", False, ()),
 )
@@ -716,7 +717,7 @@ def strip_trailing_meta_protocol(text):
     cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reply", "pc_reaction_expression", "pc_member_safety",
                                                          "personality_sync", "thinking", "system_reminder",
                                                          "think", "timer", "private_companion_context",
-                                                         "core_memory", "reference_data"))
+                                                         "proactive_moment", "core_memory", "reference_data"))
     masked, restore = _mask_control_code_spans(cleaned)
     if _TRAILING_META_SELF_CLOSING.search(masked) is not None:
         cleaned = _restore_control_code_spans(_TRAILING_META_SELF_CLOSING.sub("", masked), restore)
@@ -950,7 +951,7 @@ _STREAM_CONTROL_TAG_NAME = (
     rf"|{_STREAM_MEMBER_SAFETY_TAG_NAME}"
     rf"|{_STREAM_PERSONALITY_SYNC_TAG_NAME}"
     rf"|thinking|think"
-    rf"|system_reminder|timer|private_companion_context|core_memory|reference_data"
+    rf"|system_reminder|timer|private_companion_context|proactive_moment|core_memory|reference_data"
     rf"|(?:pc_|private_companion_(?!split(?![A-Za-z0-9_-])))[A-Za-z0-9_-]+)"
 )
 _STREAM_CONTROL_TAG_PROTOCOL = regex.compile(
@@ -960,7 +961,7 @@ _STREAM_CONTROL_TAG_PROTOCOL = regex.compile(
 )
 _STREAM_TRUNCATED_CONTROL_HEAD = re.compile(
     rf"(?is)^(?<!<){_PROTOCOL_LT}\s*/?\s*"
-    r"(?:p(?:[\s._-]*c|ersonality|rivate_companion)|th(?:i|$)|tt(?:s|$)"
+    r"(?:p(?:[\s._-]*c|ersonality|rivate_companion|roactive_moment)|th(?:i|$)|tt(?:s|$)"
     r"|system_reminder|timer|core_memory|reference_data)",
 )
 _STREAM_STYLE_SING = re.compile(
@@ -1008,7 +1009,7 @@ def _classify_stream_tag(raw_name):
         return "block", "personality_sync", _STREAM_PERSONALITY_SYNC_TAG_NAME
     lowered = str(raw_name or "").casefold()
     if lowered in {"think", "thinking", "system_reminder", "timer",
-                   "private_companion_context", "core_memory", "reference_data"}:
+                   "private_companion_context", "proactive_moment", "core_memory", "reference_data"}:
         return "block", lowered, regex.escape(lowered)
     return "block", lowered, regex.escape(lowered)
 
@@ -1547,8 +1548,13 @@ class ReplyTextPolicy:
     reply_length_preference: str = humanized_expression.DEFAULT_REPLY_LENGTH_PREFERENCE
     attention_drift_level: str = humanized_expression.DEFAULT_ATTENTION_DRIFT_LEVEL
     attention_anchor_policy: str = humanized_expression.DEFAULT_ATTENTION_ANCHOR_POLICY
+    attention_reaction_style: str = humanized_expression.DEFAULT_ATTENTION_REACTION_STYLE
     group_attention_drift_level: str = ""
     group_attention_anchor_policy: str = ""
+    group_attention_reaction_style: str = ""
+    style_micro_facet_enabled: bool = False
+    style_micro_facet_probability: float = humanized_expression.DEFAULT_STYLE_MICRO_FACET_PROBABILITY
+    style_micro_facets: str = ""
     style_prompt: str = ""
     prompt_style_mode: str = humanized_expression.DEFAULT_PROMPT_STYLE
     enable_humanized_expression: bool = False
@@ -1559,7 +1565,8 @@ class ReplyTextPolicy:
                                                      self.framework_error_guard_enabled, self.enable_forbidden_word_recall,
                                                      self.recall_forbidden_word_case_sensitive,
                                                      self.strip_action_brackets_enabled,
-                                                     self.enable_humanized_expression)):
+                                                     self.enable_humanized_expression,
+                                                     self.style_micro_facet_enabled)):
             raise ValueError("presentation switches must be boolean")
         if self.recall_forbidden_scope not in FORBIDDEN_WORD_SCOPES:
             raise ValueError("forbidden word scope is invalid")
@@ -1571,12 +1578,23 @@ class ReplyTextPolicy:
             raise ValueError("attention drift level is invalid")
         if self.attention_anchor_policy not in humanized_expression.ATTENTION_ANCHOR_POLICIES:
             raise ValueError("attention anchor policy is invalid")
+        if self.attention_reaction_style not in humanized_expression.ATTENTION_REACTION_STYLES:
+            raise ValueError("attention reaction style is invalid")
         if (self.group_attention_drift_level
                 and self.group_attention_drift_level not in humanized_expression.ATTENTION_DRIFT_LEVELS):
             raise ValueError("group attention drift level is invalid")
         if (self.group_attention_anchor_policy
                 and self.group_attention_anchor_policy not in humanized_expression.ATTENTION_ANCHOR_POLICIES):
             raise ValueError("group attention anchor policy is invalid")
+        if (self.group_attention_reaction_style
+                and self.group_attention_reaction_style not in humanized_expression.ATTENTION_REACTION_STYLES):
+            raise ValueError("group attention reaction style is invalid")
+        if (type(self.style_micro_facet_probability) not in (int, float)
+                or isinstance(self.style_micro_facet_probability, bool)
+                or not 0.0 <= float(self.style_micro_facet_probability) <= 1.0):
+            raise ValueError("style micro facet probability must be between 0 and 1")
+        if type(self.style_micro_facets) is not str or len(self.style_micro_facets) > 2000:
+            raise ValueError("style micro facets must be bounded text")
         if type(self.style_prompt) is not str or len(self.style_prompt) > MAX_STYLE_PROMPT:
             raise ValueError("style prompt must be bounded text")
         for fallback_name, fallback_value in (
@@ -1667,6 +1685,7 @@ class ReplyTextPolicy:
         drift_guidance = humanized_expression.attention_drift_instruction(
             self.attention_drift_level,
             anchor_policy=self.attention_anchor_policy,
+            reaction_style=self.attention_reaction_style,
         )
         if drift_guidance:
             blocks.append(drift_guidance)
@@ -1694,9 +1713,11 @@ class ReplyTextPolicy:
         drift_guidance = humanized_expression.attention_drift_instruction(
             self.attention_drift_level,
             anchor_policy=self.attention_anchor_policy,
+            reaction_style=self.attention_reaction_style,
             scope=scope,
             group_level=self.group_attention_drift_level or None,
             group_anchor_policy=self.group_attention_anchor_policy or None,
+            group_reaction_style=self.group_attention_reaction_style or None,
         )
         if drift_guidance:
             blocks.append(drift_guidance)
@@ -1934,8 +1955,13 @@ OPTIONAL_TEXT_FIELDS = frozenset((
     "reply_length_preference",
     "attention_drift_level",
     "attention_anchor_policy",
+    "attention_reaction_style",
     "group_attention_drift_level",
     "group_attention_anchor_policy",
+    "group_attention_reaction_style",
+    "style_micro_facet_enabled",
+    "style_micro_facet_probability",
+    "style_micro_facets",
 ))
 EXPRESSION_PREFERENCE_FIELDS = (
     "style_prompt",
@@ -1945,8 +1971,13 @@ EXPRESSION_PREFERENCE_FIELDS = (
     "reply_length_preference",
     "attention_drift_level",
     "attention_anchor_policy",
+    "attention_reaction_style",
     "group_attention_drift_level",
     "group_attention_anchor_policy",
+    "group_attention_reaction_style",
+    "style_micro_facet_enabled",
+    "style_micro_facet_probability",
+    "style_micro_facets",
 )
 OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
                            if key.startswith(("content_cleanup_", "content_replacement"))) + (
@@ -1958,6 +1989,9 @@ OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
     "recall_forbidden_scope",
     "recall_forbidden_word_case_sensitive",
     "strip_action_brackets_enabled",
+    "style_micro_facet_enabled",
+    "style_micro_facet_probability",
+    "style_micro_facets",
 )
 
 

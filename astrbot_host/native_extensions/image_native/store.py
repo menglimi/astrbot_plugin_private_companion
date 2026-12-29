@@ -274,6 +274,34 @@ class ImageStore:
             db.execute("UPDATE operations SET state='succeeded',receipt=?,error='',updated=? WHERE id=?", (document(receipt), time.time(), operation_id))
             return self._decode(db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone())
 
+    @staticmethod
+    def _verified_metadata(scope: str, artifact_id: str, row) -> dict:
+        metadata = json.loads(row["metadata"])
+        receipt = metadata["operation_receipt"]
+        descriptor = {key: value for key, value in metadata.items() if key != "operation_receipt"}
+        if (descriptor not in receipt.get("artifacts", ()) or metadata["artifact_id"] != artifact_id
+                or metadata["scope_key"] != scope or metadata["operation_id"] != row["operation_id"]):
+            raise NativeImageError("image_artifact_metadata_corrupt")
+        if (fingerprint({key: value for key, value in receipt.items() if key != "fingerprint"})
+                != receipt["fingerprint"] or json.loads(row["receipt"]) != receipt):
+            raise NativeImageError("image_receipt_corrupt")
+        return metadata
+
+    def completed_artifacts(self, scope: str, *, origin_key: str, limit: int) -> list[dict]:
+        """One bounded join, without selecting image bytes, generation prompts or source tickets."""
+        if type(limit) is not int or not 1 <= limit <= 100 or not isinstance(origin_key, str) or not origin_key:
+            raise NativeImageError("invalid_artifact_query")
+        with self.read_db() as db:
+            self._current(db)
+            rows = db.execute("""
+                SELECT a.id, a.metadata, a.operation_id, o.receipt, o.updated
+                FROM operations o JOIN artifacts a ON a.operation_id=o.id AND a.scope=o.scope
+                WHERE o.scope=? AND o.state='succeeded' AND json_extract(a.metadata,'$.origin_key')=?
+                ORDER BY o.updated DESC, o.id, a.ordinal LIMIT ?
+            """, (scope, origin_key, limit)).fetchall()
+            return [{**self._verified_metadata(scope, row["id"], row), "completed_at": row["updated"]}
+                    for row in rows]
+
     def artifact(self, scope: str, artifact_id: str, *, load_content=True) -> tuple[dict, bytes]:
         with self.read_db() as db:
             self._current(db)

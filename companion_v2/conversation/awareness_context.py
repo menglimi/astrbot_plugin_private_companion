@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 from companion_v2.execution.models import TaskError, encode
@@ -50,15 +50,15 @@ def _valid_recent(item) -> bool:
             and type(item["group_id"]) is str and len(item["group_id"]) <= 256
             and type(item["topic"]) is str and 1 <= len(item["topic"]) <= MAX_TOPIC_CHARS
             and type(item["peers"]) is int and 0 <= item["peers"] <= 64
-            and _iso(item["at"]))
+            and _activity_time(item["at"]) is not None)
 
 
-def _iso(value) -> bool:
+def _activity_time(value) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(value)
     except (TypeError, ValueError):
-        return False
-    return parsed.tzinfo is not None
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _valid_continuity(item) -> bool:
@@ -85,7 +85,7 @@ def _valid_payload(payload, context) -> bool:
         if type(activity) is not list or len(activity) > MAX_ITEMS:
             return False
         for item in activity:
-            if type(item) is not dict or set(item) != {"at"} or not _iso(item["at"]):
+            if type(item) is not dict or set(item) != {"at"} or _activity_time(item["at"]) is None:
                 return False
         return bool(payload.get("private_contact") or activity or transitioned)
     if context.scope.kind is not ScopeKind.PRIVATE:
@@ -105,7 +105,7 @@ def _valid_payload(payload, context) -> bool:
         if (type(item) is not dict or set(item) != {"at", "topic"}
                 or type(item["at"]) is not str or not 1 <= len(item["at"]) <= MAX_CHARS
                 or type(item["topic"]) is not str or not 1 <= len(item["topic"]) <= MAX_TOPIC_CHARS
-                or not _iso(item["at"])):
+                or _activity_time(item["at"]) is None):
             return False
     peer_replies = payload.get("peer_replies")
     if peer_replies is not None and (type(peer_replies) is not int or not 0 <= peer_replies <= 64):
@@ -136,33 +136,37 @@ def _apply_budget(payload, *, max_items, max_chars):
               if isinstance(value, list) else value)
         for key, value in payload.items()
     }
-    for list_key in ("recent_group_activity", "cross_group_activity"):
+    activity_keys = ("recent_group_activity", "cross_group_activity", "recent_together_activity")
+    for list_key in activity_keys:
         if list_key in trimmed and isinstance(trimmed[list_key], list):
-            if len(trimmed[list_key]) > max_items:
-                trimmed[list_key] = trimmed[list_key][:max_items]
+            # Activity lists are chronological. Keep the most recent entries.
+            limit = min(max_items, MAX_TOGETHER_ITEMS) if list_key == "recent_together_activity" else max_items
+            trimmed[list_key] = trimmed[list_key][-limit:] if limit > 0 else []
             if not trimmed[list_key]:
                 trimmed.pop(list_key, None)
     if not trimmed:
         return None
     while trimmed and len(encode(trimmed)) > max_chars:
-        shrunk = False
-        for list_key in ("recent_group_activity", "cross_group_activity", "recent_together_activity"):
+        # The oldest item can be in any activity list, including a Together
+        # room that predates every visible group message.
+        oldest = {}
+        for list_key in activity_keys:
             items = trimmed.get(list_key)
             if isinstance(items, list) and items:
-                items.pop()
-                if not items:
-                    trimmed.pop(list_key, None)
-                shrunk = True
-                break
-        if shrunk:
+                at = items[0].get("at") if isinstance(items[0], dict) else None
+                oldest[list_key] = _activity_time(at) or datetime.min.replace(tzinfo=timezone.utc)
+        if oldest:
+            list_key = min(oldest, key=oldest.get)
+            trimmed[list_key].pop(0)
+            if not trimmed[list_key]:
+                trimmed.pop(list_key)
             continue
         for drop_key in ("continuity", "attention", "peer_replies", "peer_repliers",
                          "recent_window_transition", "private_contact"):
             if drop_key in trimmed:
-                trimmed.pop(drop_key, None)
-                shrunk = True
+                trimmed.pop(drop_key)
                 break
-        if not shrunk:
+        else:
             return None
     return trimmed or None
 
@@ -178,7 +182,7 @@ class ConversationAwarenessContext:
         if item_limit == 0 or char_limit == 0:
             return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": None}
         payload = self.service.snapshot(context, at, current_text=current_text, input_at=input_at)
-        if payload is not None and (item_limit < MAX_ITEMS or char_limit < MAX_PAYLOAD_CHARS):
+        if payload is not None:
             payload = _apply_budget(payload, max_items=item_limit, max_chars=char_limit)
         return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": payload}
 

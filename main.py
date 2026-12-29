@@ -519,10 +519,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         log. Anything outside this plugin's targets, any disabled feature and
         any deliberate silence is recorded at most in the bounded ledger.
         """
+        event_ref = event_ref or uuid4().hex
+        if code in SILENT_SEND_DENIAL_CODES:
+            return event_ref
+        if event is not None:
+            getter = getattr(event, "get_extra", None)
+            state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            prepared = state.get("prepared") if isinstance(state, dict) else None
+            if self._skip_group_observation_for_prepared(prepared, event):
+                return event_ref
         if channel is None:
             kind = getattr(getattr(getattr(event, "message_obj", None), "type", None), "value", None)
             channel = "private" if kind == "FriendMessage" else "group" if kind == "GroupMessage" else "unknown"
-        event_ref = event_ref or uuid4().hex
         runtime = getattr(self.staging, "runtime", None)
         if runtime is not None:
             try:
@@ -2550,13 +2558,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             pass
         result = await self.staging.observe_group_early(event)
         if result is not None and result.failure is None:
-            try:
-                target = self.staging.target_for_event(event)
-                processor = getattr(self.staging, "process_relay_group_presence", None)
-                if callable(processor):
-                    await processor(event, target, result.unwrap())
-            except Exception:
-                logger.warning("[CompanionV2] 延迟跨群转述触发失败", exc_info=True)
+            from .astrbot_host.group_scope_resolver import get_frozen_group_decision
+            early_decision = get_frozen_group_decision(event)
+            if early_decision is None or (
+                not early_decision.lightweight_presentation_only
+                and early_decision.persist_in_group_directory
+            ):
+                try:
+                    target = self.staging.target_for_event(event)
+                    processor = getattr(self.staging, "process_relay_group_presence", None)
+                    if callable(processor):
+                        await processor(event, target, result.unwrap())
+                except Exception:
+                    logger.warning("[CompanionV2] 延迟跨群转述触发失败", exc_info=True)
         if result is not None and result.failure is not None:
             # Unconfigured routes and attachment-only messages are normal
             # fall-through cases.  Unexpected failures are useful for the
@@ -2656,9 +2670,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         def note_core_send_denied(current, error):
             reason = getattr(error, "code", type(error).__name__)
             self._finish_private_followup_event(event, reason=reason or "send_denied")
-            self._record_no_reply(event, "core_reply_send_denied", origin_key=origin_key,
-                                  channel=channel, event_ref=event_ref, stage="delivery",
-                                  turn=event_ref, code=reason)
+            if reason not in SILENT_SEND_DENIAL_CODES and not self._skip_group_observation_for_prepared(current, event):
+                self._record_no_reply(event, "core_reply_send_denied", origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="delivery",
+                                      turn=event_ref, code=reason)
             hint = CORE_REPLY_SEND_DENIAL_HINTS.get(
                 reason, "发送前复核未通过，这条已生成的回复没有发出")
             if reason in SILENT_SEND_DENIAL_CODES:
@@ -2676,6 +2691,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             courtesy = getattr(session, "group_courtesy", None)
             if courtesy is not None:
                 courtesy.note_sent(event)
+            if self._skip_group_observation_for_prepared(current, event):
+                return
             observer = getattr(session, "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
@@ -2683,6 +2700,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         def observe_core_delivery(stage):
             if stage == "finished":
                 finish_core_reply_telemetry(event)
+                self._release_ephemeral_turn_when_delivery_done(event, prepared)
             else:
                 observe_core_reply_delivery(event, stage)
                 if stage in {"started", "stream_started", "returned"}:
@@ -2695,6 +2713,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         def finish_core_reply_end():
             application = getattr(current_session(), "application", None)
             observe_native_reply_presence(application, prepared, "finished")
+            self._release_ephemeral_turn_when_delivery_done(event, prepared)
 
         def release_followups_on_recall(aborted_event):
             self._finish_private_followup_event(aborted_event, reason="recall_aborted")
@@ -2752,13 +2771,24 @@ class PrivateCompanionV2StagingPlugin(Star):
             message = await prepare_core_reply_voice_message(
                 event, current, message,
                 renderer=getattr(session, "voice", None),
-                delivery=getattr(session, "voice_delivery", None),
+                delivery=(
+                    None
+                    if self._skip_group_observation_for_prepared(current, event)
+                    else getattr(session, "voice_delivery", None)
+                ),
                 authorize=authorize,
                 segment_index=segment_index,
                 segment_count=segment_count,
             )
             return prepare_core_reply_outbound_message(
                 event, current, message, segment_index=segment_index)
+
+        def resolve_core_voice_runtime():
+            session = current_session()
+            return {
+                "renderer": getattr(session, "voice", None),
+                "delivery": getattr(session, "voice_delivery", None),
+            }
 
         def submit_core_media(work):
             session = current_session()
@@ -2770,6 +2800,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 raise RuntimeError("shared host session is not running")
             return work()
 
+        skip_group_obs = self._skip_group_observation_for_prepared(prepared, event)
         application = getattr(current_session(), "application", None)
         return {
             **connection_callbacks,
@@ -2781,7 +2812,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_recall_abort": release_followups_on_recall,
             "has_surviving_followups": has_surviving_followups,
             "prepare_send": prepare_core_voice,
-            "media_submit": submit_core_media,
+            "voice_runtime_resolver": resolve_core_voice_runtime,
+            "media_submit": None if skip_group_obs else submit_core_media,
             "application": application,
             "astrbot_context": getattr(self, "context", None),
         }
@@ -2794,6 +2826,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         prepared = state.get("prepared")
         if not isinstance(prepared, Mapping):
             return False
+        if prepared.get("lightweight_presentation_only") is True:
+            # Lightweight admin_split_voice turns keep their zero-DB-write
+            # authorize/prepare_send callbacks and must never be overwritten
+            # with full SQLite-backed delivery callbacks.
+            return True
         try:
             target = self.staging.target_for_event(event)
         except Exception:
@@ -2880,7 +2917,10 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
                                priority=COMPANION_INTAKE_PRIORITY)
     async def receive_companion_message(self, event: AstrMessageEvent):
-        if _is_host_wakeup_event(event) or is_notice_event(event):
+        if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
+            return
+        if is_notice_event(event):
             return
         competing = competing_command_handler(event, own_module=__name__)
         if competing is not None:
@@ -2900,6 +2940,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _should_skip_hijacked_external_stt(event):
             logger.debug("[CompanionV2] 外部 hear_voice/gemini_stt 已接管本轮语音回复，跳过重复受理")
             return
+        if getattr(getattr(getattr(event, "message_obj", None), "type", None), "value", None) == "GroupMessage":
+            resolver = getattr(self.staging, "resolve_group_capability_for_event", None)
+            if callable(resolver):
+                try:
+                    await resolver(event)
+                except Exception:
+                    from .astrbot_host.group_scope_resolver import (
+                        freeze_unmanaged_group_decision,
+                        get_frozen_group_decision,
+                    )
+                    if get_frozen_group_decision(event) is None:
+                        freeze_unmanaged_group_decision(self.staging, event)
         if not self.staging.claims(event):
             # 不是本插件的目标：这条消息从来没有进入它的预期范围，回复与否都不是
             # 它的失败，既不写台账也不出日志——平台日志不该被别人的群消息刷屏。
@@ -2944,6 +2996,92 @@ class PrivateCompanionV2StagingPlugin(Star):
         origin_key = self._origin_key_for_event(event)
         kind = getattr(getattr(getattr(event, "message_obj", None), "type", None), "value", None)
         channel = "private" if kind == "FriendMessage" else "group" if kind == "GroupMessage" else "unknown"
+        from .astrbot_host.group_scope_resolver import get_frozen_group_decision
+        group_decision = get_frozen_group_decision(event) if channel == "group" else None
+        if channel == "group" and getattr(target, "ephemeral", False) and group_decision is None:
+            from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+            install_unmanaged_protocol_floor(event)
+            return
+        if channel == "group" and group_decision is not None and group_decision.lightweight_presentation_only:
+            # Zero-DB-write lightweight presentation path (admin_split_voice):
+            # inherits role segmentation + voice + cleanup without touching
+            # identity/grant/lurking/directory tables.
+            lw_prep = getattr(self.staging, "prepare_lightweight_group_presentation", None)
+            lw_result = (
+                await lw_prep(event, target, decision=group_decision)
+                if callable(lw_prep)
+                else None
+            )
+            if lw_result is None or lw_result.failure is not None:
+                from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+                freezer = getattr(self.staging, "freeze_unmanaged_group_decision", None)
+                if callable(freezer):
+                    freezer(event)
+                else:
+                    from .astrbot_host.group_scope_resolver import freeze_unmanaged_group_decision
+                    freeze_unmanaged_group_decision(self.staging, event)
+                install_unmanaged_protocol_floor(event)
+                return
+            mark_managed_turn(event, channel=channel, event_ref=event_ref)
+            lw_prepared = dict(lw_result.unwrap())
+            lw_prepared["event_ref"] = event_ref
+            lw_prepared["origin_key"] = origin_key
+
+            async def _authorize_lightweight(current):
+                auth_fn = getattr(self.staging, "authorize_lightweight_group_presentation", None)
+                if callable(auth_fn):
+                    return await auth_fn(event, target, current, decision=group_decision)
+                from .astrbot_host.group_scope_resolver import (
+                    authorize_lightweight_group_presentation,
+                )
+                return await authorize_lightweight_group_presentation(
+                    self.staging, event, target, current, decision=group_decision
+                )
+
+            async def _prepare_lightweight_send(current, message, authorize, segment_index, segment_count):
+                from .astrbot_host.core_reply_voice import prepare_core_reply_voice_message
+                from .astrbot_host.core_reply_outbound import prepare_core_reply_outbound_message
+                session = getattr(self.staging, "session", None)
+                if group_decision.allow_voice:
+                    message = await prepare_core_reply_voice_message(
+                        event, current, message,
+                        renderer=getattr(session, "voice", None),
+                        delivery=None,
+                        authorize=authorize,
+                        segment_index=segment_index,
+                        segment_count=segment_count,
+                    )
+                return prepare_core_reply_outbound_message(
+                    event, current, message, segment_index=segment_index
+                )
+
+            def _finish_lightweight_reply_end():
+                restore_core_reply_event(event)
+
+            def _assert_lightweight_connection_current():
+                session = getattr(self.staging, "session", None)
+                if session is None:
+                    raise TaskError("host_not_running", "the shared host is not running")
+                session.assert_connection_current(lw_prepared)
+
+            prepare_core_reply_event(
+                event,
+                lw_prepared,
+                owner=self._core_reply_owner_token(),
+                authorize=_authorize_lightweight,
+                on_reply_end=_finish_lightweight_reply_end,
+                prepare_send=_prepare_lightweight_send,
+                assert_connection_current=_assert_lightweight_connection_current,
+                application=getattr(getattr(self.staging, "session", None), "application", None),
+                astrbot_context=getattr(self.staging, "context", None),
+            )
+            prepare_core_reply_segmentation(event)
+            prepare_core_reply_streaming_boundary(event)
+            # Ensure AstrBot's ProcessStage invokes the LLM even when OneBot omits
+            # Reply.sender_id on an admin quote-reply to a bot message.
+            event.is_wake = True
+            event.is_at_or_wake_command = True
+            return
         if channel != "unknown":
             # This turn belongs to a conversation the plugin serves, even when V2
             # later declines it and AstrBot's own pipeline writes the reply. The
@@ -3283,7 +3421,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 group_route = None
             group_sender = group_route.sender_id if group_route is not None else ""
-            if not event_has_forward and not event_requires_media_serialization(event):
+            skip_nonwl_debounce = group_decision is not None and not group_decision.allow_unsolicited_admission
+            if not skip_nonwl_debounce and not event_has_forward and not event_requires_media_serialization(event):
                 followup_guard = getattr(self, "_core_followup_guard", None)
                 if followup_guard is not None:
                     folded = followup_guard.fold_same_speaker_group_followup(
@@ -3294,8 +3433,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if folded is not None:
                         suppress_default_reply(event)
                         return
-            group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
-            if group_debounce_cfg is not None and not group_debounce_cfg.active:
+            group_debounce_cfg = (
+                None if skip_nonwl_debounce
+                else await self._resolve_group_debounce_settings(event, target)
+            )
+            if skip_nonwl_debounce:
+                pass
+            elif group_debounce_cfg is not None and not group_debounce_cfg.active:
                 existing_group_debounce = getattr(self, "_group_debounce", None)
                 if existing_group_debounce is not None and group_target:
                     existing_group_debounce.flush_target(group_target)
@@ -3521,7 +3665,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                             bool(group_admission.get("mentioned")))
                 return
             if (group_admission.get("mentioned")
-                    or (group_admission.get("trigger_facts") or {}).get("quoted_bot")):
+                    or (group_admission.get("trigger_facts") or {}).get("quoted_bot")
+                    or group_admission.get("reason") == "quoted_reply"):
                 self._core_reply_followup_guard().record_group_turn(event)
             image_cache = getattr(self, "_recent_bare_image_cache_store", None)
             if image_cache is not None:
@@ -4025,7 +4170,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             if (channel == "group" and group_admission is not None and group_admission.get("reason") == "repeat"
                     and not suppress_reply):
                 suppress_default_reply(event)
-                self._observe_session(event)
+                if not self._skip_session_directory_for_event(prepared, event):
+                    self._observe_session(event)
                 try:
                     result = await self.staging.receive_group_repeat(event, group_admission, prepared=prepared)
                     if result.failure is not None:
@@ -4081,19 +4227,25 @@ class PrivateCompanionV2StagingPlugin(Star):
             prepare_core_reply_event(
                 event, prepared, owner=self._core_reply_owner_token(),
                 **delivery_callbacks)
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
-            media = getattr(observer, "media", None)
-            if callable(media):
-                try:
-                    media(event, prepared, collection_only=True)
-                except TypeError:
+            observer = None
+            if not self._skip_group_observation_for_prepared(prepared, event):
+                observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+                media = getattr(observer, "media", None)
+                if callable(media):
                     try:
-                        media(event, prepared)
+                        media(event, prepared, collection_only=True)
+                    except TypeError:
+                        try:
+                            media(event, prepared)
+                        except Exception:
+                            pass
                     except Exception:
                         pass
-                except Exception:
-                    pass
-            if channel == "group" and group_admission is not None:
+            if (
+                channel == "group"
+                and group_admission is not None
+                and not self._skip_group_observation_for_prepared(prepared, event)
+            ):
                 application = getattr(getattr(self.staging, "session", None), "application", None)
                 participation = getattr(getattr(application, "tools", None), "group_participation", None)
                 if participation is not None:
@@ -4102,7 +4254,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                         reason=group_admission.get("reason", ""), mentioned=group_admission.get("mentioned", False),
                         submit=delivery_callbacks.get("media_submit"))
             prepare_core_reply_segmentation(event)
-            self._observe_session(event)
+            if not self._skip_session_directory_for_event(prepared, event):
+                self._observe_session(event)
             if suppress_reply:
                 self._finish_private_followup_event(event, reason="suppressed")
                 self._finish_private_turn_lifecycle(event)
@@ -4124,8 +4277,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 observe_core_reply_suppressed(event, prepared, application=application,
                     submit=getattr(observer, "submit", None), now=self.staging.now)
                 self._observe_core_phase(prepared, "completed")
-                self._record_no_reply(event, reason_code, origin_key=origin_key,
-                    channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
+                if not self._skip_group_observation_for_prepared(prepared, event):
+                    self._record_no_reply(event, reason_code, origin_key=origin_key,
+                        channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
                 restore_core_reply_event(event)
                 if decision.get("suppress_reply"):
                     if channel == "group" and action == "silent" and not prepared.get("debounced_inputs"):
@@ -4333,10 +4487,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             raise
         finally:
             if not handoff_to_llm:
+                session = getattr(self.staging, "session", None)
+                rel = getattr(session, "release_ephemeral_turn_for_prepared", None)
+                if callable(rel) and isinstance(prepared, dict):
+                    rel(prepared)
                 from .astrbot_host.core_reply_steering import finish_steering_turn
                 finish_steering_turn(
                     event,
-                    coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
+                    coordinator=getattr(session, "reply_steering", None),
                 )
         logger.info("[CompanionV2] 交由 AstrBot 核心回复管线 event_ref=%s channel=%s",
                     event_ref, channel)
@@ -4464,18 +4622,28 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_waiting_llm_request(priority=-1000000)
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
             from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
             install_unmanaged_protocol_floor(event)
+        from .astrbot_host.group_scope_resolver import get_frozen_group_decision
         from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
 
         observe_core_waiting_llm_request(event, now=self.staging.now)
         application = getattr(getattr(self.staging, "session", None), "application", None)
-        await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
-                                       core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
-                                       laya_service=self._laya_service_for_event(event),
-                                       semantic_service=getattr(application, "semantics", None))
+        claimed = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not None
+        frozen_group_decision = get_frozen_group_decision(event)
+        if (
+            not claimed
+            or frozen_group_decision is None
+            or not frozen_group_decision.claim_turn
+            or frozen_group_decision.allow_reactions_and_stickers
+        ):
+            await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
+                                           core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
+                                           laya_service=self._laya_service_for_event(event),
+                                           semantic_service=getattr(application, "semantics", None))
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:
@@ -4488,6 +4656,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_request(priority=250000)
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         # The built-in empty-mention handler can reach this hook before companion intake.
         native_bare_mention = prefer_group_mention_continuation(event, req)
@@ -4515,22 +4684,64 @@ class PrivateCompanionV2StagingPlugin(Star):
         if not internal_report:
             if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
                 abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
-                self._finish_private_followup_event(event, reason=abort_reason)
-                self._finish_private_turn_lifecycle(event)
-                suppress_recalled_turn_history(event, req=req)
-                unregister_active_core_reply(event)
+                self._cleanup_aborted_core_request(
+                    event, state.get("prepared"), reason=abort_reason, req=req, suppress_history=True
+                )
                 return
             self._adopt_core_reply_delivery(event)
             # Drain follow-ups collected before on_llm_request while keeping the
             # window open until all async preparation gathers below complete.
             self._call_apply_private_follow_ups(event, req, close_window=False)
-            await self._localize_event_followup_images(event, req)
+            try:
+                await self._localize_event_followup_images(event, req)
+            except asyncio.CancelledError:
+                self._cleanup_cancelled_core_request(event, state, req)
+                raise
         prepared = state.get("prepared")
+        if isinstance(prepared, dict) and prepared.get("lightweight_presentation_only") is True:
+            try:
+                lw_auth = state.get("authorize")
+                if callable(lw_auth):
+                    try:
+                        lw_auth_res = await lw_auth(prepared)
+                    except Exception:
+                        lw_auth_res = None
+                    if lw_auth_res is None or getattr(lw_auth_res, "failure", None) is not None:
+                        from .astrbot_host.core_reply_tool_guard import clear_managed_turn
+                        from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+                        freezer = getattr(self.staging, "freeze_unmanaged_group_decision", None)
+                        if callable(freezer):
+                            freezer(event)
+                        else:
+                            from .astrbot_host.group_scope_resolver import freeze_unmanaged_group_decision
+                            freeze_unmanaged_group_decision(self.staging, event)
+                        restore_core_reply_event(event)
+                        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, None)
+                        clear_managed_turn(event)
+                        install_unmanaged_protocol_floor(event)
+                        return
+                state["_active_provider_request"] = req
+                from .astrbot_host.core_reply_segmentation import segmentation_instruction
+                seg_instruction = segmentation_instruction(event, request=req)
+                if seg_instruction:
+                    current_sp = getattr(req, "system_prompt", "") or ""
+                    if seg_instruction not in current_sp:
+                        req.system_prompt = (
+                            f"{current_sp.rstrip()}\n\n{seg_instruction}"
+                            if current_sp.strip() else seg_instruction
+                        )
+                    state["_lightweight_segmentation_instruction"] = seg_instruction
+                inject_core_reply_prompt(event, req)
+                inject_core_turn_notes(event, req)
+                mark_core_reply_inflight(event)
+                return
+            except asyncio.CancelledError:
+                restore_core_reply_event(event)
+                raise
         if state.get("recall_aborted"):
-            self._finish_private_followup_event(event, reason="recall_aborted")
-            self._finish_private_turn_lifecycle(event)
-            suppress_recalled_turn_history(event, req=req)
-            unregister_active_core_reply(event)
+            self._cleanup_aborted_core_request(
+                event, prepared, reason="recall_aborted", req=req, suppress_history=True
+            )
             return
         try:
             try:
@@ -4546,14 +4757,37 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event_ref = prepared.get("event_ref") if isinstance(prepared, dict) else None
                 origin_key = prepared.get("origin_key") if isinstance(prepared, dict) else None
                 channel = prepared.get("channel") if isinstance(prepared, dict) else None
+                self._observe_core_phase(prepared, "failed")
+                finish_core_reply_presence(event, force=True)
+                finish_core_reply_tracking(event, log_completion=False)
                 self._finish_private_followup_event(
                     event, reason=code or "authorization_denied")
                 self._finish_private_turn_lifecycle(event)
-                self._record_no_reply(event, "core_reply_authorization_changed", origin_key=origin_key,
-                                      channel=channel, event_ref=event_ref, stage="model_request",
-                                      turn=event_ref, code=code or "authorization_denied")
+                if code not in SILENT_SEND_DENIAL_CODES:
+                    self._record_no_reply(event, "core_reply_authorization_changed", origin_key=origin_key,
+                                          channel=channel, event_ref=event_ref, stage="model_request",
+                                          turn=event_ref, code=code or "authorization_denied")
+                else:
+                    logger.info("[CompanionV2] 核心回复请求前静默跳过 event_ref=%s code=%s",
+                                event_ref, code)
+                # Mid-turn revocation of admin_full_companion intentionally stops the
+                # partially prepared turn via suppress_recalled_turn_history rather
+                # than falling through to an unmanaged reply, while still installing
+                # the unmanaged protocol floor as defense-in-depth.
                 suppress_recalled_turn_history(event, req=req)
-                unregister_active_core_reply(event)
+                restore_core_reply_event(event)
+                if code == "host_group_target_required":
+                    from .astrbot_host.core_reply_tool_guard import clear_managed_turn
+                    from .astrbot_host.protocol_floor_guard import install_unmanaged_protocol_floor
+                    freezer = getattr(self.staging, "freeze_unmanaged_group_decision", None)
+                    if callable(freezer):
+                        freezer(event)
+                    else:
+                        from .astrbot_host.group_scope_resolver import freeze_unmanaged_group_decision
+                        freeze_unmanaged_group_decision(self.staging, event)
+                    event.set_extra(CORE_REPLY_CONTEXT_EXTRA, None)
+                    clear_managed_turn(event)
+                    install_unmanaged_protocol_floor(event)
                 return
             state["_active_provider_request"] = req
             with measure_core_preparation(event, "prompt_injection", now=self.staging.now):
@@ -4640,13 +4874,51 @@ class PrivateCompanionV2StagingPlugin(Star):
                         await self._attach_group_bare_image(event, req, prepared, application)
                     except Exception as error:
                         logger.debug("[CompanionV2] 群聊近期裸图候选注入跳过 error_type=%s", type(error).__name__)
+                if application is not None and not self._skip_group_observation_for_prepared(prepared, event):
+                    try:
+                        from .astrbot_host.group_vision_runtime import (
+                            attach_recent_unquoted_group_images_to_request,
+                            emit_companion_image_observations,
+                        )
+                        from companion_v2.conversation.participation import group_participation_settings
+                        ctx = prepared.get("context")
+                        ev_id = str(prepared.get("event_id") or "")
+                        gp_vision_settings = (
+                            await asyncio.to_thread(group_participation_settings, application.runtime, ctx)
+                            if ctx is not None
+                            else {}
+                        )
+                        if gp_vision_settings.get("group_vision_caption_mode", "off") != "off":
+                            self._ensure_vision_cep_bridge(application)
+                            unquoted_assets = await attach_recent_unquoted_group_images_to_request(
+                                application,
+                                ctx,
+                                event,
+                                req,
+                                at=self.staging.now(),
+                                exclude_message_ids=(ev_id,) if ev_id else (),
+                            )
+                            await emit_companion_image_observations(
+                                application,
+                                ctx,
+                                event,
+                                req,
+                                extra_assets=unquoted_assets,
+                                settings=gp_vision_settings,
+                                native_context=getattr(self.staging, "context", None),
+                                controller=self.staging,
+                            )
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊视觉观测与近期未引用图片桥接跳过 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
             inject_functional_command_instruction(
                 event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,
                 application=application,
                 context=prepared.get("context") if isinstance(prepared, dict) else None)
+            skip_group_obs = self._skip_group_observation_for_prepared(prepared, event)
+            obs_submit = None if skip_group_obs else getattr(observer, "submit", None)
             with measure_core_preparation(event, "send_tool_injection", now=self.staging.now):
-                inject_core_reply_send_tool(event, req, submit=getattr(observer, "submit", None))
+                inject_core_reply_send_tool(event, req, submit=obs_submit)
             # Refresh debounced inputs accumulated during async prep before perception reads them.
             self._call_apply_private_follow_ups(event, req, close_window=False)
             await self._localize_event_followup_images(event, req)
@@ -4660,21 +4932,32 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
-            if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event):
+            if (application is not None and not skip_group_obs and isinstance(prepared, dict)
+                    and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event)):
                 try:
+                    from .astrbot_host.core_reply_outbound import start_core_reply_rich_send_orchestrator
+                    start_core_reply_rich_send_orchestrator(event, req, application=application)
+                except Exception as error:
+                    logger.debug("[CompanionV2] 并行富媒体编排器启动跳过 error_type=%s", type(error).__name__)
+                try:
+                    raw_fg_system = getattr(req, "system_prompt", None)
+                    fg_system = raw_fg_system if isinstance(raw_fg_system, str) and raw_fg_system.strip() else ""
+                    stable_inst = prepared.get("stable_prompt_instruction")
+                    if isinstance(stable_inst, str) and stable_inst.strip() and stable_inst.strip() not in fg_system:
+                        fg_system = f"{fg_system.rstrip()}\n\n{stable_inst.strip()}" if fg_system else stable_inst.strip()
                     await application.proactive.record_foreground_prefix(
                         prepared.get("context"),
                         role_instruction=prepared.get("instruction"),
-                        submit=getattr(observer, "submit", None),
+                        system_prompt=fg_system or prepared.get("instruction"),
+                        submit=obs_submit,
                     )
                 except Exception as error:
                     logger.debug("[CompanionV2] 前台缓存前缀记录跳过 error_type=%s", type(error).__name__)
             if is_soft_barge_in_aborted(event) or is_steering_aborted(event):
                 abort_reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "steering_aborted"
-                self._finish_private_followup_event(event, reason=abort_reason)
-                self._finish_private_turn_lifecycle(event)
-                suppress_recalled_turn_history(event, req=req)
-                unregister_active_core_reply(event)
+                self._cleanup_aborted_core_request(
+                    event, prepared, reason=abort_reason, req=req, suppress_history=True
+                )
                 return
             # Close and drain the follow-up window AFTER all async prep awaits and
             # strictly BEFORE inject_core_reply_forwards so forwards arriving or
@@ -4682,11 +4965,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._call_apply_private_follow_ups(event, req, close_window=True)
             await self._localize_event_followup_images(event, req)
             await prepare_and_inject_core_reply_forwards(event, req, prepared=prepared)
-            if application is not None:
+            if application is not None and not skip_group_obs:
                 try:
                     with measure_core_preparation(event, "telemetry_capture", now=self.staging.now):
                         prepare_core_reply_telemetry(event, req, application=application,
-                            submit=getattr(observer, "submit", None), now=self.staging.now)
+                            submit=obs_submit, now=self.staging.now)
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
             from .astrbot_host.core_reply_perception import is_group_banter_zero_tool_mode
@@ -4711,13 +4994,35 @@ class PrivateCompanionV2StagingPlugin(Star):
             if lifecycle is not None:
                 lifecycle.mark_llm_pre_first_token(event)
         except asyncio.CancelledError:
-            reason = "soft_barge_in" if is_soft_barge_in_aborted(event) else "request_cancelled"
-            self._finish_private_followup_event(event, reason=reason)
-            self._finish_private_turn_lifecycle(event)
-            if is_soft_barge_in_aborted(event) or (isinstance(state, dict) and state.get("recall_aborted")):
-                suppress_recalled_turn_history(event, req=req)
-                unregister_active_core_reply(event)
+            self._cleanup_cancelled_core_request(event, state, req)
             raise
+
+    def _cleanup_cancelled_core_request(self, event, state, req):
+        interrupted = is_soft_barge_in_aborted(event)
+        self._cleanup_aborted_core_request(
+            event, state.get("prepared"), reason="soft_barge_in" if interrupted else "request_cancelled",
+            req=req, suppress_history=bool(interrupted or state.get("recall_aborted")),
+        )
+
+    def _cleanup_aborted_core_request(
+        self,
+        event,
+        prepared,
+        *,
+        reason: str,
+        req=None,
+        suppress_history: bool = True,
+    ) -> None:
+        """Release inflight, steering, ephemeral-lease, and event-wrap state on pre-LLM abort/cancel."""
+        if isinstance(prepared, dict):
+            self._observe_core_phase(prepared, "failed")
+        finish_core_reply_presence(event, force=True)
+        finish_core_reply_tracking(event, log_completion=False)
+        self._finish_private_followup_event(event, reason=reason)
+        self._finish_private_turn_lifecycle(event)
+        if suppress_history:
+            suppress_recalled_turn_history(event, req=req)
+        restore_core_reply_event(event)
 
     @staticmethod
     def _append_core_reply_video_frames(parts, videos, *, start_number=1):
@@ -4830,10 +5135,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )).mark_as_temp())
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
-                    neutralize_video_placeholder(
-                        placeholder_obj.part,
-                        f"[视频 {label} 超出配置限制未发送：{outcome.error_reason}]",
-                    )
+                    err_code = getattr(outcome, "error_code", "")
+                    if err_code == "host_video_limit" or (
+                        not err_code
+                        and any(token in outcome.error_reason for token in ("超过上限", "预算", "超限"))
+                    ):
+                        rejected_note = f"[视频 {label} 超出配置限制未发送：{outcome.error_reason}]"
+                    else:
+                        rejected_note = f"[视频 {label} 容器校验未通过，未发送：{outcome.error_reason}]"
+                    neutralize_video_placeholder(placeholder_obj.part, rejected_note)
                 continue
 
             decoded_video = None
@@ -5265,6 +5575,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
+            self._install_host_wakeup_protocol_floor(event)
             return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
@@ -5350,8 +5661,58 @@ class PrivateCompanionV2StagingPlugin(Star):
                 unregister_active_core_reply(event)
             if getattr(response, "role", None) == "assistant":
                 self._observe_core_phase(prepared, "completed")
+                # Release ephemeral group leases here ONLY when RespondStage will not
+                # deliver (suppressed turn or empty non-sendable response). Active
+                # deliveries release in finish_core_reply_end / after_message_sent
+                # (deferring to _post_delivery_task when whole-reply voice/stickers run).
+                stream_active = bool(isinstance(state, dict) and state.get("_presence_stream_active"))
+                response_sendable = (
+                    is_core_sendable_message(getattr(response, "completion_text", ""))
+                    or is_core_sendable_message(getattr(response, "result_chain", None))
+                )
+                reaction_state = state.get("_reaction_reply") if isinstance(state, dict) else None
+                has_pending_reaction = bool(
+                    isinstance(reaction_state, dict)
+                    and reaction_state.get("enabled")
+                    and reaction_state.get("intent")
+                    and not reaction_state.get("attempted")
+                )
+                voice_authored = state.get("_voice_authored") if isinstance(state, dict) else None
+                has_pending_voice = bool(
+                    isinstance(voice_authored, dict)
+                    and voice_authored.get("spans")
+                    and len(voice_authored.get("used") or ()) < len(voice_authored.get("spans") or ())
+                )
+                post_delivery_task = state.get("_post_delivery_task") if isinstance(state, dict) else None
+                has_pending_tail = bool(
+                    post_delivery_task is not None
+                    and callable(getattr(post_delivery_task, "done", None))
+                    and not post_delivery_task.done()
+                )
+                has_pending_deferred_delivery = (
+                    has_pending_reaction or has_pending_voice or has_pending_tail
+                )
+                no_pending_delivery = bool(isinstance(state, dict) and state.get("_presence_no_delivery"))
+                if turn_suppressed:
+                    if not stream_active:
+                        if isinstance(state, dict):
+                            state["_presence_no_delivery"] = True
+                        restore_core_reply_event(event)
+                        self._release_ephemeral_turn_when_delivery_done(event, prepared, force=True)
+                elif (not response_sendable or no_pending_delivery) and not stream_active and not has_pending_deferred_delivery:
+                    if isinstance(state, dict):
+                        state["_presence_no_delivery"] = True
+                    restore_core_reply_event(event)
+                    self._release_ephemeral_turn_when_delivery_done(event, prepared)
             else:
                 self._observe_core_failure(event)
+                stream_active = bool(isinstance(state, dict) and state.get("_presence_stream_active"))
+                if not stream_active:
+                    if isinstance(state, dict):
+                        state["_presence_no_delivery"] = True
+                        state["_turn_delivery_closed"] = True
+                    restore_core_reply_event(event)
+                    self._release_ephemeral_turn_when_delivery_done(event, prepared, force=True)
             # Empty/error results can end the runner without a final send hook.
             # A subsequent native delivery reopens the observation phase itself.
             finish_core_reply_tracking(event, log_completion=False)
@@ -5442,6 +5803,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                 runtime.attach_persistent_cas(cas_dir)
         return runtime
 
+    def _ensure_vision_cep_bridge(self, application) -> None:
+        """Lazily bind CEP v2 ``vision.caption.lookup`` / ``vision.caption.ready`` once per app."""
+        if application is None:
+            return
+        from .astrbot_host.group_vision_runtime import ensure_vision_cep_bridge
+
+        ensure_vision_cep_bridge(getattr(self, "context", None), application)
+
     # Keep tool order canonical here without mutating req.contexts in place;
     # outbound history sanitization and opt-in completed-turn compaction run as a
     # read-only wire projection on the active runner so AstrBot 4.30 emits zero
@@ -5450,22 +5819,49 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
-        from .astrbot_host.core_reply_wire_projection import attach_core_reply_wire_compaction
+        from .astrbot_host.core_reply_wire_projection import (
+            attach_core_reply_wire_compaction,
+            ensure_foreground_begin_dialogs_system_prompt,
+        )
         from .astrbot_host.settings import parse_runtime_compaction_settings
+        ensure_foreground_begin_dialogs_system_prompt(req)
+        core_state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_pre = core_state_pre.get("prepared") if isinstance(core_state_pre, dict) else None
+        skip_compaction = self._skip_group_observation_for_prepared(prepared_pre, event)
         compaction = parse_runtime_compaction_settings(getattr(self, "config", None), strict=False)
         attach_core_reply_wire_compaction(
             event,
             req,
-            config=compaction,
-            runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
+            config=None if skip_compaction else compaction,
+            runtime=(self._wire_compaction_runtime() if (compaction.any_enabled and not skip_compaction) else None),
         )
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        # Community coexistence: strip overlapping AstrBot built-in group_icl
+        # <system_reminder> in Zone C after extracting any unique [Image: ...] captions.
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
+        if (isinstance(prepared_req, dict) and prepared_req.get("channel") == "group"
+                and not self._skip_group_observation_for_prepared(prepared_req, event)):
+            try:
+                app_ref = getattr(getattr(self.staging, "session", None), "application", None)
+                ctx_ref = prepared_req.get("context")
+                dedupe_enabled = False
+                if app_ref is not None and ctx_ref is not None:
+                    from companion_v2.conversation.participation import group_participation_settings
+                    gp_vals = await asyncio.to_thread(group_participation_settings, app_ref.runtime, ctx_ref)
+                    dedupe_enabled = bool(
+                        gp_vals.get("group_lurking_history_enabled", False)
+                        and gp_vals.get("group_lurking_dedupe_host_icl", True)
+                    )
+                if dedupe_enabled:
+                    from .astrbot_host.group_vision_runtime import dedupe_host_group_icl_parts
+                    dedupe_host_group_icl_parts(req, application=app_ref, context=ctx_ref, enabled=True)
+            except Exception:
+                pass
         # Only expose trailing <pc_meta> boundary:"push"|"harassment" on private
         # turns when anti-harassment is actually enabled AND the speaker is not
         # an exempt admin / AuthorizationTier.CORE owner.
-        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
         if isinstance(prepared_req, dict) and prepared_req.get("channel") == "private":
             raw_sys = getattr(req, "system_prompt", None)
             if isinstance(raw_sys, str) and "boundary" in raw_sys:
@@ -5568,8 +5964,61 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._kv_prefix_drift_guard = guard
         return guard
 
+    async def _capture_reactive_proactive_prefix(self, event: AstrMessageEvent, req):
+        """Read-only post-stabilization reactive prefix capture for private turns."""
+        getter = getattr(event, "get_extra", None)
+        core_state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        if not isinstance(core_state, dict) or core_state.get("_active_provider_request") is not req:
+            return
+        if (core_state.get("recall_aborted")
+                or is_soft_barge_in_aborted(event)
+                or is_steering_aborted(event)):
+            return
+        prepared = core_state.get("prepared")
+        if not isinstance(prepared, dict) or prepared.get("channel") != "private":
+            return
+        session = getattr(getattr(self, "staging", None), "session", None)
+        application = getattr(session, "application", None)
+        if application is None or getattr(application, "proactive", None) is None:
+            return
+        observer = getattr(session, "core_reply_observations", None)
+        try:
+            target_ctx = prepared.get("context")
+            enabled, tz_name = await application.proactive.reactive_prefix_capture_options(target_ctx)
+            if not enabled:
+                return
+            from .astrbot_host.reactive_prefix_capture import (
+                capture_foreground_reactive_prefix,
+                resolve_foreground_provider_id,
+            )
+            native_context = (
+                getattr(getattr(self, "staging", None), "context", None)
+                or getattr(self, "context", None)
+            )
+            active_provider_id = await resolve_foreground_provider_id(
+                req, prepared, event=event, native_context=native_context,
+            )
+            reactive_payload = capture_foreground_reactive_prefix(
+                req,
+                prepared,
+                event=event,
+                native_context=native_context,
+                provider_id=active_provider_id,
+            )
+            if reactive_payload is not None:
+                await application.proactive.record_reactive_prefix(
+                    target_ctx,
+                    **reactive_payload,
+                    submit=getattr(observer, "submit", None),
+                    timezone_name=tz_name,
+                    skip_enabled_check=True,
+                )
+        except Exception as error:
+            logger.debug("[CompanionV2] 前台续写前缀快照捕获跳过 error_type=%s", type(error).__name__)
+
     # Purely read-only observation after every request hook (including third-party
-    # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
+    # hooks, CORE/admin boundary stripping, presentation finalization, and canonical
+    # tool sorting). Never mutates req.
     @filter.on_llm_request(priority=-1000005)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
@@ -5578,12 +6027,16 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.dsh.provenance import is_internal
             if is_internal(event):
                 return
+        except Exception:
+            pass
+        try:
             from .astrbot_host.kv_prefix_drift_guard import observe_core_request_kv_prefix_drift
             staging_now = getattr(getattr(self, "staging", None), "now", None)
             clock = (lambda: staging_now().astimezone()) if callable(staging_now) else None
             observe_core_request_kv_prefix_drift(self._kv_prefix_guard(), event, req, now=clock)
         except Exception:
             pass
+        await self._capture_reactive_proactive_prefix(event, req)
 
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
     @filter.on_agent_begin(priority=-1000002)
@@ -5597,6 +6050,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
+        from .astrbot_host.core_reply_history_guard import parse_keep_recent_reasoning_turns
         from .astrbot_host.core_reply_media import parse_layered_image_budget_policy
         from .astrbot_host.core_reply_thinking_recovery import parse_thinking_recovery_policy
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
@@ -5609,9 +6063,16 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         compaction = parse_runtime_compaction_settings(raw_config, strict=False)
         trim_signed = isinstance(raw_config, dict) and raw_config.get("trim_signed_historical_reasoning") is True
+        keep_recent_reasoning_turns = (
+            parse_keep_recent_reasoning_turns(raw_config.get("keep_recent_reasoning_turns", 0))
+            if isinstance(raw_config, dict)
+            else 0
+        )
         layered_image_budget = parse_layered_image_budget_policy(raw_config, strict=False)
         thinking_recovery = parse_thinking_recovery_policy(raw_config, strict=False)
         core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_runner = core_state.get("prepared") if isinstance(core_state, dict) else None
+        skip_runner_compaction = self._skip_group_observation_for_prepared(prepared_runner, event)
         if isinstance(core_state, dict):
             core_state["_thinking_recovery_policy"] = thinking_recovery
         if install_core_reply_wire_projection(
@@ -5619,15 +6080,21 @@ class PrivateCompanionV2StagingPlugin(Star):
             run_context,
             trim_historical_reasoning=trim_historical_reasoning,
             trim_signed_historical_reasoning=trim_signed,
-            config=compaction,
-            compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
+            keep_recent_reasoning_turns=keep_recent_reasoning_turns,
+            config=None if skip_runner_compaction else compaction,
+            compaction_runtime=(
+                self._wire_compaction_runtime()
+                if (compaction.any_enabled and not skip_runner_compaction)
+                else None
+            ),
             layered_image_budget=layered_image_budget,
             thinking_recovery=thinking_recovery,
         ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
         repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning,
-                                   trim_signed_historical_reasoning=trim_signed)
+                                   trim_signed_historical_reasoning=trim_signed,
+                                   keep_recent_reasoning_turns=keep_recent_reasoning_turns)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
@@ -5686,6 +6153,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s send_attempted=%s send_state=%s",
                             event_ref, send_attempted, send_state)
                 if (send_state in {"unknown", "not_started"} and isinstance(prepared, dict)
+                        and not self._skip_group_observation_for_prepared(prepared, event)
                         and not is_soft_barge_in_aborted(event)
                         and not is_steering_aborted(event)
                         and not state.get("_text_presentation_removed")
@@ -5696,14 +6164,56 @@ class PrivateCompanionV2StagingPlugin(Star):
                         channel=prepared.get("channel"), event_ref=event_ref,
                         stage="delivery", turn=event_ref)
         finally:
+            try:
+                self._release_ephemeral_turn_when_delivery_done(event)
+            except Exception:
+                pass
             finish_steering_turn(
                 event,
                 coordinator=getattr(getattr(self.staging, "session", None), "reply_steering", None),
             )
 
+    @staticmethod
+    def _install_host_wakeup_protocol_floor(event: AstrMessageEvent) -> None:
+        """Install only the outbound protocol floor on host wakeup turns without claiming them."""
+        try:
+            from .astrbot_host.wakeup_protocol_floor import install_wakeup_protocol_floor
+            install_wakeup_protocol_floor(event)
+        except Exception:
+            pass
+
+    def _enforce_host_wakeup_protocol_floor(self, event: AstrMessageEvent) -> None:
+        """Keep wakeup isolation while stripping any leaked companion protocol tags before delivery."""
+        self._install_host_wakeup_protocol_floor(event)
+        try:
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            if result is None:
+                return
+            from .astrbot_host.wakeup_protocol_floor import sanitize_wakeup_result_chain
+            stripped = 0
+            for owner in (result, getattr(result, "result_chain", None)):
+                stripped += sanitize_wakeup_result_chain(owner)
+            if stripped:
+                logger.info("[CompanionV2] 唤醒外发边界清理内部标签 chars=%d", stripped)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sanitize_host_wakeup_response(response) -> None:
+        """Purify internal companion tags from wakeup LLM responses before history persistence."""
+        try:
+            from .astrbot_host.wakeup_protocol_floor import sanitize_wakeup_llm_response
+            stripped = sanitize_wakeup_llm_response(response)
+            if stripped:
+                logger.info("[CompanionV2] 唤醒回复历史边界清理内部标签 chars=%d", stripped)
+        except Exception:
+            pass
+
     @filter.on_decorating_result(priority=-1000000)
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
+            self._enforce_host_wakeup_protocol_floor(event)
             return
         if group_courtesy_reason(event) and managed_turn(event) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
             getter = getattr(event, "get_result", None)
@@ -5730,7 +6240,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             result = getter() if callable(getter) else None
             from companion_v2.conversation.protocol_floor import strip_unhandled_companion_protocols
             from companion_v2.conversation.text_processing import strip_internal_expression_protocol
+            from .astrbot_host.group_scope_resolver import get_frozen_group_decision
             unmanaged_event = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None
+            guard_decision = get_frozen_group_decision(event)
             # Both the sendable chain and the provider chain can carry the raw
             # model text; strip every plain part of each so a result assembled
             # after the response observer still cannot leak the protocol.
@@ -5748,6 +6260,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 allow_voice=False,
                                 allow_reply_target=False,
                             )
+                        elif guard_decision is not None and (
+                            not guard_decision.allow_segmentation
+                            or not guard_decision.allow_voice
+                            or not guard_decision.allow_companion_prompt_and_tools
+                        ):
+                            cleaned = strip_unhandled_companion_protocols(
+                                text,
+                                allow_split=guard_decision.allow_segmentation,
+                                allow_voice=guard_decision.allow_voice,
+                                allow_reply_target=guard_decision.allow_companion_prompt_and_tools,
+                            )
                         else:
                             cleaned = strip_internal_expression_protocol(text)
                         if cleaned != text:
@@ -5759,6 +6282,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.info("[CompanionV2] 外发边界清理内部标签 chars=%d", stripped)
         except Exception:
             pass
+        from .astrbot_host.core_reply import _is_core_reply_result, is_core_reply_delivery_closed
+        if not _is_core_reply_result(event) or is_core_reply_delivery_closed(event):
+            return
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        if isinstance(core_state, dict) and core_state.get("_presence_no_delivery"):
+            core_state["_presence_no_delivery"] = False
         self._adopt_core_reply_delivery(event)
         activate_core_reply_delivery_guard(event)
         activate_core_reply_tracking(event)
@@ -5802,14 +6331,132 @@ class PrivateCompanionV2StagingPlugin(Star):
         visible = capture_core_voice_message(event, MessageChain(chain=list(result.chain)))
         if should_drop_native_tool_response(event, visible):
             result.chain.clear()
+            state["_turn_delivery_closed"] = True
+            restore_core_reply_event(event)
+            self._release_ephemeral_turn_when_delivery_done(event, state.get("prepared"), force=True)
+
+    @staticmethod
+    def _skip_session_directory_for_event(prepared, event=None) -> bool:
+        """Skip session_directory.json persistence for non-whitelisted admin bypass turns."""
+        if isinstance(prepared, Mapping):
+            if prepared.get("lightweight_presentation_only") is True:
+                return True
+            decision = prepared.get("group_capability_decision")
+            if (
+                decision is not None
+                and getattr(decision, "is_admin_bypass", False)
+                and not getattr(decision, "persist_in_group_directory", True)
+            ):
+                return True
+        if event is not None:
+            from .astrbot_host.group_scope_resolver import get_frozen_group_decision
+            frozen = get_frozen_group_decision(event)
+            if frozen is not None and (
+                frozen.lightweight_presentation_only
+                or (frozen.is_admin_bypass and not frozen.persist_in_group_directory)
+            ):
+                return True
+        return False
 
     def _observe_session(self, event: AstrMessageEvent) -> None:
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+        prepared = state.get("prepared") if isinstance(state, dict) else None
+        if self._skip_session_directory_for_event(prepared, event):
+            return
         try:
             self.staging.session_topology.schedule_observe(event)
         except Exception:
             logger.warning("[CompanionV2] 会话目录更新失败", exc_info=True)
 
+    @staticmethod
+    def _skip_group_observation_for_prepared(prepared, event=None) -> bool:
+        if isinstance(prepared, Mapping):
+            if prepared.get("lightweight_presentation_only") is True:
+                return True
+            decision = prepared.get("group_capability_decision")
+            if decision is not None and not getattr(decision, "persist_in_group_directory", True):
+                return True
+        if event is not None:
+            from .astrbot_host.group_scope_resolver import get_frozen_group_decision
+            frozen = get_frozen_group_decision(event)
+            if frozen is not None and (
+                frozen.lightweight_presentation_only or not frozen.persist_in_group_directory
+            ):
+                return True
+        return False
+
+    def _release_ephemeral_turn_when_delivery_done(self, event, prepared=None, *, force: bool = False) -> None:
+        """Idempotently release an ephemeral group turn lease once delivery and any tail task finish."""
+        state = (
+            event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if event is not None and callable(getattr(event, "get_extra", None))
+            else None
+        )
+        if prepared is None and isinstance(state, dict):
+            prepared = state.get("prepared")
+        if not isinstance(prepared, dict) or prepared.get("_ephemeral_turn_released"):
+            return
+        if prepared.get("_ephemeral_route_key") is None:
+            return
+        if not force and isinstance(state, dict) and (
+            state.get("_presence_agent_running") or state.get("_presence_stream_active")
+        ):
+            return
+        session = getattr(self.staging, "session", None)
+        rel = getattr(session, "release_ephemeral_turn_for_prepared", None)
+        if not callable(rel):
+            return
+        tail = state.get("_post_delivery_task") if isinstance(state, dict) else None
+        if tail is not None and callable(getattr(tail, "done", None)) and not tail.done():
+            if isinstance(state, dict) and state.get("_ephemeral_tail_release_task") is not tail:
+                state["_ephemeral_tail_release_task"] = tail
+                try:
+                    tail.add_done_callback(
+                        lambda _t, _ev=event, _prep=prepared: self._release_ephemeral_turn_when_delivery_done(
+                            _ev, _prep
+                        )
+                    )
+                except Exception:
+                    rel(prepared)
+            return
+        try:
+            rel(prepared)
+        except Exception:
+            pass
+
     def _observe_core_phase(self, prepared, state):
+        if self._skip_group_observation_for_prepared(prepared):
+            if isinstance(prepared, Mapping) and state in ("completed", "failed", "absorbed"):
+                session = getattr(self.staging, "session", None)
+                context = prepared.get("context")
+                runtime = getattr(session, "runtime", None) or getattr(self.staging, "runtime", None)
+                if context is not None and runtime is not None:
+                    try:
+                        from companion_v2.conversation.native_turns import end_inflight_turn
+                        end_inflight_turn(runtime, context.key, prepared.get("turn_id"), role_owner=context)
+                    except Exception:
+                        pass
+                steering_handle = prepared.get("steering_handle")
+                if steering_handle is not None:
+                    try:
+                        coordinator = getattr(session, "reply_steering", None)
+                        if coordinator is not None and callable(getattr(coordinator, "finish_turn", None)):
+                            coordinator.finish_turn(steering_handle.session_key, handle=steering_handle)
+                        elif callable(getattr(steering_handle, "mark_completed", None)):
+                            steering_handle.mark_completed()
+                        else:
+                            from .astrbot_host.core_reply_steering import finish_steering_turn
+                            finish_steering_turn(steering_handle, coordinator=coordinator)
+                    except Exception:
+                        pass
+                if state in ("failed", "absorbed"):
+                    release_ephem = getattr(session, "release_ephemeral_turn_for_prepared", None)
+                    if callable(release_ephem):
+                        try:
+                            release_ephem(prepared)
+                        except Exception:
+                            pass
+            return
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         phase = getattr(observer, "phase", None)
         if isinstance(prepared, dict) and callable(phase):
@@ -5837,7 +6484,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         fallbacks do NOT fire. When ``trailing_meta.present`` is False, the
         deferred regex fallback runs cleanly post-LLM.
         """
-        if not isinstance(prepared_meta, dict):
+        if not isinstance(prepared_meta, dict) or self._skip_group_observation_for_prepared(prepared_meta):
             return
         session = getattr(self.staging, "session", None)
         observer = getattr(session, "core_reply_observations", None)
@@ -5941,6 +6588,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
         if _is_host_wakeup_event(event):
+            self._sanitize_host_wakeup_response(response)
             return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
@@ -5975,6 +6623,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             remember_core_voice_instructions(event, raw_text)
             _, trailing_meta = extract_trailing_meta(raw_text)
             state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            prepared_pre = None
             if isinstance(state_pre, dict):
                 state_pre["_trailing_meta"] = trailing_meta
                 prepared_pre = state_pre.get("prepared")
@@ -5985,14 +6634,31 @@ class PrivateCompanionV2StagingPlugin(Star):
             # Strip invisible tags before reaction/voice/history observers run so
             # extract_reply_intent cannot swallow them before capture and no tag
             # ever leaks into voice capture, native history, or observer.output.
+            from .astrbot_host.group_scope_resolver import get_frozen_group_decision
             unmanaged_turn = not isinstance(state_pre, dict)
-            if unmanaged_turn:
+            pre_decision = (
+                (prepared_pre.get("group_capability_decision") if isinstance(prepared_pre, Mapping) else None)
+                or get_frozen_group_decision(event)
+            )
+            strip_partial_protocols = (
+                not unmanaged_turn
+                and pre_decision is not None
+                and (
+                    not pre_decision.allow_segmentation
+                    or not pre_decision.allow_voice
+                    or not pre_decision.allow_companion_prompt_and_tools
+                )
+            )
+            if unmanaged_turn or strip_partial_protocols:
                 from companion_v2.conversation.protocol_floor import strip_unhandled_companion_protocols
+                allow_split = False if unmanaged_turn else pre_decision.allow_segmentation
+                allow_voice = False if unmanaged_turn else pre_decision.allow_voice
+                allow_reply_target = False if unmanaged_turn else pre_decision.allow_companion_prompt_and_tools
                 stripped_text = strip_unhandled_companion_protocols(
                     orig_completion,
-                    allow_split=False,
-                    allow_voice=False,
-                    allow_reply_target=False,
+                    allow_split=allow_split,
+                    allow_voice=allow_voice,
+                    allow_reply_target=allow_reply_target,
                 )
             else:
                 stripped_text = strip_boundary_flag_protocol(
@@ -6002,12 +6668,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 response.completion_text = stripped_text
             for part in chain_parts:
                 if type(getattr(part, "text", None)) is str:
-                    if unmanaged_turn:
+                    if unmanaged_turn or strip_partial_protocols:
                         cleaned_part = strip_unhandled_companion_protocols(
                             part.text,
-                            allow_split=False,
-                            allow_voice=False,
-                            allow_reply_target=False,
+                            allow_split=allow_split,
+                            allow_voice=allow_voice,
+                            allow_reply_target=allow_reply_target,
                         )
                     else:
                         cleaned_part = strip_boundary_flag_protocol(
@@ -6061,8 +6727,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                             )
                         except Exception:
                             pass
-                self._finalize_trailing_user_feedback(prepared_meta, trailing_meta)
-                if trailing_meta.room_hint is not None:
+                skip_group_meta = self._skip_group_observation_for_prepared(prepared_meta, event)
+                if not skip_group_meta:
+                    self._finalize_trailing_user_feedback(prepared_meta, trailing_meta)
+                if trailing_meta.room_hint is not None and not skip_group_meta:
                     try:
                         from .astrbot_host.external_ownership import dispatch_room_hint
                         runtime = getattr(self.staging, "runtime", None)
@@ -6112,8 +6780,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             prepared = state.get("prepared") if isinstance(state, dict) else None
             observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
             if observer is not None and isinstance(prepared, dict):
-                observer.output(prepared, getattr(response, "completion_text", "") or "")
-            self._observe_session(event)
+                group_decision = prepared.get("group_capability_decision")
+                skip_observation = (
+                    prepared.get("lightweight_presentation_only") is True
+                    or prepared.get("context") is None
+                    or (
+                        group_decision is not None
+                        and not getattr(group_decision, "persist_in_group_directory", True)
+                    )
+                )
+                if not skip_observation:
+                    observer.output(prepared, getattr(response, "completion_text", "") or "")
+            if not self._skip_session_directory_for_event(prepared, event):
+                self._observe_session(event)
 
     @filter.on_decorating_result(priority=-999999)
     async def observe_companion_native_presentation(self, event: AstrMessageEvent):

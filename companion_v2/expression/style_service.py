@@ -404,6 +404,13 @@ DETERMINISTIC_FAILURES = frozenset({
     "host_provider_changed", "model_not_started", "staging_provider_missing",
     "expression_model_profile_exceeded", "host_model_limit_input", "host_model_limit_output",
 })
+# Startup / hot-reload provider errors are transient lifecycle states rather
+# than immutable material-content failures: keep a short TTL within the current
+# process so we avoid tight retry loops, but NEVER permanently blacklist a batch
+# across restarts or after the TTL elapses.
+TRANSIENT_STOP_CODES = frozenset({"model_not_started", "host_provider_changed"})
+TRANSIENT_STOP_TTL_SECONDS = 300
+_STYLE_SERVICE_BOOT_ID = digest(["style_service_boot", str(id(object())), str(perf_counter())])[:16]
 CEILING_REFUSAL_CODES = frozenset({
     "model_output_limit",
     "expression_model_profile_exceeded",
@@ -415,6 +422,7 @@ CEILING_REFUSAL_CODES = frozenset({
 # The manual "learn now" path clears it: an operator who just changed the value
 # must be able to try again without waiting for a new sample set.
 STOP_PREFIX = "role.expression.learn.stop.v1:"
+RETRY_EXHAUSTED_CODE = "expression_retry_exhausted"
 
 # The duration each phase is reported under. The model phase reports ``wait_ms``
 # because what it measures is the wait for the provider, not the stage's name.
@@ -966,14 +974,21 @@ class ExpressionStyleService:
         scheduler would spend the next epoch's model call to be told the same
         thing again. New samples are a different request key, and the manual
         "learn now" path clears the row, so an operator who just edited the
-        value does not have to wait for new material. Writing it is best effort:
-        an audit note must never replace the failure it describes.
+        value does not have to wait for new material. Transient startup/provider
+        lifecycle codes (``TRANSIENT_STOP_CODES``) carry a boot identifier and
+        timestamp so they auto-expire after ``TRANSIENT_STOP_TTL_SECONDS`` or
+        on any restart. Writing it is best effort: an audit note must never
+        replace the failure it describes.
         """
+        payload = {"code": code}
+        if code in TRANSIENT_STOP_CODES:
+            payload["recorded_at"] = stamp(self.tasks.now())
+            payload["boot_id"] = _STYLE_SERVICE_BOOT_ID
         try:
             with self.runtime.transaction() as connection:
                 connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-                    (self._stop_key(request_key), encode({"code": code})))
+                    (self._stop_key(request_key), encode(payload)))
         except Exception as error:
             logger.warning("[CompanionV2] 表达学习确定性失败记录未能写入 code=%s error_type=%s",
                            code, type(error).__name__)
@@ -986,13 +1001,29 @@ class ExpressionStyleService:
             return None
         try:
             value = json.loads(row["value"])
-            if type(value) is not dict or set(value) != {"code"} or type(value["code"]) is not str:
+            if (type(value) is not dict
+                    or not set(value).issubset({"code", "recorded_at", "boot_id"})
+                    or "code" not in value
+                    or type(value["code"]) is not str):
                 raise ValueError
         except (TypeError, ValueError):
             logger.warning("[CompanionV2] 表达学习确定性失败记录无法读取，按可重试处理 request=%s",
                            request_key[:12])
             return None
-        return value["code"]
+        code = value["code"]
+        if code in TRANSIENT_STOP_CODES:
+            boot_id = value.get("boot_id")
+            recorded_raw = value.get("recorded_at")
+            if boot_id != _STYLE_SERVICE_BOOT_ID or not isinstance(recorded_raw, str):
+                return None
+            try:
+                recorded_at = datetime.fromisoformat(recorded_raw)
+                now = self.tasks.now()
+                if (now - recorded_at).total_seconds() >= TRANSIENT_STOP_TTL_SECONDS:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        return code
 
     def _clear_stop(self, request_key):
         """Forget the refusal so one explicit attempt may run this batch again."""
@@ -1039,7 +1070,7 @@ class ExpressionStyleService:
             return True
         return not self._lease_expired(receipt, at, epoch)
 
-    def _claim_attempt(self, context, request_key, job, at):
+    def _claim_attempt(self, context, request_key, job, at, *, allow_manual_retry=False):
         """Which attempt epoch may run these samples, or why none may.
 
         Only a ``completed`` receipt means the batch is learned. An ``accepted``
@@ -1067,14 +1098,27 @@ class ExpressionStyleService:
         # same comparison. The manual "learn now" path clears the record first.
         stopped = self._stopped_code(request_key)
         if stopped is not None:
+            if stopped == RETRY_EXHAUSTED_CODE:
+                logger.debug(
+                    "[CompanionV2] 表达学习跳过已终止重试耗尽素材 task=%s material=%s mode=%s epoch=%s",
+                    identifier,
+                    str(job.get("material_hash") or "")[:12],
+                    getattr(job.get("policy"), "learning_mode", "unknown"),
+                    epoch,
+                )
+                return epoch, identifier, {"state": "retry_exhausted",
+                                           "code": RETRY_EXHAUSTED_CODE,
+                                           "task_id": identifier, "epoch": epoch,
+                                           "retry_limit": MAX_RETRY_EPOCHS}
             self._note_stopped(identifier, job, epoch, stopped)
             return epoch, identifier, {"state": "failed", "code": stopped,
                                        "task_id": identifier, "epoch": epoch, "retry": "no"}
         if receipt.is_success:
-            if epoch >= MAX_RETRY_EPOCHS:
+            if epoch >= MAX_RETRY_EPOCHS and not allow_manual_retry:
+                self._write_stop(request_key, RETRY_EXHAUSTED_CODE)
                 self._note_retry_exhausted(identifier, job, receipt.value, epoch)
                 return epoch, identifier, {"state": "retry_exhausted",
-                                           "code": "expression_retry_exhausted",
+                                           "code": RETRY_EXHAUSTED_CODE,
                                            "task_id": identifier, "epoch": epoch,
                                            "retry_limit": MAX_RETRY_EPOCHS}
             epoch += 1
@@ -1364,7 +1408,7 @@ class ExpressionStyleService:
             raise TaskError("expression_sample_changed", "selected learning members changed")
         return True
 
-    async def run(self, context, instruction, *, prepared=None):
+    async def run(self, context, instruction, *, prepared=None, manual=False):
         """Learn one material batch, retrying a cut-off round once.
 
         ``prepared`` is set by that bounded retry: the exact batch this window
@@ -1394,7 +1438,9 @@ class ExpressionStyleService:
             # a caller already holds a write: the read, the decision and the write
             # must stay in one atomic step, so do not move the claim outside it.
             try:
-                epoch, identifier, skipped = self._claim_attempt(context, request_key, job, at)
+                epoch, identifier, skipped = self._claim_attempt(
+                    context, request_key, job, at, allow_manual_retry=manual
+                )
             except TaskError as error:
                 if error.code != "expression_lease_invalid":
                     raise
@@ -1474,6 +1520,8 @@ class ExpressionStyleService:
                 report["code"] = result.failure_code
             if stopped:
                 self._write_stop(request_key, stopped)
+            elif getattr(result.task, "state", None) != "succeeded" and epoch >= MAX_RETRY_EPOCHS and degraded is None:
+                self._write_stop(request_key, RETRY_EXHAUSTED_CODE)
             if observation.get("trimmed_rules"):
                 report["trimmed_rules"] = observation["trimmed_rules"]
                 report["trim_reason"] = observation.get("trim_reason")
@@ -2578,6 +2626,43 @@ class ExpressionStyleService:
                                                      else timedelta(seconds=60))
             self._note_held_once(context.key, identifier, job, receipt, epoch=epoch, at=at)
             return False
+        request_key = digest([work_key, job["material_hash"], job["policy"].learning_mode])
+        stopped = self._stopped_code(request_key)
+        try:
+            current_epoch = self._lease_epoch(request_key)
+        except TaskError as error:
+            if error.code != "expression_lease_invalid":
+                raise
+            current_epoch = None
+        if stopped is not None and current_epoch is not None:
+            stopped_id = self._attempt_identifier(context, request_key, current_epoch)
+            terminal_result = (
+                {"state": "retry_exhausted", "code": RETRY_EXHAUSTED_CODE,
+                 "task_id": stopped_id, "epoch": current_epoch, "retry_limit": MAX_RETRY_EPOCHS}
+                if stopped == RETRY_EXHAUSTED_CODE
+                else {"state": "failed", "code": stopped, "task_id": stopped_id,
+                      "epoch": current_epoch, "retry": "no"}
+            )
+            with self._lock():
+                self.results[work_key] = terminal_result
+                self.next_checks[context.key] = at + timedelta(minutes=scan_minutes)
+            return False
+        if current_epoch is not None and current_epoch >= MAX_RETRY_EPOCHS:
+            exhausted_id = self._attempt_identifier(context, request_key, current_epoch)
+            exhausted_receipt = self.operations.get(exhausted_id)
+            if exhausted_receipt.is_success:
+                self._write_stop(request_key, RETRY_EXHAUSTED_CODE)
+                self._note_retry_exhausted(exhausted_id, job, exhausted_receipt.value, current_epoch)
+                with self._lock():
+                    self.results[work_key] = {
+                        "state": "retry_exhausted",
+                        "code": RETRY_EXHAUSTED_CODE,
+                        "task_id": exhausted_id,
+                        "epoch": current_epoch,
+                        "retry_limit": MAX_RETRY_EPOCHS,
+                    }
+                    self.next_checks[context.key] = at + timedelta(minutes=scan_minutes)
+                return False
         with self._lock():
             self.next_checks[context.key] = at + timedelta(seconds=60)
         if self._pending_launch is not None:
@@ -2667,9 +2752,11 @@ class ExpressionStyleService:
         # it must not outlive the edit they probably just made: the automatic scan
         # honours the record, an explicit "learn now" is the way out of it.
         request_key = digest([work_key, job["material_hash"], job["policy"].learning_mode])
-        if self._stopped_code(request_key) is not None:
-            logger.info("[CompanionV2] 表达学习按手动请求清除确定性失败记录 material=%s mode=%s request=%s",
-                        str(job.get("material_hash") or "")[:12], job["policy"].learning_mode, request_key[:12])
+        stopped_code = self._stopped_code(request_key)
+        if stopped_code is not None:
+            logger.info("[CompanionV2] 表达学习按手动请求清除停止记录 code=%s material=%s mode=%s request=%s",
+                        stopped_code, str(job.get("material_hash") or "")[:12],
+                        job["policy"].learning_mode, request_key[:12])
             self._clear_stop(request_key)
         return None, (work_key, context, instruction)
 
@@ -2681,7 +2768,7 @@ class ExpressionStyleService:
             worker = self.workers.get(work_key)
             if worker is not None and not worker.done():
                 return {"state": "running"}
-            worker = asyncio.create_task(self.run(context, instruction),
+            worker = asyncio.create_task(self.run(context, instruction, manual=True),
                                          name="companion:expression-learn")
             self.workers[work_key] = worker
         worker.add_done_callback(lambda done: self.app.notify())

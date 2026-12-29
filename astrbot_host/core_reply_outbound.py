@@ -1,11 +1,13 @@
 """Apply captured V2 group reply decorations at AstrBot's send boundary."""
 
+import asyncio
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
 import re
 import time
+from typing import Any
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
@@ -34,7 +36,7 @@ from companion_v2.expression.sticker_aesthetic_gate import (
     filter_aesthetically_aligned_borrowed_stickers,
 )
 from companion_v2.foundation.refs import ScopeKind
-from .core_reply import sent_core_text
+from .core_reply import CORE_REPLY_CONTEXT_EXTRA, sent_core_text
 from .core_reply_presentation import CONTROL_TYPES
 
 
@@ -93,23 +95,90 @@ class GroupScrollDistanceTracker:
         self._history_limit = max(16, int(history_limit))
         self._seqs: OrderedDict[str, int] = OrderedDict()
         self._history: dict[str, deque[tuple[int, str, bool]]] = {}
+        self._snippets: dict[str, deque[dict[str, Any]]] = {}
+        self._message_seqs: dict[str, OrderedDict[str, int]] = {}
 
-    def observe_message(self, group_key: str, *, sender_id: str = "", is_bot: bool = False) -> int:
+    def observe_message(
+        self,
+        group_key: str,
+        *,
+        message_id: str = "",
+        sender_id: str = "",
+        is_bot: bool = False,
+        now=None,
+        text: str = "",
+        display_name: str = "",
+    ) -> int:
         key = str(group_key or "").strip()
         if not key:
             return 0
+        mid = str(message_id or "").strip()
+        msg_map = self._message_seqs.get(key)
+        if msg_map is None:
+            msg_map = OrderedDict()
+            self._message_seqs[key] = msg_map
+        if mid and mid in msg_map:
+            return msg_map[mid]
         seq = self._seqs.get(key, 0) + 1
         self._seqs[key] = seq
         self._seqs.move_to_end(key)
+        if mid:
+            msg_map[mid] = seq
+            if len(msg_map) > self._history_limit:
+                msg_map.popitem(last=False)
         history = self._history.get(key)
         if history is None:
             history = deque(maxlen=self._history_limit)
             self._history[key] = history
         history.append((seq, str(sender_id or "").strip(), bool(is_bot)))
+        snippets = self._snippets.get(key)
+        if snippets is None:
+            snippets = deque(maxlen=self._history_limit)
+            self._snippets[key] = snippets
+        clean_text = " ".join(str(text or "").split()).strip()[:240]
+        clean_name = " ".join(str(display_name or "").split()).strip()[:48]
+        ts = time.monotonic() if now is None else now
+        snippets.append(
+            {
+                "seq": seq,
+                "speaker_id": str(sender_id or "").strip(),
+                "display_name": clean_name,
+                "text": clean_text,
+                "is_bot": bool(is_bot),
+                "monotonic_ts": float(ts) if isinstance(ts, (int, float)) else time.monotonic(),
+            }
+        )
         while len(self._seqs) > self._max_groups:
             evicted_key, _ = self._seqs.popitem(last=False)
             self._history.pop(evicted_key, None)
+            self._snippets.pop(evicted_key, None)
+            self._message_seqs.pop(evicted_key, None)
         return seq
+
+    def new_human_messages_since(
+        self,
+        group_key: str,
+        *,
+        inbound_seq: int,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return bounded non-bot messages observed strictly after ``inbound_seq``."""
+        key = str(group_key or "").strip()
+        if not key or inbound_seq <= 0:
+            return []
+        snippets = self._snippets.get(key)
+        if not snippets:
+            return []
+        out = [
+            {
+                "speaker_id": item["speaker_id"],
+                "display_name": item["display_name"] or item["speaker_id"],
+                "text": item["text"],
+            }
+            for item in snippets
+            if item["seq"] > inbound_seq and not item["is_bot"] and item["text"]
+        ]
+        return out[-max(1, int(limit)):]
 
     def current_seq(self, group_key: str) -> int:
         key = str(group_key or "").strip()
@@ -152,9 +221,263 @@ class GroupScrollDistanceTracker:
     def clear(self) -> None:
         self._seqs.clear()
         self._history.clear()
+        self._snippets.clear()
+        self._message_seqs.clear()
 
 
 _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
+
+from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
+
+_SAME_TARGET_REPLY_TRACKER = _SameTargetReplyTracker()
+
+
+def _extract_rich_send_media_source(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, Mapping):
+        candidates = (
+            entry.get("file_path"),
+            entry.get("path"),
+            entry.get("url"),
+            entry.get("file"),
+        )
+    else:
+        candidates = (
+            getattr(entry, "file_path", ""),
+            getattr(entry, "url", ""),
+            getattr(entry, "path", ""),
+            getattr(entry, "file", ""),
+        )
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _resolve_rich_send_image(ref: str, mapping: Any) -> Image | None:
+    if not isinstance(mapping, Mapping):
+        return None
+    entry = mapping.get(ref)
+    if entry is None:
+        return None
+    if isinstance(entry, Image):
+        return entry
+    path = _extract_rich_send_media_source(entry)
+    if not path:
+        return None
+    if path.startswith(("http://", "https://")):
+        return Image.fromURL(path)
+    return Image.fromFileSystem(path)
+
+
+def _is_rich_send_orchestrator_enabled(prepared: Mapping[str, Any] | None) -> bool:
+    if not isinstance(prepared, Mapping):
+        return False
+    outbound = prepared.get("outbound_settings")
+    if isinstance(outbound, Mapping) and outbound.get("rich_send_orchestrator_enabled") is True:
+        return True
+    pres = prepared.get("presentation_settings")
+    if isinstance(pres, Mapping) and pres.get("rich_send_orchestrator_enabled") is True:
+        return True
+    return False
+
+
+def start_core_reply_rich_send_orchestrator(
+    event,
+    req=None,
+    *,
+    application=None,
+    invoker=None,
+    timeout_seconds: float | None = None,
+):
+    """Launch default-OFF hot-prefix parallel rich-send orchestration without mutating ``req``."""
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if not isinstance(core, dict):
+        return None
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping) or not _is_rich_send_orchestrator_enabled(prepared):
+        return None
+    if core.get("_rich_send_plan") is not None or core.get("_rich_send_plan_task") is not None:
+        return core.get("_rich_send_plan_task")
+
+    from companion_v2.conversation.rich_send_orchestrator import (
+        DEFAULT_RICH_SEND_TIMEOUT_SECONDS,
+        HotPrefixRichSendOrchestrator,
+        HotPrefixSnapshot,
+    )
+
+    alias_map = prepared.get("message_alias_map")
+    alias_meta = prepared.get("message_alias_meta")
+    valid_aliases = tuple(
+        str(k).strip() for k in (alias_map.keys() if isinstance(alias_map, Mapping) else ())
+        if str(k).strip()
+    )
+    member_ids: list[str] = []
+    if isinstance(alias_meta, Mapping):
+        for entry in alias_meta.values():
+            if isinstance(entry, Mapping):
+                sid = str(entry.get("speaker_id") or "").strip()
+                if sid and sid not in member_ids:
+                    member_ids.append(sid)
+    native = prepared.get("native_input")
+    cur_sid = str(getattr(getattr(native, "principal", None), "native_account_id", "") or "").strip()
+    if cur_sid and cur_sid not in member_ids:
+        member_ids.append(cur_sid)
+
+    emoji_map: dict[str, Any] = dict(core.get("_rich_send_emoji_map") or {})
+    if prepared.get("channel") == "group":
+        borrow_key = _group_borrow_scope_key(event, prepared)
+        if borrow_key:
+            try:
+                recent_entries = _GROUP_STICKER_BORROW_BUFFER.recent(borrow_key)
+                for idx, item in enumerate(recent_entries[:8]):
+                    item_source = _extract_rich_send_media_source(item)
+                    if item_source:
+                        ref = f"sticker:borrow_{idx}"
+                        emoji_map.setdefault(ref, item_source)
+            except Exception:
+                pass
+    pic_map: dict[str, Any] = dict(core.get("_rich_send_pic_map") or {})
+    pending_imgs = core.get("_pending_auto_send_images")
+    if isinstance(pending_imgs, list):
+        for idx, img in enumerate(pending_imgs[:8]):
+            pic_map.setdefault(f"tool_result:auto_send:{idx}", img)
+
+    core["_rich_send_emoji_map"] = emoji_map
+    core["_rich_send_pic_map"] = pic_map
+
+    resolved_invoker = (
+        invoker
+        or core.get("_rich_send_invoker")
+        or prepared.get("_rich_send_invoker")
+        or getattr(application, "rich_send_invoker", None)
+    )
+    if not callable(resolved_invoker):
+        return None
+
+    system_prompt = str(getattr(req, "system_prompt", "") or "") if req is not None else ""
+    raw_contexts = getattr(req, "contexts", None) if req is not None else None
+    messages = [
+        {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+        for m in (raw_contexts or ())
+        if isinstance(m, Mapping)
+    ]
+    model_id = str(getattr(req, "model", "") or "") if req is not None else ""
+    snapshot = HotPrefixSnapshot.capture(
+        system_prompt=system_prompt,
+        messages=messages,
+        model_id=model_id,
+    )
+    orchestrator = HotPrefixRichSendOrchestrator(
+        enabled=True,
+        timeout_seconds=DEFAULT_RICH_SEND_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds),
+    )
+
+    async def _run_plan():
+        plan = await orchestrator.plan_parallel(
+            snapshot=snapshot,
+            invoker=resolved_invoker,
+            valid_aliases=valid_aliases,
+            valid_member_ids=tuple(member_ids),
+            valid_emoji_refs=tuple(emoji_map.keys()),
+            valid_pic_refs=tuple(pic_map.keys()),
+        )
+        core["_rich_send_plan"] = plan
+        return plan
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_run_plan(), name="companion-v2:rich-send-orchestrator")
+    core["_rich_send_plan_task"] = task
+    return task
+
+
+async def await_core_reply_rich_send_plan(
+    event,
+    *,
+    core: dict[str, Any] | None = None,
+    timeout_seconds: float = 0.5,
+):
+    """Collect a parallel rich-send plan before bubble 1 (always fails open)."""
+    active_core = core if isinstance(core, dict) else (
+        event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    )
+    if not isinstance(active_core, dict):
+        return None
+    if active_core.get("_rich_send_plan") is not None:
+        return active_core.get("_rich_send_plan")
+    task = active_core.get("_rich_send_plan_task")
+    if task is None:
+        return None
+    try:
+        plan = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.05, float(timeout_seconds)))
+        active_core["_rich_send_plan"] = plan
+        return plan
+    except Exception:
+        return active_core.get("_rich_send_plan")
+
+
+def same_target_reply_tracker() -> _SameTargetReplyTracker:
+    """Return the process-wide bounded tracker for same-target anti-repeat reminders."""
+    return _SAME_TARGET_REPLY_TRACKER
+
+
+def record_same_target_reply_confirmed(
+    event,
+    text: str,
+    *,
+    anchor_id: str = "",
+) -> bool:
+    """Record confirmed outbound text for same-target anti-repeat only when opted in.
+
+    Aggregates multi-bubble replies sent for the same ``(scope_key, target_id)``
+    within the turn instead of overwriting earlier bubbles with only the last one.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    prepared = core.get("prepared") if isinstance(core, Mapping) else None
+    if not isinstance(prepared, Mapping):
+        return False
+    outbound = prepared.get("outbound_settings")
+    pres = prepared.get("presentation_settings")
+    enabled = bool(
+        (isinstance(outbound, Mapping) and outbound.get("same_target_antirepeat_enabled") is True)
+        or (isinstance(pres, Mapping) and pres.get("same_target_antirepeat_enabled") is True)
+    )
+    if not enabled:
+        return False
+    pending_anchor = core.get("_same_target_pending_anchor") if isinstance(core, Mapping) else None
+    scope_key = ""
+    target_id = str(anchor_id or "").strip()
+    if isinstance(pending_anchor, tuple) and len(pending_anchor) == 2:
+        scope_key = str(pending_anchor[0] or "").strip()
+        if not target_id:
+            target_id = str(pending_anchor[1] or "").strip()
+    if not scope_key:
+        scope_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+    if not target_id:
+        target_id = str(prepared.get("event_id") or "").strip()
+    if not (scope_key and target_id):
+        return False
+    aggregated = cleaned
+    if isinstance(core, dict):
+        sent_by_target = core.setdefault("_same_target_sent_bubbles", {})
+        if isinstance(sent_by_target, dict):
+            key = (scope_key, target_id)
+            parts = sent_by_target.setdefault(key, [])
+            if isinstance(parts, list):
+                parts.append(cleaned)
+                aggregated = " ".join(parts)
+    _SAME_TARGET_REPLY_TRACKER.record(scope_key, target_id, aggregated)
+    return True
 
 
 def group_scroll_distance_tracker() -> GroupScrollDistanceTracker:
@@ -184,7 +507,23 @@ def observe_group_arrival(event, context, message_id, received_at):
         return
     sender_id = str(event.get_sender_id() or "").strip()
     is_bot = sender_id == str(context.scope.account_id)
-    seq = _GROUP_SCROLL_TRACKER.observe_message(key, sender_id=sender_id, is_bot=is_bot)
+    raw_text = str(getattr(event, "message_str", "") or "").strip()
+    sender_name = ""
+    name_getter = getattr(event, "get_sender_name", None)
+    if callable(name_getter):
+        try:
+            sender_name = str(name_getter() or "").strip()
+        except Exception:
+            sender_name = ""
+    seq = _GROUP_SCROLL_TRACKER.observe_message(
+        key,
+        message_id=str(message_id),
+        sender_id=sender_id,
+        is_bot=is_bot,
+        now=received_at,
+        text=raw_text,
+        display_name=sender_name,
+    )
     event.set_extra(GROUP_SCROLL_KEY_EXTRA, key)
     event.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq)
     event.set_extra(
@@ -211,7 +550,11 @@ def _group_scroll_key(event, prepared):
 def observe_group_send(event, state, message_id):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
-        _GROUP_SCROLL_TRACKER.observe_message(_group_scroll_key(event, prepared), is_bot=True)
+        _GROUP_SCROLL_TRACKER.observe_message(
+            _group_scroll_key(event, prepared),
+            message_id=str(message_id),
+            is_bot=True,
+        )
 
 
 def _has_intervening_other_speaker(event, prepared, *, target_sender_id: str = "") -> bool:
@@ -615,12 +958,18 @@ def reconcile_multitarget_voice_specs(
         for item in eligible
         if str(item.get("visible_text") or "").strip()
     ) or fallback_visible_text
-    merged_spans = tuple(
-        sorted(
-            (span for item in eligible for span in (item.get("spans") or ())),
-            key=lambda pair: pair[0],
-        )
-    )
+    ordered_spans = []
+    for item_pos, item in enumerate(eligible):
+        item_spans = tuple(item.get("spans") or ())
+        item_keys = tuple(item.get("span_order_keys") or ())
+        for idx, span in enumerate(item_spans):
+            if idx < len(item_keys) and isinstance(item_keys[idx], tuple):
+                sort_key = item_keys[idx]
+            else:
+                sort_key = (span[0] if isinstance(span, tuple) and span else 0, item_pos, idx)
+            ordered_spans.append((sort_key, span))
+    ordered_spans.sort(key=lambda entry: entry[0])
+    merged_spans = tuple(span for _key, span in ordered_spans)
     if not merged_spans and fallback_spans and len(eligible) == len(specs):
         merged_spans = tuple(fallback_spans)
     merged_singing = any(bool(item.get("singing", False)) for item in eligible)
@@ -991,14 +1340,144 @@ def prepare_core_reply_outbound_message(
         ):
             clarity_forced_quote = anchor_id
 
+    private_burst_quote = ""
+    if (
+        not forced_media_quote
+        and not (native_quote or (plan.quote if plan else ""))
+        and prepared.get("channel") == "private"
+        and settings.get("private_burst_probabilistic_quote_enabled") is True
+        and anchor_id
+        and text.strip()
+        and is_first_for_route
+        and not has_behavior_plan
+    ):
+        from companion_v2.conversation.group_view_rhythm import should_attach_private_burst_quote
+
+        debounced_inputs = prepared.get("debounced_inputs")
+        explicit_burst = prepared.get("private_burst_count")
+        burst_count = (
+            int(explicit_burst)
+            if type(explicit_burst) is int and explicit_burst >= 1
+            else (len(debounced_inputs) if isinstance(debounced_inputs, (list, tuple)) and len(debounced_inputs) >= 1 else 1)
+        )
+        priv_distance = (
+            int(prepared["private_target_distance"])
+            if type(prepared.get("private_target_distance")) is int and prepared["private_target_distance"] >= 0
+            else (max(0, burst_count - 1) if burst_count >= 2 else 0)
+        )
+        priv_seed = str(prepared.get("quote_seed_key") or f"priv:{prepared.get('event_id', '')}:{anchor_id}")
+        attach_priv, _priv_prob = should_attach_private_burst_quote(
+            seed_key=priv_seed,
+            target_id=anchor_id,
+            previous_burst=burst_count,
+            target_distance=priv_distance,
+            reply_chars=len("".join(text.split())),
+            prev_was_self=bool(prepared.get("prev_private_message_was_self", False)),
+            elapsed_seconds=float(latency_seconds or 0.0),
+        )
+        if attach_priv:
+            private_burst_quote = anchor_id
+
     quote_id = (
         native_quote
         or (plan.quote if plan else "")
         or forced_media_quote
         or adaptive_quote
         or clarity_forced_quote
+        or private_burst_quote
     )
     output = list(chain)
+
+    # Optional hot-prefix parallel rich-send orchestrator consumer (default OFF).
+    rich_plan_before: list[Any] = []
+    rich_plan_after: list[Any] = []
+    rich_plan_placed_media = False
+    consumed_auto_send_indices: set[int] = set()
+    consumed_auto_send_ids: set[int] = set()
+    if isinstance(core, dict) and is_first_for_route and not core.get("_rich_send_plan_applied"):
+        rich_plan = core.get("_rich_send_plan")
+        if rich_plan is None:
+            rich_task = core.get("_rich_send_plan_task")
+            if rich_task is not None and callable(getattr(rich_task, "done", None)) and rich_task.done() and not rich_task.cancelled():
+                try:
+                    rich_plan = rich_task.result()
+                    core["_rich_send_plan"] = rich_plan
+                except Exception:
+                    rich_plan = None
+        if rich_plan is not None:
+            plan_quote_alias = str(getattr(rich_plan, "quote_alias", "") or "").strip()
+            if plan_quote_alias and not quote_id and alias_map:
+                resolved_plan_quote = resolve_short_message_alias(plan_quote_alias, alias_map)
+                if resolved_plan_quote:
+                    quote_id = resolved_plan_quote
+            if getattr(rich_plan, "attach_voice", False) is True:
+                core["_rich_send_attach_voice"] = True
+            emoji_map = core.get("_rich_send_emoji_map")
+            pic_map = core.get("_rich_send_pic_map")
+            placed_pic_refs: set[str] = set()
+
+            def _materialize_rich_nodes(nodes) -> list[Any]:
+                nonlocal rich_plan_placed_media
+                built: list[Any] = []
+                for node in nodes or ():
+                    kind = str(getattr(node, "kind", "") or "").strip().lower()
+                    ref = str(getattr(node, "ref", "") or "").strip()
+                    if kind == "at" and ref:
+                        if not any(isinstance(c, At) and str(getattr(c, "qq", "")) == ref for c in (*output, *built)):
+                            built.append(At(qq=ref))
+                    elif kind == "emoji" and ref:
+                        img = _resolve_rich_send_image(ref, emoji_map)
+                        if img is not None:
+                            built.append(img)
+                            rich_plan_placed_media = True
+                    elif kind == "pic" and ref:
+                        if ref in placed_pic_refs:
+                            continue
+                        img = _resolve_rich_send_image(ref, pic_map)
+                        if img is not None:
+                            built.append(img)
+                            placed_pic_refs.add(ref)
+                            rich_plan_placed_media = True
+                            if ref.startswith("tool_result:auto_send:"):
+                                suffix = ref.removeprefix("tool_result:auto_send:")
+                                if suffix.isdigit():
+                                    consumed_auto_send_indices.add(int(suffix))
+                            consumed_auto_send_ids.add(id(img))
+                            if isinstance(pic_map, Mapping) and ref in pic_map:
+                                consumed_auto_send_ids.add(id(pic_map[ref]))
+                return built
+
+            before_fn = getattr(rich_plan, "before_reply_nodes", None)
+            if callable(before_fn):
+                rich_plan_before = _materialize_rich_nodes(before_fn())
+            after_fn = getattr(rich_plan, "after_reply_nodes", None)
+            if callable(after_fn):
+                rich_plan_after = _materialize_rich_nodes(after_fn())
+            if rich_plan_before:
+                output = [*rich_plan_before, *output]
+            if rich_plan_after:
+                output.extend(rich_plan_after)
+            if consumed_auto_send_indices or consumed_auto_send_ids:
+                pending_imgs = core.get("_pending_auto_send_images")
+                if isinstance(pending_imgs, list) and pending_imgs:
+                    remaining_imgs = [
+                        pending_img
+                        for idx, pending_img in enumerate(pending_imgs)
+                        if idx not in consumed_auto_send_indices
+                        and id(pending_img) not in consumed_auto_send_ids
+                    ]
+                    if len(remaining_imgs) < len(pending_imgs):
+                        core["_pending_auto_send_bundled"] = True
+                    if remaining_imgs:
+                        core["_pending_auto_send_images"] = remaining_imgs
+                    else:
+                        core.pop("_pending_auto_send_images", None)
+            core["_rich_send_plan_applied"] = True
+
+    if anchor_id and text.strip() and settings.get("same_target_antirepeat_enabled") is True and isinstance(core, dict):
+        scope_id_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+        if scope_id_key:
+            core["_same_target_pending_anchor"] = (scope_id_key, anchor_id)
 
     # Optional bundled image+text delivery: if an auto_send image was deferred
     # to coalesce with the first visible text segment, attach it here cleanly.
@@ -1032,7 +1511,7 @@ def prepare_core_reply_outbound_message(
         insert_at = first_text if first_text is not None else 0
         output[insert_at:insert_at] = mention_components
 
-    if not order:
+    if not order and not rich_plan_placed_media:
         images = [component for component in output if isinstance(component, Image)]
         if images and any(isinstance(component, Plain) for component in output):
             output = [component for component in output if not isinstance(component, Image)]
@@ -1528,7 +2007,7 @@ def format_sent_text_with_sticker_marker(text: str, message) -> str:
     return f"{clean_text} {marker}".strip() if clean_text else marker
 
 
-def _sticker_image_component(decision, semantic=None, context=None):
+def _sticker_image_component(decision, semantic=None, context=None, *, read_only: bool = False):
     """Build an AstrBot ``Image`` component from a matched sticker decision."""
     import base64
 
@@ -1540,11 +2019,15 @@ def _sticker_image_component(decision, semantic=None, context=None):
         if store is not None and callable(owner_fn):
             try:
                 loaded = store.get(owner_fn(context), "reaction", decision.item_id)
-                if "catalog_revision" in cand and (
-                    loaded.get("revision") != cand["catalog_revision"]
-                    or not semantic.validate_item(loaded, context)
-                ):
-                    return None
+                if "catalog_revision" in cand:
+                    if loaded.get("revision") != cand["catalog_revision"]:
+                        return None
+                    try:
+                        item_valid = semantic.validate_item(loaded, context, read_only=read_only)
+                    except TypeError:
+                        item_valid = semantic.validate_item(loaded, context)
+                    if not item_valid:
+                        return None
                 if isinstance(loaded, Mapping) and isinstance(loaded.get("content"), (bytes, bytearray)):
                     raw_bytes = loaded["content"]
             except Exception:
@@ -1578,6 +2061,14 @@ def attach_post_reply_sticker_to_message(
 ):
     """Live outbound hook attaching a <15ms zero-LLM-round post-reply sticker on group replies."""
     if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return message
+    if prepared.get("lightweight_presentation_only") is True:
+        return message
+    group_decision = prepared.get("group_capability_decision")
+    if group_decision is None and event is not None:
+        from .group_scope_resolver import get_frozen_group_decision
+        group_decision = get_frozen_group_decision(event)
+    if group_decision is not None and not getattr(group_decision, "allow_reactions_and_stickers", True):
         return message
     if segment_index < max(0, int(segment_count) - 1):
         return message
@@ -1661,7 +2152,12 @@ def attach_post_reply_sticker_to_message(
         core["_post_reply_sticker_decision"] = decision
     if not decision.selected:
         return message
-    sticker_img = _sticker_image_component(decision, semantic=semantic, context=context)
+    read_only_sticker = bool(
+        group_decision is not None and not getattr(group_decision, "persist_in_group_directory", True)
+    )
+    sticker_img = _sticker_image_component(
+        decision, semantic=semantic, context=context, read_only=read_only_sticker
+    )
     if sticker_img is None:
         return message
     sticker_marker = _build_post_reply_sticker_marker(decision)

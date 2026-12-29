@@ -324,7 +324,7 @@ test("private_reply_decision_enabled is in Laya Control Center matrix, ALL prese
   const html = h.root.innerHTML;
   assert.match(html, /data-laya-hub-row="private_reply_decision_enabled"/);
   assert.match(html, /私聊决定是否回复 \/ 等待/);
-  assert.match(html, /本页可控：<b>15 \/ 22 项<\/b>/);
+  assert.match(html, /本页可控：<b>15 \/ 26 项<\/b>/);
   assert.match(html, /data-laya-preset="auto_laya"/);
   // 24h health pulse renders human-readable Chinese labels for private_reply_decision, dsh_completion & renamed state_background_gate
   assert.match(html, /私聊接话判断<\/span><b>40%<\/b>/);
@@ -500,17 +500,19 @@ test("10 built-in auto-linked gates, 11 turn_intent_bundle subsystems, and fixed
   await drain();
 
   const html = h.root.innerHTML;
-  // 13 built-in gates + 20 bundle subsystems
-  assert.match(html, /自动随 Laya 启用的 13 项内置门控/);
-  assert.match(html, /单次意图汇总下游联动（20 类内置子系统）/);
+  // When memory_companion is NOT detected (Zero Ghost Settings), 12 built-in gates show (memory_companion_gates hidden) + 21 bundle subsystems
+  assert.match(html, /自动随 Laya 启用的 12 项内置门控/);
+  assert.match(html, /单次意图汇总下游联动（21 类内置子系统）/);
   for (const gateId of [
     "private_closing", "followup_guard", "group_repeat", "image_review_gate",
     "proactive_judge_prescreen", "role_intervention", "conversation",
     "expression_style_preseal", "dsh_completion", "group_view_rhythm",
-    "post_reply_sticker_guard", "memory_companion_gates", "external_plugin",
+    "post_reply_sticker_guard", "external_plugin",
   ]) {
     assert.match(html, new RegExp(`data-laya-auto-gate="${gateId}"`));
   }
+  assert.doesNotMatch(html, /data-laya-auto-gate="memory_companion_gates"/);
+  assert.doesNotMatch(html, /data-laya-mc-card/);
 
   // Fixed jump #1: proactive_cadence_engine parent-disabled jump targets contactView="dial" (NOT "sources")
   const proactiveRow = html.match(/<article[^>]*data-laya-hub-row="proactive_cadence_engine"[\s\S]*?<\/article>/);

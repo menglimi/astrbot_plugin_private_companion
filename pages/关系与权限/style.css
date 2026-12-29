@@ -1113,6 +1113,10 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 .member-linked-record p { margin: 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 .member-account-links :is(input, select, summary):focus-visible { outline: 3px solid color-mix(in srgb, var(--teal) 36%, transparent); outline-offset: 2px; }
 .member-account-links fieldset:disabled .member-checkbox { opacity: .6; cursor: default; }
+@media (max-width: 640px) {
+  .member-account-links select,
+  .member-link-actions > button { min-height: 44px; }
+}
 @media (max-width: 600px) {
   .member-account-links .member-link-section { padding: 12px; }
   .member-share-fields { grid-template-columns: minmax(0, 1fr); }

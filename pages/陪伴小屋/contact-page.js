@@ -224,8 +224,14 @@ window.CompanionContactPage = (() => {
     bridge_unavailable:"页面还没有接上 AstrBot。若这是从管理界面打开的插件页，刷新一次通常就好；若反复出现，请确认插件已启用。",
     bridge_timeout:"未收到服务确认，请刷新核对。",
     invalid_response:"服务返回的数据不完整，请刷新核对。",
+    prospective_unavailable:"双人默契与前瞻小约定暂时无法读取，请稍后重试。",
+    prospective_dismiss_failed:"这条小约定暂时未能淡忘，请稍后重试。",
+    prospective_item_not_found:"这条小约定已不在当前列表中，请刷新查看最新状态。",
+    prospective_target_unavailable:"对应的私聊窗口当前不可用，请刷新后重试。",
     material_pool_unavailable:"角色共享素材暂时无法读取，请稍后重试。",
     proactive_quiet_hours:"当前处于免打扰时段。", proactive_paused:"当前已暂停主动联系。",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中，静默期结束后自动恢复。",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理。",
     proactive_disabled:"主动联系总开关已关闭。", contact_automatic_disabled:"后台自动联系未开启。",
     contact_intensity_off:"强度档位已关闭自动联系。",
     model_task_unregistered:"请先登记主动联系模型。", host_not_running:"当前运行实例尚未启动。",
@@ -328,6 +334,8 @@ window.CompanionContactPage = (() => {
     screen:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="5" width="17.2" height="11.4" rx="1.8"/><path d="M9.4 19.8h5.2"/></svg>',
     context:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.4h14M5 11.2h9M5 16h7"/><circle cx="18" cy="16.4" r="2.4"/></svg>',
     purse:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="7.4" width="16.8" height="11.2" rx="2"/><path d="M3.6 11.6h16.8"/><path d="M15.4 15.4h2.2"/></svg>',
+    spark:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 14.1 9.9 20.5 12l-6.4 2.1L12 20.5l-2.1-6.4L3.5 12l6.4-2.1z"/></svg>',
+    chevron:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   };
   /* 哪个字段属于盘面的哪一部分。改动后只闪那一片：
      整盘一起动等于什么都没说清，用户看不出自己改的是哪一圈。
@@ -338,11 +346,12 @@ window.CompanionContactPage = (() => {
     enable_daily_greetings:"greet", allow_insomnia_night_message:"greet",
     insomnia_night_start:"greet", insomnia_night_end:"greet",
     greeting_morning_window:"greet", greeting_noon_window:"greet", greeting_evening_window:"greet",
+    custom_anchor_windows:"greet",
     quiet_timezone:"cursor",
     enabled:"center", automatic_enabled:"center",
     proactive_intensity_preset:"tier",
   };
-  let root = null, bridge = null, version = 0, data = null, pendingFocus = null, pendingView = "";
+  let root = null, bridge = null, version = 0, prospectiveSeq = 0, data = null, pendingFocus = null, pendingView = "";
   /* 联系设置有不少页面内筛选与未保存草稿。路由切换会卸载本页，按安装
      和管理账号在内存保留这些普通字段；令牌不进入缓存，回来后由真实接口
      重新读取。 */
@@ -365,7 +374,10 @@ window.CompanionContactPage = (() => {
       recipients:null, recipientDraft:"", recipientsLoading:false, recipientSaving:false, recipientError:"",
       confirmTest:"", testBusy:"", testUncertain:data.testUncertain || !!data.testBusy,
       testGuard:data.testGuard || (data.testBusy ? {purpose:data.testBusy, state:"pending"} : null),
-      contractError:"", contractErrorCode:"", materialsLoading:false, touched:[...data.touched],
+      contractError:"", contractErrorCode:"", materialsLoading:false,
+      prospectiveLoaded:(data.prospectiveBusyKey || data.prospectiveLoading) ? false : data.prospectiveLoaded,
+      prospectiveLoading:false, prospectiveBusyKey:"", prospectiveError:"",
+      touched:[...data.touched],
       draft:{...data.draft}, pulse:new Set(), pulseNow:[], flip:null, flipNow:null, viewShift:null, viewShiftNow:null,
     });
   }
@@ -531,6 +543,9 @@ window.CompanionContactPage = (() => {
       materialsState:"not_checked", materialsCheckedAt:"", materialsPatrolPolls:0,
       materialsSharedCount:0, materialsTraceCount:0, materialsTraceTotal:0,
       materialsTraceState:"not_checked", materialsTraceContexts:0, materialsTraceUnavailable:0,
+      prospectiveOpen:false, prospectiveLoaded:false, prospectiveLoading:false,
+      prospectiveState:"ready", prospectiveError:"", prospectiveItems:[], prospectiveCheckedAt:"", prospectiveBusyKey:"",
+      prospectivePartialCount:0,
        editToken:"", configToken:"", configScope:"", configurationLoaded:false,
       /* 晨间唤醒页右边的「现实触及 · 音响叫醒」摘要：现实触及的早晨照料按用户保存，
          这里只负责读状态、扳开关和跳到详细配置，不在本页维护第二份闹钟配置。 */
@@ -766,6 +781,89 @@ window.CompanionContactPage = (() => {
         } else if (!["refreshing", "not_checked"].includes(data.materialsState)) {
           data.materialsPatrolPolls = 0;
         }
+      }
+    }
+  }
+  async function loadProspectiveItems() {
+    if (!data.nativePath || data.prospectiveLoading || data.prospectiveBusyKey) return;
+    const ticket = version;
+    const seq = ++prospectiveSeq;
+    data.prospectiveLoading = true;
+    data.prospectiveError = "";
+    render();
+    try {
+      const payload = await api("GET", data.nativePath + "/prospective");
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      if (!Array.isArray(payload?.items)) throw problem("invalid_response");
+      data.prospectiveItems = payload.items.filter(item => item && typeof item === "object"
+        && typeof item.item_key === "string" && typeof item.title === "string");
+      data.prospectiveCheckedAt = typeof payload.checked_at === "string" ? payload.checked_at : "";
+      data.prospectiveState = typeof payload.state === "string" ? payload.state : "ready";
+      data.prospectivePartialCount = Number.isFinite(Number(payload.context_unavailable))
+        ? Math.max(0, Number(payload.context_unavailable)) : 0;
+      data.prospectiveLoaded = true;
+    } catch (error) {
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      data.prospectiveError = error.code ? reason(error.code) : "双人默契与前瞻小约定暂时无法读取，请稍后重试。";
+    } finally {
+      if (live(ticket) && seq === prospectiveSeq) {
+        data.prospectiveLoading = false;
+        render();
+      }
+    }
+  }
+  function prospectiveRowKey(contextKey, itemKey) {
+    return `${String(contextKey || "")}::${String(itemKey || "")}`;
+  }
+  async function dismissProspectiveItem(itemKey, contextKey = "") {
+    if (!data.nativePath || !itemKey || data.prospectiveLoading || data.prospectiveBusyKey) return;
+    const targetCtx = String(contextKey || "");
+    const items = data.prospectiveItems || [];
+    const item = targetCtx
+      ? items.find(entry => entry.item_key === itemKey && String(entry.context_key || "") === targetCtx)
+      : items.find(entry => entry.item_key === itemKey);
+    if (!item) return;
+    const resolvedCtx = String(item.context_key || "");
+    const ticket = version;
+    const seq = ++prospectiveSeq;
+    data.prospectiveBusyKey = prospectiveRowKey(resolvedCtx, item.item_key);
+    data.prospectiveError = "";
+    render();
+    try {
+      const payload = await api("POST", data.nativePath + "/prospective/dismiss", {
+        context_key: resolvedCtx,
+        item_key: item.item_key,
+        id: item.id || "",
+        source: item.source || "",
+        origin_kind: item.origin_kind || "",
+        memo_id: item.memo_id || "",
+        memo_revision: Number.isInteger(item.memo_revision) ? item.memo_revision : 0,
+        atom_id: item.atom_id || "",
+      });
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      if (Array.isArray(payload?.items)) {
+        data.prospectiveItems = payload.items.filter(entry => entry && typeof entry === "object"
+          && typeof entry.item_key === "string" && typeof entry.title === "string");
+      } else {
+        data.prospectiveItems = data.prospectiveItems.filter(
+          entry => !(entry.item_key === itemKey && String(entry.context_key || "") === resolvedCtx),
+        );
+      }
+      data.prospectiveCheckedAt = typeof payload?.checked_at === "string" ? payload.checked_at : data.prospectiveCheckedAt;
+      if (typeof payload?.state === "string") data.prospectiveState = payload.state;
+      if (payload && payload.context_unavailable !== undefined) {
+        data.prospectivePartialCount = Number.isFinite(Number(payload.context_unavailable))
+          ? Math.max(0, Number(payload.context_unavailable)) : 0;
+      }
+      data.prospectiveLoaded = true;
+      notice("已温和淡忘这条默契或小约定，后续不会再主动提起。");
+    } catch (error) {
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      data.prospectiveError = error.code ? reason(error.code) : "这条小约定暂时未能淡忘，请稍后重试。";
+    } finally {
+      if (live(ticket) && seq === prospectiveSeq) {
+        data.prospectiveBusyKey = "";
+        render();
       }
     }
   }
@@ -1287,11 +1385,147 @@ window.CompanionContactPage = (() => {
           ${ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
             {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})).join("")}
         </div>`,
+        textRow("custom_anchor_windows", "自定义轻碰面时段（可选）", "例如：午茶 15:30-16:20", "留空仅使用上方三档；支持逗号分隔最多 6 组当天 HH:MM-HH:MM，遵循免打扰与睡眠缓冲。", {muted: !greetingsOn}),
         `<div class="ct-greet-night">
           ${toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。")}
         </div>`,
       ], "is-ring-greet")}
+      ${crossPlatformQuietBlock()}
+      ${prospectiveDrawerBlock()}
     </div>`;
+  }
+  function crossPlatformQuietBlock() {
+    const rawScope = String(value("cross_platform_quiet_scope") || "linked_only").trim().toLowerCase();
+    const scope = ["off", "linked_only", "same_role_private"].includes(rawScope) ? rawScope : "linked_only";
+    const quietRaw = Number(value("cross_platform_quiet_seconds"));
+    const quietSec = Number.isFinite(quietRaw) ? Math.max(0, Math.round(quietRaw)) : 0;
+    const scopeOptions = [
+      ["linked_only", "仅已关联同人账号（推荐 · 多用户安全）"],
+      ["off", "关闭跨平台防打扰"],
+      ["same_role_private", "同角色全部私聊（仅限单人自用 Bot）"],
+    ];
+    const quietHelp = scope === "off"
+      ? "跨平台防打扰已关闭；开启后可避免 QQ、微信、Telegram、Discord 等不同平台同时发起新话题。"
+      : quietSec > 0
+        ? `另一平台聊完至少静默 ${fmtDuration(quietSec)}（与「对话结束后至少等候」取较长者）。`
+        : "设为 0 表示跟随上方「对话结束后至少等候」；例如填 1800 表示跨平台至少静默 30 分钟。";
+    const warning = scope === "same_role_private"
+      ? `<div class="ct-xplat-warning" role="alert" data-xplat-same-role-warning>
+          ${ICON.alert}
+          <div>
+            <strong>仅限单人自用 Bot</strong>
+            <p>开启「同角色全部私聊」后，同角色下任意私聊活跃都会暂缓该角色对其他私聊的主动联系。多用户部署请务必保持「仅已关联同人账号」，避免用户 A 聊天误静默用户 B。</p>
+          </div>
+        </div>`
+      : "";
+    return fieldBlock("跨平台活跃防打扰", [
+      `<div class="ct-xplat-head">
+        <p class="ct-xplat-intro">在 QQ / 微信 / Telegram / Discord 等跨平台聊天活跃时，自动延后另一端的主动新话题；即使关联用户的「主动联系渠道」设为不共享，默认依然生效。</p>
+        <a class="ct-btn ct-xplat-link-btn" href="#manage/identity-people" data-xplat-account-links-shortcut>前往「关系网 → 关联用户」↗</a>
+      </div>`,
+      `<div class="ct-xplat-grid">
+        <label class="ct-field${dirty("cross_platform_quiet_scope") ? " is-dirty" : ""}">
+          <span class="ct-field-label">防打扰范围</span>
+          <select data-field="cross_platform_quiet_scope" aria-label="跨平台活跃防打扰范围">
+            ${scopeOptions.map(([key, label]) =>
+              `<option value="${e(key)}"${scope === key ? " selected" : ""}>${e(label)}</option>`
+            ).join("")}
+          </select>
+          <small class="ct-field-help">推荐使用「仅已关联同人账号」：只在「关联用户」明确关联的同一人之间共享活跃冷却，100% 隔离其他用户。</small>
+        </label>
+        ${numberRow("cross_platform_quiet_seconds", "跨平台静默时长", "秒", 0, 86400, quietHelp, {muted: scope === "off"})}
+      </div>`,
+      warning,
+    ], "is-wide is-cross-platform");
+  }
+  function prospectiveDrawerBlock() {
+    const open = data.prospectiveOpen === true;
+    const items = Array.isArray(data.prospectiveItems) ? data.prospectiveItems : [];
+    const count = items.length;
+    const countBadge = data.prospectiveLoaded
+      ? `<span class="ct-prosp-count">${count ? `${count} 条进行中` : "当前空白"}</span>`
+      : `<span class="ct-prosp-count">展开查看</span>`;
+    const distinctContexts = new Set(items.map(item => item.context_key).filter(Boolean));
+    const showWindowTag = distinctContexts.size > 1;
+    let bodyMarkup = "";
+    if (open) {
+      const partialHint = data.prospectivePartialCount > 0
+        ? `<p class="ct-prosp-detail" role="status" data-prospective-partial>另有 ${e(String(data.prospectivePartialCount))} 个私聊窗口暂未读出，可稍后点右上角刷新查看。</p>`
+        : "";
+      if (!data.prospectiveLoaded && !data.prospectiveError) {
+        bodyMarkup = `<div class="ct-prosp-empty" role="status"><span class="ct-spinner"></span><span>正在轻声翻看双人默契与前瞻小约定…</span></div>`;
+      } else if (data.prospectiveError && !data.prospectiveLoaded) {
+        bodyMarkup = `<div class="ct-prosp-empty is-error" role="alert">${ICON.alert}<strong>暂时没能读取默契清单</strong><p>${e(data.prospectiveError)}</p>
+          <button type="button" class="ct-btn ct-prosp-retry" data-action="refresh-prospective"${data.prospectiveLoading ? " disabled" : ""}>${ICON.refresh}<span>重试</span></button></div>`;
+      } else if (!count && data.prospectiveState === "unavailable") {
+        bodyMarkup = `<div class="ct-prosp-empty is-error" role="status">
+          <strong>私聊窗口暂时未能读出默契与前瞻小约定</strong>
+          <p>共有 ${e(String(data.prospectivePartialCount || 1))} 个私聊窗口当前未能读取，可稍后点右上角刷新重试。</p>
+          <button type="button" class="ct-btn ct-prosp-retry" data-action="refresh-prospective"${data.prospectiveLoading || !!data.prospectiveBusyKey ? " disabled" : ""}>${ICON.refresh}<span>重试</span></button>
+        </div>`;
+      } else if (!count) {
+        bodyMarkup = `${data.prospectiveError ? `<p class="ct-prosp-inline-error" role="alert">${e(data.prospectiveError)}</p>` : ""}${partialHint}<div class="ct-prosp-empty">
+          <strong>还没有沉淀中的双人默契或前瞻小约定</strong>
+          <p>在私聊里自然聊出共同暗号、温暖小习惯或「下次之约」后，会轻轻浮现在这里；想放下时随时点一下「淡忘」。</p>
+        </div>`;
+      } else {
+        const cards = items.map(item => {
+          const isExt = item.source === "external_memory";
+          const sourceLabel = item.source_label || (isExt ? "外部记忆" : "陪伴本地");
+          const kind = item.kind || "promise";
+          const kindLabel = item.kind_label || (kind === "shared_idiom" ? "双人默契" : kind === "playful_seed" ? "试探小念头" : "待兑现约定");
+          const kindClass = kind === "shared_idiom" ? "is-kind-idiom" : kind === "playful_seed" ? "is-kind-seed" : "is-kind-promise";
+          const hasGloss = Boolean(item.surface_phrase && item.true_meaning && item.surface_phrase !== item.true_meaning);
+          const rowKey = prospectiveRowKey(item.context_key, item.item_key);
+          const busy = data.prospectiveBusyKey === rowKey;
+          const windowMeta = showWindowTag && (item.target_label || item.role_label)
+            ? `<span class="ct-prosp-window">${e([item.target_label, item.role_label].filter(Boolean).join(" · "))}</span>`
+            : "";
+          const triggerMeta = item.trigger_hint
+            ? `<span class="ct-prosp-trigger">${e(item.trigger_hint)}</span>`
+            : "";
+          const detailLine = hasGloss
+            ? (item.detail && item.detail !== item.true_meaning ? `<p class="ct-prosp-detail">${e(item.detail)}</p>` : "")
+            : (item.detail && item.detail !== item.title ? `<p class="ct-prosp-detail">${e(item.detail)}</p>` : "");
+          return `<article class="ct-prosp-card" data-prospective-card data-prospective-source="${e(item.source || "pc_local")}" data-prospective-kind="${e(kind)}">
+            <header class="ct-prosp-card-head">
+              <div class="ct-prosp-pills">
+                <span class="ct-prosp-pill ${isExt ? "is-source-ext" : "is-source-local"}">${e(sourceLabel)}</span>
+                <span class="ct-prosp-pill ${kindClass}">${e(kindLabel)}</span>
+              </div>
+              <button type="button" class="ct-btn ct-prosp-dismiss" data-prospective-dismiss="${e(item.item_key)}"
+                data-prospective-dismiss-context="${e(item.context_key || "")}"
+                aria-label="淡忘「${e(item.title)}」"${busy || !!data.prospectiveBusyKey || data.prospectiveLoading ? " disabled" : ""}>${busy ? "淡忘中…" : "淡忘"}</button>
+            </header>
+            ${hasGloss
+              ? `<div class="ct-prosp-gloss" aria-label="双人默契对照">
+                  <span class="ct-prosp-surface">「${e(item.surface_phrase)}」</span>
+                  <span class="ct-prosp-arrow" aria-hidden="true">↔</span>
+                  <span class="ct-prosp-meaning">${e(item.true_meaning)}</span>
+                </div>`
+              : `<h4 class="ct-prosp-title">${e(item.title)}</h4>`}
+            ${detailLine}
+            ${triggerMeta || windowMeta ? `<footer class="ct-prosp-meta">${triggerMeta}${windowMeta}</footer>` : ""}
+          </article>`;
+        }).join("");
+        bodyMarkup = `${data.prospectiveError ? `<p class="ct-prosp-inline-error" role="alert">${e(data.prospectiveError)}</p>` : ""}${partialHint}
+          <div class="ct-prosp-grid">${cards}</div>`;
+      }
+    }
+    return `<section class="ct-block is-wide ct-prosp-drawer${open ? " is-open" : ""}" data-prospective-drawer aria-label="双人默契与前瞻小约定">
+      <div class="ct-prosp-head">
+        <button type="button" class="ct-prosp-toggle" data-prospective-toggle aria-expanded="${open ? "true" : "false"}" aria-controls="ct-prospective-panel">
+          <span class="ct-prosp-icon" aria-hidden="true">${ICON.spark}</span>
+          <span class="ct-prosp-head-copy">
+            <strong>双人默契与前瞻小约定 ${countBadge}</strong>
+            <small>私下心照不宣的暗号、随口提过的小习惯与尚未兑现的轻约定；只在时机合适时自然想起，不打卡不催促。</small>
+          </span>
+          <span class="ct-prosp-chevron" aria-hidden="true">${ICON.chevron}</span>
+        </button>
+        ${open ? `<button type="button" class="ct-btn ct-prosp-refresh" data-action="refresh-prospective" title="刷新双人默契与前瞻小约定" aria-label="刷新双人默契与前瞻小约定"${data.prospectiveLoading || !!data.prospectiveBusyKey ? " disabled" : ""}>${ICON.refresh}</button>` : ""}
+      </div>
+      <div id="ct-prospective-panel" class="ct-prosp-body"${open ? "" : " hidden"}>${bodyMarkup}</div>
+    </section>`;
   }
   function morningView() {
     const chainOn = value("morning_chain_enabled") === true;
@@ -1772,6 +2006,8 @@ window.CompanionContactPage = (() => {
   const TEST_SKIP_REASONS = {
     duplicate:"与近期已发送内容重复", low_confidence:"模型把握不足，按沉默阈值暂缓发送",
     continuation_after_silence:"刚回复过且用户未再发言，这次主动只是在接自己的话，已跳过",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理",
     persona_review:"人格复核未放行", framework_guard:"正文含框架标记，发送前检查拦截",
     presentation_empty:"文字清理后正文为空", forbidden_word:"命中当前禁用词规则",
     source_coverage:"来源材料不足以支持当前表述", no_sendable_content:"处理后没有可发送正文",
@@ -2358,6 +2594,9 @@ window.CompanionContactPage = (() => {
             srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
           ]},
         {title:"生成方式与历史上下文", active:true, fields:[
+          srcSelect("compose_protocol", "主动消息起草协议",
+            [["reactive_continuation_v2","多轮热续写（推荐·复用前台缓存与语感）"],["legacy_json","经典结构化 JSON"]],
+            "多轮热续写在规划通过后直接复用前台私聊的完整角色档案与近期多轮对话自然续写纯文本，显著提升拟人语感与前缀缓存命中（若已配置规划模型，即使下方生成方式设为「一次调用」也会自动先完成规划再续写）；官方预警、余额提醒与管理诊断始终保留结构化协议。", {span:true}),
           srcSelect("proactive_expression_style", "主动消息表达风格",
             [["casual_im","真人随口（推荐）"],["classic_full","经典完整"]],
             "真人随口允许 5–25 字独立短句、观察碎片与自然陈述收尾，减少铺垫解释和句尾追问；经典完整保留原有较完整展开写法。", {span:true}),
@@ -2380,7 +2619,7 @@ window.CompanionContactPage = (() => {
           })()),
           srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, (() => {
             const raw = Number(value("planning_history_material_limit"));
-            const configured = Number.isFinite(raw) ? raw : 6;
+            const configured = Number.isFinite(raw) ? raw : 8;
             const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
             const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
             return parentZero
@@ -2936,6 +3175,8 @@ window.CompanionContactPage = (() => {
     return true;
   }
   const FIELD_VIEW_OVERRIDES = {
+    cross_platform_quiet_scope: "dial",
+    cross_platform_quiet_seconds: "dial",
     note: "gates",
     pause_until: "gates",
     max_contacts_24h: "budgets",
@@ -2946,6 +3187,7 @@ window.CompanionContactPage = (() => {
     proactive_closing_grace_minutes: "budgets",
     proactive_closing_contacts_threshold: "budgets",
     proactive_share_probability: "budgets",
+    compose_protocol: "sources",
     proactive_expression_style: "sources",
     proactive_cadence_engine: "sources",
     generation_mode: "sources",
@@ -2991,7 +3233,7 @@ window.CompanionContactPage = (() => {
     if (section === "screen" || section === "action") return "screen";
     if (section === "balance") return "balance";
     if (["appointment", "context", "judgement", "prompts"].includes(section)
-        || ["generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
+        || ["compose_protocol", "generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
     return "";
   }
   function expandContactDetails(node) {
@@ -3181,15 +3423,34 @@ window.CompanionContactPage = (() => {
     }
     const testCopy = event.target.closest("[data-test-copy]")?.dataset.testCopy;
     if (testCopy) { copyTestInstruction(testCopy); return; }
+    if (event.target.closest("[data-prospective-toggle]")) {
+      data.prospectiveOpen = !data.prospectiveOpen;
+      render();
+      if (data.prospectiveOpen && !data.prospectiveLoaded && !data.prospectiveLoading) {
+        void loadProspectiveItems();
+      }
+      return;
+    }
+    const dismissBtn = event.target.closest("[data-prospective-dismiss]");
+    if (dismissBtn && dismissBtn.dataset.prospectiveDismiss) {
+      void dismissProspectiveItem(
+        dismissBtn.dataset.prospectiveDismiss,
+        dismissBtn.dataset.prospectiveDismissContext || "",
+      );
+      return;
+    }
     const action = event.target.closest("[data-action]")?.dataset.action;
     if (action === "refresh") {
       data.notice = ""; data.error = false; loadContract();
       data.nativeWake = {...data.nativeWake, state:"idle", notice:""};
       if (data.view === "materials") void loadMaterials();
       if (data.view === "tests") void loadRecipients();
+      if (data.prospectiveOpen) void loadProspectiveItems();
+      else data.prospectiveLoaded = false;
       return;
     }
     if (action === "refresh-materials") { void loadMaterials(); return; }
+    if (action === "refresh-prospective") { void loadProspectiveItems(); return; }
     if (action === "retry-contract") { void loadContract(); return; }
     if (action === "open-gate-settings") { focusGateSettings(); return; }
     if (action === "save") { save(); return; }
@@ -3618,6 +3879,7 @@ window.CompanionContactPage = (() => {
       data.pendingWrite = restorePendingWrite();
       await loadContract();
       if (live(ticket) && data.view === "tests") void loadRecipients();
+      if (live(ticket) && data.prospectiveOpen && !data.prospectiveLoaded) void loadProspectiveItems();
       if (live(ticket)) render();
     } catch (error) {
       if (!live(ticket)) return;

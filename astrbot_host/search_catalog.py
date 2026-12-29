@@ -321,6 +321,9 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "trim_historical_reasoning": (
         "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
     ),
+    "keep_recent_reasoning_turns": (
+        "保留最近思考轮数", "保留历史思考", "保留近期思考", "思考裁剪保留轮数", "keep_recent_reasoning_turns",
+    ),
     "segmentation.strip_trailing_bubble_comma": (
         "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
     ),
@@ -613,6 +616,37 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     return None
 
 
+def _template_list_aliases(raw: dict[str, Any]) -> list[str]:
+    """Harvest visible template names and subfield keys/labels into parent search aliases."""
+    aliases: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: Any) -> None:
+        if not isinstance(text, str):
+            return
+        val = text.strip()
+        if val and val not in seen:
+            seen.add(val)
+            aliases.append(val)
+
+    templates = raw.get("templates")
+    if not isinstance(templates, dict):
+        return aliases
+    for template in templates.values():
+        if not isinstance(template, dict) or template.get("invisible") is True:
+            continue
+        _add(template.get("name"))
+        items = template.get("items")
+        if not isinstance(items, dict):
+            continue
+        for child_key, child_raw in items.items():
+            if not isinstance(child_raw, dict) or child_raw.get("invisible") is True:
+                continue
+            _add(child_raw.get("description") or child_raw.get("title"))
+            _add(child_key)
+    return aliases
+
+
 def _walk_schema_leaves(
     schema: dict[str, Any],
     *,
@@ -669,6 +703,10 @@ def _walk_schema_leaves(
             for opt in raw_options:
                 if isinstance(opt, str) and opt.strip() and opt.strip() not in aliases:
                     aliases.append(opt.strip())
+        if field_type == "template_list":
+            for alias in _template_list_aliases(raw):
+                if alias not in aliases:
+                    aliases.append(alias)
         meta = resolve_plugin_config_meta(path)
         if meta is not None:
             if meta.aliases:
@@ -731,14 +769,19 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
                 gid, gtitle = _live_group(key) if ext_id == "live" else ("general", "基本设置")
             else:
                 gid, gtitle = group_id, group_title
-            items.append({
+            item_entry: dict[str, Any] = {
                 "path": path,
                 "group": gid,
                 "group_title": gtitle,
                 "label": str(raw.get("description") or raw.get("title") or key),
                 "hint": str(raw.get("hint") or ""),
                 "type": str(field_type or "string"),
-            })
+            }
+            if field_type == "template_list":
+                tpl_aliases = _template_list_aliases(raw)
+                if tpl_aliases:
+                    item_entry["aliases"] = tpl_aliases
+            items.append(item_entry)
 
     visit(schema, "", "", "")
     return items

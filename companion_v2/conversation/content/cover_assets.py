@@ -28,10 +28,12 @@ from io import BytesIO
 import json
 import re
 from typing import Mapping
+import warnings
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.conversation.media.codec import MAX_ORIGINAL_BYTES, check_static_frame
 from companion_v2.execution.models import TaskError, digest, stamp
 
 from .authoring_service import GROUP as AUTHORING_GROUP
@@ -52,38 +54,62 @@ STATES = ("active", "historical", "unavailable")
 _SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
-def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int):
-    """Keep originals that fit the destination, otherwise make a bounded static cover."""
-    if len(raw) <= max_bytes:
-        return raw, mime_type, width, height
-    try:
-        from PIL import Image, ImageOps
+def _encode_to_budget(image, *, max_bytes):
+    """Try the current resolution before reducing it for the byte budget."""
+    from PIL import Image
 
-        with Image.open(BytesIO(raw)) as opened:
-            image = ImageOps.exif_transpose(opened)
-            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            image.thumbnail((COVER_JSON_MAX_EDGE, COVER_JSON_MAX_EDGE), resample)
-            resized_w, resized_h = image.size
-            for fmt, target_mime in (("WEBP", "image/webp"), ("JPEG", "image/jpeg")):
-                out = BytesIO()
-                try:
-                    if fmt == "JPEG" and image.mode in ("RGBA", "LA", "PA", "P"):
-                        bg = Image.new("RGB", image.size, (255, 255, 255))
-                        rgba = image.convert("RGBA")
-                        bg.paste(rgba, mask=rgba.split()[-1])
-                        bg.save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
-                    elif fmt == "JPEG":
-                        image.convert("RGB").save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
-                    else:
-                        image.save(out, format=fmt, quality=COVER_JSON_QUALITY, method=4)
-                except Exception:  # noqa: BLE001 - fall back to JPEG when WebP codec is absent
-                    continue
-                candidate = out.getvalue()
-                if candidate and len(candidate) <= max_bytes:
-                    return candidate, target_mime, resized_w, resized_h
-    except (ImportError, OSError, ValueError) as error:
+    transparent = "A" in image.getbands() or "transparency" in image.info
+    fallback = ("PNG", "image/png") if transparent else ("JPEG", "image/jpeg")
+    while True:
+        smallest = None
+        for fmt, mime in (("WEBP", "image/webp"), fallback):
+            out = BytesIO()
+            try:
+                if fmt == "JPEG":
+                    image.convert("RGB").save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
+                elif fmt == "PNG":
+                    image.save(out, format=fmt)
+                else:
+                    image.save(out, format=fmt, quality=COVER_JSON_QUALITY, method=4)
+            except (KeyError, OSError, ValueError):
+                continue
+            size = out.tell()
+            if 0 < size <= max_bytes:
+                return out.getvalue(), mime, image.width, image.height
+            smallest = min(smallest or size, size)
+        if not smallest or max(image.size) <= 1:
+            raise TaskError("work_cover_too_large", "the cover image exceeds the size limit")
+        scale = min(0.9, (max_bytes / smallest) ** 0.5)
+        image.thumbnail(tuple(max(1, int(n * scale)) for n in image.size), Image.Resampling.LANCZOS)
+
+
+def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int,
+                    max_edge: int | None = None, max_pixels: int | None = None):
+    """Keep fitting originals. An explicit destination edge overrides the cover preview default."""
+    if (len(raw) <= max_bytes and (max_edge is None or max(width, height) <= max_edge)
+            and (max_pixels is None or width * height <= max_pixels)):
+        return raw, mime_type, width, height
+    from PIL import Image, ImageOps
+
+    try:
+        if len(raw) > MAX_ORIGINAL_BYTES:
+            raise ValueError("image exceeds native byte limit")
+        with warnings.catch_warnings(), BytesIO(raw) as stream:
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(stream) as image:
+                check_static_frame(image)
+                edge = max_edge or COVER_JSON_MAX_EDGE
+                scale = min(1.0, edge / max(image.size))
+                if max_pixels is not None:
+                    scale = min(scale, (max_pixels / (image.width * image.height)) ** 0.5)
+                if scale < 1.0:
+                    target = tuple(max(1, int(n * scale)) for n in image.size)
+                    image.thumbnail(target, Image.Resampling.LANCZOS)
+                if image.getexif().get(274, 1) != 1:
+                    image = ImageOps.exif_transpose(image)
+                return _encode_to_budget(image, max_bytes=max_bytes)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         raise TaskError("work_cover_too_large", "the cover image could not be resized") from error
-    raise TaskError("work_cover_too_large", "the cover image exceeds the size limit")
 
 
 def is_safe_asset_id(value: object) -> bool:

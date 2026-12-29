@@ -120,7 +120,7 @@ class WeatherSourceSettingsTests(unittest.IsolatedAsyncioTestCase):
         response = await self.save({"api_host": HOST, "credential": token})
         self.assertEqual(response["status"], "ok", response)
         self.assertNotIn(token, json.dumps(response))
-        credential = self.application.calendar_planning.weather_port.port._credentials
+        credential = self.application.calendar_planning.weather_port.port.primary._credentials
         self.assertEqual(credential.headers(datetime.now(timezone.utc)), {"Authorization": "Bearer " + token})
         with patch.dict(os.environ, {"QWEATHER_API_HOST": "env.re.qweatherapi.com", "QWEATHER_API_KEY": KEY}):
             cleared = await self.save({"clear_credentials": True})
@@ -269,6 +269,67 @@ class WeatherSourceCacheTests(unittest.IsolatedAsyncioTestCase):
         await port.fetch("location")
         self.assertEqual(source.fetch.await_count, 2)
         self.assertEqual(port.pending, {})
+
+    async def test_qweather_rejects_problem_json_case_insensitively_with_charset(self):
+        from datetime import datetime, timezone
+        from astrbot_host.qweather_alerts import QWeatherAlertPort
+        from astrbot_host.qweather_credentials import QWeatherCredentials, is_problem_json_response
+        from astrbot_host.qweather_location import resolve_qweather_location
+        from astrbot_host.qweather_weather import QWeatherWeatherPort
+
+        self.assertTrue(is_problem_json_response(NS(content_type="Application/Problem+JSON; charset=utf-8")))
+        self.assertTrue(is_problem_json_response(NS(content_type=b"Application/Problem+JSON; charset=utf-8")))
+        self.assertTrue(is_problem_json_response(NS(content_type=bytearray(b"application/problem+json"))))
+        self.assertFalse(is_problem_json_response(NS(content_type=None)))
+        self.assertFalse(is_problem_json_response(NS(content_type="")))
+        self.assertFalse(is_problem_json_response(NS(content_type="application/json; charset=utf-8")))
+        self.assertFalse(is_problem_json_response(NS(content_type="application/problem+json-foo")))
+
+        class _Resp:
+            def __init__(self, status=200, content_type="Application/Problem+JSON; charset=utf-8"):
+                self.status = status
+                self.content_type = content_type
+                self.content_length = 10
+                self.content = NS(read=AsyncMock(return_value=b'{"title":"err"}'))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Session:
+            def __init__(self, content_type):
+                self._content_type = content_type
+
+            def get(self, *args, **kwargs):
+                return _Resp(content_type=self._content_type)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        creds = QWeatherCredentials(api_host=HOST, api_key=KEY)
+        loc = WeatherLocation("北京", None, None)
+        pinned = WeatherLocation("北京", latitude=39.90, longitude=116.40)
+        now = datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc)
+
+        for content_type in ("Application/Problem+JSON; charset=utf-8", b"Application/Problem+JSON; charset=utf-8"):
+            with self.subTest(content_type=content_type):
+                with self.assertRaises(ValueError):
+                    await resolve_qweather_location(_Session(content_type), loc, creds, now)
+
+                alert_port = QWeatherAlertPort(creds, now=lambda: now)
+                with patch("astrbot_host.qweather_alerts.aiohttp.ClientSession", return_value=_Session(content_type)):
+                    with self.assertRaises(ValueError):
+                        await alert_port.fetch(pinned)
+
+                weather_port = QWeatherWeatherPort(creds, now=lambda: now)
+                with patch("astrbot_host.qweather_weather.aiohttp.ClientSession", return_value=_Session(content_type)):
+                    with self.assertRaises(ValueError):
+                        await weather_port.fetch(pinned)
 
 
 if __name__ == "__main__":

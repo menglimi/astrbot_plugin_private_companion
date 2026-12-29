@@ -487,8 +487,8 @@ class ContextBudgetConfig:
                 proactive_rounds,
                 proactive_chars,
                 resolve_budget_value(
-                    c.get("planning_history_material_limit", 3),
-                    hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS, minimum=0, default=3,
+                    c.get("planning_history_material_limit", 8),
+                    hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS, minimum=0, default=8,
                     parent_cap=proactive_rounds.effective if proactive_rounds.effective == 0 else None,
                     parent_label="主动联系近期对话轮数",
                     field_id="proactive.contact.planning_history_material_limit",

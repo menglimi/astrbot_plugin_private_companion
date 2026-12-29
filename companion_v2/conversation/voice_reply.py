@@ -24,9 +24,9 @@ from .voice_markup import (
     BREEZE_BODY_CUES, DEFAULT_VOICE_DELIVERY_CUE, VOICE_LANGUAGES, VOICE_PROTOCOL_GT,
     VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, VoiceDeliveryCue,
     canonical_voice_tag, extract_voice_delivery_cue, extract_voice_language,
-    merge_voice_delivery_cues, slice_speech, strip_coverage_cues,
-    strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
-    visible_speech,
+    merge_voice_delivery_cues, slice_speech, strip_bare_stage_directions,
+    strip_coverage_cues, strip_performance_controls, strip_singing_provider_cue,
+    strip_turn_instructions, visible_speech,
 )
 from .voice_prosody import LANGUAGES, coerce_shape
 
@@ -234,18 +234,23 @@ def tts_wait_budget(policy, *, segment_index, segment_count, whole_reply=False):
     return min(configured, SEGMENTED_TTS_BUDGET_SECONDS) if configured > 0 else SEGMENTED_TTS_BUDGET_SECONDS
 
 
-def strip_voice_markup(text, *, singsing=False):
-    """Remove internal voice wrappers while keeping their authored text visible."""
+def strip_voice_markup(text, *, singsing=False, strip_stage_cues=False):
+    """Remove internal voice wrappers while keeping their authored text visible.
+
+    Bare kana stage-direction stripping is opt-in (``strip_stage_cues=True``)
+    so ordinary non-voice turns never lose legitimate Japanese bracketed titles
+    such as ``[推しの子]`` or ``[初音ミク]``.
+    """
     if type(text) is not str:
         return text
     # 整轮表演说明在 <pc_tts> 之外，按行剥除后才能得到与「没写说明」一致的正文。
     text = strip_turn_instructions(text)
     body, cursor = [], 0
     for match in _voice_matches(mask_markdown_code(text)):
-        body.append(_body_text(text[cursor:match.start()], singsing=singsing))
+        body.append(_body_text(text[cursor:match.start()], singsing=singsing, strip_stage_cues=strip_stage_cues))
         body.append(_visible_wrapped_speech(_voice_payload(text, match, singsing=singsing)))
         cursor = match.end()
-    body.append(_body_text(text[cursor:], singsing=singsing))
+    body.append(_body_text(text[cursor:], singsing=singsing, strip_stage_cues=strip_stage_cues))
     return "".join(body)
 
 
@@ -560,14 +565,14 @@ class VoiceReplyPolicy:
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"
             example = (
-                "<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                "<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
                 if self.language == "ja"
-                else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+                else "<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下"
             )
             anti_example = (
-                "晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                "知道了，待会儿我看一下<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
                 if self.language == "ja"
-                else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。"
+                else "知道了，待会儿我看一下<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下"
             )
             if self.foreign_text_mode == "translation":
                 extra_guard = "，不在译文后另加无朗读口语" if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"} else ""
@@ -660,10 +665,10 @@ class VoiceReplyPolicy:
                            "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
                 if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
                     prompt += "中文聊天正文都对应相邻的朗读片段，不在译文后另加没有朗读的口语回应；代码和链接可单独保留。"
-                example = ("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
-                           if self.language == "ja" else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                anti_example = ("晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
-                                if self.language == "ja" else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
+                example = ("<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
+                           if self.language == "ja" else "<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下")
+                anti_example = ("知道了，待会儿我看一下<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下"
+                                if self.language == "ja" else "知道了，待会儿我看一下<pc_tts>Got it, I'll check later</pc_tts>知道了，待会儿我看一下")
                 prompt += f"格式正例：{example} 反例（禁止）：{anti_example} 示例仅说明格式，内容和语气按当前对话生成。"
             elif self.foreign_text_mode == "bilingual":
                 prompt += ("每个标签后紧接完整、自然的中文译文，不加括号或「翻译：」等标题；"
@@ -860,7 +865,7 @@ class _VisibleText:
         return self.length
 
 
-def _body_text(text, *, singsing=False, cues=None):
+def _body_text(text, *, singsing=False, cues=None, strip_stage_cues=False):
     """Show body text: delivery marks go, performance marks stay as written.
 
     A pause mark and a bracketed direction are delivery, so they are read out but
@@ -868,8 +873,11 @@ def _body_text(text, *, singsing=False, cues=None):
     performance marks such as ``<soft>`` are left exactly as written, because
     prose may mention them and only the wrapper decides whether one is delivery.
     """
-    return _map_voice_prose(text, lambda run: _strip_stray_voice_tags(
-        strip_performance_controls(run, singsing=singsing, cues=cues)))
+    def _clean_run(run):
+        cleaned = _strip_stray_voice_tags(strip_performance_controls(run, singsing=singsing, cues=cues))
+        return strip_bare_stage_directions(cleaned) if strip_stage_cues else cleaned
+
+    return _map_voice_prose(text, _clean_run)
 
 
 def _wording(text):
@@ -1830,7 +1838,7 @@ def _preceding_restatement_start(body_before, speech):
     return None
 
 
-def separate_spoken(text, policy, *, singsing=False):
+def separate_spoken(text, policy, *, singsing=False, strip_stage_cues=None):
     """Return visible text and (offset, speech) pairs before segmentation.
 
     The reply is assembled once, left to right, so each span carries the offset
@@ -1843,14 +1851,26 @@ def separate_spoken(text, policy, *, singsing=False):
     Boundary tokens are part of the reply and stay in the visible text: they are
     what splits it later. Only the comparison that decides a restatement ignores
     them, because a copy is the same statement whether or not a boundary follows.
+
+    Bare kana stage-direction stripping defaults to active foreign-language
+    model-tag voice policies (``policy.language != "zh"``) unless overridden via
+    ``strip_stage_cues`` so Chinese voice turns and non-voice cleanup passes
+    never delete legitimate Japanese bracketed titles such as ``[推しの子]``.
     """
     if policy is None or not policy.uses_model_tags:
-        return strip_voice_markup(text, singsing=singsing), ()
+        return strip_voice_markup(text, singsing=singsing, strip_stage_cues=bool(strip_stage_cues)), ()
     # 分段之前先剥掉整轮说明（含独占行）：有说明与没说明的分段结果必须一致。
     text = strip_turn_instructions(text)
+    effective_strip_cues = (
+        getattr(policy, "language", "zh") != "zh"
+        if strip_stage_cues is None
+        else bool(strip_stage_cues)
+    )
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
     if not translate or "reply" not in text.casefold():
-        return _separate_voice_block(text, policy, singsing=singsing, translate=translate)
+        return _separate_voice_block(
+            text, policy, singsing=singsing, translate=translate, strip_stage_cues=effective_strip_cues,
+        )
 
     # Match only inside each reply target, keeping the routing tags and offsets.
     boundaries = [tag.span() for tag in _REPLY_TARGET_TAG_RE.finditer(mask_markdown_code(text))]
@@ -1858,7 +1878,9 @@ def separate_spoken(text, policy, *, singsing=False):
     visible, spoken, cursor = _VisibleText(), [], 0
     for start, end in boundaries:
         if start > cursor:
-            body, spans = _separate_voice_block(text[cursor:start], policy, singsing=singsing, translate=True)
+            body, spans = _separate_voice_block(
+                text[cursor:start], policy, singsing=singsing, translate=True, strip_stage_cues=effective_strip_cues,
+            )
             spoken.extend((visible.length + pos, speech) for pos, speech in spans)
             visible.add(body)
         visible.add(text[start:end])
@@ -1866,7 +1888,7 @@ def separate_spoken(text, policy, *, singsing=False):
     return "".join(visible.parts), tuple(spoken)
 
 
-def _separate_voice_block(text, policy, *, singsing, translate):
+def _separate_voice_block(text, policy, *, singsing, translate, strip_stage_cues=False):
     bilingual = policy.language != "zh" and policy.foreign_text_mode == "bilingual"
     full_scope = policy.conversion_scope == "full"
     matches = _voice_matches(mask_markdown_code(text))
@@ -1879,7 +1901,7 @@ def _separate_voice_block(text, policy, *, singsing, translate):
             matches = _voice_matches(mask_markdown_code(text))
 
     def visible_prose(raw, translation_tag):
-        body = _body_text(raw, singsing=singsing)
+        body = _body_text(raw, singsing=singsing, strip_stage_cues=strip_stage_cues)
         if translate and translation_tag and not _SINGING_STYLE.search(translation_tag.group("attrs") or ""):
             return TranslationEchoFilter().feed(body, final=True)
         return body
@@ -1906,27 +1928,45 @@ def _separate_voice_block(text, policy, *, singsing, translate):
             and detected_speech_language(speech) != "zh"
             and _has_chinese_translation(lead_prose, speech=speech)
         )
+        echo_prefix_len = 0
+        if (
+            not is_translated
+            and translate
+            and speech
+            and detected_speech_language(speech) != "zh"
+            and lead_prose
+        ):
+            # Model occasionally echoes the foreign <pc_tts> line verbatim right
+            # before the Chinese translation (``<pc_tts>JP</pc_tts>JP 中文翻译``).
+            # Strip the redundant foreign echo and promote the trailing Chinese
+            # translation cleanly without affecting valid voice extraction.
+            repeated_echo = _restatement(speech, lead_prose, text[match.end():])
+            if repeated_echo > 0 and _has_chinese_translation(lead_prose[repeated_echo:], speech=speech):
+                is_translated = True
+                echo_prefix_len = repeated_echo
         if is_translated:
+            effective_lead = lead_prose[echo_prefix_len:] if echo_prefix_len else lead_prose
+            effective_following = following[echo_prefix_len:] if echo_prefix_len else following
             dup = (_match_preceding_and_following_translation(
-                body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
+                body_before, effective_lead, prev_was_following_translation=prev_was_following_translation,
             ) if speech else None)
             if dup is not None:
                 body_cut, consumed, drop_token_at = dup
                 if drop_token_at is not None:
                     body_before = body_before[:drop_token_at]
-                remaining_after = following[consumed:]
+                remaining_after = effective_following[consumed:]
                 if not remaining_after.strip() or remaining_after.startswith(("\n", "\r")):
                     body_before = body_before.rstrip("\r\n")
                 visible_start = visible.length
                 visible.add(body_before)
                 if speech:
                     spoken.append((visible_start + min(body_cut, max(len(body_before) - 1, 0)), speech))
-                cursor = match.end() + consumed
+                cursor = match.end() + echo_prefix_len + consumed
                 continue
             visible.add(body_before)
             if speech:
                 spoken.append((visible.length, speech))
-            cursor = match.end()
+            cursor = match.end() + echo_prefix_len
             translation_tag = match
             continue
 

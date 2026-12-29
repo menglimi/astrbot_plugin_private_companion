@@ -230,7 +230,8 @@ def _gen_url(endpoint_id: str, *, host: str | None = None) -> str:
     return f"https://{resolved_host}/v1/images/generations"
 
 
-def _settings(endpoints, routes=None, *, content_policy_fallback: bool = False) -> dict:
+def _settings(endpoints, routes=None, *, content_policy_fallback: bool = False,
+              timeout_failover: bool = False) -> dict:
     route_ids = list(routes) if routes is not None else [f"online:{ep['id']}" for ep in endpoints]
     return {
         "enabled": True,
@@ -240,6 +241,7 @@ def _settings(endpoints, routes=None, *, content_policy_fallback: bool = False) 
         "sd_webui": {},
         "comfyui": {},
         "content_policy_fallback": content_policy_fallback,
+        "timeout_failover": timeout_failover,
         "operation_routes": {"generate": list(route_ids), "edit": list(route_ids)},
     }
 
@@ -725,6 +727,111 @@ class CepExtensionRequestFailoverTests(_BaseFailoverCase):
         diags = op["receipt"].get("diagnostics") or []
         self.assertEqual([d["endpoint_id"] for d in diags], ["primary", "secondary"])
         self.assertEqual([d["status"] for d in diags], [502, 503])
+
+
+class TimeoutCooldownAndOptInFailoverTests(_BaseFailoverCase):
+    async def test_default_timeout_preserves_fence_and_activates_cooldown_for_next_call(self):
+        clock = [300.0]
+        ep1 = _endpoint("starbridge-gpt26-flare", api_key=SECRET_KEY_A)
+        ep2 = _endpoint("hajimi-gpt26-flare", api_key=SECRET_KEY_B)
+        router = output_routing.OutputRoutingBackend(_settings([ep1, ep2]), self.root / "to-default")
+        owner = NativeImageOwner(self.root / "owner-to-default", router)
+
+        with mock.patch.object(output_routing.time, "monotonic", side_effect=lambda: clock[0]):
+            self.http.reply(_gen_url("starbridge-gpt26-flare"), asyncio.TimeoutError())
+            self.http.reply(_gen_url("hajimi-gpt26-flare"), _b64_ok())
+
+            op1 = await owner.execute(_invocation(request_id="to-1", extension_request=True), before_dispatch=lambda: None)
+            self.assertEqual(op1["state"], "unknown")
+            self.assertEqual(op1["error"], "backend_result_unconfirmed")
+            self.assertEqual(self.http.posted_urls(), [_gen_url("starbridge-gpt26-flare")])
+            self.assertTrue(router._is_gateway_cooled_down("starbridge-gpt26-flare"))
+            self.assertEqual(
+                output_routing.safe_image_failure_reason(op1["receipt"].get("diagnostics")),
+                "timeout",
+            )
+
+            # Subsequent call within cooldown routes directly to healthy standby first.
+            clock[0] += 15.0
+            self.http.calls.clear()
+            op2 = await owner.execute(_invocation(request_id="to-2", extension_request=True), before_dispatch=lambda: None)
+            self.assertEqual(op2["state"], "succeeded")
+            self.assertEqual(op2["receipt"]["backend"]["endpoint_id"], "hajimi-gpt26-flare")
+            self.assertEqual(self.http.posted_urls(), [_gen_url("hajimi-gpt26-flare")])
+
+    async def test_opt_in_timeout_failover_switches_to_next_distinct_route_without_retrying_same_endpoint(self):
+        clock = [400.0]
+        ep1 = _endpoint("starbridge-gpt26-flare", api_key=SECRET_KEY_A)
+        ep2 = _endpoint("hajimi-gpt26-flare", api_key=SECRET_KEY_B)
+        router = output_routing.OutputRoutingBackend(
+            _settings([ep1, ep2], timeout_failover=True),
+            self.root / "to-optin",
+        )
+        owner = NativeImageOwner(self.root / "owner-to-optin", router)
+
+        with mock.patch.object(output_routing.time, "monotonic", side_effect=lambda: clock[0]):
+            self.http.reply(_gen_url("starbridge-gpt26-flare"), asyncio.TimeoutError())
+            self.http.reply(_gen_url("hajimi-gpt26-flare"), _b64_ok())
+
+            op = await owner.execute(_invocation(request_id="to-opt-1", extension_request=True), before_dispatch=lambda: None)
+            self.assertEqual(op["state"], "succeeded")
+            self.assertEqual(op["receipt"]["backend"]["route_id"], "online:hajimi-gpt26-flare")
+            self.assertEqual(op["receipt"]["backend"]["endpoint_id"], "hajimi-gpt26-flare")
+            self.assertEqual(
+                self.http.posted_urls(),
+                [_gen_url("starbridge-gpt26-flare"), _gen_url("hajimi-gpt26-flare")],
+            )
+            self.assertTrue(router._is_gateway_cooled_down("starbridge-gpt26-flare"))
+
+            # When all distinct routes time out, state stays unknown (never refunds/retries same endpoint).
+            self.http.calls.clear()
+            self.http.reply(_gen_url("hajimi-gpt26-flare"), asyncio.TimeoutError())
+            op_all = await owner.execute(_invocation(request_id="to-opt-2", extension_request=True), before_dispatch=lambda: None)
+            self.assertEqual(op_all["state"], "unknown")
+            self.assertEqual(op_all["error"], "backend_result_unconfirmed")
+            self.assertEqual(len(self.http.posted_urls()), 2)
+            self.assertEqual(len(set(self.http.posted_urls())), 2)
+            self.assertEqual(
+                output_routing.safe_image_failure_reason(op_all["receipt"].get("diagnostics")),
+                "timeout",
+            )
+
+    def test_timeout_failover_configuration_defaults_false_and_validates_bool(self):
+        from types import SimpleNamespace
+        from astrbot_host.native_extensions.image_native import output_configuration
+
+        class _Cfg(dict):
+            def save_config(self):
+                pass
+
+        provider = SimpleNamespace(
+            _closed=False,
+            owner=SimpleNamespace(_tasks=set(), backend=None),
+            task_timeout_seconds=lambda: 180.0,
+            wait_budget_seconds=180.0,
+        )
+        plugin = SimpleNamespace(data_dir=str(self.root / "cfg"), config=_Cfg(), _native_v2_provider=provider, context=None)
+        initial = output_configuration.public_configuration(plugin)
+        self.assertIs(initial["settings"]["timeout_failover"], False)
+        saved = output_configuration.save_configuration(plugin, initial["revision"], {"timeout_failover": True})
+        self.assertIs(saved["settings"]["timeout_failover"], True)
+        with self.assertRaises(NativeImageError):
+            output_configuration.save_configuration(plugin, saved["revision"], {"timeout_failover": "yes"})
+        reverted = output_configuration.save_configuration(plugin, saved["revision"], {"timeout_failover": False})
+        self.assertIs(reverted["settings"]["timeout_failover"], False)
+
+    def test_safe_image_failure_reason_redacts_urls_and_secrets(self):
+        dirty = [{
+            "endpoint_id": "relay-x",
+            "status": 0,
+            "reason": "transport_error",
+            "detail": f"TimeoutError at https://secret.relay.invalid/v1?key={SECRET_KEY_A}",
+            "scope": "unconfirmed",
+        }]
+        token = output_routing.safe_image_failure_reason(dirty, fallback_code="backend_result_unconfirmed")
+        self.assertEqual(token, "timeout")
+        self.assertNotIn(SECRET_KEY_A, token)
+        self.assertNotIn("https://", token)
 
 
 if __name__ == "__main__":

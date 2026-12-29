@@ -1,9 +1,15 @@
 """Scoped recall and summary requests to explicitly registered memory plugins."""
 
+import asyncio
 from collections.abc import Mapping
+import inspect
 import json
 import logging
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    resolve_astrbot_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
@@ -22,15 +28,76 @@ logger = logging.getLogger(__name__)
 SOURCE_PLUGIN = "astrbot_plugin_private_companion"
 
 
-def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400, turn_intent_bundle=None):
+def _resolve_read_identity(native_context, application, context) -> CanonicalMemoryIdentity:
+    effective_native = native_context or getattr(application, "host_context", None)
+    resolved = None
+    bridge = None
+    memory_push = getattr(application, "memory_push", None)
+    resolver = getattr(memory_push, "_identity_resolver", None)
+    owner = getattr(resolver, "__self__", None) if callable(resolver) else None
+    if owner is not None:
+        bridge = getattr(owner, "bridge", None)
+        canonical_getter = getattr(owner, "_canonical_memory_identity", None)
+        if callable(canonical_getter):
+            try:
+                candidate = canonical_getter(context, native_context=effective_native)
+                if isinstance(candidate, CanonicalMemoryIdentity):
+                    return candidate
+                if isinstance(candidate, Mapping):
+                    resolved = candidate
+            except Exception:
+                resolved = None
+    elif callable(resolver) and getattr(resolver, "__name__", "") != "_memory_push_identity":
+        try:
+            candidate = resolver(context)
+            if isinstance(candidate, (Mapping, CanonicalMemoryIdentity)):
+                resolved = candidate
+        except Exception:
+            resolved = None
+    return resolve_astrbot_memory_identity(
+        context,
+        native_context=effective_native,
+        bridge=bridge,
+        runtime=getattr(application, "runtime", None),
+        resolved=resolved,
+    )
+
+
+def memory_read_request(
+    context,
+    *,
+    purpose,
+    query="",
+    limit=8,
+    max_chars=2400,
+    turn_intent_bundle=None,
+    native_context=None,
+    identity=None,
+    bridge=None,
+    runtime=None,
+):
     if (context.scope.kind is not ScopeKind.PRIVATE
             or context.audience.recipients != (context.actor.subject,)):
         raise TaskError("memory_private_context_required", "external recall requires the original private audience")
     # Use the same serialized identities as the core; native user, bot, account,
     # persona and window identifiers must never be inferred from a query string.
+    canonical = (
+        identity
+        if isinstance(identity, CanonicalMemoryIdentity)
+        else resolve_astrbot_memory_identity(
+            context,
+            native_context=native_context,
+            bridge=bridge,
+            runtime=runtime,
+            resolved=identity if isinstance(identity, Mapping) else None,
+        )
+    )
     payload = {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
                "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
                "context": memory_context_document(context)}
+    identity_block = canonical.read_identity_block()
+    if identity_block:
+        payload["identity"] = identity_block
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if bundle is not None and bundle.is_laya_bundle:
         payload["laya_turn_bundle"] = bundle.memory_bridge_payload()
@@ -55,6 +122,149 @@ def validate_memory_request(registry, request):
         registry.authorize_memory_read(request)
 
 
+_EXTERNAL_CORE_ITEM_KEYS = (
+    "id", "content", "occurred_at", "source",
+    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id",
+)
+_EXTERNAL_PROSPECTIVE_SCALAR_KEYS = (
+    "id", "memory_id", "loop_id", "kind", "cue_kind", "owner", "topic", "content", "title",
+    "surface_phrase", "true_meaning", "due_at", "trigger_hint", "recurrence",
+    "origin_vibe", "admission", "valid_from", "valid_to", "expires_at",
+    "supersedes_id", "status", "occurred_at", "note", "natural_moment", "phrase", "meaning",
+)
+_PROSPECTIVE_ITEM_KINDS = frozenset({"open_loop", "promise", "commitment", "playful_seed", "ritual"})
+
+
+def _sanitize_prospective_entry(value):
+    if not isinstance(value, Mapping):
+        return None
+    entry = {}
+    for key in _EXTERNAL_PROSPECTIVE_SCALAR_KEYS:
+        raw = value.get(key)
+        if isinstance(raw, str) and raw.strip():
+            entry[key] = raw.strip()[:240]
+    if isinstance(value.get("soft_miss_count"), int) and not isinstance(value.get("soft_miss_count"), bool):
+        entry["soft_miss_count"] = max(0, min(100, value["soft_miss_count"]))
+    if isinstance(value.get("playful_seed"), bool):
+        entry["playful_seed"] = value["playful_seed"]
+    if isinstance(value.get("is_open_loop"), bool):
+        entry["is_open_loop"] = value["is_open_loop"]
+    for meta_key in ("meta", "metadata"):
+        raw_meta = value.get(meta_key)
+        if isinstance(raw_meta, Mapping):
+            clean_meta = {}
+            for k in _EXTERNAL_PROSPECTIVE_SCALAR_KEYS:
+                rv = raw_meta.get(k)
+                if isinstance(rv, str) and rv.strip():
+                    clean_meta[k] = rv.strip()[:240]
+            if isinstance(raw_meta.get("soft_miss_count"), int) and not isinstance(raw_meta.get("soft_miss_count"), bool):
+                clean_meta["soft_miss_count"] = max(0, min(100, raw_meta["soft_miss_count"]))
+            if isinstance(raw_meta.get("playful_seed"), bool):
+                clean_meta["playful_seed"] = raw_meta["playful_seed"]
+            if isinstance(raw_meta.get("is_open_loop"), bool):
+                clean_meta["is_open_loop"] = raw_meta["is_open_loop"]
+            if clean_meta:
+                entry[meta_key] = clean_meta
+    return entry or None
+
+
+def _extract_external_prospective_fields(raw_result):
+    extras = {}
+    if not isinstance(raw_result, Mapping):
+        return extras
+    for top_key, cap in (("open_loops", 8), ("shared_idioms", 8), ("relational_glossary", 8)):
+        raw_list = raw_result.get(top_key)
+        if not isinstance(raw_list, (list, tuple)):
+            continue
+        cleaned = []
+        for entry in raw_list[:cap]:
+            sanitized = _sanitize_prospective_entry(entry)
+            if sanitized is not None:
+                cleaned.append(sanitized)
+        if cleaned:
+            extras[top_key] = cleaned
+    # Also promote prospective items embedded inside raw_result["items"] (e.g. meta.is_open_loop=True
+    # or explicit surface_phrase+true_meaning) into prospective extras so foreground ``items`` stays
+    # strictly limited to documented core fields without losing prospective metadata.
+    raw_items = raw_result.get("items")
+    if isinstance(raw_items, (list, tuple)):
+        seen_loop_ids = {
+            str(e.get("id") or e.get("memory_id") or e.get("loop_id") or "")
+            for e in extras.get("open_loops", ())
+            if isinstance(e, Mapping)
+        } - {""}
+        seen_idiom_pairs = {
+            (str(e.get("surface_phrase") or ""), str(e.get("true_meaning") or ""))
+            for e in extras.get("shared_idioms", ())
+            if isinstance(e, Mapping)
+        } - {("", "")}
+        for raw_item in raw_items[:16]:
+            if not isinstance(raw_item, Mapping):
+                continue
+            raw_meta = raw_item.get("meta") if isinstance(raw_item.get("meta"), Mapping) else (
+                raw_item.get("metadata") if isinstance(raw_item.get("metadata"), Mapping) else {}
+            )
+            kind = str(raw_item.get("kind") or raw_meta.get("kind") or "").strip().lower()
+            is_loop = (
+                kind in _PROSPECTIVE_ITEM_KINDS
+                or raw_item.get("is_open_loop") is True
+                or raw_meta.get("is_open_loop") is True
+                or raw_item.get("playful_seed") is True
+                or raw_meta.get("playful_seed") is True
+            )
+            def _nonempty_str(mapping, *keys):
+                for key in keys:
+                    val = mapping.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                return ""
+
+            has_idiom = bool(
+                (_nonempty_str(raw_item, "surface_phrase", "phrase")
+                 and _nonempty_str(raw_item, "true_meaning", "meaning"))
+                or (_nonempty_str(raw_meta, "surface_phrase", "phrase")
+                    and _nonempty_str(raw_meta, "true_meaning", "meaning"))
+            )
+            if not is_loop and not has_idiom:
+                continue
+            sanitized = _sanitize_prospective_entry(raw_item)
+            if sanitized is None:
+                continue
+            if is_loop and len(extras.get("open_loops", ())) < 8:
+                item_id = str(sanitized.get("id") or sanitized.get("memory_id") or sanitized.get("loop_id") or "")
+                if not item_id or item_id not in seen_loop_ids:
+                    extras.setdefault("open_loops", []).append(sanitized)
+                    if item_id:
+                        seen_loop_ids.add(item_id)
+            if has_idiom and len(extras.get("shared_idioms", ())) < 8:
+                clean_meta = sanitized.get("meta") if isinstance(sanitized.get("meta"), Mapping) else (
+                    sanitized.get("metadata") if isinstance(sanitized.get("metadata"), Mapping) else {}
+                )
+                pair = (
+                    _nonempty_str(sanitized, "surface_phrase", "phrase")
+                    or _nonempty_str(clean_meta, "surface_phrase", "phrase"),
+                    _nonempty_str(sanitized, "true_meaning", "meaning")
+                    or _nonempty_str(clean_meta, "true_meaning", "meaning"),
+                )
+                if pair[0] and pair[1] and pair not in seen_idiom_pairs:
+                    idiom_entry = dict(sanitized)
+                    idiom_entry.setdefault("surface_phrase", pair[0][:240])
+                    idiom_entry.setdefault("true_meaning", pair[1][:240])
+                    extras.setdefault("shared_idioms", []).append(idiom_entry)
+                    seen_idiom_pairs.add(pair)
+    return extras
+
+
+def _sanitize_external_item(value):
+    """Sanitize a single external memory item strictly to documented foreground core fields."""
+    if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
+        return None
+    item = {key: value[key] for key in _EXTERNAL_CORE_ITEM_KEYS if isinstance(value.get(key), str)}
+    if not item.get("content", "").strip():
+        return None
+    return item
+
+
 async def _read_external_memory(native_context, application, context, *, query="", purpose="recall",
                                 respect_model_memory_owner=True, limit=None, max_chars=None,
                                 turn_intent_bundle=None):
@@ -74,53 +284,72 @@ async def _read_external_memory(native_context, application, context, *, query="
     if entry is None:
         return None
     try:
-        access = application.memory.writer.access
-        access.check(context)
-        policy = access.policy_for(context)
-        if respect_model_memory_owner and (
-                not policy.automatic_context or not policy.context_items or not policy.context_chars):
+        def _prepare_read():
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            if respect_model_memory_owner and (
+                    not policy.automatic_context or not policy.context_items or not policy.context_chars):
+                return None
+            eff_limit = policy.context_items if limit is None else int(limit)
+            eff_chars = policy.context_chars if max_chars is None else int(max_chars)
+            if eff_limit <= 0 or eff_chars <= 0:
+                return None
+            raw_query = str(query or "")
+            if policy.query_chars <= 0:
+                bounded_query = ""
+            elif respect_model_memory_owner:
+                bounded_query = raw_query[-policy.query_chars:]
+            else:
+                bounded_query = raw_query[:policy.query_chars]
+            read_identity = _resolve_read_identity(native_context, application, context)
+            req = memory_read_request(
+                context,
+                purpose=purpose,
+                query=bounded_query,
+                limit=eff_limit,
+                max_chars=eff_chars,
+                turn_intent_bundle=turn_intent_bundle,
+                identity=read_identity,
+            )
+            req = authorize_memory_request(application, context, registry, entry, req)
+            return req, eff_limit, eff_chars
+
+        prepared = await asyncio.to_thread(_prepare_read)
+        if prepared is None:
             return None
-        effective_limit = policy.context_items if limit is None else int(limit)
-        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
-        if effective_limit <= 0 or effective_chars <= 0:
-            return None
-        raw_query = str(query or "")
-        if policy.query_chars <= 0:
-            bounded_query = ""
-        elif respect_model_memory_owner:
-            bounded_query = raw_query[-policy.query_chars:]
-        else:
-            bounded_query = raw_query[:policy.query_chars]
-        request = memory_read_request(context, purpose=purpose,
-            query=bounded_query,
-            limit=effective_limit, max_chars=effective_chars, turn_intent_bundle=turn_intent_bundle)
-        request = authorize_memory_request(application, context, registry, entry, request)
+        request, effective_limit, effective_chars = prepared
         result = await registry.invoke(entry, "read", request)
-        validate_memory_request(registry, request)
-        access.check(context)
-        policy = access.policy_for(context)
-        if respect_model_memory_owner and not policy.automatic_context:
+
+        def _post_validate() -> bool:
+            validate_memory_request(registry, request)
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            return not (respect_model_memory_owner and not policy.automatic_context)
+
+        if not await asyncio.to_thread(_post_validate):
             return None
         if not isinstance(result, Mapping) or not isinstance(result.get("items"), (list, tuple)):
             raise ValueError("memory reader must return an items list")
         items, remaining = [], effective_chars
         for value in result["items"][:effective_limit]:
-            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
-                continue
-            item = {key: value[key] for key in ("id", "content", "occurred_at", "source",
-                    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id")
-                    if isinstance(value.get(key), str)}
-            if not item["content"].strip():
+            item = _sanitize_external_item(value)
+            if item is None:
                 continue
             size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
             if size > remaining:
                 continue
             items.append(item)
             remaining -= size
-        if not items:
+        prospective_extras = {} if respect_model_memory_owner else _extract_external_prospective_fields(result)
+        if not items and not prospective_extras:
             return None
-        return {"provider_id": entry.provider_id, "items": items, "_context_key": context.key,
-                "_registry": registry, "_registration": entry, "_request": request}
+        display_label = str(getattr(entry, "display_name", "") or "").strip()
+        return {"provider_id": entry.provider_id,
+                **({"provider_label": display_label} if display_label and display_label != entry.provider_id else {}),
+                "items": items, **prospective_extras,
+                "_context_key": context.key, "_registry": registry, "_registration": entry, "_request": request}
     except Exception as error:
         logger.warning("[CompanionV2] 外部记忆召回未注入 error_type=%s", type(error).__name__)
         return None
@@ -159,41 +388,55 @@ async def _read_memory_owner_fallback(native_context, application, context, *, q
     if reader is None:
         return None
     try:
-        access = application.memory.writer.access
-        access.check(context)
-        policy = access.policy_for(context)
-        effective_limit = policy.context_items if limit is None else int(limit)
-        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
-        if effective_limit <= 0 or effective_chars <= 0:
+        def _prepare_fallback():
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            eff_limit = policy.context_items if limit is None else int(limit)
+            eff_chars = policy.context_chars if max_chars is None else int(max_chars)
+            if eff_limit <= 0 or eff_chars <= 0:
+                return None
+            bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
+            read_identity = _resolve_read_identity(native_context, application, context)
+            req = memory_read_request(
+                context, purpose=purpose, query=bounded_query,
+                limit=eff_limit, max_chars=eff_chars,
+                identity=read_identity,
+            )
+            return req, eff_limit, eff_chars
+
+        prepared = await asyncio.to_thread(_prepare_fallback)
+        if prepared is None:
             return None
-        bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
-        request = memory_read_request(
-            context, purpose=purpose, query=bounded_query,
-            limit=effective_limit, max_chars=effective_chars,
-        )
-        raw = reader(request)
-        if hasattr(raw, "__await__"):
-            raw = await raw
+        request, effective_limit, effective_chars = prepared
+        if inspect.iscoroutinefunction(reader):
+            raw = await asyncio.wait_for(reader(request), timeout=8.0)
+        else:
+            raw = await asyncio.wait_for(asyncio.to_thread(reader, request), timeout=8.0)
+            if hasattr(raw, "__await__"):
+                raw = await asyncio.wait_for(raw, timeout=8.0)
+        application.memory.writer.access.check(context)
         if not isinstance(raw, Mapping) or not isinstance(raw.get("items"), (list, tuple)):
             return None
         items, remaining = [], effective_chars
         for value in raw["items"][:effective_limit]:
-            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
-                continue
-            item = {key: value[key] for key in ("id", "content", "occurred_at", "source",
-                    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id")
-                    if isinstance(value.get(key), str)}
-            if not item["content"].strip():
+            item = _sanitize_external_item(value)
+            if item is None:
                 continue
             size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
             if size > remaining:
                 continue
             items.append(item)
             remaining -= size
-        if not items:
+        prospective_extras = _extract_external_prospective_fields(raw)
+        if not items and not prospective_extras:
             return None
-        provider_id = str(owner_handle.ownership.plugin_id or "memory_companion")
-        return {"provider_id": provider_id, "items": items}
+        provider_id = str(
+            getattr(owner_handle.ownership, "provider", None)
+            or getattr(owner_handle.ownership, "plugin_id", None)
+            or "memory_companion"
+        )
+        return {"provider_id": provider_id, "items": items, **prospective_extras}
     except Exception as error:
         logger.warning("[CompanionV2] 外部记忆桥回退召回未注入 error_type=%s", type(error).__name__)
         return None
@@ -202,16 +445,16 @@ async def _read_memory_owner_fallback(native_context, application, context, *, q
 async def prepare_background_external_memory(native_context, application, context, *,
                                              query="", purpose="recall", limit=8, max_chars=2400):
     """Background task (proactive/diary/reflect) read bridge, kept intact even when handles_model_memory=True."""
-    material = await _read_external_memory(
-        native_context, application, context,
-        query=query,
-        purpose=purpose,
-        respect_model_memory_owner=False,
-        limit=limit,
-        max_chars=max_chars,
-    )
-    if material is not None:
-        return material
+    registry = memory_provider_registry(native_context)
+    if registry is not None and registry.select("read") is not None:
+        return await _read_external_memory(
+            native_context, application, context,
+            query=query,
+            purpose=purpose,
+            respect_model_memory_owner=False,
+            limit=limit,
+            max_chars=max_chars,
+        )
     return await _read_memory_owner_fallback(
         native_context, application, context,
         query=query, purpose=purpose, limit=limit, max_chars=max_chars,
@@ -236,11 +479,99 @@ def background_external_memory_reader(native_context, application):
             limit=limit,
             max_chars=max_chars,
         )
-        if not material or not material.get("items"):
+        if not material or (
+            not material.get("items")
+            and not material.get("open_loops")
+            and not material.get("shared_idioms")
+            and not material.get("relational_glossary")
+        ):
             return None
-        return {"provider_id": material["provider_id"], "items": material["items"]}
+        result = {"provider_id": material["provider_id"], "items": material.get("items") or []}
+        if isinstance(material.get("provider_label"), str) and material["provider_label"].strip():
+            result["provider_label"] = material["provider_label"].strip()
+        for extra_key in ("open_loops", "shared_idioms", "relational_glossary"):
+            if material.get(extra_key):
+                result[extra_key] = material[extra_key]
+        return result
 
     return _read
+
+
+async def dismiss_external_open_loop(
+    native_context,
+    application,
+    context,
+    *,
+    loop_id: str,
+    action: str = "forgotten",
+    reason: str = "user_dismissed",
+    provider_id: str = "",
+) -> bool:
+    """Authorized notification to an external memory provider to update an open loop (fails closed on ACL/auth errors)."""
+    if not isinstance(loop_id, str) or not loop_id.strip():
+        return False
+    if native_context is None or application is None or context is None or context.scope.kind is not ScopeKind.PRIVATE:
+        return False
+    if context.audience.recipients != (context.actor.subject,):
+        return False
+    registry = memory_provider_registry(native_context)
+    if registry is None:
+        return False
+    entry = None
+    clean_provider_id = str(provider_id or "").strip()
+    if clean_provider_id:
+        try:
+            entry = registry.select("write", provider_id=clean_provider_id)
+        except TypeError:
+            entries = getattr(registry, "_entries", None)
+            candidate = entries.get(clean_provider_id) if isinstance(entries, Mapping) else None
+            if (
+                candidate is not None
+                and getattr(candidate, "write", None) is not None
+                and callable(getattr(registry, "active", None))
+                and registry.active(candidate)
+            ):
+                entry = candidate
+        if entry is None:
+            # Explicit provider_id must fail closed: never forward one provider's
+            # loop_id and lease to a different active write provider.
+            return False
+    else:
+        entry = registry.select("write")
+    if entry is None or not getattr(entry, "linked_memory_read", False):
+        return False
+    normalized_action = str(action or "forgotten").strip().lower()
+    if normalized_action == "dismiss":
+        normalized_action = "forgotten"
+    try:
+        access = getattr(getattr(getattr(application, "memory", None), "writer", None), "access", None)
+        if access is None:
+            return False
+        access.check(context)
+        payload = {
+            "schema": PROVIDER_API_VERSION,
+            "source_plugin": SOURCE_PLUGIN,
+            "kind": "open_loop_lifecycle",
+            "purpose": "recall",
+            "action": normalized_action,
+            "loop_id": loop_id.strip()[:120],
+            "memory_id": loop_id.strip()[:120],
+            "reason": str(reason or "user_dismissed")[:80],
+            "context": memory_context_document(context),
+        }
+        # Fail CLOSED on authorization/consent errors — NEVER swallow exceptions and still invoke write.
+        payload = authorize_memory_request(application, context, registry, entry, payload)
+        result = await registry.invoke(entry, "write", payload)
+        validate_memory_request(registry, payload)
+        access.check(context)
+        if isinstance(result, Mapping):
+            return bool(result.get("ok") or result.get("memory_id") or result.get("id"))
+        if isinstance(result, str):
+            return bool(result.strip())
+        return bool(result)
+    except Exception as error:
+        logger.debug("[CompanionV2] 外部前瞻条目淡忘联动拒绝或跳过 error_type=%s", type(error).__name__)
+        return False
 
 
 def external_memory_section(material, application, context):
@@ -259,7 +590,14 @@ def external_memory_section(material, application, context):
     application.memory.writer.access.check(context)
     if not application.memory.writer.access.policy_for(context).automatic_context:
         return ""
-    payload = json.dumps({"provider_id": material["provider_id"], "items": material["items"]},
+    core_items = [
+        sanitized
+        for raw_item in (material.get("items") or ())
+        if (sanitized := _sanitize_external_item(raw_item)) is not None
+    ]
+    if not core_items:
+        return ""
+    payload = json.dumps({"provider_id": material["provider_id"], "items": core_items},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return "\n\n【外部记忆参考】\n" + MEMORY_INSTRUCTION + "\n" + payload
 

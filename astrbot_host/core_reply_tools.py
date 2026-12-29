@@ -37,6 +37,7 @@ from companion_v2.conversation.tool_discovery import (
     TOOL_SEARCH_NAME,
     TOOL_SEARCH_PARAMETERS,
 )
+from companion_v2.capabilities.privacy import GROUP_SENSITIVE_ACTIONS
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
 from companion_v2.execution.background_research import (
@@ -44,6 +45,28 @@ from companion_v2.execution.background_research import (
     DELEGATE_RESEARCH_SPEC,
     SUBAGENT_TOOL_LINE,
 )
+
+# Shared allow/deny policy for temporary non-whitelisted admin group turns:
+# reused identically in catalog construction and execution-time enforcement so
+# tool exposure and runtime admission never drift.
+_EPHEMERAL_DISALLOWED_GROUP_OWNERS: frozenset[str] = frozenset({
+    "authoring",
+    "source",
+    "behavior",
+    "background_research",
+})
+_EPHEMERAL_DISALLOWED_GROUP_ACTIONS: frozenset[str] = frozenset({
+    "group.memory.remember",
+    "group.memory.retract",
+    "group.behavior.learn",
+    "group.behavior.feedback",
+    "slang.learn",
+    "turn.evidence",
+    "reality.camera.observe",
+    "content.work.create",
+    "content.work.save_candidate",
+    DELEGATE_RESEARCH_ACTION,
+}) | GROUP_SENSITIVE_ACTIONS
 from companion_v2.execution.models import SideEffect, TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
@@ -935,7 +958,11 @@ class CoreReplyToolSession:
         self.image_locators = frozen_image_locators(event, include_recent=True)
         semantic = getattr(application.tools, "semantic", None)
         original = _field(self.prepared, "native_input")
-        if semantic is not None and original is not None:
+        decision = _field(self.prepared, "group_capability_decision")
+        self._persist_group_dir = bool(
+            decision is None or getattr(decision, "persist_in_group_directory", True)
+        )
+        if semantic is not None and original is not None and self._persist_group_dir:
             try:
                 semantic.reaction_preferences.prepare_native(
                     self.context, self.turn_id,
@@ -1035,6 +1062,16 @@ class CoreReplyToolSession:
         from .core_reply_background_research import is_background_research_enabled
         return is_background_research_enabled(self.application, self.prepared)
 
+    def _group_poke_allowed(self) -> bool:
+        """Honor frozen group capability guardrail (``allow_group_pokes_and_proactive``)."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return True
+        decision = _field(getattr(self, "prepared", None), "group_capability_decision", None)
+        if decision is None:
+            from .group_scope_resolver import get_frozen_group_decision
+            decision = get_frozen_group_decision(self.event)
+        return decision is None or bool(decision.allow_group_pokes_and_proactive)
+
     def _semantic_manifest_token(self):
         """Return semantic.db settings revision and closed state for manifest cache keys."""
         tools = getattr(self.application, "tools", None)
@@ -1053,6 +1090,18 @@ class CoreReplyToolSession:
             except Exception:
                 sem_revision = None
         return (sem_revision, closed)
+
+    def _ephemeral_non_persistent_group(self) -> bool:
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return False
+        decision = _field(self.prepared, "group_capability_decision", None)
+        if decision is None and self.event is not None:
+            try:
+                from .group_scope_resolver import get_frozen_group_decision
+                decision = get_frozen_group_decision(self.event)
+            except Exception:
+                decision = None
+        return decision is not None and not getattr(decision, "persist_in_group_directory", True)
 
     def _manifest_cache_key(self, revision, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
@@ -1166,6 +1215,8 @@ class CoreReplyToolSession:
             grp_external,
             grp_people_external,
             self._background_research_enabled(),
+            self._group_poke_allowed(),
+            self._ephemeral_non_persistent_group(),
             _field(self.prepared, "native_input") is not None,
             self._semantic_manifest_token(),
         )
@@ -1273,6 +1324,7 @@ class CoreReplyToolSession:
                 if reader is not None:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
         else:
+            ephemeral_non_persistent = self._ephemeral_non_persistent_group()
             participation = getattr(tools, "group_participation", None)
             # Mount or omit group.participation.choose strictly by window-level
             # static pre-gate configuration (never by per-turn inference outcomes)
@@ -1285,16 +1337,21 @@ class CoreReplyToolSession:
                     if not (omit_choose and spec.action == "group.participation.choose")
                 )
                 behavior = getattr(participation, "behavior", None)
-                if behavior is not None and _field(self.prepared, "native_input") is not None:
+                if behavior is not None and not ephemeral_non_persistent and _field(self.prepared, "native_input") is not None:
                     offered.extend(_OfferedTool(spec, "behavior") for spec in behavior.catalog_for(context))
             group = getattr(tools, "group_memory", None)
             if group is not None and not self._group_memory_delegated_to_external():
-                offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
+                offered.extend(
+                    _OfferedTool(spec, "group")
+                    for spec in group.catalog_for(context)
+                    if not (ephemeral_non_persistent and spec.action in _EPHEMERAL_DISALLOWED_GROUP_ACTIONS)
+                )
             if not self._group_people_delegated_to_external():
                 offered.append(_OfferedTool(GROUP_PEOPLE_SPEC, "group_people"))
             pres = _field(self.prepared, "presentation_settings", None)
             if isinstance(pres, Mapping) and pres.get("group_voluntary_silence_enabled") is True:
                 offered.append(_OfferedTool(GROUP_STAY_SILENT_SPEC, "group_silence"))
+        ephemeral_non_persistent = self._ephemeral_non_persistent_group()
         acquaintance = getattr(tools, "acquaintance", None)
         if acquaintance is not None and not (
             context.scope.kind is ScopeKind.GROUP and self._group_people_delegated_to_external()
@@ -1311,23 +1368,49 @@ class CoreReplyToolSession:
                 logger.warning("[CompanionV2] 语义工具目录暂不可用，继续挂载其他能力 error_type=%s",
                                type(error).__name__)
             else:
-                offered.extend(_OfferedTool(spec, "semantic") for spec in semantic_tools)
+                offered.extend(
+                    _OfferedTool(spec, "semantic")
+                    for spec in semantic_tools
+                    if not (ephemeral_non_persistent and spec.action in _EPHEMERAL_DISALLOWED_GROUP_ACTIONS)
+                )
             news = getattr(semantic, "news_context", None)
             if news is not None:
                 offered.extend(_OfferedTool(spec, "news") for spec in news.catalog_for(context))
         external = getattr(tools, "external", None)
         if external is not None:
-            native_tools = tuple(spec for spec in external.catalog_for(context) if supports_native_external(spec.action))
+            native_tools = tuple(
+                spec
+                for spec in external.catalog_for(context)
+                if supports_native_external(spec.action)
+                and not (ephemeral_non_persistent and spec.action in _EPHEMERAL_DISALLOWED_GROUP_ACTIONS)
+            )
             offered.extend(_OfferedTool(spec, "external") for spec in native_tools)
             authoring = getattr(tools, "authoring", None)
-            if authoring is not None:
+            if authoring is not None and not ephemeral_non_persistent:
                 offered.extend(_OfferedTool(spec, "authoring") for spec in authoring.catalog_for(
                     context, (spec.action for spec in native_tools)))
-        offered.append(_OfferedTool(EVIDENCE_SPEC, "evidence"))
+        if not ephemeral_non_persistent:
+            offered.append(_OfferedTool(EVIDENCE_SPEC, "evidence"))
+        if ephemeral_non_persistent:
+            offered = [
+                item
+                for item in offered
+                if item.owner not in _EPHEMERAL_DISALLOWED_GROUP_OWNERS
+                and item.spec.action not in _EPHEMERAL_DISALLOWED_GROUP_ACTIONS
+            ]
         poke_platform = str(getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") or "")
-        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and poke_platform in ("", "aiocqhttp"):
+        if (
+            context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
+            and poke_platform in ("", "aiocqhttp")
+            and self._group_poke_allowed()
+        ):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
-        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and self._background_research_enabled():
+        if (
+            context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
+            and self._background_research_enabled()
+            and not ephemeral_non_persistent
+            and self._group_poke_allowed()
+        ):
             offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))
         if self.context.scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"):
             # Expose camera strictly by window/role configuration (already
@@ -1472,7 +1555,8 @@ class CoreReplyToolSession:
         return (self.context.scope.kind is ScopeKind.GROUP
                 and isinstance(facts, dict)
                 and bool(facts.get("mentioned") or facts.get("native_wakeup")
-                         or admission.get("reason") == "direct_word"))
+                         or admission.get("reason") == "direct_word"
+                         or admission.get("admin_bypass") is True))
 
     def _latch_group_skip(self, wrapper, action, arguments):
         reason = arguments.get("reason", "")
@@ -1577,6 +1661,8 @@ class CoreReplyToolSession:
         from companion_v2.conversation.pokes import sample_poke_pacing_seconds
 
         scope = self.context.scope
+        if not self._group_poke_allowed():
+            raise TaskError("interaction_poke_disallowed", "当前群聊模式已锁定禁止戳一戳。")
         target = arguments.get("target")
         hint = " ".join(target.split()) if isinstance(target, str) else ""
         raw_times = arguments.get("times", 1)
@@ -1928,6 +2014,11 @@ class CoreReplyToolSession:
                     )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
+            if self._ephemeral_non_persistent_group() and (
+                offered.owner in _EPHEMERAL_DISALLOWED_GROUP_OWNERS
+                or action in _EPHEMERAL_DISALLOWED_GROUP_ACTIONS
+            ):
+                raise TaskError("core_tool_unavailable", "this tool is unavailable in non-whitelisted temporary groups")
             native_arguments = arguments
             hitchhike_caption = ""
             if action in IMAGE_ACTIONS and isinstance(arguments, dict) and "caption" in arguments:
@@ -2117,19 +2208,54 @@ class CoreReplyToolSession:
                 if action == "slang.learn":
                     await self.wait_source()
                 semantic = self.application.tools.semantic
+                read_only_semantic = not getattr(self, "_persist_group_dir", True)
+                explicit_sticker = False
+                if read_only_semantic and action == "reaction.search":
+                    from .core_reply_reaction_delivery import _bundle_explicit_sticker
+                    turn_bundle = (
+                        _field(self.prepared, "laya_turn_bundle")
+                        or _field(self.prepared, "turn_intent_bundle")
+                    )
+                    explicit_sticker = _bundle_explicit_sticker(turn_bundle)
                 operation, result = await executor_for(self.application).local_async_operation(
                     self, call_id, action, arguments,
-                    lambda owner_id: semantic.execute_native(self.context, self.turn_id, owner_id, action, arguments),
+                    lambda owner_id: (
+                        semantic.execute_native(
+                            self.context, self.turn_id, owner_id, action, arguments,
+                            read_only=True,
+                            **({"explicit_request": True} if explicit_sticker else {}),
+                        )
+                        if read_only_semantic
+                        else semantic.execute_native(
+                            self.context, self.turn_id, owner_id, action, arguments
+                        )
+                    ),
                     effectful=action == "slang.learn",
                 )
                 owner_id = operation.get("owner_call_id", call_id)
-                result = semantic.validate_native(self.context, self.turn_id, owner_id, action, result)
+                result = (
+                    semantic.validate_native(
+                        self.context, self.turn_id, owner_id, action, result, read_only=True
+                    )
+                    if read_only_semantic
+                    else semantic.validate_native(
+                        self.context, self.turn_id, owner_id, action, result
+                    )
+                )
                 if result["state"] == "succeeded" and action == "reaction.search":
                     reaction = self.state.get("_reaction_reply")
                     if isinstance(reaction, dict):
                         reaction["attempted"] = True
-                    result["_images"] = semantic.reactions.native_images(
-                        self.context, self.turn_id, owner_id, result["payload"])
+                    result["_images"] = (
+                        semantic.reactions.native_images(
+                            self.context, self.turn_id, owner_id, result["payload"],
+                            verify_offer=False,
+                        )
+                        if read_only_semantic
+                        else semantic.reactions.native_images(
+                            self.context, self.turn_id, owner_id, result["payload"]
+                        )
+                    )
                     from .core_reply_reactions import offer_core_reactions
                     offer_core_reactions(self.event, self, operation, result["payload"], result["_images"])
             elif ((offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
@@ -2642,7 +2768,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 offered = tuple(item for item in base_catalog if item.spec.action not in IMAGE_ACTIONS)
                 image_values = None
             else:
-                if provision_image_access:
+                if provision_image_access and not session._ephemeral_non_persistent_group():
                     ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
                 base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
                 offered, image_values = core_image_tools(session, base_catalog)
@@ -2814,8 +2940,12 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
             session.context,
             native_tool_port=getattr(application, "native_tool_port", None),
         )
-        if chat_image_on and not (
-            isinstance(session.prepared, Mapping) and session.prepared.get("_prewarm_image_access_warmed") is True
+        if (
+            chat_image_on
+            and not session._ephemeral_non_persistent_group()
+            and not (
+                isinstance(session.prepared, Mapping) and session.prepared.get("_prewarm_image_access_warmed") is True
+            )
         ):
             ensure_image_access(application.runtime, session.context, observed_at=now)
         base_catalog = session.catalog()
@@ -3057,19 +3187,28 @@ def inject_core_turn_notes(event, req):
     notes = state.get("_turn_notes")
     if not isinstance(notes, dict):
         return
+    prepared = state.get("prepared")
+    lightweight_only = isinstance(prepared, dict) and prepared.get("lightweight_presentation_only") is True
     from .native_extensions.request_context import set_turn_context
-    for name in (
-        "voice",
-        "reactions",
-        "image",
-        "passive_cadence",
-        "group_burst_context",
-        "group_joke_boundary",
-        "group_multitarget",
-    ):
+    note_names = (
+        ("voice",)
+        if lightweight_only
+        else (
+            "voice",
+            "reactions",
+            "image",
+            "passive_cadence",
+            "same_target_antirepeat",
+            "group_burst_context",
+            "group_joke_boundary",
+            "group_multitarget",
+        )
+    )
+    for name in note_names:
         set_turn_context(req, name, str(notes.get(name) or ""))
-    from .core_reply_background_research import inject_background_research_wakeups
-    inject_background_research_wakeups(event, req)
+    if not lightweight_only:
+        from .core_reply_background_research import inject_background_research_wakeups
+        inject_background_research_wakeups(event, req)
 
 
 async def close_core_reply_tools(application):

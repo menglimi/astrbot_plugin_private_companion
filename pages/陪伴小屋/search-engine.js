@@ -348,6 +348,7 @@
     ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
     ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
     ["缓存共享主动", "复用前台缓存", "纯净角色前缀", "主动前缀缓存", "cache_sharing_proactive", "cache_sharing_history_turns"],
+    ["主动消息起草协议", "多轮热续写", "主动热续写", "热续写", "纯文本主动", "复用前台语感", "经典结构化", "compose_protocol", "reactive_continuation_v2", "legacy_json"],
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
     ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "jev", "决策模型", "多模态预审"],
     ["laya", "jev", "laya jev", "决策模型", "外置决策", "决策分类模型", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
@@ -1122,7 +1123,7 @@
     if (path === "runtime.pre_first_token_steering_enabled" || (section === "runtime" && field.startsWith("async_subagent_"))) {
       return { group: "host.model_runtime", field };
     }
-    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
       return { group: "host.reasoning_trim", field: path };
     }
     if (path === "media.layered_image_decay_enabled" || path === "media.layered_image_active_max_edge") {
@@ -1158,7 +1159,7 @@
         cottageControl: true,
       };
     }
-    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
       return {
         next: "manage", tab: "maintenance", subtab: "cache",
         root: "#kvCompactionWorkspace",
@@ -1930,6 +1931,33 @@
         help: "查看每轮消息上下文构建、工具注入、Laya 决策与模型生成的 P50 延迟与观测覆盖率。",
         aliases: ["阶段观测", "阶段观测覆盖", "阶段耗时", "回复效率", "P50", "P50 延迟", "响应延迟", "耗时分布", "P50 Laya 决策"],
         location: { next: "manage", tab: "maintenance", subtab: "efficiency", root: "#maintenanceWorkspace", selector: ".maint-efficiency-panel, .maint-efficiency-page, #maintenanceWorkspace" },
+      },
+      {
+        group: "maintenance.surface",
+        groupTitle: "治理与维护 · 观测与排障",
+        section: "cache_telemetry",
+        sectionTitle: "Token 与缓存诊断仪表盘",
+        field: "maintenance_token_cache_dashboard",
+        label: "Token 与缓存诊断仪表盘（真实 KV-Cache 命中率与一键缓存体检）",
+        help: "免配置查看 OpenAI / Anthropic / DeepSeek / Gemini 四协议真实缓存命中率、任务与模型拆解、首字延迟 TTFT 与一键中文缓存未命中根因体检。",
+        aliases: [
+          "Token 仪表盘",
+          "缓存命中率",
+          "一键缓存体检",
+          "KV-Cache",
+          "缓存未命中诊断",
+          "TTFT",
+          "首字延迟",
+          "cached_tokens",
+          "Zone A 前缀变动",
+        ],
+        location: {
+          next: "manage",
+          tab: "maintenance",
+          subtab: "cache",
+          root: "#tokenCacheDashboardWorkspace",
+          selector: ".tcd-panel, #tokenCacheDashboardWorkspace",
+        },
       },
       {
         group: "maintenance.surface",
@@ -3061,6 +3089,24 @@
         },
       },
       {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_routing",
+        sectionTitle: "生图容灾与审核回退",
+        field: "timeout_failover",
+        label: "超时自动切换备用线路",
+        help: "极少数上游超时可能已扣费，默认关闭；开启后将冷却超时端点并自动切下一条不同备用线路。",
+        aliases: [
+          "超时自动切换", "超时自动切换备用线路", "生图超时切源", "超时容灾",
+          "timeout_failover", "native_v2.output.timeout_failover",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="timeout_failover"], [data-img-timeout-failover-card]',
+        },
+      },
+      {
         group: "album.retention",
         groupTitle: "产出 · 相册保留与存储清理",
         section: "retention",
@@ -3445,6 +3491,7 @@
                 nativeExtension: { id: ext.id, field: item.path, inline: false },
               };
           const extExtraAliases = NATIVE_EXT_EXTRA_ALIASES[`${ext.id}.${item.path}`] || [];
+          const catalogAliases = Array.isArray(item.aliases) ? item.aliases : [];
           entries.push({
             group: `native_ext.${ext.id}`,
             groupTitle: `原生扩展 · ${extName}`,
@@ -3453,7 +3500,7 @@
             field: item.path,
             label: item.label || item.path,
             help: item.hint || `${extName}扩展设置项`,
-            aliases: [extName, ext.id, `${ext.id}.${item.path}`, item.group_title, ...extExtraAliases].filter(Boolean),
+            aliases: [...new Set([extName, ext.id, `${ext.id}.${item.path}`, item.group_title, ...catalogAliases, ...extExtraAliases].filter(Boolean))],
             location,
           });
         }
@@ -3578,6 +3625,7 @@
     getCatalog: () => backendCatalog,
     getCatalogSource: () => catalogSource,
     collectSettings,
+    canonicalSettingPath,
     pluginConfigLocation,
     pluginConfigCanonicalOwner,
     BUILTIN_MODEL_TASKS,

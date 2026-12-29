@@ -895,6 +895,7 @@ async def _run_llm_poke_action(
                 contexts=[],
                 max_tokens=64,
                 controller=controller,
+                runtime=getattr(application, "runtime", None),
             ),
             timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
         )
@@ -941,6 +942,7 @@ async def _run_llm_context_gate(controller, application, context, facts: dict) -
                 contexts=[],
                 max_tokens=32,
                 controller=controller,
+                runtime=getattr(application, "runtime", None),
             ),
             timeout=LLM_POKE_GATE_TIMEOUT_SECONDS,
         )

@@ -217,7 +217,7 @@ test('挂载只读取安装级配置正本，不访问宿主当前会话', async
   assert.equal(h.page.state.data.settings.enabled, true);
   assert.equal(h.page.state.data.configToken, 'c'.repeat(64));
   assert.match(h.element.innerHTML, /全局设置/);
-  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override">[\s\S]*?<\/details>/);
+  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override"[^>]*>[\s\S]*?<\/details>/);
   assert.match(timezone?.[0] || "", /免打扰时区 · Asia\/Shanghai[\s\S]*data-field="quiet_timezone"/);
 });
 
@@ -615,7 +615,9 @@ test('曲线上还有文本口：拖涂只有指针设备能用，键盘用户�
    两个不是 data-field 的绑定要单独钉：强度档位。 */
 const CONTACT_FIELDS = {
   dial: [
-    "allow_insomnia_night_message", "automatic_enabled", "enable_daily_greetings", "enabled",
+    "allow_insomnia_night_message", "automatic_enabled",
+    "cross_platform_quiet_scope", "cross_platform_quiet_seconds",
+    "custom_anchor_windows", "enable_daily_greetings", "enabled",
     "greeting_evening_window", "greeting_morning_window", "greeting_noon_window",
     "idle_seconds", "interval_seconds", "proactive_hour_activity_curve",
     "proactive_hour_activity_enabled", "quiet_enabled", "quiet_end", "quiet_start",
@@ -661,7 +663,7 @@ const CONTACT_FIELDS = {
     "balance_critical_percent_threshold", "balance_critical_threshold",
     "balance_currency_label", "balance_include_amount_in_message",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
-    "cache_sharing_history_turns", "cache_sharing_proactive",
+    "cache_sharing_history_turns", "cache_sharing_proactive", "compose_protocol",
     "date_checkin_enabled", "date_checkin_time", "date_event_window_minutes", "dedup_weather_window_minutes",
     "enable_llm_proactive_persona_judge", "external_event_self_link_enabled",
     "generation_history_limit", "generation_mode", "history_max_chars", "important_date_lookahead_days",
@@ -704,7 +706,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 162, '设置视图合起来必须是 162 个 data-field 绑定');
+  assert.equal(seen.size, 166, '设置视图合起来必须是 166 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});
@@ -752,10 +754,10 @@ test('节律盘第一行放盘面与三项主开关，其余三块铺满整页�
     assert.ok(!wrap.includes('data-field="' + name + '"'), name + ' 不该挤进第一行');
     assert.ok(rest.includes('data-field="' + name + '"'), name + ' 要落在铺满整页的那一层');
   }
-  assert.equal((rest.match(/<section class="ct-block/g) || []).length, 3,
-    '下面三块：活动曲线 / 强度档位 / 问候窗口');
-  assert.equal((rest.match(/class="ct-block is-wide/g) || []).length, 1,
-    '24 格曲线那一块占满整行——柱子要的是横向空间');
+  assert.equal((rest.match(/<section class="ct-block/g) || []).length, 5,
+    '下面五块：活动曲线 / 强度档位 / 问候窗口 / 跨平台活跃防打扰 / 双人默契与前瞻小约定');
+  assert.equal((rest.match(/class="ct-block is-wide/g) || []).length, 3,
+    '24 格曲线、跨平台活跃防打扰与双人默契抽屉占满整行');
   /* 三块各自的圈位色标齐全：标题前的色条就是盘面上那一圈的颜色。 */
   for (const ring of ['is-ring-curve', 'is-ring-tier', 'is-ring-greet']) {
     assert.ok(rest.includes(ring), '缺少圈位色标 ' + ring);
@@ -2181,4 +2183,389 @@ test('主动消息表达风格与主动节奏语义辅助引擎选项展示清�
   });
   assert.equal(h.page.state.data.draft.proactive_expression_style, 'classic_full');
   assert.equal(h.page.state.data.draft.proactive_cadence_engine, 'llm');
+});
+
+test('跨平台活跃防打扰卡片默认安全且仅在选择同角色全私聊时展示强风险警示', async () => {
+  const h = harness();
+  await boot(h, {...baseSettings(), cross_platform_quiet_scope: 'linked_only', cross_platform_quiet_seconds: 0});
+  let html = h.element.innerHTML;
+  assert.match(html, /跨平台活跃防打扰/);
+  assert.match(html, /data-field="cross_platform_quiet_scope"/);
+  assert.match(html, /data-field="cross_platform_quiet_seconds"/);
+  assert.match(html, /href="#manage\/identity-people"/);
+  assert.doesNotMatch(html, /data-xplat-same-role-warning/);
+  assert.equal(h.page.viewForField('cross_platform_quiet_scope', 'quiet'), 'dial');
+  assert.equal(h.page.viewForField('cross_platform_quiet_seconds', 'quiet'), 'dial');
+
+  // Switch to same_role_private -> strong amber warning appears immediately
+  h.element.dispatch('change', fieldEvent(
+    fakeInput({type: 'select-one', value: 'same_role_private', dataset: {field: 'cross_platform_quiet_scope'}}), 'change'));
+  html = h.element.innerHTML;
+  assert.equal(h.page.state.data.draft.cross_platform_quiet_scope, 'same_role_private');
+  assert.match(html, /data-xplat-same-role-warning/);
+  assert.match(html, /仅限单人自用 Bot/);
+
+  // Switch to off -> warning disappears and seconds input becomes muted
+  h.element.dispatch('change', fieldEvent(
+    fakeInput({type: 'select-one', value: 'off', dataset: {field: 'cross_platform_quiet_scope'}}), 'change'));
+  html = h.element.innerHTML;
+  assert.doesNotMatch(html, /data-xplat-same-role-warning/);
+  assert.match(html, /class="ct-field ct-field-number is-muted"[\s\S]*?data-field="cross_platform_quiet_seconds"/);
+
+  // Diagnostic reason code renders clear Chinese text for cross_platform_chat_active
+  assert.match(source, /cross_platform_chat_active:\s*"同一人在另一平台刚聊过，跨平台防打扰中/);
+});
+
+test('主动消息起草协议（多轮热续写 / 经典结构化 JSON）渲染清晰并可独立编辑', async () => {
+  const h = harness();
+  await boot(h, {...baseSettings(), compose_protocol: 'reactive_continuation_v2'});
+  h.element.dispatch('click', {target:{closest:sel => sel === '[data-view]' ? {dataset:{view:'sources'}} : null}});
+  const html = h.element.innerHTML;
+  assert.match(html, /data-field="compose_protocol"/);
+  assert.match(html, /主动消息起草协议/);
+  assert.match(html, /多轮热续写（推荐·复用前台缓存与语感）/);
+  assert.match(html, /经典结构化 JSON/);
+  assert.equal(h.page.viewForField('compose_protocol', 'context'), 'sources');
+
+  h.element.dispatch('change', {
+    target: {
+      value: 'legacy_json',
+      dataset: {field: 'compose_protocol', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'compose_protocol', kind: 'select'}, value: 'legacy_json'} : null,
+    },
+  });
+  assert.equal(h.page.state.data.draft.compose_protocol, 'legacy_json');
+});
+
+test('双人默契与前瞻小约定画廊抽屉默认收起、展开懒加载并支持一键温和淡忘', async () => {
+  const h = harness();
+  await boot(h);
+  // 首次挂载绝不增加额外网络请求：保持仅 GET config。
+  assert.deepEqual(h.requests.map(r => r.method + ' ' + r.route), ['GET config']);
+  let html = h.element.innerHTML;
+  assert.match(html, /data-prospective-drawer/);
+  assert.match(html, /data-prospective-toggle[^>]*aria-expanded="false"/);
+  assert.match(html, /id="ct-prospective-panel"[^>]*hidden/);
+
+  // 展开抽屉后才懒加载 perception-native/prospective
+  h.element.dispatch('click', {target: {closest: sel => sel === '[data-prospective-toggle]' ? {} : null}});
+  await settle();
+  const getReq = h.requests.find(r => r.method === 'GET' && r.route === 'perception-native/prospective');
+  assert.ok(getReq, '展开抽屉应懒加载 perception-native/prospective');
+
+  const sampleItems = [
+    {
+      id: 'ext-loop-supply',
+      item_key: 'external_memory:ext-loop-supply',
+      source: 'external_memory',
+      source_label: '外部记忆',
+      kind: 'shared_idiom',
+      kind_label: '双人默契',
+      origin_kind: 'external_open_loop',
+      title: '去补给',
+      surface_phrase: '去补给',
+      true_meaning: '去超市采购',
+      detail: '约好晚上一起去超市采购',
+      trigger_hint: '今晚 19:00',
+      context_key: 'ctx-private-1',
+    },
+    {
+      id: 'atom-seed-1',
+      item_key: 'pc_local:atom-seed-1',
+      source: 'pc_local',
+      source_label: '陪伴本地',
+      kind: 'playful_seed',
+      kind_label: '试探小念头',
+      origin_kind: 'pc_memory_seed',
+      title: '早安吻',
+      surface_phrase: '早安吻',
+      true_meaning: '早上轻逗一句的小仪式',
+      trigger_hint: '7 天试探窗口',
+      atom_id: 'atom-seed-1',
+      atom_revision: 1,
+      context_key: 'ctx-private-1',
+    },
+    {
+      id: 'memo-udon-1',
+      item_key: 'pc_local:memo-udon-1',
+      source: 'pc_local',
+      source_label: '陪伴本地',
+      kind: 'promise',
+      kind_label: '待兑现约定',
+      origin_kind: 'pc_memo',
+      title: '周末去尝新开的乌冬面店',
+      detail: '约好一起试限定汤底',
+      memo_id: 'memo-udon-1',
+      memo_revision: 2,
+      context_key: 'ctx-private-1',
+    },
+  ];
+  getReq.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-27T12:00:00+00:00', count: 3, items: sampleItems}});
+  await settle();
+
+  html = h.element.innerHTML;
+  assert.match(html, /data-prospective-toggle[^>]*aria-expanded="true"/);
+  assert.match(html, /3 条进行中/);
+  assert.match(html, /外部记忆/);
+  assert.match(html, /陪伴本地/);
+  assert.match(html, /双人默契/);
+  assert.match(html, /试探小念头/);
+  assert.match(html, /待兑现约定/);
+  assert.match(html, /「去补给」[\s\S]*?↔[\s\S]*?去超市采购/);
+  assert.match(html, /周末去尝新开的乌冬面店/);
+
+  // 点击「淡忘」发送 POST perception-native/prospective/dismiss 并移除该卡片
+  h.element.dispatch('click', {
+    target: {
+      closest: sel => sel === '[data-prospective-dismiss]'
+        ? {dataset: {prospectiveDismiss: 'external_memory:ext-loop-supply'}}
+        : null,
+    },
+  });
+  await settle();
+  const postReq = h.requests.find(r => r.method === 'POST' && r.route === 'perception-native/prospective/dismiss');
+  assert.ok(postReq, '点击淡忘应调用 POST perception-native/prospective/dismiss');
+  assert.equal(postReq.values.item_key, 'external_memory:ext-loop-supply');
+  assert.equal(postReq.values.source, 'external_memory');
+  assert.equal(postReq.values.context_key, 'ctx-private-1');
+
+  postReq.resolve({
+    status: 'ok',
+    data: {
+      state: 'ready',
+      checked_at: '2026-12-27T12:01:00+00:00',
+      count: 2,
+      dismissed: true,
+      external_synced: true,
+      items: sampleItems.slice(1),
+    },
+  });
+  await settle();
+
+  html = h.element.innerHTML;
+  assert.match(html, /2 条进行中/);
+  assert.doesNotMatch(html, /「去补给」/);
+  assert.match(html, /已温和淡忘这条默契或小约定/);
+
+  // 多窗口场景：同一 item_key 跨两个私聊窗口碰撞时，点击窗口 B 的「淡忘」必须精准命中 ctx-window-b
+  // 且无 items 列表回包时只从 DOM 移除窗口 B 卡片，绝不误删窗口 A！
+  h.element.dispatch('click', {
+    target: {closest: sel => sel === '[data-action]' ? {dataset: {action: 'refresh-prospective'}} : null},
+  });
+  await settle();
+  const multiGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  assert.ok(multiGet, '刷新抽屉应重新拉取 perception-native/prospective');
+  const sharedKey = 'idiom:external_memory:core-shared-1';
+  multiGet.resolve({
+    status: 'ok',
+    data: {
+      state: 'ready',
+      checked_at: '2026-12-27T12:05:00+00:00',
+      count: 2,
+      items: [
+        {
+          id: 'core-shared-1',
+          item_key: sharedKey,
+          source: 'external_memory',
+          source_label: '外部记忆',
+          kind: 'shared_idiom',
+          kind_label: '双人默契',
+          origin_kind: 'external_idiom',
+          title: '老地方',
+          surface_phrase: '老地方',
+          true_meaning: '街角咖啡店',
+          target_label: '窗口 A',
+          context_key: 'ctx-window-a',
+        },
+        {
+          id: 'core-shared-1',
+          item_key: sharedKey,
+          source: 'external_memory',
+          source_label: '外部记忆',
+          kind: 'shared_idiom',
+          kind_label: '双人默契',
+          origin_kind: 'external_idiom',
+          title: '老地方',
+          surface_phrase: '老地方',
+          true_meaning: '街角咖啡店',
+          target_label: '窗口 B',
+          context_key: 'ctx-window-b',
+        },
+      ],
+    },
+  });
+  await settle();
+  html = h.element.innerHTML;
+  assert.match(html, /data-prospective-dismiss-context="ctx-window-a"/);
+  assert.match(html, /data-prospective-dismiss-context="ctx-window-b"/);
+
+  h.element.dispatch('click', {
+    target: {
+      closest: sel => sel === '[data-prospective-dismiss]'
+        ? {dataset: {prospectiveDismiss: sharedKey, prospectiveDismissContext: 'ctx-window-b'}}
+        : null,
+    },
+  });
+  await settle();
+  const multiPost = h.requests.filter(r => r.method === 'POST' && r.route === 'perception-native/prospective/dismiss').at(-1);
+  assert.ok(multiPost, '应向窗口 B 发起 dismiss 请求');
+  assert.equal(multiPost.values.item_key, sharedKey);
+  assert.equal(multiPost.values.context_key, 'ctx-window-b');
+
+  // 故意不返回 items 数组，验证前端 fallback 过滤精准保留窗口 A、仅移除窗口 B！
+  multiPost.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-27T12:06:00+00:00', dismissed: true}});
+  await settle();
+  html = h.element.innerHTML;
+  assert.match(html, /1 条进行中/);
+  assert.match(html, /data-prospective-dismiss-context="ctx-window-a"/);
+  assert.doesNotMatch(html, /data-prospective-dismiss-context="ctx-window-b"/);
+
+  // 样式零硬编码色值 & >= 44px 触控热区守卫
+  const prospCss = style.slice(style.indexOf('/* ===== 双人默契与前瞻小约定'));
+  assert.doesNotMatch(prospCss, /#[0-9a-fA-F]{3,8}\b/, '双人默契抽屉 CSS 禁止硬编码十六进制色值');
+  assert.match(prospCss, /\.ct-prosp-toggle\{[^}]*min-height:44px/);
+  assert.match(prospCss, /\.ct-prosp-refresh\{[^}]*min-height:44px/);
+  assert.match(prospCss, /\.ct-prosp-dismiss\{[^}]*min-height:44px/);
+});
+
+test('双人默契抽屉在加载或淡忘途中切换页面后重新挂载，绝不死锁且自动续读', async () => {
+  const h = harness();
+  await boot(h);
+
+  // 1. 展开抽屉触发 GET，但在回包前切走页面（unmount）
+  h.element.dispatch('click', {target: {closest: sel => sel === '[data-prospective-toggle]' ? {} : null}});
+  await settle();
+  const firstGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  assert.ok(firstGet, '首次展开应发起 GET perception-native/prospective');
+  assert.equal(h.page.state.data.prospectiveLoading, true);
+
+  h.page.unmount();
+  // 旧请求在卸载后才迟到回包
+  firstGet.resolve({status: 'ok', data: {state: 'ready', count: 0, items: []}});
+  await settle();
+
+  // 重新挂载：必须清除卡死的 prospectiveLoading，并因抽屉仍展开且未加载而自动重新拉取（不闪现伪空态）
+  const remountPromise = h.page.mount(h.element);
+  await settle();
+  const cfgReq2 = h.requests.filter(r => r.method === 'GET' && r.route === 'config').at(-1);
+  assert.ok(cfgReq2);
+  replyGlobalConfig(h, cfgReq2);
+  await remountPromise;
+  await settle();
+
+  const retryGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  assert.ok(retryGet && retryGet !== firstGet, '重挂后应自动重发 GET perception-native/prospective');
+  assert.doesNotMatch(h.element.innerHTML, /还没有沉淀中的双人默契或前瞻小约定/, '未读完前绝不展示伪空态');
+
+  const cardItem = {
+    id: 'atom-remount-1',
+    item_key: 'idiom:pc_local:atom-remount-1',
+    source: 'pc_local',
+    source_label: '陪伴本地',
+    kind: 'shared_idiom',
+    kind_label: '双人默契',
+    origin_kind: 'pc_memory_seed',
+    title: '夜巡',
+    surface_phrase: '夜巡',
+    true_meaning: '深夜散步',
+    atom_id: 'atom-remount-1',
+    atom_revision: 1,
+    context_key: 'ctx-private-1',
+  };
+  retryGet.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-28T06:00:00+00:00', count: 1, items: [cardItem]}});
+  await settle();
+  assert.match(h.element.innerHTML, /「夜巡」[\s\S]*?深夜散步/);
+
+  // 2. 点击「淡忘」触发 POST，在回包前再次切走页面并重挂 -> prospectiveBusyKey 清空且自动重发 GET 刷新，
+  //    绝不从缓存复活已淡忘的卡片；加载期间淡忘按钮保持禁用，不与 GET 并发竞态
+  h.element.dispatch('click', {
+    target: {
+      closest: sel => sel === '[data-prospective-dismiss]'
+        ? {dataset: {prospectiveDismiss: cardItem.item_key, prospectiveDismissContext: cardItem.context_key}}
+        : null,
+    },
+  });
+  await settle();
+  const inflightDismiss = h.requests.filter(r => r.method === 'POST' && r.route === 'perception-native/prospective/dismiss').at(-1);
+  assert.ok(inflightDismiss);
+  assert.ok(h.page.state.data.prospectiveBusyKey);
+
+  h.page.unmount();
+  inflightDismiss.resolve({status: 'ok', data: {state: 'ready', dismissed: true}});
+  await settle();
+
+  const getsBeforeRemount2 = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').length;
+  const remount2 = h.page.mount(h.element);
+  await settle();
+  const cfgReq3 = h.requests.filter(r => r.method === 'GET' && r.route === 'config').at(-1);
+  replyGlobalConfig(h, cfgReq3);
+  await remount2;
+  await settle();
+
+  assert.equal(h.page.state.data.prospectiveBusyKey, '', '重挂后 prospectiveBusyKey 必须重置为空');
+  const postDismissGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  assert.equal(
+    h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').length,
+    getsBeforeRemount2 + 1,
+    '淡忘中途切走再重挂时，必须自动重发 GET 拉取服务端最新列表，避免展示过期的旧缓存卡片',
+  );
+  assert.equal(h.page.state.data.prospectiveLoading, true, '自动重拉期间 prospectiveLoading 应为 true');
+  assert.match(h.element.innerHTML, /正在轻声翻看双人默契与前瞻小约定/, '淡忘中途切走重挂后在重拉完成前不得展示旧缓存卡片');
+  assert.doesNotMatch(h.element.innerHTML, /「夜巡」/, '旧缓存的已淡忘卡片不得闪现');
+
+  // 服务端返回新的一条默契卡片 -> 列表就绪；再点刷新，在 GET 进行中验证淡忘按钮禁用且点击被阻断
+  const freshCard = {
+    ...cardItem,
+    id: 'atom-remount-2',
+    item_key: 'idiom:pc_local:atom-remount-2',
+    title: '晨茶',
+    surface_phrase: '晨茶',
+    true_meaning: '早起泡茶聊天',
+    atom_id: 'atom-remount-2',
+  };
+  postDismissGet.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-28T06:01:00+00:00', count: 1, items: [freshCard]}});
+  await settle();
+  assert.equal(h.page.state.data.prospectiveLoading, false);
+  assert.doesNotMatch(h.element.innerHTML, /「夜巡」/, '重拉完成后已淡忘卡片不得残留');
+  assert.match(h.element.innerHTML, /「晨茶」[\s\S]*?早起泡茶聊天/);
+
+  const refreshCountBefore = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').length;
+  h.element.dispatch('click', {
+    target: {closest: sel => sel === '[data-action]' ? {dataset: {action: 'refresh-prospective'}} : null},
+  });
+  await settle();
+  const refreshCountAfter = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').length;
+  assert.equal(refreshCountAfter, refreshCountBefore + 1, '重挂后点击刷新按钮必须恢复响应');
+  assert.equal(h.page.state.data.prospectiveLoading, true);
+  assert.match(h.element.innerHTML, /data-prospective-dismiss="[^"]*"[\s\S]*?disabled/, '刷新加载期间淡忘按钮应呈禁用态');
+
+  const dismissCountBeforeBlocked = h.requests.filter(r => r.method === 'POST' && r.route === 'perception-native/prospective/dismiss').length;
+  h.element.dispatch('click', {
+    target: {
+      closest: sel => sel === '[data-prospective-dismiss]'
+        ? {dataset: {prospectiveDismiss: freshCard.item_key, prospectiveDismissContext: freshCard.context_key}}
+        : null,
+    },
+  });
+  await settle();
+  assert.equal(
+    h.requests.filter(r => r.method === 'POST' && r.route === 'perception-native/prospective/dismiss').length,
+    dismissCountBeforeBlocked,
+    'GET 刷新进行中不得并发触发 POST 淡忘',
+  );
+
+  const manualRefreshGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  manualRefreshGet.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-28T06:02:00+00:00', count: 0, items: []}});
+  await settle();
+  assert.equal(h.page.state.data.prospectiveLoading, false);
+
+  // 已加载空态下手动刷新失败时，必须在空态上方展示内联错误提示
+  h.element.dispatch('click', {
+    target: {closest: sel => sel === '[data-action]' ? {dataset: {action: 'refresh-prospective'}} : null},
+  });
+  await settle();
+  const emptyFailRefresh = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
+  emptyFailRefresh.reject(new Error('network_down'));
+  await settle();
+  assert.match(h.element.innerHTML, /ct-prosp-inline-error/, '空态下手动刷新失败必须展示内联错误提示');
 });

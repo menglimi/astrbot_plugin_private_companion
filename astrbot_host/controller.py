@@ -22,6 +22,7 @@ from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.capabilities.screen_access import PACKAGE_ID as SCREEN_PACKAGE_ID
 from companion_v2.screen import SCREEN_EXTENSION, SCREEN_PROCESS
+from .extension_bus import bind_extension_vision_cache
 from .integration_registry import IntegrationRegistry
 from companion_v2.model_gateway.routing import CONSUMER
 from companion_v2.storage.runtime import StorageRuntime
@@ -41,6 +42,7 @@ from .calendar_command import receive_calendar_command
 from .binding_store import PendingBinding, binding_path, clear_binding, read_binding, write_binding
 from .management_identity import dashboard_operator
 from .settings import HostControlError, HostSettings, read_stored_poke
+from .audio.qq_voice import wrap_qq_voice_renderer
 from .voice import NativeVoiceReply
 from .weather_settings import configured_weather_ports
 from .files.parsing import parser_availability
@@ -483,6 +485,30 @@ class AstrBotStagingController:
             )
         return self._qzone_client
 
+    def _proactive_qq_voice_normalize_enabled_sync(self, task_context) -> bool:
+        try:
+            from companion_v2.conversation.reply_settings import GROUP
+
+            session = getattr(self, "session", None)
+            app = getattr(session, "application", None)
+            if app is not None:
+                snapshot = app.reply_settings.snapshot(task_context.actor, task_context, self.now())
+                return bool(snapshot.values.get(GROUP + ".voice_qq_voice_normalize", False))
+        except Exception:
+            pass
+        policy = getattr(self.settings, "voice_reply_policy", None)
+        return bool(getattr(policy, "qq_voice_normalize", False))
+
+    async def _proactive_qq_voice_normalize_enabled(self, task_context) -> bool:
+        return await asyncio.to_thread(self._proactive_qq_voice_normalize_enabled_sync, task_context)
+
+    def _proactive_platform_type_for_context(self, task_context) -> str:
+        session = getattr(self, "session", None)
+        bridge = getattr(session, "bridge", None)
+        if bridge is not None and callable(getattr(bridge, "platform_name", None)):
+            return str(bridge.platform_name(task_context.scope) or "")
+        return ""
+
     async def _load_session(self, *, review_only=False) -> object:
         if self.bootstrap is None:
             raise HostControlError("staging_not_initialized", "initialize the staging profile first")
@@ -549,7 +575,11 @@ class AstrBotStagingController:
                                      qzone_transport=self._qzone_transport(),
                                      solar_term_port=configured_solar_term_port(
                                          self.config.get("solar_terms") if isinstance(self.config, dict) else None),
-                                     voice=NativeVoiceReply(self.context).render,
+                                     voice=wrap_qq_voice_renderer(
+                                         NativeVoiceReply(self.context).render,
+                                         should_normalize=self._proactive_qq_voice_normalize_enabled,
+                                         platform_type_for_context=self._proactive_platform_type_for_context,
+                                     ),
                                      additional_providers=self.settings.additional_providers,
                                      fallback_provider_id=self.settings.fallback_provider_id,
                                      replacement_rules=self.settings.replacement_rules,
@@ -565,6 +595,7 @@ class AstrBotStagingController:
         self.session = loaded.unwrap()
         self.session.application.group_roster = self._group_roster
         self.session.application.host_context = self.context
+        bind_extension_vision_cache(self, self.session.application)
         from .core_reply_perception import eager_append_background_delivery_to_conversation
         self.session.application.on_background_delivery_confirmed = (
             lambda delivery: eager_append_background_delivery_to_conversation(

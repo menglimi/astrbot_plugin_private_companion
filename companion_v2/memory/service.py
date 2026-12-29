@@ -45,6 +45,12 @@ class MemoryService:
         return self.activity
 
     def attach_game(self, external, *, require_running=None):
+        """Deprecated legacy hook for retired built-in ``game.native`` receipts.
+
+        Preserved non-breakingly for compatibility with older callers/tests while
+        external game plugins use CEP v2 bridges. SQLite schema and existing rows
+        remain untouched.
+        """
         from .game_ingestion import MemoryGameIngestion
         game = MemoryGameIngestion(self, external, require_running=require_running)
         if self.game is not None:

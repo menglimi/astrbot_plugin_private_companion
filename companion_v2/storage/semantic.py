@@ -1,5 +1,7 @@
 """V2-only semantic catalog. Originals are versioned; vectors are disposable."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 import hashlib
 import json
@@ -172,6 +174,8 @@ DEFAULTS = {"enabled": True, "embedding_provider": "", "rerank_provider": "", "a
             "reactions_collection_mode": "automatic",
             "reactions_dedup_mode": "perceptual",
             "reactions_proactive_enabled": False,
+            "reactions_max_active_limit": 0,
+            "reactions_eviction_grace_days": 14,
             "reactions_trigger_probability": 0.2, "reactions_cooldown_seconds": 180,
             "reactions_delivery_mode": "separate_after", "reactions_image_format": "image",
             "slang_enabled": True,
@@ -187,7 +191,8 @@ LEGACY_LEARNING_INTERVAL_DEFAULT = 900
 INTEGER_LIMITS = {"timeout_seconds": (1, 30), "analysis_timeout_seconds": (5, 120),
                   "vision_review_timeout_seconds": (3, 60), "batch_size": (1, 64),
                   "learning_interval_seconds": (60, 86400), "slang_web_search_candidates": (1, 12),
-                  "slang_web_search_results": (1, 5), "reactions_cooldown_seconds": (0, 3600)}
+                  "slang_web_search_results": (1, 5), "reactions_cooldown_seconds": (0, 3600),
+                  "reactions_max_active_limit": (0, 5000), "reactions_eviction_grace_days": (0, 365)}
 COLLECTION_FILTERS = frozenset(("all", "awaiting_confirmation", "enabled", "disabled", "pending_analysis"))
 _SECRET_LIKE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]+|https?://\S+|data:image/\S+)",
@@ -347,7 +352,20 @@ class SemanticStore:
                 right_id TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 PRIMARY KEY(owner_key, left_id, right_id))""")
-            db.execute("PRAGMA user_version=9")
+            db.execute("""CREATE TABLE IF NOT EXISTS reaction_lifecycle (
+                owner TEXT NOT NULL,
+                id TEXT NOT NULL,
+                locked INTEGER NOT NULL DEFAULT 0,
+                archived_reason TEXT NOT NULL DEFAULT '',
+                archived_at REAL,
+                created_at REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(owner, id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS reaction_lifecycle_owner_locked ON reaction_lifecycle(owner, locked)")
+            # Keep user_version=9 for 100% painless forward/rollback compatibility
+            # (reaction_lifecycle is strictly additive via CREATE TABLE IF NOT EXISTS).
+            if version < 9:
+                db.execute("PRAGMA user_version=9")
             row = db.execute("SELECT revision, payload, explicit FROM settings WHERE id=1").fetchone()
             configured = json.loads(row["payload"])
             explicit = set(json.loads(row["explicit"]))
@@ -535,6 +553,7 @@ class SemanticStore:
                 read_only=read_only,
                 busy_timeout_ms=self.BUSY_TIMEOUT_MS,
                 foreign_keys=False,
+                db_path=self.path,
             )
             with db:
                 yield db
@@ -771,8 +790,169 @@ class SemanticStore:
                 db.execute("DELETE FROM reaction_frames WHERE owner=? AND id=?", (owner, identifier))
                 db.executemany("INSERT INTO reaction_frames VALUES (?,?,?,?)",
                                ((owner, identifier, position, image) for position, image in stored_frames))
+            if kind == "reaction":
+                now_ts = time.time()
+                db.execute(
+                    """INSERT INTO reaction_lifecycle(owner, id, locked, archived_reason, archived_at, created_at, updated_at)
+                       VALUES (?, ?, 0, '', NULL, ?, ?)
+                       ON CONFLICT(owner, id) DO UPDATE SET updated_at = excluded.updated_at""",
+                    (owner, identifier, now_ts, now_ts),
+                )
             db.execute("DELETE FROM vectors WHERE owner=? AND kind=? AND id=?", (owner, kind, identifier))
         return self.get(owner, kind, identifier)
+
+    def set_reaction_locked(self, owner: str, identifier: str, *, locked: bool, now: float | None = None) -> dict:
+        """Mark or unmark a reaction sticker as explicitly favorite-locked (immune to soft-eviction)."""
+        ts = float(now) if now is not None else time.time()
+        with self.db() as db:
+            exists = db.execute(
+                "SELECT 1 FROM items WHERE owner=? AND kind='reaction' AND id=?",
+                (owner, identifier),
+            ).fetchone()
+            if exists is None:
+                raise TaskError("semantic_item_missing", "semantic item is unavailable")
+            db.execute(
+                """INSERT INTO reaction_lifecycle(owner, id, locked, archived_reason, archived_at, created_at, updated_at)
+                   VALUES (?, ?, ?, '', NULL, ?, ?)
+                   ON CONFLICT(owner, id) DO UPDATE SET locked = excluded.locked, updated_at = excluded.updated_at""",
+                (owner, identifier, 1 if locked else 0, ts, ts),
+            )
+        return {"owner": owner, "id": identifier, "locked": bool(locked), "updated_at": ts}
+
+    def is_reaction_locked(self, owner: str, identifier: str) -> bool:
+        with self.db(read_only=True) as db:
+            row = db.execute(
+                "SELECT locked FROM reaction_lifecycle WHERE owner=? AND id=?",
+                (owner, identifier),
+            ).fetchone()
+        return bool(row is not None and row["locked"])
+
+    def list_locked_reaction_ids(self, owner: str) -> set[str]:
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                "SELECT id FROM reaction_lifecycle WHERE owner=? AND locked=1",
+                (owner,),
+            ).fetchall()
+        return {str(row["id"]) for row in rows}
+
+    def list_active_reaction_usage_stats(self, owner: str) -> list[dict]:
+        """Return active enabled reactions with lock, creation, usage, and affinity metrics."""
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                """SELECT i.id,
+                          COALESCE(l.locked, 0) AS locked,
+                          COALESCE(l.created_at, 0.0) AS created_at,
+                          COALESCE((SELECT COUNT(*) FROM uses u WHERE u.owner = i.owner AND u.id = i.id), 0) AS use_count,
+                          COALESCE((SELECT MAX(u.used_at) FROM uses u WHERE u.owner = i.owner AND u.id = i.id), 0.0) AS last_used_at,
+                          COALESCE((SELECT SUM(a.score) FROM reaction_affinity a WHERE a.owner = i.owner AND a.id = i.id), 0) AS affinity_score
+                   FROM items i
+                   LEFT JOIN reaction_lifecycle l ON l.owner = i.owner AND l.id = i.id
+                   WHERE i.owner = ? AND i.kind = 'reaction' AND i.enabled = 1""",
+                (owner,),
+            ).fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "locked": bool(row["locked"]),
+                "created_at": float(row["created_at"] or 0.0),
+                "use_count": int(row["use_count"] or 0),
+                "last_used_at": float(row["last_used_at"] or 0.0),
+                "affinity_score": int(row["affinity_score"] or 0),
+            }
+            for row in rows
+        ]
+
+    def soft_archive_reactions_atomic(
+        self,
+        owner: str,
+        identifiers,
+        *,
+        reason: str = "auto_soft_evict",
+        now: float | None = None,
+    ) -> list[str]:
+        """Atomically soft-archive unlocked enabled reactions inside one SQLite transaction."""
+        ids = [str(item_id).strip() for item_id in (identifiers or ()) if str(item_id).strip()]
+        if not ids:
+            return []
+        ts = float(now) if now is not None else time.time()
+        archived: list[str] = []
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for item_id in ids:
+                lock_row = db.execute(
+                    "SELECT locked FROM reaction_lifecycle WHERE owner=? AND id=?",
+                    (owner, item_id),
+                ).fetchone()
+                if lock_row is not None and lock_row["locked"]:
+                    continue
+                updated = db.execute(
+                    "UPDATE items SET enabled=0, revision=revision+1 WHERE owner=? AND kind='reaction' AND id=? AND enabled=1",
+                    (owner, item_id),
+                ).rowcount
+                if updated:
+                    db.execute(
+                        """INSERT INTO reaction_lifecycle(owner, id, locked, archived_reason, archived_at, created_at, updated_at)
+                           VALUES (?, ?, 0, ?, ?, ?, ?)
+                           ON CONFLICT(owner, id) DO UPDATE SET
+                               archived_reason = excluded.archived_reason,
+                               archived_at = excluded.archived_at,
+                               updated_at = excluded.updated_at""",
+                        (owner, item_id, str(reason or "auto_soft_evict")[:64], ts, ts, ts),
+                    )
+                    archived.append(item_id)
+        return archived
+
+    def soft_archive_reaction(
+        self,
+        owner: str,
+        identifier: str,
+        *,
+        reason: str = "auto_soft_evict",
+        now: float | None = None,
+    ) -> bool:
+        return bool(self.soft_archive_reactions_atomic(owner, (identifier,), reason=reason, now=now))
+
+    def restore_archived_reaction(self, owner: str, identifier: str, *, now: float | None = None) -> dict:
+        """Restore a soft-archived reaction sticker back to enabled state."""
+        ts = float(now) if now is not None else time.time()
+        with self.db() as db:
+            updated = db.execute(
+                "UPDATE items SET enabled=1, revision=revision+1 WHERE owner=? AND kind='reaction' AND id=?",
+                (owner, identifier),
+            ).rowcount
+            if not updated:
+                raise TaskError("semantic_item_missing", "semantic item is unavailable")
+            db.execute(
+                """INSERT INTO reaction_lifecycle(owner, id, locked, archived_reason, archived_at, created_at, updated_at)
+                   VALUES (?, ?, 0, '', NULL, ?, ?)
+                   ON CONFLICT(owner, id) DO UPDATE SET
+                       archived_reason = '',
+                       archived_at = NULL,
+                       updated_at = excluded.updated_at""",
+                (owner, identifier, ts, ts),
+            )
+        return self.get(owner, "reaction", identifier)
+
+    def list_archived_reactions(self, owner: str, *, limit: int = 200) -> list[dict]:
+        """List soft-archived reaction stickers eligible for one-click restoration."""
+        cap = max(1, min(500, int(limit)))
+        with self.db(read_only=True) as db:
+            rows = db.execute(
+                """SELECT i.*, l.archived_reason, l.archived_at, COALESCE(l.locked, 0) AS locked
+                   FROM items i
+                   JOIN reaction_lifecycle l ON l.owner = i.owner AND l.id = i.id
+                   WHERE i.owner = ? AND i.kind = 'reaction' AND i.enabled = 0 AND l.archived_reason != ''
+                   ORDER BY COALESCE(l.archived_at, 0.0) DESC LIMIT ?""",
+                (owner, cap),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = self._decode_item_row(row)
+            item["archived_reason"] = str(row["archived_reason"] or "")
+            item["archived_at"] = row["archived_at"]
+            item["locked"] = bool(row["locked"])
+            out.append(item)
+        return out
 
     def migrate_reaction_blobs_to_files(self, *, batch_size: int = 64) -> dict[str, int]:
         """Losslessly offload legacy inline reaction & frame BLOBs to content-addressed files."""
@@ -916,6 +1096,7 @@ class SemanticStore:
                 db.execute("DELETE FROM uses WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_deliveries WHERE owner=? AND id=?", (owner, identifier))
                 db.execute("DELETE FROM reaction_affinity WHERE owner=? AND id=?", (owner, identifier))
+                db.execute("DELETE FROM reaction_lifecycle WHERE owner=? AND id=?", (owner, identifier))
             db.execute("DELETE FROM items WHERE owner=? AND kind=? AND id=? AND revision=?",
                        (owner, kind, identifier, expected))
         return {"deleted": True}

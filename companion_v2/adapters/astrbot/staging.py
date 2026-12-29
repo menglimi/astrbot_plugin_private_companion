@@ -12,8 +12,23 @@ import asyncio
 from dataclasses import asdict, dataclass, replace
 
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    bridge_adapter_platform_name,
+    bridge_runtime_self_id,
+    flush_bridge_identity_persistence,
+    is_main_thread_sync_sqlite_guard_error,
+    remember_bridge_runtime_self_id,
+    resolve_astrbot_memory_identity,
+    resolve_astrbot_memory_identity_with_adapter,
+)
 from companion_v2.adapters.astrbot.memory_owner import memory_owner_provider
 from companion_v2.adapters.astrbot.memory_push import memory_push_provider
+from companion_v2.capabilities.memory_push import (
+    resolve_push_user_name,
+    sanitize_memory_push_id,
+    sanitize_memory_push_name,
+)
 from companion_v2.adapters.astrbot.onebot import OneBotPrivateSender
 from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
@@ -203,9 +218,66 @@ class StagingProfile:
 
 
 class _StagingBridge(NativePrivateBridge):
-    def __init__(self, *args, target, **kwargs):
+    def __init__(self, *args, target, identity_runtime=None, **kwargs):
         self.target = target
+        self._identity_runtime = identity_runtime
+        self._runtime_self_ids: dict[tuple[str, ...], str] = {}
+        self._persisted_runtime_self_ids: dict[tuple[str, ...], str] = {}
+        self._adapter_platform_names: dict[str, str] = {}
+        self._persisted_adapter_platform_names: dict[str, str] = {}
         super().__init__(*args, **kwargs)
+
+    def adapter_platform_name(self, platform_id: str) -> str:
+        return bridge_adapter_platform_name(self, platform_id, store=getattr(self, "_identity_runtime", None))
+
+    def remember_runtime_self_id(
+        self,
+        event,
+        *,
+        platform_id: str = "",
+        account_id: str = "",
+        scope_kind: str = "",
+        persist: bool = True,
+    ) -> str:
+        target_scope = getattr(getattr(self, "target", None), "scope", None)
+        default_aid = account_id or (getattr(target_scope, "account_id", "") if target_scope is not None else "")
+        return remember_bridge_runtime_self_id(
+            self,
+            event,
+            platform_id=platform_id,
+            account_id=default_aid,
+            scope_kind=scope_kind,
+            account_id_resolver=lambda ev: getattr(getattr(ev, "platform_meta", None), "id", ""),
+            store=getattr(self, "_identity_runtime", None),
+            persist=persist,
+        )
+
+    def flush_identity_persistence(self) -> bool:
+        return flush_bridge_identity_persistence(self, store=getattr(self, "_identity_runtime", None))
+
+    def runtime_self_id(self, platform_id: str, account_id: str, scope_kind: str = "") -> str:
+        return bridge_runtime_self_id(
+            self,
+            platform_id,
+            account_id or platform_id,
+            scope_kind=scope_kind,
+            store=getattr(self, "_identity_runtime", None),
+        )
+
+    def remember_private_session(self, event):
+        session_id = super().remember_private_session(event)
+        try:
+            self.remember_runtime_self_id(event, scope_kind="private", persist=False)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self.flush_identity_persistence()
+            else:
+                loop.run_in_executor(None, self.flush_identity_persistence)
+        except Exception as exc:
+            if is_main_thread_sync_sqlite_guard_error(exc):
+                raise
+        return session_id
 
     def client(self, scope):
         if scope != self.target.scope:
@@ -266,7 +338,7 @@ class AstrBotStagingSession:
         self._uses_local_sender = self.review_only
         self.native_tool_port = native_tool_port
         target, scope = profile.target, profile.target.scope
-        self.bridge = _StagingBridge(context, target=target, version=native_types.version,
+        self.bridge = _StagingBridge(context, target=target, identity_runtime=runtime, version=native_types.version,
             event_type=native_types.event, installation_id=runtime.installation_id,
             host_id=profile.runtime_identity.host_id, identities=PersistentIdentityDirectory(runtime),
             accounts=(HostAccount(scope.platform, scope.account_id, scope.bot_id),), personas=(profile.persona,),
@@ -397,7 +469,7 @@ class AstrBotStagingSession:
             # 写入端口与它共用同一条发现路径和同一个 context：日记、梦境与主动消息
             # 完成后推给它，推送失败不影响已经完成的事（见 capabilities/memory_push.py）。
             memory_owner=memory_owner_provider(context),
-            memory_push=memory_push_provider(context),
+            memory_push=memory_push_provider(context, identity_resolver=self._memory_push_identity),
             external_memory_reader=external_memory_reader,
             weather_port=weather_port, weather_alert_port=weather_alert_port, balance_port=balance_port,
             solar_term_port=solar_term_port,
@@ -456,6 +528,67 @@ class AstrBotStagingSession:
             "sender": self.sender_binding, "budget": profile.budget, "policy": policy, "limits": profile.limits,
             **({"streaming": True} if profile.streaming else {}),
             **({"segmentation": segmentation} if profile.segmentation != SegmentationPolicy() else {})})
+
+    def _canonical_memory_identity(
+        self,
+        context,
+        *,
+        record_kind: str = "",
+        native_context=None,
+    ) -> CanonicalMemoryIdentity:
+        """Resolve pure canonical external-memory identity without user_name/persona DB reads."""
+        return resolve_astrbot_memory_identity(
+            context,
+            record_kind=record_kind,
+            native_context=native_context or getattr(self, "_context", None),
+            bridge=getattr(self, "bridge", None),
+            runtime=getattr(self, "runtime", None),
+        )
+
+    def _memory_push_identity(self, context, *, record_kind: str = ""):
+        """Resolve canonical external-memory identity for single-session staging via the AstrBot SSOT."""
+        canonical, adapter_name = resolve_astrbot_memory_identity_with_adapter(
+            context,
+            record_kind=record_kind,
+            native_context=getattr(self, "_context", None),
+            bridge=getattr(self, "bridge", None),
+            runtime=getattr(self, "runtime", None),
+        )
+        info: dict = {}
+        if canonical.owner_bot_id:
+            info["owner_bot_id"] = canonical.owner_bot_id
+            info["bot_id"] = canonical.bot_id
+        if canonical.runtime_self_id:
+            info["runtime_self_id"] = canonical.runtime_self_id
+        if canonical.v2_derived_bot_id:
+            info["v2_derived_bot_id"] = canonical.v2_derived_bot_id
+        if canonical.platform_instance_id:
+            info["platform_instance_id"] = canonical.platform_instance_id
+        if adapter_name:
+            info["adapter_platform_name"] = adapter_name
+
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        if role_id:
+            info["role_id"] = role_id
+        persona = getattr(getattr(self, "profile", None), "persona", None)
+        persona_id = sanitize_memory_push_id(getattr(persona, "persona_id", None), limit=96)
+        if persona_id and persona_id != "[%None]":
+            info["persona_id"] = persona_id
+            if persona_id.casefold() != "default":
+                bot_name = sanitize_memory_push_name(persona_id)
+                if bot_name:
+                    info["bot_name"] = bot_name
+        app = getattr(self, "application", None)
+        now_fn = getattr(app, "now", None)
+        user_name = resolve_push_user_name(
+            getattr(self, "runtime", None),
+            context,
+            at=now_fn() if callable(now_fn) else None,
+        )
+        if user_name:
+            info["user_name"] = user_name
+        return info
 
     def _configuration(self):
         app, target = self.application, self.profile.target

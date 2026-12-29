@@ -7,6 +7,8 @@ import logging
 import math
 from typing import Any
 
+from companion_v2.cep import ALLOWED_ACTIVITY_DOMAINS
+
 from .extension_bus import extension_bus_for
 
 
@@ -72,6 +74,7 @@ def publish_activity(
     activity_label: str = "",
     result: Mapping[str, Any] | None = None,
     immediate: bool = False,
+    extension_id: str = "",
 ) -> bool:
     """Only activity metadata leaves the owner. No links, room titles, or turn content."""
     if phase not in _KINDS or not all((window_id, role_id, user_id, session_id)):
@@ -121,6 +124,35 @@ def publish_activity(
             bus.emit_event_sync("activity.interaction", payload)
         else:
             bus.emit_event_nowait("activity.interaction", payload)
+        activity_bus = getattr(bus, "activity_events", None)
+        if activity_bus is not None and callable(getattr(activity_bus, "publish", None)):
+            try:
+                domain = source if source in ALLOWED_ACTIVITY_DOMAINS else "custom"
+                owner_ext_id = _clean_metadata_text(extension_id, 120)
+                if not owner_ext_id and source == "game":
+                    game_reg = getattr(bus, "mobile_game_providers", None)
+                    active_entries = game_reg.active_entries() if game_reg is not None and callable(getattr(game_reg, "active_entries", None)) else []
+                    if len(active_entries) == 1:
+                        owner_ext_id = _clean_metadata_text(getattr(active_entries[0], "provider_id", ""), 120)
+                activity_bus.publish(
+                    extension_id=owner_ext_id or source,
+                    domain=domain,
+                    phase=phase,
+                    session_id=session_id,
+                    user_id=user_id,
+                    role_id=role_id,
+                    window_id=window_id,
+                    activity_label=clean_label,
+                    revision=clean_revision,
+                    result=payload.get("result") or {},
+                    metadata={
+                        "room_id": room_id or session_id,
+                        **({"game_type": game_type} if source == "game" and game_type else {}),
+                        **({"mode": mode, "activity": activity} if source != "game" and (mode or activity) else {}),
+                    },
+                )
+            except Exception:
+                pass
         return True
     except Exception as exc:
         _LOG.warning(

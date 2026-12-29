@@ -54,6 +54,7 @@ test("Locators & Cross-Plugin Deep Links: new & rescued controls have cottageCon
     ["model", "thinking_empty_reply_continuation_enabled"],
     ["trim_historical_reasoning", "trim_historical_reasoning"],
     ["trim_signed_historical_reasoning", "trim_signed_historical_reasoning"],
+    ["keep_recent_reasoning_turns", "keep_recent_reasoning_turns"],
     ["media", "layered_image_decay_enabled"],
     ["media", "layered_image_active_max_edge"],
     ["private_debounce_semantic", "threshold"],

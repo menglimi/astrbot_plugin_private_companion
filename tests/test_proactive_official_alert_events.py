@@ -77,6 +77,14 @@ class OfficialAlertContactTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         app.contact_schedule.advance()
         self.assertEqual(port.calls, 0)
 
+    def test_alert_attribution_reflects_the_source(self):
+        from companion_v2.proactive.official_alert_events import NMC_SOURCE_URL, attribution_suffix
+
+        nmc = attribution_suffix(["预警信息"], "nmc")
+        self.assertIn("中国气象局 " + NMC_SOURCE_URL, nmc)
+        self.assertNotIn("和风天气", nmc)
+        self.assertIn("和风天气 " + SOURCE_URL, attribution_suffix(["预警信息"]))
+
     def test_send_requires_original_coverage_quote(self):
         alert = {"alert_area": "目标镇街", "alert": {"headline": "预警",
             "description": "目标镇街在预警范围内。", "instruction": ""}}

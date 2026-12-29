@@ -74,6 +74,23 @@ class _FakeCompanionModule:
 
 
 class MemoryCompanionDetectionTests(unittest.TestCase):
+    def test_third_party_memory_is_reported_as_active_in_setup(self):
+        star = NS(name="astrbot_plugin_livingmemory", activated=True,
+                  module_path="data.plugins.astrbot_plugin_livingmemory.main",
+                  root_dir_name="astrbot_plugin_livingmemory")
+        memory_companion = read_memory_companion_status(NS(get_all_stars=lambda: [star]))
+        api = SetupWebAPI.__new__(SetupWebAPI)
+        api.controller = NS(session=None, last_session=None, session_topology=None, settings=None, config={})
+        api._status_document = lambda *, username="": {
+            "binding": {}, "binding_confirmed": False, "prepared": False,
+            "host": {}, "model": {}, "memory_companion": memory_companion,
+        }
+        health = api._health_document(username="")
+        check = next(item for item in health["checks"] if item["id"] == "memory")
+        self.assertEqual(check["status"], "ok")
+        self.assertIn("LivingMemory", check["summary"])
+        self.assertNotIn("强烈建议安装", check["summary"])
+
     def setUp(self):
         self.original = {name: sys.modules.get(name) for name in MEMORY_OWNER_MODULE_NAMES}
         for name in MEMORY_OWNER_MODULE_NAMES:

@@ -25,7 +25,7 @@
 .setup-progress > li:not(.setup-progress-group).current { color: var(--ink); font-weight: 700; }
 .setup-progress > li:not(.setup-progress-group).complete { color: var(--green, var(--t-ok-ink)); }
 .setup-progress-marker { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--line-strong); border-radius: 50%; color: inherit; font-size:var(--fs-micro); font-variant-numeric: tabular-nums; }
-.setup-progress > li:not(.setup-progress-group).current .setup-progress-marker { border-color: var(--accent); color: var(--accent); }
+.setup-progress > li:not(.setup-progress-group).current .setup-progress-marker { border-color: var(--accent); color: var(--t-accent-ink); }
 .setup-progress > li:not(.setup-progress-group).complete .setup-progress-marker { border-color: currentColor; }
 .setup-content { grid-column: 2; grid-row: 2; min-width: 0; max-width:780px; }
 .setup-stage { min-width: 0; padding:0 0 var(--sp-5); }
@@ -56,6 +56,15 @@
 .setup-command code { color: var(--ink); font-size:var(--fs-body); overflow-wrap: anywhere; }
 .setup-notice, .setup-inline-error, .setup-recorded, .setup-test-receipt { padding:var(--sp-2) var(--sp-3); border-left: 3px solid var(--accent); background: var(--surface-muted); color: var(--ink) !important; font-size:var(--fs-body) !important; line-height: 1.55 !important; overflow-wrap: anywhere; }
 .setup-inline-error { border-left-color: var(--danger); }
+.setup-diagnostic-box { display: grid; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--line)); border-left: 3px solid var(--danger); border-radius: var(--r-sm); background: color-mix(in srgb, var(--danger) 6%, var(--surface-muted)); }
+.setup-diagnostic-copy { display: grid; gap: var(--sp-1); min-width: 0; }
+.setup-diagnostic-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.setup-diagnostic-head strong { color: var(--ink); font-size: var(--fs-body); font-weight: 650; }
+.setup-diagnostic-badge { display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--sp-2); border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius: var(--r-pill); background: var(--surface); color: var(--ink); font-size: var(--fs-micro); font-weight: 600; }
+.setup-diagnostic-copy p { margin: 0; color: var(--ink); font-size: var(--fs-body); line-height: 1.6; }
+.setup-diagnostic-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.setup-diagnostic-actions .button { min-height: 44px; transition: background var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1), border-color var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1), transform var(--dur-fast) cubic-bezier(0.22, 1, 0.36, 1); }
+@media (max-width: 560px) { .setup-diagnostic-actions .button { flex: 1 1 auto; } }
 .setup-recorded { border-left-color: var(--green, var(--t-ok-ink)); }
 .setup-test-receipt { width: fit-content; max-width: 100%; font-variant-numeric: tabular-nums; }
 .setup-connection-state { border-left-color: var(--green, var(--t-ok-ink)); }
@@ -2576,7 +2585,7 @@
 .setup-progress-btn > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .setup-progress li.setup-progress-step.current { color: var(--t-text-strong); font-weight: 700; }
 .setup-progress li.setup-progress-step.current .setup-progress-btn { background: var(--t-accent-quiet); border-color: color-mix(in srgb, var(--t-accent) 32%, transparent); }
-.setup-progress li.setup-progress-step.current .setup-progress-marker { border-color: var(--t-accent); color: var(--t-accent); }
+.setup-progress li.setup-progress-step.current .setup-progress-marker { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .setup-progress li.setup-progress-step.complete .setup-progress-marker { border-color: var(--t-ok); color: var(--t-ok-ink); background: var(--t-ok-quiet); }
 
 .setup-command-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: var(--sp-2) 0; }
@@ -2808,6 +2817,11 @@
   }
   .setup-progress li.setup-progress-step.complete .setup-progress-btn {
     border-color: color-mix(in srgb, var(--t-ok) 38%, var(--t-line));
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .setup-progress-btn {
+    min-height: 44px;
   }
 }
 @media (max-width: 600px) {

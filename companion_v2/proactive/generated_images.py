@@ -3,7 +3,8 @@
 import asyncio
 import base64
 
-from companion_v2.conversation.media.models import ImageDescriptor, PromptImage
+from companion_v2.conversation.media.codec import verify_static_original
+from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, PromptImage, fit_static_image_bytes
 from companion_v2.conversation.media.output_settings import effective_settings
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.multimodal_gate import (
@@ -15,6 +16,7 @@ from companion_v2.delivery.media import image_manifest
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import SourceRef, VersionRef
 import inspect
+from companion_v2.references.models import ReferenceRole
 from companion_v2.references.prompt_authoring import (
     author_scene_image_prompt,
     detect_image_prompt_mode,
@@ -24,6 +26,22 @@ from companion_v2.storage.image_payloads import load_image, store_image
 
 
 DIAGNOSTIC_PROMPT = "一张轻松的日常静物插画，靠窗的木桌上有一杯热茶和一本打开的书，柔和的自然光，画面中不出现文字。"
+CALL_ID = "proactive-image"
+
+
+def _fit_proactive_image(original, operation_id):
+    """Verify the bound receipt and fit the original into a chat image, off the event loop."""
+    metadata, raw = original
+    try:
+        verify_static_original(metadata, raw, operation_id)
+    except TaskError as error:
+        raise TaskError("proactive_image_original_changed", "proactive image does not match its static receipt") from error
+    raw, mime, width, height, content_hash = fit_static_image_bytes(
+        raw, metadata["media_type"], metadata["width"], metadata["height"],
+        error_code="proactive_image_original_unavailable",
+    )
+    descriptor = ImageDescriptor(0, mime, width, height, len(raw), content_hash)
+    return CapturedImage(descriptor, raw)
 
 
 class ProactiveImages:
@@ -31,6 +49,7 @@ class ProactiveImages:
         self.runtime = runtime
         self.app = app
         self.port = self.quota = None
+        self.read_proactive_image = None
 
     def check(self, context, at, request_hash, *, diagnostic=False, thought_text="", purpose="",
               visual_worthy=None):
@@ -159,29 +178,24 @@ class ProactiveImages:
                 return {"state": "skipped", "code": "proactive_image_no_visual_subject"}, None
             gen_kwargs = {
                 "invocation_id": contact_id,
-                "call_id": "proactive-image",
+                "call_id": CALL_ID,
                 "on_dispatch": guard,
             }
-            if subject_mode is not None:
-                try:
-                    target_fn = self.port.generate_role_image
-                    side_effect = getattr(target_fn, "side_effect", None)
-                    inspect_target = side_effect if callable(side_effect) else target_fn
-                    sig = inspect.signature(inspect_target)
-                    if "subject_mode" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        gen_kwargs["subject_mode"] = subject_mode
-                except (TypeError, ValueError):
-                    pass
+            if subject_mode is not None and self._accepts_kwarg(self.port.generate_role_image, "subject_mode"):
+                gen_kwargs["subject_mode"] = subject_mode
             result = await self.port.generate_role_image(run, effective_prompt, identity_ref, **gen_kwargs)
-            if result.state != "succeeded" or not result.images:
+            captured = result.images[0] if result.state == "succeeded" and result.images else None
+            if (result.state == "succeeded" and result.effect == "committed" and not result.images
+                    and result.error_code == "host_image_limit" and result.operation_id and result.receipt_ref):
+                captured = await asyncio.to_thread(self._recover_original, run.task.spec, result, contact_id)
+            if captured is None:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
                 code = ("proactive_image_result_unknown" if result.state == "unknown"
                         else result.error_code or "proactive_image_generation_failed")
                 return {"state": "unknown" if result.state == "unknown" else "failed", "code": code}, None
-            captured = result.images[0]
+            if result.source is None:
+                return {"state": "failed", "code": "proactive_image_generation_failed"}, None
             marker = await asyncio.to_thread(store_image, self.runtime.data_root, captured.content,
                                              mime_type=captured.descriptor.mime_type)
             identifier = contact_id + "-generated-image"
@@ -196,6 +210,37 @@ class ProactiveImages:
             return {"state": "failed", "code": error.code}, None
         except (ValueError, OSError):
             return {"state": "failed", "code": "proactive_image_generation_failed"}, None
+
+    @staticmethod
+    def _accepts_kwarg(func, name: str) -> bool:
+        try:
+            side_effect = getattr(func, "side_effect", None)
+            target = side_effect if callable(side_effect) else func
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return False
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == name
+                and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            for param in sig.parameters.values()
+        )
+
+    def _recover_original(self, spec, result, contact_id):
+        reader = self.read_proactive_image or getattr(self.port, "read_proactive_image", None)
+        if not callable(reader):
+            return None
+        if self._accepts_kwarg(reader, "contact_id"):
+            original = reader(spec, result.operation_id, result.receipt_ref, contact_id=contact_id)
+        else:
+            original = reader(spec, result.operation_id, result.receipt_ref)
+        if original is None:
+            return None
+        if not isinstance(original, tuple) or len(original) != 2:
+            raise TaskError("proactive_image_original_changed", "recovered proactive image receipt is invalid")
+        return _fit_proactive_image(original, result.operation_id)
 
     async def _character_visuals(self, app, context, at):
         role_profile = {}
@@ -231,38 +276,20 @@ class ProactiveImages:
         if app is None:
             return None
         references = getattr(app, "references", None)
-        if references is None:
+        ref_settings = getattr(app, "reference_settings", None)
+        if references is None or ref_settings is None:
             return None
-        for method_name in ("base_identity_asset_id", "identity_reference_id", "default_identity_reference"):
-            finder = getattr(references, method_name, None)
-            if callable(finder):
-                try:
-                    found = finder(context, at)
-                except TypeError:
-                    try:
-                        found = finder(context)
-                    except Exception:
-                        found = None
-                except Exception:
-                    found = None
-                if isinstance(found, str) and found.strip():
-                    return found.strip()
-        lister = getattr(references, "active", None) or getattr(references, "list_active", None)
-        if callable(lister):
-            try:
-                items = lister(context) or ()
-            except Exception:
-                items = ()
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                roles = item.get("roles") or ()
-                usage = item.get("usage") or {}
-                if usage.get("base_identity") or "identity" in roles:
-                    asset_id = item.get("asset_id")
-                    if isinstance(asset_id, str) and asset_id.strip():
-                        return asset_id.strip()
-        return None
+        try:
+            if not ref_settings.read(context, at).get("enabled"):
+                return None
+            assets = references.list_assets(context, role=ReferenceRole.IDENTITY)
+            owner = references.owner(context)
+            for asset in assets:
+                if references.assets.usage_of(owner, asset.asset_id).get("base_identity"):
+                    return asset.asset_id
+            return assets[0].asset_id if assets else None
+        except (TaskError, KeyError, TypeError, ValueError, AttributeError):
+            return None
 
     def read(self, context, original):
         if self.port is None or not self.port.role_image_route(context):

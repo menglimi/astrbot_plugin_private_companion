@@ -43,7 +43,8 @@ def event_person_names(event):
         return "", ""
     normalized_name = platform_label(getattr(sender, "nickname", None), peer)
     raw = getattr(message, "raw_message", None)
-    if getattr(getattr(event, "platform_meta", None), "name", "") == "telegram":
+    platform_name = str(getattr(getattr(event, "platform_meta", None), "name", "") or "").strip().casefold()
+    if platform_name == "telegram":
         author = getattr(getattr(raw, "message", None), "from_user", None)
         if str(getattr(author, "id", "") or "") != peer:
             return "", ""
@@ -51,7 +52,7 @@ def event_person_names(event):
         first, last, username = (_name(getattr(author, field, None)) for field in ("first_name", "last_name", "username"))
         full_name = _name(" ".join(filter(None, (first, last))))
         return next((name for name in (full_name, username) if name and not telegram_placeholder(name)), ""), ""
-    if getattr(getattr(event, "platform_meta", None), "name", "") in {"qq_official", "qq_official_webhook"}:
+    if platform_name in {"qq_official", "qq_official_webhook"}:
         payload = raw if isinstance(raw, Mapping) else getattr(raw, "raw_data", None)
         author = (payload.get("author") if isinstance(payload, Mapping) else None) or getattr(raw, "author", None)
         field = "member_openid" if getattr(message, "group_id", None) else "user_openid"
@@ -60,12 +61,14 @@ def event_person_names(event):
         username = author.get("username") if isinstance(author, Mapping) else getattr(author, "username", None)
         nickname = platform_label(username, peer) if str(author_id or "") == peer else ""
         return nickname or normalized_name, ""
-    if getattr(getattr(event, "platform_meta", None), "name", "") in {"wechat_native", "webchat"}:
+    if platform_name in {"wechat_native", "webchat"}:
         return normalized_name, ""
     sender_data = raw.get("sender") if isinstance(raw, Mapping) else None
     if not isinstance(sender_data, Mapping):
+        if platform_name not in {"", "aiocqhttp"}:
+            return normalized_name, ""
         return "", ""
-    return platform_label(sender_data.get("nickname"), peer), platform_label(sender_data.get("card"), peer)
+    return platform_label(sender_data.get("nickname"), peer) or normalized_name, platform_label(sender_data.get("card"), peer)
 
 
 def configured_platform_families(context):

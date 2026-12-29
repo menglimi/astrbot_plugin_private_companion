@@ -486,6 +486,7 @@ class LegacyMigrationWebAPI:
             lambda migration, root, session: self._discovery(
                 migration, root, session, configuration_scope),
             root_override=root_override,
+            offload_sync=True,
         )
 
     async def plan(self):
@@ -498,6 +499,7 @@ class LegacyMigrationWebAPI:
             lambda migration, root, session: self._plan(
                 migration, root, session, configuration_scope),
             root_override=root_override,
+            offload_sync=True,
         )
 
     @staticmethod

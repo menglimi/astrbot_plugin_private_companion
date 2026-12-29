@@ -507,6 +507,73 @@ class ExpressionReplyPipelineTests(ExpressionFixture, HostFixture, unittest.Isol
         self.assertFalse(app.expression_draft_review.results)
         self.assertFalse(app.expression_draft_review.pending)
 
+    async def test_fenced_json_and_json_object_response_format_avoid_circuit_trip(self):
+        from contextlib import nullcontext
+        from datetime import timezone
+        from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
+        from companion_v2.execution.models import TaskSpec
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+        from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
+
+        review = ExpressionDraftReview(SimpleNamespace(transaction=nullcontext))
+        seen_requests = []
+
+        async def fake_generate(run, req):
+            seen_requests.append(req)
+            return SimpleNamespace(
+                call_id="call-1",
+                draft=SimpleNamespace(text='```json\n{"decision":"rewrite","text":"微调后回复。"}\n```'),
+            )
+
+        clock_now = datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc)
+        review.tasks = SimpleNamespace(
+            now=lambda: clock_now,
+            submit=lambda spec: Outcome.success(spec),
+        )
+        review.app = SimpleNamespace(tasks=review.tasks, background_waiting=None)
+        review.gateway = SimpleNamespace(
+            router=SimpleNamespace(profiles={"role.expression.review": object()}),
+            generate=fake_generate,
+            ledger=SimpleNamespace(discard=lambda *_a, **_k: None),
+        )
+        review.runner = SimpleNamespace(active_handles=())
+        review.contact_runner = SimpleNamespace(active_handles=())
+
+        scope = ScopeRef("inst", "qq", ScopeKind.PRIVATE, "peer", "bot", "acc", "conv", "peer")
+        role = RoleBinding(scope, SubjectRef("inst", SubjectKind.BOT, "role-a"), 1)
+        principal = AuthenticatedHostPrincipal("inst", "astrbot", "qq", "peer", "bot", "acc")
+        user_sub = SubjectRef("inst", SubjectKind.HUMAN, "user")
+        ctx = TaskContext(
+            ResolvedIdentity(principal, user_sub, "bind-1", 1, 1),
+            role,
+            AudienceRef(scope, (user_sub,)),
+        )
+        spec = TaskSpec("parent-1", ctx, "conversation.reply", "batch-1", "req-1", clock_now, clock_now + timedelta(seconds=60))
+        parent = SimpleNamespace(task=SimpleNamespace(task_id="parent-1", spec=spec), validate=lambda: None)
+        req = PromptRequest(
+            BackgroundPromptTrigger("trig-1", principal, scope, clock_now),
+            "role instruction",
+            SealedForegroundContext((PromptMaterial("expr", "expression_style_rule", "不要堆叠语气词"),), (), ()),
+            "reply",
+            role,
+        )
+        draft = SimpleNamespace(text="原始回复。", claims=())
+
+        async def run_generate(_ctx, task_id):
+            task_spec = TaskSpec(task_id, ctx, "role.expression.review", "batch-1", task_id, clock_now, clock_now + timedelta(seconds=35))
+            run = SimpleNamespace(task=SimpleNamespace(task_id=task_id, spec=task_spec), validate=lambda: None)
+            result = await review.generate(run)
+            state = "succeeded" if result.status == "succeeded" else "failed"
+            return Outcome.success(SimpleNamespace(task=SimpleNamespace(state=state)))
+
+        review.runner.run = run_generate
+        out = await review.review(parent, req, draft)
+        self.assertEqual(out, "微调后回复。")
+        self.assertEqual(len(seen_requests), 1)
+        self.assertEqual(seen_requests[0].response_format, "json_object")
+        self.assertEqual(review._consecutive_failures.get("role.expression.review", 0), 0)
+        self.assertFalse(review._circuit_is_open("role.expression.review", clock_now))
+
 
 class ExpressionReviewContractTests(unittest.TestCase):
     def test_claim_statements_and_official_alert_body_are_preserved(self):
@@ -519,6 +586,9 @@ class ExpressionReviewContractTests(unittest.TestCase):
         self.assertEqual(reviewed_text(rewrite, original, (), (original,)), original)
         safe = json.dumps({"decision": "rewrite", "text": "好呀，明天 8 点见面？"}, ensure_ascii=False)
         self.assertEqual(reviewed_text(safe, draft, (claim,)), "好呀，明天 8 点见面？")
+        fenced = '```json\n' + safe + '\n```'
+        self.assertEqual(_review_result(fenced, draft, (claim,), ()), "好呀，明天 8 点见面？")
+        self.assertIsNone(_review_result('{"decision":"rewrite","text":"截断', draft, (claim,), ()))
         self.assertIsNone(_review_result("{}", draft, (claim,), ()))
         self.assertIsNone(_review_result('{"decision":"rewrite","text":""}', draft, (claim,), ()))
         self.assertEqual(_review_result(rewrite, original, (), (original,)), original)

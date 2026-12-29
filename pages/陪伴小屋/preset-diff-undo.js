@@ -72,6 +72,8 @@
     original: "保留原文",
     translation: "中文译文",
     bilingual: "双语对照",
+    linked_only: "仅关联账号（默认安全）",
+    same_role_private: "同角色全部私聊",
   });
 
   /* 全站常见预设字段的中文元数据（标题、值格式化方式、单位与专属枚举文案） */
@@ -105,8 +107,26 @@
     enable_daily_greetings: Object.freeze({ label: "每日早午晚问候", kind: "bool" }),
     allow_insomnia_night_message: Object.freeze({ label: "允许深夜一条轻问候", kind: "bool" }),
     proactive_hour_activity_enabled: Object.freeze({ label: "按小时活跃曲线开口", kind: "bool" }),
+    compose_protocol: Object.freeze({
+      label: "主动消息起草协议",
+      kind: "enum",
+      choices: Object.freeze({
+        reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
+        legacy_json: "经典结构化 JSON",
+      }),
+    }),
     proactive_expression_style: Object.freeze({ label: "主动消息表达风格", kind: "enum" }),
     proactive_cadence_engine: Object.freeze({ label: "主动节奏语义辅助引擎", kind: "enum" }),
+    cross_platform_quiet_scope: Object.freeze({
+      label: "跨平台活跃防打扰范围",
+      kind: "enum",
+      choices: Object.freeze({
+        off: "关闭（仅看当前平台）",
+        linked_only: "仅关联账号（默认安全）",
+        same_role_private: "同角色全部私聊（单人多端）",
+      }),
+    }),
+    cross_platform_quiet_seconds: Object.freeze({ label: "跨平台活跃静默时长", kind: "duration_s" }),
 
     /* 回复表达与语音（conversation.presentation） */
     streaming: Object.freeze({ label: "模型流式传输", kind: "bool" }),

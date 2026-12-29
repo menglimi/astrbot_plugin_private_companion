@@ -115,12 +115,9 @@ def reminder_voice_marker(origin) -> dict | None:
     return None
 
 
-def has_user_reply_after(runtime, context: TaskContext, since_at: datetime) -> bool:
-    """True when any human message arrived in this private scope strictly after ``since_at``."""
-    since_at = normalize_utc(since_at, field="reminder reply cutoff")
+def _single_scope_user_reply_after(runtime, context: TaskContext, since_at: datetime, since_stamp: str) -> bool:
     if private_window_input_after(runtime, context.scope, since_at):
         return True
-    since_stamp = stamp(since_at)
     row = runtime.read_one(
         """SELECT 1 FROM conversation_inputs i
            JOIN conversation_batches b USING(batch_id)
@@ -152,6 +149,41 @@ def has_user_reply_after(runtime, context: TaskContext, since_at: datetime) -> b
             (context.key, since_stamp),
         )
         if native_turn is not None:
+            return True
+    return False
+
+
+def has_user_reply_after(
+    runtime,
+    context: TaskContext,
+    since_at: datetime,
+    *,
+    peers=None,
+    preferences=None,
+    coordinator=None,
+    known_contexts=(),
+) -> bool:
+    """True when any human message arrived in this private scope (or configured peer) strictly after ``since_at``."""
+    since_at = normalize_utc(since_at, field="reminder reply cutoff")
+    since_stamp = stamp(since_at)
+    if _single_scope_user_reply_after(runtime, context, since_at, since_stamp):
+        return True
+    if peers is None:
+        try:
+            from .linked_group import LinkedProactiveCoordinator
+
+            coord = coordinator if coordinator is not None else LinkedProactiveCoordinator(runtime)
+            peers = coord.suppression_peers(
+                context,
+                preferences=preferences,
+                known_contexts=known_contexts,
+            )
+        except Exception:
+            peers = ()
+    for peer in peers:
+        if peer is None or getattr(peer, "key", None) == context.key:
+            continue
+        if _single_scope_user_reply_after(runtime, peer, since_at, since_stamp):
             return True
     return False
 
@@ -504,6 +536,28 @@ class ReminderVoiceEvents:
         except (AgendaError, KeyError, TypeError, ValueError, AttributeError) as error:
             raise TaskError("contact_reminder_source_changed", "original reminder cannot attest this source") from error
 
+    def _reply_suppression_peers(self, context: TaskContext, *, at: datetime, schedule=None):
+        """Resolve suppression peers honoring ``cross_platform_quiet_scope`` preferences."""
+        try:
+            from .linked_group import LinkedProactiveCoordinator
+
+            coordinator = None
+            if schedule is not None and callable(getattr(schedule, "_linked_coordinator_instance", None)):
+                coordinator = schedule._linked_coordinator_instance()
+            elif callable(getattr(self.contacts, "_linked_coordinator_instance", None)):
+                coordinator = self.contacts._linked_coordinator_instance()
+            if coordinator is None:
+                coordinator = LinkedProactiveCoordinator(self.runtime)
+            pref_res = self.contacts.preferences.read(context, observed_at=at)
+            prefs = pref_res.unwrap() if pref_res.is_success else None
+            known = ()
+            if schedule is not None and callable(getattr(schedule, "_known_linked_contexts", None)):
+                known = schedule._known_linked_contexts()
+            peers = coordinator.suppression_peers(context, preferences=prefs, known_contexts=known)
+            return coordinator, peers
+        except Exception:
+            return None, (context,)
+
     def _validate_agenda_liveness(
         self,
         context: TaskContext,
@@ -624,7 +678,8 @@ class ReminderVoiceEvents:
             return None
 
         last_reminded_at = datetime.fromisoformat(row["last_reminded_at"])
-        if has_user_reply_after(self.runtime, context, last_reminded_at):
+        coordinator, peers = self._reply_suppression_peers(context, at=at, schedule=schedule)
+        if has_user_reply_after(self.runtime, context, last_reminded_at, peers=peers):
             self._set_terminal_state(occurrence_id, "cancelled_by_reply", at=at, allowed_states=("active",))
             return None
         if (not settings["reminder_persona_voice_enabled"]
@@ -638,6 +693,12 @@ class ReminderVoiceEvents:
             return None
         if foreground_busy(self.runtime, context, at=at):
             return None
+        if coordinator is not None and len(peers) > 1:
+            try:
+                if coordinator.group_foreground_busy(peers, at=at, rhythm=getattr(schedule, "rhythm", None)):
+                    return None
+            except Exception:
+                pass
 
         instruction, base_origin, extra_sources = self._resolve_persona_origin(schedule, context, at)
         if instruction is None or base_origin is None:
@@ -739,7 +800,8 @@ class ReminderVoiceEvents:
         if at > expires_at:
             self._set_terminal_state(occurrence_id, "expired", at=at, allowed_states=("active",))
             raise TaskError("contact_reminder_expired", "reminder follow-up window expired")
-        if has_user_reply_after(self.runtime, context, datetime.fromisoformat(row["last_reminded_at"])):
+        _, peers = self._reply_suppression_peers(context, at=at)
+        if has_user_reply_after(self.runtime, context, datetime.fromisoformat(row["last_reminded_at"]), peers=peers):
             self._set_terminal_state(occurrence_id, "cancelled_by_reply", at=at, allowed_states=("active",))
             raise TaskError("reminder_replied", "user already replied after reminder")
 
@@ -784,7 +846,8 @@ class ReminderVoiceEvents:
             if row is None:
                 return
             context = TaskContext.restore(json.loads(row["context_json"]))
-            replied = has_user_reply_after(self.runtime, context, delivered_at)
+            _, peers = self._reply_suppression_peers(context, at=delivered_at)
+            replied = has_user_reply_after(self.runtime, context, delivered_at, peers=peers)
             if marker["kind"] == "reminder_due":
                 if row["state"] != "pending_initial":
                     return
@@ -1015,7 +1078,8 @@ class ReminderVoiceEvents:
                 if delivery is not None and delivery["state"] in ("pending", "dispatched", "accepted", "unknown", "delivered"):
                     return
             context = TaskContext.restore(json.loads(row["context_json"]))
-            if has_user_reply_after(self.runtime, context, datetime.fromisoformat(row["last_reminded_at"])):
+            _, peers = self._reply_suppression_peers(context, at=at)
+            if has_user_reply_after(self.runtime, context, datetime.fromisoformat(row["last_reminded_at"]), peers=peers):
                 self._set_terminal_state(occurrence_id, "cancelled_by_reply", at=at, allowed_states=("active",))
                 return
             exp_at = datetime.fromisoformat(row["expires_at"])

@@ -39,6 +39,7 @@ _WORKLOAD_TABLES = frozenset({
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 MAX_RESUME_EXTENSION_MINUTES = 45
 MAX_ACTIVE_CHAT_PAUSE_MINUTES = 180
+NAP_CHAT_GRACE = timedelta(minutes=10)
 CALENDAR_WORKLOAD_PER_MINUTE = 0.06
 CALENDAR_WORKLOAD_MAX = 24.0
 GROUP_WORKLOAD_PER_TURN = 0.35
@@ -171,6 +172,50 @@ class RoleBodyClock:
                 return True
         return False
 
+    def chat_active_for_nap(self, context, *, now):
+        """A nap can wait for the next tick. Check live work and confirmed sends outside the workload cache."""
+        from companion_v2.conversation.native_turns import foreground_busy
+        from companion_v2.storage.runtime import table_exists
+
+        if foreground_busy(self.runtime, context, at=now, role_wide=True):
+            return True
+        since, until = stamp(now - NAP_CHAT_GRACE), stamp(now)
+        if table_exists(self.runtime, "conversation_native_observations"):
+            # Seek both time indexes. A delayed segment may have been generated well before it was sent.
+            row = self.runtime.read_one("""
+                WITH recent AS (
+                    SELECT observation_id FROM conversation_native_observations
+                    WHERE observed_at > ?1 AND observed_at <= ?2
+                    UNION
+                    SELECT observation_id FROM conversation_native_sends
+                    WHERE sent_at > ?1 AND sent_at <= ?2
+                )
+                SELECT 1 FROM conversation_native_observations
+                WHERE observation_id IN (SELECT observation_id FROM recent)
+                  AND effective_at > ?1 AND effective_at <= ?2
+                  AND ((kind = 'input' AND delivery_state = 'input_observed')
+                    OR (kind = 'assistant' AND delivery_state = 'send_returned'))
+                  AND scope_kind = 'private' AND role_binding_key <> ''
+                  AND json_extract(role_binding_key, '$.scope.installation_id') = ?3
+                  AND json_extract(role_binding_key, '$.scope.bot_id') = ?4
+                  AND json_extract(role_binding_key, '$.role.subject_id') = ?5 LIMIT 1""",
+                (since, until, context.scope.installation_id, context.scope.bot_id,
+                 context.role_binding.role.subject_id))
+            if row:
+                return True
+        return bool(self._private_batches(context, cutoff=since, until=until))
+
+    def _private_batches(self, context, *, cutoff, until):
+        row = self.runtime.read_one("""SELECT COUNT(DISTINCT b.batch_id) AS n FROM conversation_inputs i
+            JOIN conversation_batches b ON b.batch_id = i.batch_id
+            WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
+              AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
+              AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+              AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+              AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
+            (cutoff, until, context.scope.installation_id, context.scope.bot_id, context.role_binding.role.subject_id))
+        return int(row["n"] if row else 0)
+
     def workload(self, context, *, now=None):
         now = now or self.tasks.now()
         owner_key = digest(role_owner(context))
@@ -205,18 +250,8 @@ class RoleBodyClock:
             else:
                 continue
             reading_minutes += min(360.0, max(0.0, (end - started).total_seconds() / 60))
-        scope = context.scope
-        role_subject_id = context.role_binding.role.subject_id
-        row = self.runtime.read_one("""SELECT COUNT(*) AS n FROM conversation_inputs i
-            JOIN conversation_batches b ON b.batch_id = i.batch_id
-            WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
-              AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
-              AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
-              AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
-              AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
-            (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id))
-        inbound_count = int(row["n"] if row else 0)
-        inbound_count += self._native_private_inbound_count(context, cutoff=cutoff, until=stamp(now))
+        inbound_count = self._private_batches(context, cutoff=cutoff, until=now_stamp)
+        inbound_count += self._native_private_inbound_count(context, cutoff=cutoff, until=now_stamp)
         window_start = now - timedelta(hours=24)
         calendar_minutes = self._completed_calendar_minutes(context, now, window_start=window_start)
         calendar_score = min(CALENDAR_WORKLOAD_MAX, calendar_minutes * CALENDAR_WORKLOAD_PER_MINUTE)
@@ -385,7 +420,7 @@ class RoleBodyClock:
         return total
 
     def _native_private_inbound_count(self, context, *, cutoff, until):
-        """Count 24h private native inputs via covering context_hash and time-range indexes."""
+        """Count one unit per active private window per minute, including rapid split messages."""
         from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
         from companion_v2.storage.runtime import table_exists
 
@@ -393,7 +428,9 @@ class RoleBodyClock:
             return 0
         scope = context.scope
         role_subject_id = context.role_binding.role.subject_id
-        total = 0
+        # Deduplication may migrate only part of a window. Merge the minute keys across
+        # hash chunks and legacy rows so migration never changes its score.
+        active_minutes = set()
         try:
             hashes = matching_context_hashes(
                 self.runtime,
@@ -407,15 +444,15 @@ class RoleBodyClock:
                 for start in range(0, len(hashes), 400):
                     chunk = hashes[start : start + 400]
                     marks = ",".join("?" for _ in chunk)
-                    hashed_row = self.runtime.read_one(
-                        f"""SELECT COUNT(*) AS n FROM conversation_native_observations
+                    rows = self.runtime.read_all(
+                        f"""SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
                             WHERE kind = 'input'
                               AND context_hash IN ({marks})
                               AND observed_at >= ? AND observed_at <= ?
                               AND delivery_state = 'input_observed'""",
                         (*chunk, cutoff, until),
                     )
-                    total += int(hashed_row["n"] if hashed_row else 0)
+                    active_minutes.update((row["context_key"], row["minute"]) for row in rows)
             if has_unhashed_context_rows(self.runtime, "conversation_native_observations", kind="input"):
                 legacy_filters = """
                              AND (scope_kind = 'private'
@@ -435,18 +472,18 @@ class RoleBodyClock:
                 legacy_params = (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id)
                 try:
                     for hash_predicate in ("context_hash = ''", "context_hash IS NULL"):
-                        legacy_row = self.runtime.read_one(
-                            f"""SELECT COUNT(*) AS n FROM conversation_native_observations
+                        rows = self.runtime.read_all(
+                            f"""SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
                                WHERE kind = 'input' AND {hash_predicate}
                                  AND observed_at >= ? AND observed_at <= ?
                                  AND delivery_state = 'input_observed'"""
                             + legacy_filters,
                             legacy_params,
                         )
-                        total += int(legacy_row["n"] if legacy_row else 0)
+                        active_minutes.update((row["context_key"], row["minute"]) for row in rows)
                 except Exception:
-                    legacy_row = self.runtime.read_one(
-                        """SELECT COUNT(*) AS n FROM conversation_native_observations
+                    rows = self.runtime.read_all(
+                        """SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
                            WHERE kind = 'input' AND delivery_state = 'input_observed'
                              AND observed_at >= ? AND observed_at <= ?
                              AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'
@@ -455,10 +492,10 @@ class RoleBodyClock:
                              AND json_extract(context_json, '$.role_binding.role.subject_id') = ?""",
                         legacy_params,
                     )
-                    total += int(legacy_row["n"] if legacy_row else 0)
+                    active_minutes.update((row["context_key"], row["minute"]) for row in rows)
         except Exception:
-            return total
-        return total
+            return len(active_minutes)
+        return len(active_minutes)
 
     def sleep_settings(self, context):
         """Best-effort read of the role's effective sleep schedule configuration."""

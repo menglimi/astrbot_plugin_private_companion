@@ -16,11 +16,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 import inspect
 import logging
-import re
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    clean_concrete_runtime_self_id,
+    clean_identity_id,
+    flush_bridge_identity_persistence,
+    is_fail_closed_live_platform,
+    is_scope_divergent_platform,
+    is_v2_derived_bot_id,
+    resolve_astrbot_memory_identity,
+    resolve_canonical_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
@@ -84,38 +95,43 @@ def _clean_persona_id(value) -> str:
     return "" if cleaned == "[%None]" else cleaned
 
 
-_V2_DERIVED_BOT_HASH_RE = re.compile(r"^bot-[0-9a-f]{32}$", re.IGNORECASE)
-
-
-def _clean_bot_id(value) -> str:
-    cleaned = sanitize_memory_push_id(value, limit=120)
-    return "" if cleaned.casefold() in {"self", "bot", "bot_self"} else cleaned
-
-
-def _clean_runtime_bot_id(value) -> str:
-    cleaned = _clean_bot_id(value)
-    if not cleaned or _V2_DERIVED_BOT_HASH_RE.fullmatch(cleaned):
-        return ""
-    return cleaned
-
-
-def _is_v2_derived_bot_id(value: str, *, known_derived: tuple[str, ...] = ()) -> bool:
-    if not value:
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
         return False
-    if value in known_derived:
-        return True
-    lowered = value.casefold()
-    return lowered.startswith("bot-") or lowered == "staging-bot"
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _prepare_push_fields(
     record: MemoryPushRecord,
     *,
-    resolved_identity: Mapping | None = None,
+    resolved_identity: Mapping | CanonicalMemoryIdentity | None = None,
 ) -> dict:
     """Produce canonical routing, metadata, visibility, and entity fields shared across both push paths."""
 
-    resolved = resolved_identity if isinstance(resolved_identity, Mapping) else {}
+    canonical_override: CanonicalMemoryIdentity | None = None
+    if isinstance(resolved_identity, CanonicalMemoryIdentity):
+        distinct_adapter = resolved_identity.distinct_adapter_platform_name
+        resolved: Mapping = {
+            **resolved_identity.document(),
+            **({"adapter_platform_name": distinct_adapter} if distinct_adapter else {}),
+        }
+    elif isinstance(resolved_identity, Mapping):
+        candidate_override = resolved_identity.get("_canonical_override")
+        if isinstance(candidate_override, CanonicalMemoryIdentity):
+            canonical_override = candidate_override
+        resolved = resolved_identity
+    else:
+        resolved = {}
     context = record.context
     scope_obj = getattr(context, "scope", None)
     role_obj = getattr(getattr(context, "role_binding", None), "role", None)
@@ -136,76 +152,19 @@ def _prepare_push_fields(
         else:
             metadata.pop("persona_id", None)
 
-    raw_platform = (
-        sanitize_memory_push_id(record.platform, limit=80)
-        or sanitize_memory_push_id(getattr(scope_obj, "platform", None), limit=80)
+    canonical_identity = (
+        canonical_override
+        if canonical_override is not None
+        else resolve_canonical_memory_identity(
+            scope=scope_obj,
+            record_platform=record.platform,
+            resolved=resolved,
+            metadata=metadata,
+        )
     )
-    scope_platform_id = sanitize_memory_push_id(getattr(scope_obj, "platform", None), limit=80) or raw_platform
-    adapter_platform_name = (
-        sanitize_memory_push_id(resolved.get("adapter_platform_name"), limit=80)
-        or sanitize_memory_push_id(metadata.get("adapter_platform_name"), limit=80)
-    )
-    platform = adapter_platform_name or raw_platform
-    platform_instance_norms = {
-        value.casefold() for value in (scope_platform_id, raw_platform) if value
-    }
-    if scope_platform_id and platform and scope_platform_id != platform:
-        metadata["platform_instance_id"] = scope_platform_id
-
-    scope_account_id = _clean_bot_id(getattr(scope_obj, "account_id", None))
-    scope_bot_id = _clean_bot_id(getattr(scope_obj, "bot_id", None))
-    resolved_runtime_self_id = _clean_runtime_bot_id(resolved.get("runtime_self_id"))
-    meta_runtime_self_id = _clean_runtime_bot_id(metadata.get("runtime_self_id"))
-    resolved_owner_bot_id = _clean_bot_id(resolved.get("owner_bot_id"))
-    resolved_bot_id = _clean_bot_id(resolved.get("bot_id"))
-    meta_owner_bot_id = _clean_bot_id(metadata.get("owner_bot_id"))
-    meta_bot_id = _clean_bot_id(metadata.get("bot_id"))
-    explicit_v2_derived = (
-        _clean_bot_id(metadata.get("v2_derived_bot_id"))
-        or _clean_bot_id(resolved.get("v2_derived_bot_id"))
-    )
-    known_derived = tuple(
-        candidate
-        for candidate in (explicit_v2_derived, scope_bot_id)
-        if candidate and candidate not in (meta_runtime_self_id, resolved_runtime_self_id)
-    )
-
-    def _derived_candidate(value: str) -> str:
-        return value if _is_v2_derived_bot_id(value, known_derived=known_derived) else ""
-
-    v2_derived_bot_id = (
-        explicit_v2_derived
-        or scope_bot_id
-        or _derived_candidate(resolved_bot_id)
-        or _derived_candidate(meta_bot_id)
-        or _derived_candidate(resolved_owner_bot_id)
-        or _derived_candidate(meta_owner_bot_id)
-    )
-
-    def _concrete_candidate(value: str) -> str:
-        if not value:
-            return ""
-        if value.casefold() in platform_instance_norms:
-            return ""
-        if _is_v2_derived_bot_id(value, known_derived=known_derived):
-            return ""
-        return value
-
-    # Prefer real runtime_self_id (e.g. QQ Official "unknown_selfid" or Telegram bot username)
-    # and concrete non-derived account IDs over V2's internal derived storage key.
-    # Never emit conflicting metadata["owner_bot_id"] vs metadata["bot_id"]: keep V2's
-    # derived key strictly in metadata["v2_derived_bot_id"] and align owner_bot_id, bot_id,
-    # and subject["id"] to the single canonical bot identifier.
-    concrete_owner_bot_id = (
-        resolved_runtime_self_id
-        or meta_runtime_self_id
-        or _concrete_candidate(resolved_owner_bot_id)
-        or _concrete_candidate(meta_owner_bot_id)
-        or _concrete_candidate(scope_account_id)
-        or _concrete_candidate(resolved_bot_id)
-        or _concrete_candidate(meta_bot_id)
-    )
-    owner_bot_id = concrete_owner_bot_id or v2_derived_bot_id
+    canonical_identity.apply_to_metadata(metadata)
+    platform = canonical_identity.platform
+    owner_bot_id = canonical_identity.owner_bot_id
     role_id = (
         sanitize_memory_push_id(metadata.get("role_id"), limit=120)
         or sanitize_memory_push_id(getattr(role_obj, "subject_id", None), limit=120)
@@ -217,16 +176,6 @@ def _prepare_push_fields(
         or sanitize_memory_push_name(resolved.get("bot_name"))
     )
 
-    if resolved_runtime_self_id or meta_runtime_self_id:
-        metadata["runtime_self_id"] = owner_bot_id
-    if owner_bot_id:
-        metadata["owner_bot_id"] = owner_bot_id
-        metadata["bot_id"] = owner_bot_id
-    else:
-        metadata.pop("owner_bot_id", None)
-        metadata.pop("bot_id", None)
-    if v2_derived_bot_id:
-        metadata["v2_derived_bot_id"] = v2_derived_bot_id
     if role_id:
         metadata["role_id"] = role_id
     if persona_id:
@@ -243,11 +192,11 @@ def _prepare_push_fields(
     extra_kwargs: dict = {}
 
     if record.kind == PUSH_PROACTIVE_MESSAGE:
-        canonical = canonical_astrbot_session_id(scope_obj)
-        if canonical:
-            if session_id and session_id != canonical and "synthetic_session_id" not in metadata:
+        canonical_session = canonical_astrbot_session_id(scope_obj)
+        if canonical_session:
+            if session_id and session_id != canonical_session and "synthetic_session_id" not in metadata:
                 metadata["synthetic_session_id"] = session_id
-            session_id = canonical
+            session_id = canonical_session
 
         scope_kind = getattr(scope_obj, "kind", None)
         is_private = scope_kind is ScopeKind.PRIVATE or (scope_kind is None and scope_value == "private")
@@ -293,9 +242,9 @@ def _prepare_push_fields(
     elif record.kind == PUSH_SHARED_EXPERIENCE:
         # 牢插件的可见性枚举用 private_pair 表示仅私聊双方可见（群聊与其他用户完全隔离）。
         # 同时在 metadata 中保留 source="together_room" 与 visibility="private_owner" 语义标记。
-        canonical = canonical_astrbot_session_id(scope_obj)
-        if canonical and not session_id:
-            session_id = canonical
+        canonical_session = canonical_astrbot_session_id(scope_obj)
+        if canonical_session and not session_id:
+            session_id = canonical_session
         memory_type = str(metadata.get("memory_type") or "shared_experience").strip() or "shared_experience"
         subject_bot_id = owner_bot_id or "self"
         user_id = (
@@ -335,6 +284,7 @@ def _prepare_push_fields(
         "scope": scope_value,
         "session_id": session_id,
         "platform": platform,
+        "identity": canonical_identity,
         "metadata": metadata,
         "visibility": visibility,
         "subject": subject,
@@ -368,39 +318,140 @@ class AstrBotMemoryPush:
         self._context = context
         self._identity_resolver = identity_resolver
 
+    def _resolver_owner_bridge_and_runtime(self):
+        resolver = self._identity_resolver
+        owner = getattr(resolver, "__self__", None) if callable(resolver) else None
+        if owner is None:
+            return None, None
+        return getattr(owner, "bridge", None), getattr(owner, "runtime", None)
+
+    def _flush_resolver_bridge_persistence(self) -> None:
+        bridge, _ = self._resolver_owner_bridge_and_runtime()
+        if bridge is not None:
+            try:
+                flush_bridge_identity_persistence(bridge)
+            except Exception:
+                pass
+
     def _resolve_identity(self, record: MemoryPushRecord) -> Mapping:
         info: dict = {}
         resolver = self._identity_resolver
+        resolver_accepts_kind = False
         if callable(resolver) and record.context is not None:
+            resolver_accepts_kind = _accepts_kwarg(resolver, "record_kind")
             try:
-                result = resolver(record.context)
+                result = (
+                    resolver(record.context, record_kind=record.kind)
+                    if resolver_accepts_kind
+                    else resolver(record.context)
+                )
             except Exception as error:
                 logger.debug("[CompanionV2] 外部记忆推送身份补全降级 error_type=%s", type(error).__name__)
                 result = None
-            if isinstance(result, Mapping):
+            if isinstance(result, CanonicalMemoryIdentity):
+                info.update(result.document())
+                distinct_adapter = result.distinct_adapter_platform_name
+                if distinct_adapter:
+                    info["adapter_platform_name"] = distinct_adapter
+            elif isinstance(result, Mapping):
                 info.update(result)
-        if not info.get("adapter_platform_name") and self._context is not None:
+
+        scope = getattr(record.context, "scope", None) if record.context is not None else None
+        platform_id_hint = (
+            clean_identity_id(getattr(scope, "platform", None), limit=80)
+            or clean_identity_id(record.platform, limit=80)
+            or clean_identity_id(info.get("platform_instance_id"), limit=80)
+        )
+        scope_bot_id = clean_identity_id(getattr(scope, "bot_id", None))
+        record_meta = dict(record.metadata)
+        explicit_derived = (
+            clean_identity_id(info.get("v2_derived_bot_id"))
+            or clean_identity_id(record_meta.get("v2_derived_bot_id"))
+        )
+        known_derived = tuple(
+            c
+            for c in (explicit_derived, scope_bot_id if is_v2_derived_bot_id(scope_bot_id) else "")
+            if c
+        )
+        adapter_hint = clean_identity_id(info.get("adapter_platform_name"), limit=80)
+        runtime_hint = clean_concrete_runtime_self_id(info.get("runtime_self_id"), known_derived=known_derived)
+        if not runtime_hint:
+            info.pop("runtime_self_id", None)
+
+        has_live_platform = False
+        if self._context is not None and platform_id_hint:
             getter = getattr(self._context, "get_platform_inst", None)
             if callable(getter):
-                scope_obj = getattr(record.context, "scope", None)
-                platform_id = (
-                    sanitize_memory_push_id(getattr(scope_obj, "platform", None), limit=80)
-                    or sanitize_memory_push_id(record.platform, limit=80)
-                )
-                if platform_id:
-                    try:
-                        platform_inst = getter(platform_id)
-                        if platform_inst is not None:
-                            meta = platform_inst.meta()
-                            adapter_name = sanitize_memory_push_id(getattr(meta, "name", None), limit=80)
-                            if adapter_name:
-                                info["adapter_platform_name"] = adapter_name
-                    except Exception:
-                        pass
+                try:
+                    has_live_platform = getter(platform_id_hint) is not None
+                except Exception:
+                    has_live_platform = False
+
+        needs_persona_life_unification = (
+            record.kind == PUSH_PERSONA_LIFE
+            and not resolver_accepts_kind
+            and (
+                is_scope_divergent_platform(adapter_hint)
+                or (has_live_platform and (not adapter_hint or adapter_hint == platform_id_hint))
+            )
+        )
+        needs_adapter_probe = not adapter_hint or (bool(platform_id_hint) and adapter_hint == platform_id_hint)
+        needs_host_probe = (
+            self._context is not None
+            and (
+                has_live_platform
+                or needs_adapter_probe
+                or not runtime_hint
+                or is_fail_closed_live_platform(adapter_hint)
+                or needs_persona_life_unification
+            )
+        )
+        if needs_host_probe or needs_persona_life_unification:
+            bridge, runtime = self._resolver_owner_bridge_and_runtime()
+            canonical = resolve_astrbot_memory_identity(
+                record.context,
+                record_kind=record.kind,
+                fallback_platform=record.platform,
+                fallback_scope=record.scope,
+                native_context=self._context,
+                bridge=bridge,
+                runtime=runtime,
+                resolved=info,
+                metadata=record_meta,
+            )
+            distinct_adapter = canonical.distinct_adapter_platform_name
+            if distinct_adapter:
+                info["adapter_platform_name"] = distinct_adapter
+            if canonical.platform_instance_id:
+                info["platform_instance_id"] = canonical.platform_instance_id
+            if canonical.runtime_self_id:
+                info["runtime_self_id"] = canonical.runtime_self_id
+            else:
+                info.pop("runtime_self_id", None)
+            if canonical.owner_bot_id:
+                info["owner_bot_id"] = canonical.owner_bot_id
+                info["bot_id"] = canonical.bot_id
+            else:
+                info.pop("owner_bot_id", None)
+                info.pop("bot_id", None)
+            if canonical.v2_derived_bot_id:
+                info["v2_derived_bot_id"] = canonical.v2_derived_bot_id
+            info["_canonical_override"] = canonical
         return info
+
+    def _build_provider_write_payload(self, record: MemoryPushRecord) -> dict:
+        payload = self._provider_write_payload(record)
+        self._flush_resolver_bridge_persistence()
+        return payload
+
+    def _build_legacy_arguments(self, record: MemoryPushRecord) -> dict:
+        arguments = self._arguments(record)
+        self._flush_resolver_bridge_persistence()
+        return arguments
 
     def _provider_write_payload(self, record: MemoryPushRecord) -> dict:
         prepared = _prepare_push_fields(record, resolved_identity=self._resolve_identity(record))
+        canonical: CanonicalMemoryIdentity = prepared["identity"]
         payload = {
             **record.document(),
             "schema": PROVIDER_API_VERSION,
@@ -411,6 +462,7 @@ class AstrBotMemoryPush:
             "metadata": prepared["metadata"],
             "context": memory_context_document(record.context) if record.context is not None else None,
         }
+        payload.update(canonical.write_payload_fields())
         if _is_video_watch(record):
             payload["content"] = _content(record)
         if prepared["visibility"]:
@@ -427,7 +479,8 @@ class AstrBotMemoryPush:
         providers = memory_provider_registry(self._context)
         entry = providers.select("write") if providers is not None else None
         if entry is not None:
-            result = await providers.invoke(entry, "write", self._provider_write_payload(record))
+            payload = await asyncio.to_thread(self._build_provider_write_payload, record)
+            result = await providers.invoke(entry, "write", payload)
             return result if isinstance(result, str) and result else None
         owner = read_memory_owner(self._context)
         if not owner.ownership.delegated or owner.handle is None:
@@ -439,7 +492,7 @@ class AstrBotMemoryPush:
             # 声明还在，但它这一版没有这个方法：当作对方没提供，不猜别的接口，
             # 也不退回写它的其它 API。
             return None
-        arguments = self._arguments(record)
+        arguments = await asyncio.to_thread(self._build_legacy_arguments, record)
         if "occurred_at" in arguments and not _accepts_event_time(method, owner.handle):
             arguments["metadata"]["occurred_at"] = arguments.pop("occurred_at")
         result = await method(content=_content(record), **arguments)

@@ -1111,11 +1111,26 @@ class GroupDebounce(PrivateDebounce):
                     peer_ticket = self._sequence
                     pending.entries.append((event, text, getattr(event, "created_at", None)))
                     pending.tickets.append(peer_ticket)
-                    pending.latest_received = now
+                    pending.entry_attachments.append(())
+                    pending.entry_is_sticker.append(False)
+                    # Context alone cannot postpone the addressed speaker.
                     pending.version += 1
-                    pending.policy = effective_policy
                     pending.wake.set()
                     return Reservation(pending, peer_ticket)
+        active = pending is not None and pending.state == "active"
+        smart = settings is not None and settings.preset == "smart_natural"
+        deadline = None
+        if smart and settings is not None:
+            start = pending.created if active else now
+            deadline = start + settings.total_seconds
+            if active and pending.settle_deadline is not None and not getattr(pending, "_sticker_clamped_deadline", False):
+                deadline = min(deadline, pending.settle_deadline)
+            if priority > 0 and settle_override is not None:
+                deadline = min(deadline, now + settle_override)
+                if active:
+                    deadline = min(deadline, pending.latest_received + self._quiet_for(pending))
+            if settle_override is not None:
+                settle_override = min(settle_override, max(0, deadline - now))
         reservation = self.reserve(
             key,
             event,
@@ -1128,6 +1143,12 @@ class GroupDebounce(PrivateDebounce):
         if reservation is None:
             self._release_key_if_inactive(key)
             return None
+        if deadline is not None:
+            reservation.pending.settle_deadline = (
+                deadline
+                if reservation.pending.settle_deadline is None
+                else min(reservation.pending.settle_deadline, deadline)
+            )
         if effective_policy is not None:
             reservation.pending.policy = effective_policy
         if use_group_burst_queue:

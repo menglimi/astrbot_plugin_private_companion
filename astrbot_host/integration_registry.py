@@ -6,13 +6,29 @@ provider status and its own execution readiness are deliberately separate.
 
 from __future__ import annotations
 
+import hmac
+from collections.abc import Mapping
 import inspect
 import logging
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_token_equal(expected: Any, candidate: Any) -> bool:
+    if not isinstance(expected, str) or not isinstance(candidate, str):
+        return False
+    if not expected or not candidate:
+        return False
+    return hmac.compare_digest(
+        expected.encode("utf-8", "surrogatepass"),
+        candidate.encode("utf-8", "surrogatepass"),
+    )
 
 from companion_v2.product import CORE_COMPONENTS, PRODUCT_DISPLAY_NAME, PRODUCT_ID, PRODUCT_VERSION
 from companion_v2.capabilities.models import CapabilityDesiredState
@@ -36,10 +52,25 @@ from companion_v2.relationships.emotion_event_bridge import (
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_access import (
     ServiceGrants,
+    WINDOW_CAPABILITIES,
     WindowGrants,
+    bound_persona,
+    extension_installed_active,
     plugin_active,
     read_cottage_ui_theme,
     resolve_activity_lease_target,
+    window_subscription,
+)
+from companion_v2.cep import (
+    ALLOWED_CONTRIBUTION_SLOTS,
+    ActivityEventBus,
+    ActivityInteractionEvent,
+    CEP_PROTOCOL_TAG as CEP_V25_PROTOCOL_TAG,
+    CEP_PROTOCOL_VERSION as CEP_V25_PROTOCOL_VERSION,
+    CepContributionRegistry,
+    MOUNTED_CONTRIBUTION_SLOTS,
+    RESERVED_CONTRIBUTION_SLOTS,
+    SettingsContributionSpec,
 )
 from companion_v2.execution.models import TaskError
 from .extension_bus import (
@@ -62,6 +93,7 @@ from .extension_bus import (
     EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
     EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
     EXTENSION_CAPABILITY_MEDIA_MOMENT,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
     EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
     EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
@@ -79,6 +111,7 @@ from .extension_bus import (
 )
 from .memory_page_api import MemoryPageAPI
 from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+from .cep_capabilities_bridge import CepCapabilitiesBridgeMixin, _nonstar_grant_matches_vision_target
 from .turn_semantics_bus import TurnSemanticsBus, get_turn_semantics, turn_semantics_bus_for
 
 # Deprecated import surface for older host tests/extensions. It contains only
@@ -446,7 +479,7 @@ class IntegrationRegistry:
         return item
 
 
-class UnifiedCompanionExtensionAPI:
+class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
     """Public extension facade; conversation/operation authority stays in the host."""
     api_version = "companion.product.v1"
     cep_version = CEP_V2_PROTOCOL_VERSION
@@ -527,6 +560,8 @@ class UnifiedCompanionExtensionAPI:
             claim=claim,
             grant_authority=authority,
         )
+        self._contributions: CepContributionRegistry = self._extension_bus.contributions
+        self._activity_events: ActivityEventBus = self._extension_bus.activity_events
         if claim:
             self._sync_host_configured_extension_grants(authority)
             if self.controller is not None and not getattr(self.controller, "_terminated", False):
@@ -614,14 +649,27 @@ class UnifiedCompanionExtensionAPI:
     def extension_bus(self):
         return self._extension_bus
 
+    @property
+    def contributions(self) -> CepContributionRegistry:
+        return self._contributions
+
+    @property
+    def activity_events(self) -> ActivityEventBus:
+        return self._activity_events
+
     def is_live(self) -> bool:
         if getattr(self.controller, "_terminated", False):
             return False
         bus = getattr(self, "_extension_bus", None)
         return bool(bus is not None and bus.is_live())
 
-    def register_rollback_extras(self, provider_id, *, keys, is_active=None):
-        return self._extension_bus.register_rollback_extras(provider_id, keys=keys, is_active=is_active)
+    def register_rollback_extras(self, provider_id, *, keys, is_active=None, owner_extension_id=""):
+        return self._extension_bus.register_rollback_extras(
+            provider_id,
+            keys=keys,
+            is_active=is_active,
+            owner_extension_id=owner_extension_id,
+        )
 
     def unregister_rollback_extras(self, token):
         return self._extension_bus.unregister_rollback_extras(token)
@@ -638,6 +686,7 @@ class UnifiedCompanionExtensionAPI:
         timeout_seconds=3.0,
         stability="turn_dynamic",
         cache_ttl_seconds=0.0,
+        owner_extension_id="",
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -651,6 +700,7 @@ class UnifiedCompanionExtensionAPI:
             timeout_seconds=timeout_seconds,
             stability=stability,
             cache_ttl_seconds=cache_ttl_seconds,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_context_provider(self, token_or_id):
@@ -659,17 +709,142 @@ class UnifiedCompanionExtensionAPI:
     def list_context_providers(self):
         return self._extension_bus.context_providers.list_providers()
 
-    def subscribe_event(self, topic, callback, *, subscriber_id=None, is_active=None):
+    def _verified_vision_subs(self) -> dict[str, tuple[str, str, Any]]:
+        subs = getattr(self._extension_bus, "_cep_verified_vision_subs", None)
+        if not isinstance(subs, dict):
+            subs = {}
+            try:
+                setattr(self._extension_bus, "_cep_verified_vision_subs", subs)
+            except Exception:
+                pass
+        return subs
+
+    def subscribe_event(
+        self,
+        topic,
+        callback,
+        *,
+        subscriber_id=None,
+        is_active=None,
+        owner_extension_id="",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
-        return self._extension_bus.subscribe_event(
+        wrapped_callback = callback
+        is_vision_topic = topic in ("vision.caption.ready", "vision.caption.lookup")
+        verified_vision_ext = ""
+        bound_vision_token = ""
+        bound_vision_plugin: Any = None
+        if is_vision_topic:
+            clean_sub = str(owner_extension_id or subscriber_id or "").strip()
+            is_host = self._is_host_authorized(host_grant_authority)
+            if not is_host:
+                ok_auth, auth_err = self._verify_extension_caller_or_host(
+                    clean_sub,
+                    extension_token=extension_token,
+                    plugin=plugin,
+                    host_grant_authority=host_grant_authority,
+                )
+                if not ok_auth:
+                    raise PermissionError(auth_err)
+                bound_vision_token = str(extension_token or "").strip()
+                bound_vision_plugin = plugin
+            elif not clean_sub:
+                raise PermissionError("extension_credential_required")
+            verified_vision_ext = clean_sub
+            owner_extension_id = clean_sub
+        if topic == "vision.caption.ready" and callable(callback):
+            clean_sub = verified_vision_ext
+            api_ref = self
+            bus_ref = self._extension_bus
+
+            from functools import wraps as _wraps
+
+            def _authorize_vision_ready(args):
+                if not clean_sub:
+                    return False, None
+                entry, _ = bus_ref.extensions._active_entry(clean_sub)
+                if entry is None or EXTENSION_CAPABILITY_MEDIA_VISION_READ not in entry.capabilities:
+                    return False, None
+                if bound_vision_token and not _safe_token_equal(entry.token, bound_vision_token):
+                    return False, None
+                if bound_vision_plugin is not None and entry.plugin is not bound_vision_plugin:
+                    return False, None
+                data = args[-1] if args else None
+                if not isinstance(data, Mapping):
+                    return False, None
+                if entry.plugin is not None:
+                    win_guarded = window_subscription(api_ref, "vision.caption.ready", clean_sub, callback)
+                    if win_guarded is callback:
+                        return False, None
+                    return True, win_guarded
+                host_grant = bus_ref.extensions.get_grant(entry.extension_id)
+                if host_grant is None:
+                    return False, None
+                if (
+                    host_grant.granted_capabilities is not None
+                    and EXTENSION_CAPABILITY_MEDIA_VISION_READ not in host_grant.granted_capabilities
+                ):
+                    return False, None
+                ev_scope_key = str(data.get("scope_key") or "").strip()
+                ev_window_id = str(data.get("window_id") or "").strip()
+                ev_group_id = str(data.get("group_id") or "").strip()
+                if ev_scope_key and ev_group_id and ev_scope_key != ev_group_id:
+                    return False, None
+                present_scopes = {s for s in (ev_scope_key, ev_window_id, ev_group_id) if s}
+                if not present_scopes:
+                    return False, None
+                ev_role = str(data.get("role_id") or "").strip()
+                ev_user = str(data.get("user_id") or "").strip()
+                for single_scope in present_scopes:
+                    if not _nonstar_grant_matches_vision_target(
+                        host_grant,
+                        wanted_scopes={single_scope},
+                        role_id=ev_role,
+                        user_id=ev_user,
+                    ):
+                        return False, None
+                return True, callback
+
+            if inspect.iscoroutinefunction(callback):
+                @_wraps(callback)
+                async def _vision_ready_guard(*args):
+                    ok_v, target_cb = _authorize_vision_ready(args)
+                    if not ok_v or target_cb is None:
+                        return None
+                    res = target_cb(*args)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+            else:
+                @_wraps(callback)
+                def _vision_ready_guard(*args):
+                    ok_v, target_cb = _authorize_vision_ready(args)
+                    if not ok_v or target_cb is None:
+                        return None
+                    return target_cb(*args)
+
+            wrapped_callback = _vision_ready_guard
+        sub_token = self._extension_bus.subscribe_event(
             topic,
-            callback,
+            wrapped_callback,
             subscriber_id=subscriber_id,
             is_active=is_active,
+            owner_extension_id=owner_extension_id,
         )
+        if is_vision_topic and sub_token and verified_vision_ext:
+            self._verified_vision_subs()[sub_token] = (
+                verified_vision_ext,
+                bound_vision_token,
+                bound_vision_plugin,
+            )
+        return sub_token
 
     def unsubscribe_event(self, token):
+        self._verified_vision_subs().pop(token, None)
         return self._extension_bus.unsubscribe_event(token)
 
     async def emit_event(self, topic, payload=None, *, timeout_seconds=3.0):
@@ -748,7 +923,16 @@ class UnifiedCompanionExtensionAPI:
             }
         return await self._extension_bus.collect_world_globe(scope=scope, role_id=role_id)
 
-    def register_mobile_game_provider(self, provider_id, provider, *, priority=50, is_active=None, namespace=None):
+    def register_mobile_game_provider(
+        self,
+        provider_id,
+        provider,
+        *,
+        priority=50,
+        is_active=None,
+        namespace=None,
+        owner_extension_id="",
+    ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
         return self._extension_bus.register_mobile_game_provider(
@@ -757,6 +941,7 @@ class UnifiedCompanionExtensionAPI:
             priority=priority,
             is_active=is_active,
             namespace=namespace,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_mobile_game_provider(self, token_or_id):
@@ -784,6 +969,7 @@ class UnifiedCompanionExtensionAPI:
         timeout_seconds=20.0,
         namespace=None,
         description="",
+        owner_extension_id="",
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -796,6 +982,7 @@ class UnifiedCompanionExtensionAPI:
             timeout_seconds=timeout_seconds,
             namespace=namespace,
             description=description,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_media_resolver(self, token_or_id):
@@ -813,6 +1000,7 @@ class UnifiedCompanionExtensionAPI:
         description: str = "",
         timeout_seconds: float = 15.0,
         is_active=None,
+        owner_extension_id: str = "",
     ):
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -823,6 +1011,7 @@ class UnifiedCompanionExtensionAPI:
             description=description,
             timeout_seconds=timeout_seconds,
             is_active=is_active,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_mobile_action(self, token_or_key: str) -> bool:
@@ -870,6 +1059,148 @@ class UnifiedCompanionExtensionAPI:
         return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
 
     # CEP v2: Extension identity credentials & host-granted account scopes
+    def _record_host_diagnostic(
+        self,
+        extension_id: str,
+        *,
+        status: str,
+        code: str,
+        message_zh: str,
+        missing_capabilities=(),
+        method_name: str = "",
+        display_name: str = "",
+    ) -> None:
+        try:
+            self._contributions.record_diagnostic(
+                extension_id or "unknown_extension",
+                status=status,
+                code=code,
+                message_zh=message_zh,
+                missing_capabilities=missing_capabilities,
+                method_name=method_name,
+                protocol_version=CEP_V25_PROTOCOL_VERSION,
+                display_name=display_name,
+            )
+        except Exception:
+            pass
+
+    def _is_host_authorized(self, host_grant_authority: Any) -> bool:
+        return bool(self._extension_bus.extensions._is_host_authorized(host_grant_authority))
+
+    def _is_extension_owned(self, extension_id: str) -> bool:
+        """Return True if ``extension_id`` already belongs to a live or resource-owning extension."""
+        clean_id = str(extension_id or "").strip()
+        if not clean_id:
+            return False
+        if self._extension_bus.extensions.get(clean_id) is not None:
+            return True
+        if self._extension_bus._has_extension_resources(clean_id):
+            return True
+        return extension_installed_active(self.controller, clean_id) is True
+
+    def _verify_extension_caller_or_host(
+        self,
+        extension_id: str,
+        *,
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+        contribution_keys: Any = (),
+    ) -> tuple[bool, str]:
+        if self._is_host_authorized(host_grant_authority):
+            return True, ""
+        clean_id = str(extension_id or "").strip()
+        if not clean_id:
+            if extension_token or plugin is not None or host_grant_authority is not None:
+                return False, "extension_credential_mismatch"
+            return False, "extension_credential_required"
+        registered_entry = self._extension_bus.extensions.get(clean_id)
+        if registered_entry is not None and not contribution_keys:
+            if self._extension_bus.extensions._active_entry(clean_id)[0] is None:
+                return False, "extension_disabled"
+        if extension_token:
+            if self._extension_bus.extensions.authenticate(clean_id, extension_token=extension_token)[0] is not None:
+                return True, ""
+            if contribution_keys and self._contributions.verify_owner_or_token(contribution_keys, token=extension_token):
+                return True, ""
+            if registered_entry is None and self._extension_bus._token_owns_resources(clean_id, extension_token):
+                return True, ""
+        if plugin is not None:
+            if plugin_active(self.controller, clean_id, plugin):
+                return True, ""
+            if contribution_keys and self._contributions.verify_owner_or_token(contribution_keys, owner_ref=plugin):
+                return True, ""
+            if registered_entry is None and self._extension_bus._plugin_instance_owns_resources(clean_id, plugin):
+                return True, ""
+        if extension_token or plugin is not None or host_grant_authority is not None:
+            return False, "extension_credential_mismatch"
+        return False, "extension_credential_required"
+
+    def _can_observe_activity_event(
+        self,
+        caller_ext_id: str,
+        event: Mapping[str, Any],
+        *,
+        extension_token: str = "",
+        plugin: Any = None,
+    ) -> bool:
+        entry, _ = self._extension_bus.extensions._active_entry(caller_ext_id)
+        if entry is None:
+            return False
+        if extension_token:
+            if not _safe_token_equal(entry.token, str(extension_token).strip()):
+                return False
+        elif plugin is not None:
+            if entry.plugin is not plugin or not plugin_active(
+                self.controller, entry.plugin_id or caller_ext_id, plugin
+            ):
+                return False
+        ev_ext = str(event.get("extension_id") or "").strip()
+        if caller_ext_id and ev_ext == caller_ext_id:
+            return True
+        if EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ not in entry.capabilities:
+            return False
+        ev_user = str(event.get("user_id") or "").strip()
+        ev_role = str(event.get("role_id") or "").strip()
+        ev_win = str(event.get("window_id") or "").strip()
+        if not (ev_user or ev_win):
+            return False
+        if entry.plugin is not None:
+            try:
+                _, grant = WindowGrants(self).resolve(
+                    entry,
+                    window_id=ev_win,
+                    role_id=ev_role,
+                    user_id=ev_user,
+                )
+            except TaskError:
+                return False
+            if EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ not in grant.get("capabilities", ()):
+                return False
+            if ev_win and grant.get("window_id") != ev_win:
+                return False
+            if ev_role and grant.get("role_id") and grant.get("role_id") != ev_role:
+                return False
+            if ev_user and grant.get("user_id") and grant.get("user_id") != ev_user:
+                return False
+            return True
+        grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+        if grant is None:
+            return False
+        if (
+            grant.granted_capabilities is not None
+            and EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ not in grant.granted_capabilities
+        ):
+            return False
+        ok_auth, _ = self._extension_bus.extensions.authorize_target(
+            entry,
+            account_id=ev_user,
+            role_id=ev_role,
+            window_ids=(ev_win,) if ev_win else (),
+            require_account=True,
+        )
+        return bool(ok_auth)
+
     def register_extension(
         self,
         extension_id: str,
@@ -886,37 +1217,130 @@ class UnifiedCompanionExtensionAPI:
         is_active=None,
         extension_token: str = "",
         host_grant_authority=None,
+        schema_version: str = "",
+        protocol_version: str = "",
+        metadata: Any = None,
     ) -> str:
+        ext_diag_id = str(extension_id or plugin_id or "unknown_extension").strip()
         if getattr(self.controller, "_terminated", False):
+            if not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="error",
+                    code="host_stopped",
+                    message_zh="陪伴宿主已停止，无法注册扩展",
+                    method_name="register_extension",
+                    display_name=str(display_name or ""),
+                )
             raise ValueError("extension host is stopped")
+        reserved_builtin_ids = frozenset({"together", "game", "host", "companion", "companion_host"})
+        if str(extension_id or "").strip().lower() in reserved_builtin_ids and not self._is_host_authorized(
+            host_grant_authority
+        ):
+            raise PermissionError("reserved_extension_id")
+        plugin_verified = False
+        effective_plugin_id = str(plugin_id or (extension_id if plugin is not None else "")).strip()
         if plugin is not None:
-            if plugin_id != extension_id or not plugin_active(self.controller, plugin_id, plugin):
+            if effective_plugin_id != extension_id or not plugin_active(self.controller, effective_plugin_id, plugin):
+                if not self._is_extension_owned(ext_diag_id):
+                    self._record_host_diagnostic(
+                        ext_diag_id,
+                        status="error",
+                        code="extension_instance_mismatch",
+                        message_zh="扩展插件实例校验未通过（plugin_id 不一致或插件未处于激活状态）",
+                        method_name="register_extension",
+                        display_name=str(display_name or ""),
+                    )
                 raise PermissionError("extension_instance_mismatch")
+            plugin_verified = True
             from .extension_bus import _check_is_active
             active = is_active
             previous = self._extension_bus.extensions.get(extension_id)
             if previous is not None and previous.plugin is not plugin and previous.plugin is not None:
                 # The host replaced its Star without giving the old instance a shutdown callback.
-                self._extension_bus.unregister_extension(previous.token)
+                # Unregister ONLY the stale registration and contributions owned by previous.plugin
+                # so resources already registered by the new plugin instance before register_extension survive.
+                self._extension_bus.extensions.unregister(previous.token)
+                self._contributions.unregister_extension(extension_id, owner_ref=previous.plugin)
 
             def is_active():
-                return plugin_active(self.controller, plugin_id, plugin) and _check_is_active(active)
+                return plugin_active(self.controller, effective_plugin_id, plugin) and _check_is_active(active)
 
-        return self._extension_bus.register_extension(
-            extension_id,
-            capabilities=capabilities,
-            together_tools=together_tools,
-            authorized_accounts=authorized_accounts,
-            authorized_roles=authorized_roles,
-            authorized_windows=authorized_windows,
-            plugin_id=plugin_id,
-            display_name=display_name,
-            plugin=plugin,
-            enabled=enabled,
-            is_active=is_active,
-            extension_token=extension_token,
-            grant_authority=host_grant_authority,
-        )
+        if plugin is None and not self._is_host_authorized(host_grant_authority):
+            existing_entry = self._extension_bus.extensions.get(ext_diag_id)
+            if existing_entry is None:
+                contrib_keys = self._contributions.resolve_contribution_keys(ext_diag_id)
+                has_existing_res = (
+                    self._extension_bus._has_authenticated_extension_resources(ext_diag_id)
+                    or bool(contrib_keys)
+                )
+                caller_owns_res = bool(extension_token) and (
+                    self._extension_bus._token_owns_resources(ext_diag_id, extension_token)
+                    or self._contributions.verify_owner_or_token(
+                        contrib_keys,
+                        token=extension_token,
+                    )
+                )
+                if has_existing_res and not caller_owns_res:
+                    raise PermissionError("extension_instance_mismatch")
+
+        try:
+            token = self._extension_bus.register_extension(
+                extension_id,
+                capabilities=capabilities,
+                together_tools=together_tools,
+                authorized_accounts=authorized_accounts,
+                authorized_roles=authorized_roles,
+                authorized_windows=authorized_windows,
+                plugin_id=effective_plugin_id,
+                display_name=display_name,
+                plugin=plugin,
+                enabled=enabled,
+                is_active=is_active,
+                extension_token=extension_token,
+                grant_authority=host_grant_authority,
+            )
+        except PermissionError as exc:
+            code = str(exc) or "permission_denied"
+            is_auth = code == "host_account_grant_required"
+            caller_verified = plugin_verified or self._is_host_authorized(host_grant_authority)
+            if caller_verified or not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="needs_authorization" if is_auth else "error",
+                    code=code,
+                    message_zh=(
+                        "扩展不能自行声明账号授权，请在陪伴小屋完成私聊窗口授权"
+                        if is_auth
+                        else f"扩展注册鉴权失败：{code}"
+                    ),
+                    method_name="register_extension",
+                    display_name=str(display_name or ""),
+                )
+            raise
+        except (ValueError, TypeError) as exc:
+            caller_verified = plugin_verified or self._is_host_authorized(host_grant_authority)
+            if caller_verified or not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="incompatible" if isinstance(exc, TypeError) else "error",
+                    code="signature_mismatch" if isinstance(exc, TypeError) else "invalid_extension_registration",
+                    message_zh=f"扩展注册参数无效：{exc}",
+                    method_name="register_extension",
+                    display_name=str(display_name or ""),
+                )
+            raise
+        self._contributions.clear_diagnostic(ext_diag_id, method_name="register_extension")
+        if not self._contributions.list_diagnostics(extension_id=ext_diag_id):
+            self._record_host_diagnostic(
+                ext_diag_id,
+                status="ready",
+                code="ok",
+                message_zh="扩展已注册并就绪",
+                method_name="",
+                display_name=str(display_name or ""),
+            )
+        return token
 
     # CEP v2: companion.capability-panel.v1 & companion.service-provider.v1
     def _verify_live_plugin(self, plugin_id: str, plugin: Any) -> bool:
@@ -1123,11 +1547,1021 @@ class UnifiedCompanionExtensionAPI:
                 raise
             except Exception as exc:
                 failed += 1
+                star_id = str(
+                    getattr(star, "name", None)
+                    or getattr(star, "root_dir_name", None)
+                    or type(star_cls).__name__
+                ).strip()
+                is_sig = isinstance(exc, TypeError)
+                self._record_host_diagnostic(
+                    star_id,
+                    status="incompatible" if is_sig else "error",
+                    code="signature_mismatch" if is_sig else "cep_ready_hook_failed",
+                    message_zh=(
+                        f"on_companion_cep_ready 调用签名不兼容：{exc}"
+                        if is_sig
+                        else f"扩展初始化钩子 on_companion_cep_ready 执行失败：{type(exc).__name__}"
+                    ),
+                    method_name="on_companion_cep_ready",
+                )
                 logger.warning(
                     "[CEP v2] on_companion_cep_ready failed error=%s",
                     type(exc).__name__,
                 )
         return {"notified": notified, "failed": failed}
+
+    # CEP v2.5: Declarative Multi-Slot Contributions, Diagnostics & Activity Event Bus
+    def register_contribution(
+        self,
+        extension_id: str | SettingsContributionSpec | Mapping[str, Any],
+        *,
+        slot: str = "",
+        section_id: str = "",
+        title: str = "",
+        fields=(),
+        get_values=None,
+        patch_values=None,
+        description: str = "",
+        order: int = 100,
+        version: str = "1.0.0",
+        laya_heads=(),
+        display_name: str = "",
+        icon: str = "",
+        tags=(),
+        extension_token: str = "",
+        plugin_id: str = "",
+        plugin: Any = None,
+        is_active=None,
+        on_unregister=None,
+        **extra_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Register a declarative JSON-schema settings contribution into a CEP v2.5 slot.
+
+        Accepts either a :class:`SettingsContributionSpec` (or mapping) directly as the
+        first argument, or explicit ``(extension_id, *, slot=..., section_id=..., title=..., ...)``.
+        """
+        from .extension_bus import _check_is_active
+
+        spec_obj: SettingsContributionSpec | None = None
+        spec_map: Mapping[str, Any] | None = None
+        if isinstance(extension_id, SettingsContributionSpec):
+            spec_obj = extension_id
+            clean_ext = str(spec_obj.extension_id or "").strip()
+            slot = slot or spec_obj.slot
+            section_id = section_id or spec_obj.section_id
+            title = title or spec_obj.title
+            fields = fields if fields else spec_obj.fields
+            get_values = get_values if get_values is not None else spec_obj.get_values
+            patch_values = patch_values if patch_values is not None else spec_obj.patch_values
+            description = description or spec_obj.description
+            order = order if order != 100 else spec_obj.order
+            version = version if version != "1.0.0" else spec_obj.version
+            laya_heads = laya_heads if laya_heads else spec_obj.laya_heads
+            display_name = display_name or spec_obj.display_name
+            icon = icon or spec_obj.icon
+            tags = tags if tags else spec_obj.tags
+            is_active = is_active if is_active is not None else spec_obj.is_active
+            on_unregister = on_unregister if on_unregister is not None else spec_obj.on_unregister
+            extra_kwargs.setdefault("schema_version", spec_obj.schema_version)
+        elif isinstance(extension_id, Mapping):
+            spec_map = extension_id
+            clean_ext = str(spec_map.get("extension_id") or "").strip()
+            slot = slot or str(spec_map.get("slot") or "")
+            section_id = section_id or str(spec_map.get("section_id") or "")
+            title = title or str(spec_map.get("title") or "")
+            if not fields and spec_map.get("fields") is not None:
+                fields = spec_map.get("fields")
+            if get_values is None:
+                get_values = spec_map.get("get_values")
+            if patch_values is None:
+                patch_values = spec_map.get("patch_values")
+            if not description and spec_map.get("description"):
+                description = str(spec_map.get("description") or "")
+            if order == 100 and spec_map.get("order") is not None:
+                order = spec_map.get("order")
+            if version == "1.0.0" and spec_map.get("version"):
+                version = str(spec_map.get("version") or "1.0.0")
+            if not laya_heads and spec_map.get("laya_heads"):
+                laya_heads = spec_map.get("laya_heads")
+            if not display_name and spec_map.get("display_name"):
+                display_name = str(spec_map.get("display_name") or "")
+            if not icon and spec_map.get("icon"):
+                icon = str(spec_map.get("icon") or "")
+            if not tags and spec_map.get("tags"):
+                tags = spec_map.get("tags")
+            if is_active is None:
+                is_active = spec_map.get("is_active")
+            if on_unregister is None:
+                on_unregister = spec_map.get("on_unregister")
+            for k, v in spec_map.items():
+                if k not in (
+                    "extension_id", "slot", "section_id", "title", "fields",
+                    "get_values", "patch_values", "description", "order", "version",
+                    "laya_heads", "display_name", "icon", "tags", "is_active", "on_unregister",
+                ):
+                    extra_kwargs.setdefault(k, v)
+        else:
+            clean_ext = str(extension_id or "").strip()
+
+        if getattr(self.controller, "_terminated", False):
+            self._record_host_diagnostic(
+                clean_ext,
+                status="error",
+                code="host_stopped",
+                message_zh="陪伴宿主已停止，无法注册配置槽位",
+                method_name="register_contribution",
+                display_name=display_name,
+            )
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "reason": "extension host is stopped",
+                "message_zh": "陪伴宿主已停止，无法注册配置槽位",
+            }
+
+        resolved_display = str(display_name or "").strip()
+        user_is_active = is_active
+        bound_is_active = user_is_active
+        owner_ref = plugin
+
+        if extension_token:
+            entry, auth_err = self._extension_bus.extensions.authenticate(
+                clean_ext,
+                extension_token=extension_token,
+            )
+            if entry is None:
+                is_auth = auth_err in ("unregistered_extension", "extension_credential_required")
+                msg_zh = (
+                    "注册配置槽位失败：扩展尚未登记或缺少有效凭证"
+                    if is_auth
+                    else f"注册配置槽位鉴权失败：{auth_err}"
+                )
+                if not self._is_extension_owned(clean_ext):
+                    self._record_host_diagnostic(
+                        clean_ext,
+                        status="needs_authorization" if is_auth else "error",
+                        code=auth_err or "extension_credential_mismatch",
+                        message_zh=msg_zh,
+                        method_name="register_contribution",
+                        display_name=resolved_display,
+                    )
+                return {
+                    "ok": False,
+                    "error": auth_err or "extension_credential_mismatch",
+                    "reason": auth_err or "extension_credential_mismatch",
+                    "message_zh": msg_zh,
+                }
+            if not resolved_display and entry.display_name:
+                resolved_display = entry.display_name
+            if owner_ref is None and entry.plugin is not None:
+                owner_ref = entry.plugin
+
+            def _bound_ext_active() -> bool:
+                return (
+                    self._extension_bus.extensions._active_entry(clean_ext)[0] is not None
+                    and _check_is_active(user_is_active)
+                )
+
+            bound_is_active = _bound_ext_active
+        elif plugin is not None:
+            clean_pid = str(plugin_id or clean_ext).strip()
+            if not clean_ext or clean_pid != clean_ext or not plugin_active(self.controller, clean_pid, plugin):
+                msg_zh = "注册配置槽位失败：插件实例未处于激活状态或 plugin_id 不匹配"
+                target_diag = clean_ext or clean_pid
+                if clean_pid == clean_ext and target_diag and not self._is_extension_owned(target_diag):
+                    self._record_host_diagnostic(
+                        target_diag,
+                        status="error",
+                        code="extension_instance_mismatch",
+                        message_zh=msg_zh,
+                        method_name="register_contribution",
+                        display_name=resolved_display,
+                    )
+                return {
+                    "ok": False,
+                    "error": "extension_instance_mismatch",
+                    "reason": "extension_instance_mismatch",
+                    "message_zh": msg_zh,
+                }
+
+            def _bound_plugin_active() -> bool:
+                return (
+                    plugin_active(self.controller, clean_pid, plugin)
+                    and _check_is_active(user_is_active)
+                )
+
+            bound_is_active = _bound_plugin_active
+        else:
+            msg_zh = "注册配置槽位需要提供已登记扩展的 extension_token 或已激活的 plugin 实例"
+            if not self._is_extension_owned(clean_ext):
+                self._record_host_diagnostic(
+                    clean_ext,
+                    status="needs_authorization",
+                    code="extension_credential_required",
+                    message_zh=msg_zh,
+                    method_name="register_contribution",
+                    display_name=resolved_display,
+                )
+            return {
+                "ok": False,
+                "error": "extension_credential_required",
+                "reason": "extension_credential_required",
+                "message_zh": msg_zh,
+            }
+
+        spec_payload: dict[str, Any] = {
+            "extension_id": clean_ext,
+            "slot": slot,
+            "section_id": section_id,
+            "title": title,
+            "description": description,
+            "order": order,
+            "version": version,
+            "laya_heads": tuple(laya_heads) if laya_heads else (),
+            "fields": fields,
+            "get_values": get_values,
+            "patch_values": patch_values,
+            "display_name": resolved_display or clean_ext,
+            "icon": icon,
+            "tags": tags,
+            "is_active": bound_is_active,
+            "on_unregister": on_unregister,
+        }
+        if extra_kwargs:
+            for k, v in extra_kwargs.items():
+                spec_payload.setdefault(k, v)
+        return self._contributions.register_contribution(
+            spec_payload,
+            on_unregister=on_unregister,
+            owner_ref=owner_ref,
+        )
+
+    def unregister_contribution(
+        self,
+        contribution_id_or_ext: str,
+        *,
+        slot: str = "",
+        section_id: str = "",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        """Unregister one or more slot contributions after verifying caller ownership."""
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "removed_contributions": 0,
+                "cleanup_callbacks_run": 0,
+                "extension_ids": [],
+            }
+        keys = self._contributions.resolve_contribution_keys(
+            contribution_id_or_ext,
+            slot=slot,
+            section_id=section_id,
+        )
+        if not keys:
+            return {
+                "ok": True,
+                "removed_contributions": 0,
+                "cleanup_callbacks_run": 0,
+                "extension_ids": [],
+            }
+        host_auth = self._extension_bus.extensions._is_host_authorized(host_grant_authority)
+        token_direct_ok = self._contributions.verify_owner_or_token(keys, token=contribution_id_or_ext)
+        if not host_auth and not token_direct_ok:
+            target_exts = {k[0] for k in keys}
+            for target_ext in target_exts:
+                ext_keys = [k for k in keys if k[0] == target_ext]
+                existing_entry = self._extension_bus.extensions.get(target_ext)
+                ext_tok_ok = False
+                if extension_token:
+                    ext_tok_ok = (
+                        (
+                            existing_entry is not None
+                            and _safe_token_equal(existing_entry.token, str(extension_token).strip())
+                        )
+                        or self._contributions.verify_owner_or_token(ext_keys, token=extension_token)
+                    )
+                plugin_ok = False
+                if plugin is not None:
+                    plugin_ok = (
+                        (existing_entry is not None and existing_entry.plugin is plugin)
+                        or plugin_active(self.controller, target_ext, plugin)
+                        or self._contributions.verify_owner_or_token(ext_keys, owner_ref=plugin)
+                    )
+                if not (ext_tok_ok or plugin_ok):
+                    if extension_token or plugin is not None or host_grant_authority is not None:
+                        raise PermissionError("extension_credential_mismatch")
+                    raise PermissionError("extension_credential_required")
+        return self._contributions.unregister_contribution(
+            contribution_id_or_ext,
+            slot=slot,
+            section_id=section_id,
+            keep_ready_check=lambda eid: self._extension_bus.extensions.get(eid) is not None,
+        )
+
+    def list_contributions(self, slot: str | None = None) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return self._contributions.list_contributions(slot=slot)
+
+    async def alist_contributions(self, slot: str | None = None) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return await self._contributions.alist_contributions(slot=slot)
+
+    def patch_contribution_values(
+        self,
+        extension_id: str,
+        slot: str,
+        section_id: str,
+        patch_dict: dict[str, Any],
+        *,
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "message_zh": "陪伴宿主已停止，无法保存配置",
+            }
+        keys = self._contributions.resolve_contribution_keys(
+            extension_id,
+            slot=slot,
+            section_id=section_id,
+        )
+        ok_auth, auth_err = self._verify_extension_caller_or_host(
+            extension_id,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+            contribution_keys=keys,
+        )
+        if not ok_auth:
+            return {
+                "ok": False,
+                "error": auth_err,
+                "reason": auth_err,
+                "message_zh": (
+                    "保存扩展配置需要宿主权限或对应扩展的有效凭证"
+                    if auth_err == "extension_credential_required"
+                    else "保存扩展配置被拒绝：调用方凭证与目标扩展不匹配"
+                ),
+            }
+        return self._contributions.patch_contribution_values(extension_id, slot, section_id, patch_dict)
+
+    async def apatch_contribution_values(
+        self,
+        extension_id: str,
+        slot: str,
+        section_id: str,
+        patch_dict: dict[str, Any],
+        *,
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "message_zh": "陪伴宿主已停止，无法保存配置",
+            }
+        keys = self._contributions.resolve_contribution_keys(
+            extension_id,
+            slot=slot,
+            section_id=section_id,
+        )
+        ok_auth, auth_err = self._verify_extension_caller_or_host(
+            extension_id,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+            contribution_keys=keys,
+        )
+        if not ok_auth:
+            return {
+                "ok": False,
+                "error": auth_err,
+                "reason": auth_err,
+                "message_zh": (
+                    "保存扩展配置需要宿主权限或对应扩展的有效凭证"
+                    if auth_err == "extension_credential_required"
+                    else "保存扩展配置被拒绝：调用方凭证与目标扩展不匹配"
+                ),
+            }
+        return await self._contributions.apatch_contribution_values(extension_id, slot, section_id, patch_dict)
+
+    def get_extension_diagnostics(self, extension_id: str | None = None) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return self._contributions.list_diagnostics(extension_id=extension_id)
+
+    def get_extension_diagnostics_summary(
+        self,
+        extension_id: str | None = None,
+        *,
+        selection: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": True,
+                "schema_version": "cep.diagnostics.v2.5",
+                "protocol_version": CEP_V25_PROTOCOL_VERSION,
+                "scope": "window" if selection else "global",
+                "diagnostics": [],
+                "extensions": [],
+                "summary": {"total": 0, "ready": 0, "needs_authorization": 0, "error": 0, "incompatible": 0},
+            }
+        result = self._contributions.summarize_diagnostics(extension_id=extension_id)
+        bus_extensions = self._extension_bus.extensions
+        from .extension_bus import _check_is_active
+
+        active_contrib_exts = set(self._contributions.active_extension_ids())
+        active_panel_plugins = {
+            row.get("plugin_id")
+            for row in self._extension_bus.list_capability_panels()
+            if isinstance(row, dict) and row.get("plugin_id") and row.get("active", True)
+        }
+        active_service_plugins = {
+            row.get("plugin_id")
+            for row in self._extension_bus.list_service_providers()
+            if isinstance(row, dict) and row.get("plugin_id") and row.get("active", True)
+        }
+
+        def _is_extension_diagnostic_live(ext_id: str) -> bool:
+            if not ext_id:
+                return False
+            entry = bus_extensions.get(ext_id)
+            if entry is not None:
+                return bool(entry.enabled and _check_is_active(entry.is_active))
+            if ext_id in active_contrib_exts or ext_id in active_panel_plugins or ext_id in active_service_plugins:
+                return True
+            return extension_installed_active(self.controller, ext_id) is True
+
+        def _bus_requested_caps(ext_id: str) -> list[str]:
+            entry = bus_extensions.get(ext_id)
+            if entry is None:
+                return []
+            return sorted(entry.capabilities & WINDOW_CAPABILITIES)
+
+        grants_by_ext: dict[str, dict[str, Any]] | None = None
+        scope = "global"
+        selection_error: dict[str, str] | None = None
+        if selection:
+            try:
+                dashboard = WindowGrants(self).dashboard(dict(selection))
+                grants_by_ext = {
+                    row["extension_id"]: row
+                    for row in (dashboard.get("extensions") or ())
+                    if isinstance(row, dict) and row.get("extension_id")
+                }
+                scope = "window"
+            except TaskError as exc:
+                grants_by_ext = None
+                scope = "invalid_selection"
+                selection_error = {
+                    "code": str(exc.code or "invalid_selection"),
+                    "message": str(exc),
+                }
+
+        severity_order = {"incompatible": 3, "error": 2, "needs_authorization": 1, "ready": 0}
+        enriched: list[dict[str, Any]] = []
+        live_ext_ids: set[str] = set()
+        counts = {"total": 0, "ready": 0, "needs_authorization": 0, "error": 0, "incompatible": 0}
+
+        for raw_item in result.get("extensions") or ():
+            ext_id = str(raw_item.get("extension_id") or "")
+            if not _is_extension_diagnostic_live(ext_id):
+                continue
+            live_ext_ids.add(ext_id)
+            item = dict(raw_item)
+            item["missing_capabilities"] = list(item.get("missing_capabilities") or ())
+            item["issues"] = list(item.get("issues") or ())
+            bus_requested = _bus_requested_caps(ext_id)
+
+            if grants_by_ext is not None:
+                view = grants_by_ext.get(ext_id)
+                requested = list(view.get("requested") or ()) if view else bus_requested
+                requires_window = bool(requested)
+                item["requires_window_grant"] = requires_window
+                item["auth_scope"] = "window" if requires_window else "global"
+                if view is not None and requested:
+                    granted = set(view.get("granted") or ())
+                    missing = [cap for cap in requested if cap not in granted]
+                    if item["status"] == "ready" and (view.get("needs_review") or not granted):
+                        item["status"] = "needs_authorization"
+                        item["code"] = "missing_window_authorization"
+                        item["missing_capabilities"] = missing
+                        item["message_zh"] = f"当前私聊窗口尚未授权联动能力（待确认 {len(missing)} 项）"
+                        item["issues"].insert(0, {
+                            "status": "needs_authorization",
+                            "code": "missing_window_authorization",
+                            "message_zh": item["message_zh"],
+                            "method_name": "window_grants",
+                            "missing_capabilities": missing,
+                        })
+                    elif item["status"] == "ready":
+                        item["message_zh"] = (
+                            f"当前私聊窗口已授权 {len(granted)}/{len(requested)} 项能力，协议与调用正常"
+                        )
+                    elif item["status"] == "needs_authorization":
+                        remaining_missing = [
+                            cap for cap in item["missing_capabilities"]
+                            if cap not in granted
+                        ]
+                        reconciled_issues = []
+                        has_non_window_auth_issue = False
+                        for iss in item["issues"]:
+                            if not isinstance(iss, dict):
+                                continue
+                            if str(iss.get("status") or "") != "needs_authorization":
+                                reconciled_issues.append(iss)
+                                continue
+                            iss_caps = [
+                                c for c in (iss.get("missing_capabilities") or ())
+                                if c not in granted
+                            ]
+                            iss_code = str(iss.get("code") or "")
+                            if iss_code in ("host_account_grant_required", "extension_credential_required"):
+                                reconciled_issues.append({**iss, "missing_capabilities": iss_caps})
+                                has_non_window_auth_issue = True
+                            elif iss_caps:
+                                reconciled_issues.append({**iss, "missing_capabilities": iss_caps})
+                            elif view.get("needs_review") or not granted:
+                                reconciled_issues.append({**iss, "missing_capabilities": missing})
+                        if (
+                            not has_non_window_auth_issue
+                            and not remaining_missing
+                            and not view.get("needs_review")
+                            and granted
+                        ):
+                            item["status"] = "ready"
+                            item["code"] = "ok"
+                            item["missing_capabilities"] = []
+                            item["issues"] = reconciled_issues
+                            item["message_zh"] = (
+                                f"当前私聊窗口已授权 {len(granted)}/{len(requested)} 项能力，协议与调用正常"
+                            )
+                        else:
+                            combined_missing = list(dict.fromkeys([
+                                *remaining_missing,
+                                *(missing if (view.get("needs_review") or not granted) else ()),
+                            ]))
+                            item["missing_capabilities"] = combined_missing
+                            item["issues"] = reconciled_issues
+            else:
+                requires_window = bool(bus_requested)
+                item["requires_window_grant"] = requires_window
+                item["auth_scope"] = "window_unselected" if requires_window else "global"
+                if item["status"] == "ready":
+                    item["message_zh"] = (
+                        "协议已接入，请在顶部选择私聊窗口以核验该窗口授权"
+                        if requires_window
+                        else "扩展已注册并就绪"
+                    )
+
+            status = str(item.get("status") or "error")
+            counts["total"] += 1
+            counts[status] = counts.get(status, 0) + 1
+            enriched.append(item)
+
+        enriched.sort(
+            key=lambda e: (-severity_order.get(e["status"], 0), -(e.get("updated_at") or 0), e["extension_id"])
+        )
+        result["scope"] = scope
+        if selection_error is not None:
+            result["selection_error"] = selection_error
+        result["diagnostics"] = [
+            row for row in (result.get("diagnostics") or ())
+            if isinstance(row, dict) and str(row.get("extension_id") or "") in live_ext_ids
+        ]
+        result["extensions"] = enriched
+        result["summary"] = counts
+        return result
+
+    def record_extension_diagnostic(
+        self,
+        extension_id: str,
+        *,
+        status: str,
+        code: str,
+        message_zh: str,
+        missing_capabilities=(),
+        method_name: str = "",
+        display_name: str = "",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        ok_auth, auth_err = self._verify_extension_caller_or_host(
+            extension_id,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+        )
+        if not ok_auth:
+            raise PermissionError(auth_err)
+        record = self._contributions.record_diagnostic(
+            extension_id,
+            status=status,
+            code=code,
+            message_zh=message_zh,
+            missing_capabilities=missing_capabilities,
+            method_name=method_name,
+            protocol_version=CEP_V25_PROTOCOL_VERSION,
+            display_name=display_name,
+        )
+        return record.to_dict()
+
+    def _authorize_activity_publish(
+        self,
+        event: Any,
+        kwargs: dict[str, Any],
+    ) -> tuple[bool, str, ActivityInteractionEvent | None, float | None]:
+        extension_token = str(kwargs.pop("extension_token", "") or "")
+        plugin = kwargs.pop("plugin", None)
+        host_grant_authority = kwargs.pop("host_grant_authority", None)
+        is_host = self._is_host_authorized(host_grant_authority)
+        raw_now = kwargs.pop("now", None) if is_host else None
+        if not is_host:
+            kwargs.pop("now", None)
+
+        caller_ext_kw = str(kwargs.get("extension_id") or "").strip()
+        raw_input: Any
+        if isinstance(event, ActivityInteractionEvent):
+            raw_input = event
+        elif isinstance(event, Mapping):
+            raw_input = dict(event)
+            # Only inherit extension_id from kwargs when neither extension_id nor extension alias was provided.
+            if not raw_input.get("extension_id") and not raw_input.get("extension") and caller_ext_kw:
+                raw_input["extension_id"] = caller_ext_kw
+        elif event is not None:
+            raw_input = event
+        else:
+            raw_input = dict(kwargs)
+
+        try:
+            parsed_ev = ActivityInteractionEvent.from_raw(raw_input)
+        except ValueError:
+            if is_host:
+                raise
+            return False, "invalid_activity_event", None, None
+
+        if is_host:
+            return True, "", parsed_ev, raw_now
+
+        # Reject any mismatch between explicit extension_id kwarg and event.extension_id / event["extension"].
+        if caller_ext_kw and parsed_ev.extension_id != caller_ext_kw:
+            return False, "extension_credential_mismatch", None, None
+
+        target_ext = parsed_ev.extension_id
+        ok_id, err_id = self._verify_extension_caller_or_host(
+            target_ext,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+        )
+        if not ok_id:
+            return False, err_id, None, None
+
+        _ACTIVITY_WRITE_CAPS = frozenset({
+            EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+            EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
+            EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
+        })
+        entry, _ = self._extension_bus.extensions._active_entry(target_ext)
+        if entry is None:
+            return False, "extension_disabled", None, None
+        if not (entry.capabilities & _ACTIVITY_WRITE_CAPS):
+            return False, "capability_denied", None, None
+        if entry.plugin is None:
+            host_grant_cap = self._extension_bus.extensions.get_grant(entry.extension_id)
+            if (
+                host_grant_cap is not None
+                and host_grant_cap.granted_capabilities is not None
+                and not (host_grant_cap.granted_capabilities & _ACTIVITY_WRITE_CAPS)
+            ):
+                return False, "capability_denied", None, None
+
+        ev_user = parsed_ev.user_id
+        ev_role = parsed_ev.role_id
+        ev_win = parsed_ev.window_id
+        if ev_user or ev_role or ev_win:
+            if entry is None:
+                return False, "account_not_authorized", None, None
+            if entry.plugin is not None:
+                try:
+                    _, grant = WindowGrants(self).resolve(
+                        entry,
+                        window_id=ev_win,
+                        role_id=ev_role,
+                        user_id=ev_user,
+                    )
+                except TaskError:
+                    return False, "account_not_authorized", None, None
+                grant_caps = set(grant.get("capabilities") or ())
+                if not (entry.capabilities & _ACTIVITY_WRITE_CAPS) or not (grant_caps & _ACTIVITY_WRITE_CAPS):
+                    return False, "capability_denied", None, None
+                if ev_win and grant.get("window_id") != ev_win:
+                    return False, "account_not_authorized", None, None
+                if ev_role and grant.get("role_id") and grant.get("role_id") != ev_role:
+                    return False, "account_not_authorized", None, None
+                if ev_user and grant.get("user_id") and grant.get("user_id") != ev_user:
+                    return False, "account_not_authorized", None, None
+                if not ev_win:
+                    parsed_ev = replace(parsed_ev, window_id=grant["window_id"])
+            else:
+                grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+                if grant is None or not (
+                    grant.authorized_accounts
+                    or grant.authorized_windows
+                    or grant.authorized_roles
+                    or grant.authorized_scopes
+                ):
+                    return False, "account_not_authorized", None, None
+                if (
+                    grant.granted_capabilities is not None
+                    and not (grant.granted_capabilities & _ACTIVITY_WRITE_CAPS)
+                ):
+                    return False, "capability_denied", None, None
+                require_acct = bool(ev_user) or bool(grant.authorized_accounts) or bool(grant.authorized_scopes)
+                ok_target, target_err = self._extension_bus.extensions.authorize_target(
+                    entry,
+                    account_id=ev_user,
+                    role_id=ev_role,
+                    window_ids=(ev_win,) if ev_win else (),
+                    require_account=require_acct,
+                )
+                if not ok_target:
+                    return False, target_err or "account_not_authorized", None, None
+                if ev_win and not grant.authorized_windows and not any(
+                    sw == ev_win for _, _, sw in grant.authorized_scopes
+                ):
+                    return False, "account_not_authorized", None, None
+        return True, "", parsed_ev, None
+
+    def publish_activity_event(self, event=None, **kwargs: Any) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "delivered": 0,
+                "failed": 0,
+                "active_sessions": 0,
+                "afterglow_dispatched": False,
+            }
+        call_kwargs = dict(kwargs)
+        ok_auth, auth_err, parsed_ev, auth_now = self._authorize_activity_publish(event, call_kwargs)
+        if not ok_auth or parsed_ev is None:
+            return {
+                "ok": False,
+                "error": auth_err,
+                "reason": auth_err,
+                "delivered": 0,
+                "failed": 0,
+                "active_sessions": 0,
+                "afterglow_dispatched": False,
+            }
+        return self._activity_events.publish(parsed_ev, now=auth_now)
+
+    async def apublish_activity_event(self, event=None, **kwargs: Any) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "ok": False,
+                "error": "host_stopped",
+                "delivered": 0,
+                "failed": 0,
+                "active_sessions": 0,
+                "afterglow_dispatched": False,
+            }
+        call_kwargs = dict(kwargs)
+        ok_auth, auth_err, parsed_ev, auth_now = self._authorize_activity_publish(event, call_kwargs)
+        if not ok_auth or parsed_ev is None:
+            return {
+                "ok": False,
+                "error": auth_err,
+                "reason": auth_err,
+                "delivered": 0,
+                "failed": 0,
+                "active_sessions": 0,
+                "afterglow_dispatched": False,
+            }
+        return await self._activity_events.apublish(parsed_ev, now=auth_now)
+
+    def subscribe_activity_events(
+        self,
+        callback,
+        *,
+        extension_id: str = "",
+        domains=None,
+        phases=None,
+        subscriber_id: str = "",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> str:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        if self._is_host_authorized(host_grant_authority):
+            return self._activity_events.subscribe(
+                callback,
+                extension_id=extension_id,
+                domains=domains,
+                phases=phases,
+                subscriber_id=subscriber_id,
+            )
+        clean_ext = str(extension_id or "").strip()
+        ok_auth, auth_err = self._verify_extension_caller_or_host(
+            clean_ext,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+        )
+        if not ok_auth:
+            raise PermissionError(auth_err)
+
+        is_coro_cb = inspect.iscoroutinefunction(callback) or inspect.iscoroutinefunction(
+            getattr(callback, "__call__", None)
+        )
+        if is_coro_cb:
+            async def _scoped_cb(ev: dict[str, Any]) -> Any:
+                if not self._can_observe_activity_event(
+                    clean_ext, ev, extension_token=extension_token, plugin=plugin
+                ):
+                    return None
+                return await callback(ev)
+        else:
+            def _scoped_cb(ev: dict[str, Any]) -> Any:
+                if not self._can_observe_activity_event(
+                    clean_ext, ev, extension_token=extension_token, plugin=plugin
+                ):
+                    return None
+                return callback(ev)
+
+        return self._activity_events.subscribe(
+            _scoped_cb,
+            extension_id=clean_ext,
+            domains=domains,
+            phases=phases,
+            subscriber_id=subscriber_id,
+        )
+
+    def list_active_activities(
+        self,
+        *,
+        extension_id: str = "",
+        domain: str = "",
+        user_id: str = "",
+        role_id: str = "",
+        window_id: str = "",
+        now: float | None = None,
+        caller_extension_id: str = "",
+        extension_token: str = "",
+        plugin: Any = None,
+        host_grant_authority: Any = None,
+    ) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        if self._is_host_authorized(host_grant_authority):
+            return self._activity_events.list_active_activities(
+                extension_id=extension_id,
+                domain=domain,
+                user_id=user_id,
+                role_id=role_id,
+                window_id=window_id,
+                now=now,
+            )
+        effective_caller = str(caller_extension_id or extension_id or "").strip()
+        ok_auth, auth_err = self._verify_extension_caller_or_host(
+            effective_caller,
+            extension_token=extension_token,
+            plugin=plugin,
+            host_grant_authority=host_grant_authority,
+        )
+        if not ok_auth:
+            raise PermissionError(auth_err)
+        rows = self._activity_events.list_active_activities(
+            extension_id=extension_id,
+            domain=domain,
+            user_id=user_id,
+            role_id=role_id,
+            window_id=window_id,
+            now=None,
+        )
+        return [
+            row for row in rows
+            if self._can_observe_activity_event(
+                effective_caller, row, extension_token=extension_token, plugin=plugin
+            )
+        ]
+
+    def capabilities_manifest(self) -> dict[str, Any]:
+        """Return the CEP v2.5 runtime capabilities & method signature manifest."""
+        inspected_methods = (
+            "register_extension",
+            "unregister_extension",
+            "set_extension_enabled",
+            "list_extensions",
+            "get_extension_target",
+            "capabilities_manifest",
+            "register_contribution",
+            "unregister_contribution",
+            "list_contributions",
+            "alist_contributions",
+            "patch_contribution_values",
+            "apatch_contribution_values",
+            "get_extension_diagnostics",
+            "get_extension_diagnostics_summary",
+            "record_extension_diagnostic",
+            "register_capability_panel",
+            "unregister_capability_panel",
+            "list_capability_panels",
+            "register_service_provider",
+            "unregister_service_provider",
+            "list_service_providers",
+            "invoke_service_provider",
+            "register_proactive_ability",
+            "unregister_proactive_ability",
+            "list_proactive_abilities",
+            "submit_proactive_signal",
+            "get_proactive_contact_status",
+            "record_external_afterglow",
+            "recent_external_afterglows",
+            "begin_activity_lease",
+            "heartbeat_activity_lease",
+            "end_activity_lease",
+            "active_activity_leases",
+            "put_external_state",
+            "clear_external_state",
+            "list_external_states",
+            "publish_activity_event",
+            "apublish_activity_event",
+            "subscribe_activity_events",
+            "list_active_activities",
+            "decision_infer",
+            "lookup_vision_caption",
+            "publish_vision_caption",
+            "generate_role_image",
+            "list_image_routes",
+            "get_role_public_identity",
+            "list_role_activities",
+            "authorize_extension_memory_target",
+            "sync_room_state",
+            "record_external_album_image",
+            "submit_extension_media_moment",
+            "dispatch_extension_media_moment",
+            "read_extension_artifact",
+            "get_device_context",
+            "notify_mobile_game_event",
+            "negotiate_cep",
+        )
+        signatures: dict[str, dict[str, Any]] = {}
+        for method_name in inspected_methods:
+            fn = getattr(self, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            params: list[str] = []
+            required: list[str] = []
+            accepts_kwargs = False
+            for pname, param in sig.parameters.items():
+                if param.kind is inspect.Parameter.VAR_KEYWORD:
+                    accepts_kwargs = True
+                    continue
+                if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                    continue
+                params.append(pname)
+                if param.default is inspect.Parameter.empty:
+                    required.append(pname)
+            signatures[method_name] = {
+                "version": CEP_V25_PROTOCOL_VERSION,
+                "params": params,
+                "required": required,
+                "accepts_kwargs": accepts_kwargs,
+                "is_async": inspect.iscoroutinefunction(fn),
+            }
+        bus = getattr(self, "_extension_bus", None)
+        supported_versions = list(getattr(bus, "supported_protocol_versions", SUPPORTED_CEP_VERSIONS))
+        if CEP_V25_PROTOCOL_TAG not in supported_versions:
+            supported_versions.append(CEP_V25_PROTOCOL_TAG)
+        return self._contributions.build_capabilities_manifest(
+            registered_capabilities=ALLOWED_EXTENSION_DATA_CAPABILITIES,
+            method_signatures=signatures,
+            supported_versions=supported_versions,
+            mounted_slots=MOUNTED_CONTRIBUTION_SLOTS,
+            reserved_slots=RESERVED_CONTRIBUTION_SLOTS,
+            extra={
+                "api_version": self.api_version,
+                "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
+            },
+        )
 
     def unregister_extension(
         self,
@@ -1135,12 +2569,38 @@ class UnifiedCompanionExtensionAPI:
         *,
         extension_token: str = "",
         host_grant_authority=None,
+        plugin: Any = None,
     ) -> bool:
-        return self._extension_bus.unregister_extension(
+        raw = token_or_id.strip() if isinstance(token_or_id, str) else ""
+        resolved_ext_id = ""
+        if raw:
+            with self._extension_bus.extensions._lock:
+                for eid, entry in self._extension_bus.extensions._entries.items():
+                    if _safe_token_equal(entry.token, raw) or eid == raw:
+                        resolved_ext_id = eid
+                        break
+        removed = self._extension_bus.unregister_extension(
             token_or_id,
             extension_token=extension_token,
             grant_authority=host_grant_authority,
+            plugin=plugin,
+            plugin_verifier=self._verify_live_plugin,
         )
+        cleanup_ext = resolved_ext_id or (raw if raw and not raw.startswith("ext:") else "")
+        if removed and cleanup_ext:
+            verified_subs = self._verified_vision_subs()
+            for sub_tok, owner_rec in tuple(verified_subs.items()):
+                owner_eid = owner_rec[0] if isinstance(owner_rec, tuple) and owner_rec else owner_rec
+                if owner_eid == cleanup_ext:
+                    verified_subs.pop(sub_tok, None)
+        if removed and cleanup_ext and getattr(self, "_memory_providers", None) is not None:
+            try:
+                for item in tuple(self._memory_providers.snapshot()):
+                    if isinstance(item, dict) and item.get("provider_id") == cleanup_ext and item.get("registration_id"):
+                        self._memory_providers.unregister(item["registration_id"])
+            except Exception:
+                pass
+        return removed
 
     def get_extension_target(
         self, *, extension_id: str, extension_token: str, user_id="", account_id="",
@@ -2163,7 +3623,11 @@ class UnifiedCompanionExtensionAPI:
         ttl_seconds: float = 7200,
         metadata=None,
         now: float | None = None,
+        idempotency_key: str = "",
+        schema_version: str = "",
     ) -> dict[str, Any]:
+        ext_diag_id = str(extension_id or source_plugin or "unknown_extension").strip()
+        eff_event_id = str(event_id or idempotency_key or "").strip()
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
             extension_token=extension_token,
@@ -2176,13 +3640,47 @@ class UnifiedCompanionExtensionAPI:
             scope="private",
         )
         if err is not None or resolved is None:
-            return {"ok": False, "error": err or "target_not_found", "reason": err or "target_not_found"}
+            code = err or "target_not_found"
+            is_auth = code in (
+                "account_not_authorized",
+                "capability_denied",
+                "authorization_changed",
+                "unregistered_extension",
+                "extension_credential_required",
+            )
+            identity_verified = bool(
+                extension_id
+                and extension_token
+                and self._extension_bus.extensions.authenticate(extension_id, extension_token=extension_token)[0] is not None
+            )
+            if identity_verified or not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="needs_authorization" if is_auth else "error",
+                    code=code,
+                    message_zh=(
+                        f"写入外部余韵失败：当前私聊窗口缺少 {EXTENSION_CAPABILITY_AFTERGLOW_RECORD} 授权或授权版本已变更（{code}）"
+                        if is_auth
+                        else f"写入外部余韵失败：{code}"
+                    ),
+                    missing_capabilities=(EXTENSION_CAPABILITY_AFTERGLOW_RECORD,) if is_auth else (),
+                    method_name="record_external_afterglow",
+                )
+            return {"ok": False, "error": code, "reason": code}
         src_plugin, src_err = self._validate_cep_v2_source_plugin(resolved["entry"], source_plugin)
         if src_err is not None:
+            self._record_host_diagnostic(
+                resolved["entry"].extension_id,
+                status="error",
+                code=src_err,
+                message_zh=f"写入外部余韵失败：来源插件标识不匹配（{src_err}）",
+                method_name="record_external_afterglow",
+                display_name=resolved["entry"].display_name,
+            )
             return {"ok": False, "error": src_err, "reason": src_err}
         try:
-            return self._extension_bus.record_external_afterglow(
-                event_id,
+            result = self._extension_bus.record_external_afterglow(
+                eff_event_id,
                 user_id=resolved["user_id"],
                 role_id=resolved["role_id"],
                 source_plugin=src_plugin,
@@ -2195,8 +3693,23 @@ class UnifiedCompanionExtensionAPI:
                 owner_extension_id=resolved["entry"].extension_id,
                 now=now,
             )
+            if isinstance(result, dict) and result.get("ok"):
+                self._contributions.clear_diagnostic(
+                    resolved["entry"].extension_id,
+                    method_name="record_external_afterglow",
+                )
+            return result
         except PermissionError as exc:
             code = str(exc) or "account_not_authorized"
+            self._record_host_diagnostic(
+                resolved["entry"].extension_id,
+                status="needs_authorization",
+                code=code,
+                message_zh=f"写入外部余韵被拒绝：缺少私聊窗口授权（{code}）",
+                missing_capabilities=(EXTENSION_CAPABILITY_AFTERGLOW_RECORD,),
+                method_name="record_external_afterglow",
+                display_name=resolved["entry"].display_name,
+            )
             return {"ok": False, "error": code, "reason": code}
 
     def recent_external_afterglows(
@@ -2248,7 +3761,7 @@ class UnifiedCompanionExtensionAPI:
         )
 
     # CEP v2: companion.extension-artifact.v1
-    def _resolve_native_image_store(self, application: Any):
+    def _resolve_native_image_owner_and_store(self, application: Any):
         candidates = []
         native_ext = getattr(self.controller, "native_extensions", None)
         if native_ext is not None:
@@ -2268,11 +3781,87 @@ class UnifiedCompanionExtensionAPI:
                     continue
                 if svc is None:
                     continue
+                provider = getattr(svc, "companion_v2_native", None)
+                if callable(provider):
+                    svc = provider()
                 owner = getattr(svc, "owner", None) or svc
                 store = getattr(owner, "store", None) or getattr(svc, "store", None)
                 if store is not None and callable(getattr(store, "artifact", None)):
-                    return store
-        return None
+                    return owner, store
+        return None, None
+
+    def _resolve_native_image_owner(self, application: Any):
+        owner, _store = self._resolve_native_image_owner_and_store(application)
+        return owner
+
+    def _resolve_native_image_store(self, application: Any):
+        _owner, store = self._resolve_native_image_owner_and_store(application)
+        return store
+
+    async def submit_extension_image(
+        self, payload, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.submit(payload)
+
+    async def get_extension_image_status(
+        self, *, request_id: str, attempt: int, extension_id: str, extension_token: str,
+        authorization_version: str, user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return await job.status(request_id, attempt)
+
+    def list_extension_image_routes(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str,
+    ) -> dict[str, Any]:
+        """Read-only redacted image route catalog for CEP extensions (delegates to CEP v2.5 discovery)."""
+        from .extension_images import ExtensionImageJob
+        job = ExtensionImageJob(self, extension_id, extension_token, authorization_version,
+                                user_id, account_id, role_id, window_id)
+        return job.routes()
+
+    def list_extension_artifacts(
+        self, *, extension_id: str, extension_token: str, authorization_version: str,
+        user_id: str, account_id: str, role_id: str, window_id: str, limit: int = 32,
+    ) -> dict[str, Any]:
+        """Only finished generated images with verified receipts for this window, newest first."""
+        from .extension_images import generated_artifact, native_scope
+        from .native_extensions.image_native.types import NativeImageError
+
+        def denied(code):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": code, "reason": code}
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            return denied("invalid_limit")
+        auth = dict(extension_id=extension_id, extension_token=extension_token,
+                    authorization_version=authorization_version, capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
+                    user_id=user_id, account_id=account_id, role_id=role_id, window_id=window_id)
+        resolved, error = self._resolve_cep_v2_target(**auth)
+        if not resolved:
+            return denied(error)
+        store = self._resolve_native_image_store(resolved["application"])
+        if not callable(getattr(store, "completed_artifacts", None)):
+            return denied("artifact_store_unavailable")
+        try:
+            rows = store.completed_artifacts(native_scope(resolved["context"]),
+                                             origin_key=resolved["window_id"], limit=limit)
+            items = [generated_artifact(row, resolved) for row in rows]
+        except NativeImageError as exc:
+            return denied(exc.code or "artifact_receipt_invalid")
+        except (sqlite3.Error, OSError):
+            return denied("artifact_store_unavailable")
+        except (ValueError, KeyError, TypeError):
+            return denied("artifact_receipt_invalid")
+        _, error = self._resolve_cep_v2_target(**auth)
+        if error:
+            return denied(error)
+        return {"ok": True, "schema": self.artifact_read_api_version, "artifacts": items}
 
     role_activity_api_version = "companion.role_activities.v1"
 
@@ -2460,41 +4049,58 @@ class UnifiedCompanionExtensionAPI:
             except Exception:
                 pass
 
-        # 2. Native image store artifacts (scoped strictly to target_ctx.scope.key & origin_key)
+        # 2. Native image store artifacts (scoped strictly to target_ctx & origin_key)
         store = self._resolve_native_image_store(application)
-        if store is not None and scope_key:
+        if store is not None and (scope_key or target_ctx is not None):
+            native_scope = ""
             try:
-                metadata, raw_bytes = store.artifact(scope_key, aid, load_content=True)
-                if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
-                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
-                art_origin = str(metadata.get("origin_key") or "").strip()
-                art_scope = str(metadata.get("scope_key") or "").strip()
-                if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != scope_key):
-                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
-                raw = bytes(raw_bytes)
-                return {
-                    "ok": True,
-                    "schema": self.artifact_read_api_version,
-                    "artifact_id": aid,
-                    "source": "native_image",
+                import json as _json
+                from .native_extensions.image_native.adapter import scope_key as native_image_scope_key
+                from companion_v2.execution.models import encode as _encode_ctx
+
+                native_scope = str(native_image_scope_key(_json.loads(_encode_ctx(target_ctx))) or "").strip()
+            except Exception:
+                native_scope = ""
+            candidate_scopes = tuple(dict.fromkeys(s for s in (native_scope, scope_key) if s))
+            metadata = None
+            raw_bytes = None
+            matched_scope = ""
+            for cand_scope in candidate_scopes:
+                try:
+                    loaded_meta, loaded_raw = store.artifact(cand_scope, aid, load_content=True)
+                except Exception:
+                    continue
+                if isinstance(loaded_meta, dict) and isinstance(loaded_raw, (bytes, bytearray)):
+                    metadata, raw_bytes, matched_scope = loaded_meta, loaded_raw, cand_scope
+                    break
+            if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
+                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+            art_origin = str(metadata.get("origin_key") or "").strip()
+            art_scope = str(metadata.get("scope_key") or "").strip()
+            if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != matched_scope):
+                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+            raw = bytes(raw_bytes)
+            return {
+                "ok": True,
+                "schema": self.artifact_read_api_version,
+                "artifact_id": aid,
+                "source": "native_image",
+                "media_type": str(metadata.get("media_type") or "image/png"),
+                "width": metadata.get("width"),
+                "height": metadata.get("height"),
+                "size_bytes": len(raw),
+                "sha256": str(metadata.get("sha256") or ""),
+                "content": raw,
+                "metadata": {
+                    "operation": str(metadata.get("operation") or ""),
+                    "ordinal": int(metadata.get("ordinal") or 0),
                     "media_type": str(metadata.get("media_type") or "image/png"),
                     "width": metadata.get("width"),
                     "height": metadata.get("height"),
                     "size_bytes": len(raw),
                     "sha256": str(metadata.get("sha256") or ""),
-                    "content": raw,
-                    "metadata": {
-                        "operation": str(metadata.get("operation") or ""),
-                        "ordinal": int(metadata.get("ordinal") or 0),
-                        "media_type": str(metadata.get("media_type") or "image/png"),
-                        "width": metadata.get("width"),
-                        "height": metadata.get("height"),
-                        "size_bytes": len(raw),
-                        "sha256": str(metadata.get("sha256") or ""),
-                    },
-                }
-            except Exception:
-                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
+                },
+            }
 
         return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found", "reason": "artifact_not_found"}
 
@@ -2518,7 +4124,16 @@ class UnifiedCompanionExtensionAPI:
         is_active=None,
         timeout_seconds: float = 3.0,
     ) -> str:
+        ext_diag_id = str(extension_id or (plugin if isinstance(plugin, str) else "") or "unknown_extension").strip()
         if getattr(self.controller, "_terminated", False):
+            if not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="error",
+                    code="host_stopped",
+                    message_zh="陪伴宿主已停止，无法注册主动联系能力",
+                    method_name="register_proactive_ability",
+                )
             raise ValueError("extension host is stopped")
         entry, auth_err = self._extension_bus.extensions.validate_caller(
             extension_id,
@@ -2526,28 +4141,75 @@ class UnifiedCompanionExtensionAPI:
             extension_token=extension_token,
         )
         if entry is None:
-            self._raise_cep_v2_error(auth_err)
+            code = auth_err or "unregistered_extension"
+            is_auth = code in (
+                "capability_denied",
+                "account_not_authorized",
+                "extension_credential_required",
+                "unregistered_extension",
+            )
+            identity_verified = bool(
+                extension_id
+                and extension_token
+                and self._extension_bus.extensions.authenticate(extension_id, extension_token=extension_token)[0] is not None
+            )
+            if identity_verified or not self._is_extension_owned(ext_diag_id):
+                self._record_host_diagnostic(
+                    ext_diag_id,
+                    status="needs_authorization" if is_auth else "error",
+                    code=code,
+                    message_zh=(
+                        f"注册主动联系能力失败：扩展缺少 {EXTENSION_CAPABILITY_PROACTIVE_ABILITY} 权限或未登记（{code}）"
+                        if is_auth
+                        else f"注册主动联系能力鉴权失败：{code}"
+                    ),
+                    missing_capabilities=(EXTENSION_CAPABILITY_PROACTIVE_ABILITY,) if is_auth else (),
+                    method_name="register_proactive_ability",
+                )
+            self._raise_cep_v2_error(code)
         grant = self._extension_bus.extensions.get_grant(entry.extension_id)
         if grant is None or not grant.authorized_accounts:
+            self._record_host_diagnostic(
+                entry.extension_id,
+                status="needs_authorization",
+                code="account_not_authorized",
+                message_zh="注册主动联系能力失败：扩展尚未获得任何私聊窗口授权，请在陪伴小屋授权窗口权限",
+                missing_capabilities=(EXTENSION_CAPABILITY_PROACTIVE_ABILITY,),
+                method_name="register_proactive_ability",
+                display_name=entry.display_name,
+            )
             self._raise_cep_v2_error("account_not_authorized")
         owner_plugin = plugin if plugin is not None else (entry.plugin_id or entry.extension_id)
-        return self._extension_bus.register_proactive_ability(
-            ability_id,
-            plugin=owner_plugin,
-            label=label,
-            purpose=purpose,
-            description=description,
-            when=when,
-            avoid=avoid,
-            cooldown_hours=cooldown_hours,
-            probability=probability,
-            is_available=is_available,
-            build_material=build_material,
-            is_active=is_active,
-            timeout_seconds=timeout_seconds,
-            extension_id=entry.extension_id,
-            extension_token=entry.token,
-        )
+        try:
+            token = self._extension_bus.register_proactive_ability(
+                ability_id,
+                plugin=owner_plugin,
+                label=label,
+                purpose=purpose,
+                description=description,
+                when=when,
+                avoid=avoid,
+                cooldown_hours=cooldown_hours,
+                probability=probability,
+                is_available=is_available,
+                build_material=build_material,
+                is_active=is_active,
+                timeout_seconds=timeout_seconds,
+                extension_id=entry.extension_id,
+                extension_token=entry.token,
+            )
+        except (ValueError, TypeError) as exc:
+            self._record_host_diagnostic(
+                entry.extension_id,
+                status="incompatible" if isinstance(exc, TypeError) else "error",
+                code="signature_mismatch" if isinstance(exc, TypeError) else "invalid_proactive_ability",
+                message_zh=f"注册主动联系能力参数无效：{exc}",
+                method_name="register_proactive_ability",
+                display_name=entry.display_name,
+            )
+            raise
+        self._contributions.clear_diagnostic(entry.extension_id, method_name="register_proactive_ability")
+        return token
 
     def unregister_proactive_ability(self, token_or_id: str) -> bool:
         return self._extension_bus.unregister_proactive_ability(token_or_id)
@@ -2929,6 +4591,7 @@ class UnifiedCompanionExtensionAPI:
             self._mobile_game.flush_active_matches(reason="host_shutdown", immediate=True)
         except Exception:
             pass
+        self._verified_vision_subs().clear()
         self._extension_bus.close()
 
     async def companion_whisper(
@@ -3768,9 +5431,11 @@ class UnifiedCompanionExtensionAPI:
             "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
             "cep_protocol_version": getattr(bus, "legacy_protocol_version", CEP_V1_PROTOCOL_VERSION),
             "cep_v2_version": getattr(bus, "protocol_version", CEP_PROTOCOL_VERSION),
+            "cep_v25_version": CEP_V25_PROTOCOL_VERSION,
             "supported_cep_versions": list(getattr(bus, "supported_protocol_versions", SUPPORTED_CEP_VERSIONS)),
             "extension_data_capabilities": sorted(ALLOWED_EXTENSION_DATA_CAPABILITIES),
             "capability_panel_slots": sorted(ALLOWED_CAPABILITY_SLOTS),
+            "contribution_slots": list(ALLOWED_CONTRIBUTION_SLOTS),
             "service_provider_types": sorted(ALLOWED_SERVICE_TYPES),
             **protocols,
             "protocols": dict(protocols),
@@ -3780,23 +5445,58 @@ class UnifiedCompanionExtensionAPI:
                 "register_rollback_extras",
                 "context_provider_stability",
                 "register_extension",
+                "unregister_extension",
+                "set_extension_enabled",
+                "list_extensions",
                 "get_extension_target",
+                "authorize_extension_memory_target",
+                "list_role_activities",
                 "negotiate_cep",
+                "capabilities_manifest",
+                "register_contribution",
+                "unregister_contribution",
+                "list_contributions",
+                "patch_contribution_values",
+                "get_extension_diagnostics",
+                "get_extension_diagnostics_summary",
+                "record_extension_diagnostic",
+                "publish_activity_event",
+                "subscribe_activity_events",
+                "list_active_activities",
+                "decision_infer",
+                "lookup_vision_caption",
+                "publish_vision_caption",
+                "generate_role_image",
+                "list_image_routes",
                 "record_external_album_image",
                 "submit_extension_media_moment",
                 "sync_room_state",
                 "put_external_state",
+                "clear_external_state",
+                "list_external_states",
                 "begin_activity_lease",
+                "heartbeat_activity_lease",
+                "end_activity_lease",
+                "active_activity_leases",
                 "record_external_afterglow",
+                "recent_external_afterglows",
                 "read_extension_artifact",
+                "list_extension_artifacts",
+                "submit_extension_image",
+                "get_extension_image_status",
+                "list_extension_image_routes",
                 "get_device_context",
                 "submit_proactive_signal",
                 "register_proactive_ability",
+                "unregister_proactive_ability",
+                "list_proactive_abilities",
                 "get_role_public_identity",
                 "register_capability_panel",
                 "unregister_capability_panel",
+                "list_capability_panels",
                 "register_service_provider",
                 "unregister_service_provider",
+                "list_service_providers",
                 "invoke_service_provider",
                 "cep_ready_hook",
                 "notify_mobile_game_event",
@@ -4502,6 +6202,7 @@ class UnifiedCompanionExtensionAPI:
         from datetime import datetime, timezone
         from companion_v2.role_work.state.continuity import continuity_snapshot
         from companion_v2.role_work.state.snapshot_projection import (
+            read_appearance_hint_projection,
             read_body_clock_projection,
             read_daily_outfit_projection,
             read_last_dream_projection,
@@ -4522,6 +6223,10 @@ class UnifiedCompanionExtensionAPI:
             "role_name": None,
             "ui_theme": None,
             "role_state": None,
+            "mood": None,
+            "mood_axes": None,
+            "mood_summary": None,
+            "appearance_hint": None,
             "timezone_policy": None,
             "active_calendar_item": None,
             "today_calendar_items": [],
@@ -4556,7 +6261,17 @@ class UnifiedCompanionExtensionAPI:
             if runtime is not None
             else {"life_lease": None, "active_episode": None}
         )
-        role_state, _mood = read_role_state_projection(app, runtime, target_ctx, now=observed_at)
+        role_state, mood = read_role_state_projection(app, runtime, target_ctx, now=observed_at)
+        mood_axes = (
+            dict(mood["mood_axes"])
+            if isinstance(mood, Mapping) and isinstance(mood.get("mood_axes"), Mapping)
+            else None
+        )
+        mood_summary = (
+            (mood.get("mood_summary") or None)
+            if isinstance(mood, Mapping) and mood.get("mood_summary")
+            else (role_state.get("mood_summary") if isinstance(role_state, Mapping) else None)
+        )
         active_calendar_item, today_calendar_items = read_today_calendar_projection(
             app,
             runtime,
@@ -4571,6 +6286,12 @@ class UnifiedCompanionExtensionAPI:
             now=observed_at,
         )
         daily_outfit = read_daily_outfit_projection(app, runtime, target_ctx, now=observed_at)
+        appearance_hint = read_appearance_hint_projection(
+            app,
+            runtime,
+            target_ctx,
+            daily_outfit=daily_outfit,
+        )
         body_clock = read_body_clock_projection(app, runtime, target_ctx, now=observed_at)
         last_dream = read_last_dream_projection(app, runtime, target_ctx, now=observed_at)
         timezone_policy = read_timezone_policy_projection(app, runtime, target_ctx)
@@ -4582,6 +6303,8 @@ class UnifiedCompanionExtensionAPI:
             continuity.get("life_lease") is not None
             or continuity.get("active_episode") is not None
             or role_state is not None
+            or mood is not None
+            or appearance_hint is not None
             or active_calendar_item is not None
             or bool(today_calendar_items)
             or weather is not None
@@ -4598,6 +6321,10 @@ class UnifiedCompanionExtensionAPI:
             "role_name": role_name,
             "ui_theme": ui_theme,
             "role_state": role_state,
+            "mood": dict(mood) if isinstance(mood, Mapping) else None,
+            "mood_axes": mood_axes,
+            "mood_summary": mood_summary,
+            "appearance_hint": appearance_hint,
             "timezone_policy": timezone_policy,
             "active_calendar_item": active_calendar_item,
             "today_calendar_items": today_calendar_items,

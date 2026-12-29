@@ -13,7 +13,7 @@ boundary, 100% clean-room implementation):
    memory mutation, calendar/agenda write, device control, shell execution, or
    recursive delegation tool is hard-blocked at both filter and execution time.
    The main role remains the sole voice outlet to users.
-3. Per-role bounded concurrency (default 3, 1..3), independent step budget
+3. Per-role bounded concurrency (default 3, 1..8), independent step budget
    (2..6) and wall-clock timeout budget, graceful cancellation, and optional
    ``ExactTaskRunner`` fencing/ownership validation.
 4. Decoupled ``ResearchWakeupBus`` with strict ``ResearchScopeEnvelope``
@@ -78,7 +78,7 @@ HOST_CONFIG_KEY_MAX_STEPS = "runtime.async_subagent_max_steps"
 DEFAULT_ASYNC_SUBAGENT_RESEARCH_ENABLED = True
 DEFAULT_MAX_CONCURRENT_PER_ROLE = 3
 MIN_CONCURRENT_PER_ROLE = 1
-MAX_CONCURRENT_PER_ROLE = 3
+MAX_CONCURRENT_PER_ROLE = 8
 
 DEFAULT_TOOL_SCOPE = "kb_and_web"
 VALID_TOOL_SCOPES: frozenset[str] = frozenset({
@@ -139,7 +139,7 @@ BACKGROUND_RESEARCH_CONFIG_SPEC: Mapping[str, Mapping[str, Any]] = MappingProxyT
         "min": MIN_CONCURRENT_PER_ROLE,
         "max": MAX_CONCURRENT_PER_ROLE,
         "smart_upgrade_tier": "L2",
-        "description": "单个角色同时允许运行的只读后台协查任务上限（1–3，默认 3）。",
+        "description": "单个角色同时允许运行的只读后台协查任务上限（1–8，默认 3）。",
         "search_aliases": (
             "后台协查并发上限",
             "异步子代理并发",

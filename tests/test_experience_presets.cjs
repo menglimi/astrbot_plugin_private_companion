@@ -1383,3 +1383,71 @@ test("direct badge jump opens <details> and defers center scrollIntoView via rAF
   dlg.trigger("click", { target: { closest: sel => (sel === "[data-exp-close]" ? {} : null) } });
   assert.equal((await pending).cancelled, true);
 });
+
+test("✨ 灵动升级安全登记跨平台防打扰与主动消息起草协议（默认 linked_only + 1800s + 多轮热续写）并可完整应用与撤销", async () => {
+  const f = fixture();
+  const scopeField = f.api.EXPERIENCE_FIELDS.find(x => x.group === "proactive.contact" && x.field === "cross_platform_quiet_scope");
+  const secField = f.api.EXPERIENCE_FIELDS.find(x => x.group === "proactive.contact" && x.field === "cross_platform_quiet_seconds");
+  const protoField = f.api.EXPERIENCE_FIELDS.find(x => x.group === "proactive.contact" && x.field === "compose_protocol");
+  assert.ok(scopeField, "cross_platform_quiet_scope should be registered in EXPERIENCE_FIELDS");
+  assert.ok(secField, "cross_platform_quiet_seconds should be registered in EXPERIENCE_FIELDS");
+  assert.ok(protoField, "compose_protocol should be registered in EXPERIENCE_FIELDS");
+  assert.equal(scopeField.natural, "linked_only");
+  assert.equal(scopeField.classic, "linked_only");
+  assert.notEqual(scopeField.natural, "same_role_private");
+  assert.equal(secField.natural, 1800);
+  assert.equal(secField.classic, 0);
+  assert.equal(protoField.natural, "reactive_continuation_v2");
+  assert.equal(protoField.classic, "legacy_json");
+  assert.equal(protoField.tier, "core");
+
+  // Wire installation-level `config` / `config/configure` for proactive.contact
+  const contactState = {
+    settings: {
+      cross_platform_quiet_scope: "linked_only",
+      cross_platform_quiet_seconds: 0,
+      compose_protocol: "legacy_json",
+    },
+    token: 1,
+  };
+  const contactPosts = [];
+  const origReq = f.window.CompanionProduct.request;
+  f.window.CompanionProduct.request = async (method, endpoint, payload) => {
+    if (endpoint === "config" && method === "GET" && payload?.sections === "proactive.contact") {
+      return {
+        sections: {
+          "proactive.contact": {
+            settings: { ...contactState.settings },
+            fields: { ...contactState.settings },
+            edit_token: "ct-" + contactState.token,
+          },
+        },
+      };
+    }
+    if (endpoint === "config/configure" && method === "POST" && payload?.section === "proactive.contact") {
+      assert.equal(payload.edit_token, "ct-" + contactState.token);
+      contactPosts.push(structuredClone(payload));
+      Object.assign(contactState.settings, payload.changes);
+      contactState.token += 1;
+      return { result: { operation_id: "op-ct", replayed: false, edit_token: "ct-" + contactState.token } };
+    }
+    return origReq(method, endpoint, payload);
+  };
+
+  const applyRes = await f.api.applyExperiencePreset("natural_upgraded");
+  assert.equal(applyRes.ok, true);
+  assert.equal(contactPosts.length, 1);
+  assert.deepEqual(contactPosts[0].changes, {
+    cross_platform_quiet_seconds: 1800,
+    compose_protocol: "reactive_continuation_v2",
+  });
+  assert.equal(contactState.settings.cross_platform_quiet_scope, "linked_only");
+  assert.equal(contactState.settings.cross_platform_quiet_seconds, 1800);
+  assert.equal(contactState.settings.compose_protocol, "reactive_continuation_v2");
+
+  const undoRes = await f.api.undoLastExperiencePreset();
+  assert.equal(undoRes.ok, true);
+  assert.equal(contactState.settings.cross_platform_quiet_seconds, 0);
+  assert.equal(contactState.settings.cross_platform_quiet_scope, "linked_only");
+  assert.equal(contactState.settings.compose_protocol, "legacy_json");
+});

@@ -296,6 +296,53 @@ class SelfReviewRunTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.registry = FieldRegistry(version="self-review.v1",
                                       fields=configuration_fields(self.profiles))
 
+    async def test_auto_accepted_guidance_refreshes_same_day_self_review_pin(self):
+        from types import SimpleNamespace as NS
+        from astrbot_host.core_reply_context import build_core_reply_prompt
+
+        next_guidance = {"kind": "keep", "note": "先接住对方的情绪再给建议。"}
+
+        async def respond(envelope):
+            if envelope.original.output_format != OUTPUT_FORMAT:
+                return answered("收到，慢慢说。")
+            material = json.loads(envelope.original.context.materials[0].payload)
+            handle = material["evidence"][0]["handle"]
+            return answered(json.dumps({"summary": "本窗口有可保留的回应节奏。", "guidance": [{
+                "kind": next_guidance["kind"], "observation": next_guidance["note"],
+                "next_action": next_guidance["note"], "confidence": 0.8,
+                "evidence_handles": [handle],
+                "expires_at": (self.clock.now() + timedelta(hours=6)).isoformat(),
+            }]}, ensure_ascii=False))
+
+        host = await self.start()
+        app = host.application
+        self.model_behavior = respond
+        for idx in range(2):
+            self.clock.advance(timedelta(minutes=2))
+            batch = host.receive(self.event(f"review-turn-{idx}", text=f"聊聊第 {idx} 句", at=self.clock.now())).unwrap()
+            self.advance(app)
+            self.assertEqual((await self.done(app, batch))["state"], "complete")
+        context = self.context(app, batch)
+        app.state_maintenance.bind(context, "原角色人格提示")
+
+        report = await app.self_review.run(context, "原角色人格提示")
+        self.assertEqual(report["state"], "succeeded", report)
+        first = "先接住对方的情绪再给建议。"
+        pinned = build_core_reply_prompt(app, context, NS(text="在吗", event_id="review-pin-1"), at=self.clock.now())
+        self.assertIn(first, pinned.stable_instruction)
+
+        # A later review on the same local day auto-accepts one more guidance item.
+        next_guidance.update(kind="try_next_time", note="没把握时先问一句再继续。")
+        self.clock.advance(timedelta(minutes=3))
+        batch = host.receive(self.event("review-turn-2", text="还有件事想问你", at=self.clock.now())).unwrap()
+        self.advance(app)
+        self.assertEqual((await self.done(app, batch))["state"], "complete")
+        report = await app.self_review.run(context, "原角色人格提示")
+        self.assertEqual(report["state"], "succeeded", report)
+        refreshed = build_core_reply_prompt(app, context, NS(text="刚说到哪了", event_id="review-pin-2"), at=self.clock.now())
+        self.assertIn("没把握时先问一句再继续。", refreshed.stable_instruction)
+        self.assertIn(first, refreshed.stable_instruction)
+
     async def test_the_daily_review_completes_with_its_own_output_format(self):
         seen = []
 

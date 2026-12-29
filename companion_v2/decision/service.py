@@ -1329,6 +1329,9 @@ class LayaDecisionService:
         response = {"status": "ok", "decision": decision_document, "mode": active_values["mode"],
                     "elapsed_ms": elapsed_ms, "enabled_fields": fields,
                     "action_confidence": result.action_confidence}
+        if result.reply_now_confidence is not None:
+            response["reply_now_confidence"] = result.reply_now_confidence
+            response["confidences"] = {"reply_now": result.reply_now_confidence}
         if confidence_gate is not None:
             response["confidence_gate"] = confidence_gate
         if confidence_gate is not None and confidence_gate["status"] == "below_threshold":

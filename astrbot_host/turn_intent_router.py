@@ -305,35 +305,63 @@ def _detect_pending_host_signals(application, context, *, event=None) -> tuple[s
         except Exception:
             pass
     # 2. Recent withdrawn/recalled inputs exist in this window -> recall_query signal.
+    # Check access & recall transcription toggle via Outcome (avoiding exception-driven
+    # control flow, TaskError log spam on non-core speakers, or wasted SQLite scans).
+    recall_enabled = True
+    configuration = getattr(application, "configuration", None)
+    now_fn = getattr(application, "now", None)
+    actor = getattr(context, "actor", None)
+    if configuration is not None and callable(now_fn) and actor is not None:
+        try:
+            from companion_v2.conversation.recall_settings import (
+                GROUP as RECALL_GROUP,
+                target_for as recall_target_for,
+            )
+
+            read_outcome = configuration.read(
+                actor,
+                target=recall_target_for(context),
+                group_id=RECALL_GROUP,
+                observed_at=now_fn(),
+            )
+            if not getattr(read_outcome, "is_success", False):
+                recall_enabled = False
+            else:
+                values = getattr(getattr(read_outcome, "value", None), "values", None)
+                if isinstance(values, Mapping):
+                    recall_enabled = bool(values.get(f"{RECALL_GROUP}.transcribe_enabled", True))
+        except Exception:
+            recall_enabled = False
     has_recalled = False
-    try:
-        row = runtime.read_one(
-            """SELECT 1
-               FROM conversation_inputs ci
-               JOIN conversation_batches cb ON cb.batch_id = ci.batch_id
-               WHERE cb.origin_key = ? AND ci.withdrawn = 1
-               LIMIT 1""",
-            (context.key,),
-        )
-        has_recalled = row is not None
-    except Exception:
-        pass
-    if not has_recalled:
+    if recall_enabled:
         try:
             row = runtime.read_one(
                 """SELECT 1
-                   FROM conversation_native_observations n
-                   JOIN sources s
-                     ON s.source_id = json_extract(n.source_json, '$.source_id')
-                    AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
-                    AND s.source_revision = json_extract(n.source_json, '$.version.revision')
-                   WHERE n.context_key = ? AND n.kind = 'input' AND s.state = 'revoked'
+                   FROM conversation_inputs ci
+                   JOIN conversation_batches cb ON cb.batch_id = ci.batch_id
+                   WHERE cb.origin_key = ? AND ci.withdrawn = 1
                    LIMIT 1""",
                 (context.key,),
             )
             has_recalled = row is not None
         except Exception:
             pass
+        if not has_recalled:
+            try:
+                row = runtime.read_one(
+                    """SELECT 1
+                       FROM conversation_native_observations n
+                       JOIN sources s
+                         ON s.source_id = json_extract(n.source_json, '$.source_id')
+                        AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
+                        AND s.source_revision = json_extract(n.source_json, '$.version.revision')
+                       WHERE n.context_key = ? AND n.kind = 'input' AND s.state = 'revoked'
+                       LIMIT 1""",
+                    (context.key,),
+                )
+                has_recalled = row is not None
+            except Exception:
+                pass
     if has_recalled:
         signals.append("recall_query")
     return tuple(signals)
@@ -397,6 +425,9 @@ def _extract_bundled_group_decision(
         "action_confidence": decision.action_confidence,
         "from_turn_bundle": True,
     }
+    if decision.reply_now_confidence is not None:
+        response["reply_now_confidence"] = decision.reply_now_confidence
+        response["confidences"] = {"reply_now": decision.reply_now_confidence}
     if confidence_gate is not None:
         response["confidence_gate"] = confidence_gate
         if confidence_gate.get("status") == "below_threshold":

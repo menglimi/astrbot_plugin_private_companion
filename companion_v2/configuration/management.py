@@ -52,6 +52,9 @@ from ..memory.person.configuration import (GROUP as PERSON_GROUP, LEARNING_GROUP
     relationship_target_for as person_relationship_target_for)
 from ..relationships.private_access import (GROUP as PRIVATE_ACCESS_GROUP,
     configuration_fields as private_access_fields)
+from ..relationships.group_access import (GROUP as GROUP_ACCESS_GROUP,
+    OWNER as GROUP_ACCESS_OWNER,
+    configuration_fields as group_access_fields)
 from ..knowledge.configuration import (GROUP as KNOWLEDGE_GROUP, OWNER as KNOWLEDGE_OWNER,
     configuration_fields as knowledge_fields)
 from ..model_gateway.budget import GROUP as BUDGET_GROUP, OWNER as BUDGET_OWNER, SOFT_FIELDS
@@ -943,6 +946,16 @@ class StrangerPrivateAccessManagement(PrivateAccessManagement):
     target_layer = ConfigLayer.INSTALLATION
     visible_fields = frozenset({"denied_reply", "notice_cooldown_seconds",
                                 "stranger_notice_enabled", "stranger_notice_daily_cap"})
+
+
+class GroupAccessManagement(GroupEditor):
+    """Installation-wide rules for non-whitelisted groups triggered by admins."""
+
+    group = GROUP_ACCESS_GROUP
+    owner = GROUP_ACCESS_OWNER
+    target_layer = ConfigLayer.INSTALLATION
+    layers = group_access_fields()[0].layers
+    error_prefix = "group_access"
 
 
 class RoleGrowthManagement(GroupEditor):

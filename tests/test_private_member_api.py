@@ -106,6 +106,38 @@ class PrivateMemberTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                     **({"reset_to_inherit": resets[section]} if section in resets else {})}
                          for section in names}})
 
+    async def test_voice_prosody_overrides_can_be_reset_to_inherited_values(self):
+        await self.ready()
+        reply = (await self.settings())["reply"]
+        fields = {key for key in reply["settings"] if key.startswith("voice_prosody_")}
+        self.assertIn("voice_prosody_zh_pitch", fields)
+        self.assertTrue(fields.issubset(reply["editable_fields"]))
+        saved = await self.configure({"reply": {"voice_prosody_zh_pitch": 1.02}})
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(saved["data"]["sections"]["reply"]["settings"]["voice_prosody_zh_pitch"], 1.02)
+        reset = await self.configure({}, key="member-reset", resets={"reply": ["voice_prosody_zh_pitch"]})
+        self.assertEqual(reset["status"], "ok", reset)
+        restored = reset["data"]["sections"]["reply"]
+        self.assertEqual(restored["settings"]["voice_prosody_zh_pitch"], reply["settings"]["voice_prosody_zh_pitch"])
+        self.assertFalse(restored["provenance"]["voice_prosody_zh_pitch"]["explicit"])
+
+    async def test_member_stream_idle_timeout_can_be_disabled_and_reset(self):
+        from companion_v2.conversation.reply_settings import voice_policy
+
+        await self.ready()
+        field = "voice_stream_read_idle_timeout_seconds"
+        original = (await self.settings())["reply"]["settings"]
+        saved = await self.configure({"reply": {field: 0}})
+        self.assertEqual(saved["status"], "ok", saved)
+        settings = saved["data"]["sections"]["reply"]["settings"]
+        policy = voice_policy({**settings, "voice_enabled": True})
+        self.assertEqual(policy.stream_read_idle_timeout_seconds, 0)
+        self.assertEqual(policy.timeout_seconds, original["voice_timeout_seconds"])
+        reset = await self.configure({}, key="idle-reset", resets={"reply": [field]})
+        restored = reset["data"]["sections"]["reply"]
+        self.assertEqual(restored["settings"][field], original[field])
+        self.assertFalse(restored["provenance"][field]["explicit"])
+
     async def test_member_settings_read_failure_is_isolated_to_its_section(self):
         await self.ready()
 

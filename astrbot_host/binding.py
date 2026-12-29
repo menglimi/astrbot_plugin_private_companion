@@ -129,7 +129,12 @@ def event_identity(event: object) -> dict[str, str] | None:
     meta = getattr(event, "platform_meta", None)
     message = getattr(event, "message_obj", None)
     platform_id = getattr(meta, "id", None)
-    platform_name = str(getattr(meta, "name", "") or "").casefold()
+    raw_platform_name = getattr(meta, "name", None)
+    if isinstance(raw_platform_name, str) and raw_platform_name:
+        from companion_v2.adapters.astrbot.native import supported_platform_name
+        if not supported_platform_name(raw_platform_name):
+            return None
+    platform_name = str(raw_platform_name or "").strip().casefold()
     if platform_name == "discord":
         from companion_v2.adapters.astrbot.discord_private import event_session
         try:

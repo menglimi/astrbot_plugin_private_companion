@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,11 @@ class NativeReleaseVersionGuardTests(unittest.TestCase):
             self.assertEqual(set(hashes), {"content", "image", "live", "reality", "screen", "together"})
             baseline = native_baseline_document("2.1.1", hashes)
             verify_native_baseline("2.1.1", hashes, baseline)
+
+    def test_changelog_tracks_version_and_preserves_release_history(self):
+        headings = re.findall(r"^## (\d+\.\d+\.\d+[a-z]?) - ", (ROOT / "CHANGELOG.md").read_text("utf-8"), re.M)
+        self.assertEqual(headings[0], VERSION)
+        self.assertTrue({f"7.6.{patch}" for patch in range(8, 13)}.issubset(headings))
 
     def test_repository_baseline_matches_release_sources(self):
         baseline = json.loads((ROOT / NATIVE_CAPABILITY_BASELINE).read_text(encoding="utf-8"))

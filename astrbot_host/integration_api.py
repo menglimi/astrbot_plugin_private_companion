@@ -11,6 +11,11 @@ from typing import Any
 from astrbot.api.web import request
 
 from companion_v2.capabilities import CapabilityManagementService, CapabilityRepository
+from companion_v2.cep import (
+    ALLOWED_CONTRIBUTION_SLOTS,
+    CEP_PROTOCOL_VERSION as CEP_V25_PROTOCOL_VERSION,
+    CONTRIBUTIONS_SCHEMA_VERSION,
+)
 from companion_v2.configuration.models import fingerprint
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.outcome import Outcome
@@ -90,6 +95,26 @@ class IntegrationWebAPI:
             self.lifecycle,
             ["POST"],
             "Assemble, update, pause, resume or uninstall a bundled Companion V2 extension",
+        ), (
+            PREFIX + "/cep/manifest",
+            self.cep_manifest,
+            ["GET"],
+            "Read the CEP v2.5 capabilities manifest and method signatures",
+        ), (
+            PREFIX + "/cep/contributions",
+            self.cep_contributions,
+            ["GET"],
+            "Read declarative CEP v2.5 multi-slot settings contributions for active extensions",
+        ), (
+            PREFIX + "/cep/contributions/patch",
+            self.cep_contributions_patch,
+            ["POST"],
+            "Validate and persist a settings patch for a declarative CEP v2.5 slot contribution",
+        ), (
+            PREFIX + "/cep/diagnostics",
+            self.cep_diagnostics,
+            ["GET"],
+            "Read honest CEP v2.5 extension health, authorization, and compatibility diagnostics",
         )]
 
     async def permissions(self) -> dict[str, Any]:
@@ -345,6 +370,163 @@ class IntegrationWebAPI:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, RecursionError) as error:
             return outcome_response(Outcome.failed("invalid_service_request", str(error) or "invalid service request"))
+
+    async def cep_manifest(self) -> dict[str, Any]:
+        """Dashboard only. Expose CEP v2.5 capabilities manifest and method signatures."""
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise TaskError("invalid_cep_manifest_query", "cep manifest endpoint does not accept query parameters")
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            data = api.capabilities_manifest()
+            return {"status": "ok", "message": "", "data": data}
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
+    async def cep_contributions(self) -> dict[str, Any]:
+        """Dashboard only. Return active CEP v2.5 declarative contributions (O(1) empty when none)."""
+        from .web_api import outcome_response
+
+        try:
+            query = request.query or {}
+            allowed_keys = {"slot"}
+            if not set(query.keys()) <= allowed_keys:
+                raise TaskError("invalid_contribution_query", "unsupported cep contributions query parameters")
+            getlist = getattr(query, "getlist", None)
+            if callable(getlist) and any(len(getlist(k)) != 1 for k in query.keys()):
+                raise TaskError("invalid_contribution_query", "duplicate query parameter")
+            slot = query.get("slot")
+            if slot is not None:
+                if type(slot) is not str or slot.strip() not in ALLOWED_CONTRIBUTION_SLOTS:
+                    raise TaskError("invalid_contribution_slot", "unknown cep contribution slot")
+                slot = slot.strip()
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            items = await api.alist_contributions(slot=slot)
+            return {
+                "status": "ok",
+                "message": "",
+                "data": {
+                    "ok": True,
+                    "schema_version": CONTRIBUTIONS_SCHEMA_VERSION,
+                    "protocol_version": CEP_V25_PROTOCOL_VERSION,
+                    "slot": slot,
+                    "contributions": items,
+                },
+            }
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except ValueError as error:
+            return outcome_response(Outcome.failed("invalid_contribution_query", str(error) or "invalid query"))
+
+    async def cep_contributions_patch(self) -> dict[str, Any]:
+        """Dashboard only. Validate and apply a declarative CEP v2.5 settings patch."""
+        from .web_api import outcome_response
+
+        try:
+            if request.query:
+                raise ValueError("cep contributions patch endpoint does not accept query parameters")
+            command = self._parse_unique_json(await request.body(), max_bytes=32768)
+            extension_id = command.get("extension_id")
+            slot = command.get("slot")
+            section_id = command.get("section_id")
+            patch_dict = command.get("patch") if "patch" in command else command.get("values")
+            if (
+                type(extension_id) is not str or not extension_id.strip() or len(extension_id) > 120
+                or type(slot) is not str or slot.strip() not in ALLOWED_CONTRIBUTION_SLOTS
+                or type(section_id) is not str or not section_id.strip() or len(section_id) > 80
+                or type(patch_dict) is not dict or not patch_dict
+            ):
+                raise ValueError("invalid cep contribution patch payload")
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            result = await api.apatch_contribution_values(
+                extension_id.strip(),
+                slot.strip(),
+                section_id.strip(),
+                patch_dict,
+                host_grant_authority=getattr(self.controller, "_cep_v2_grant_authority", None),
+            )
+            if not result.get("ok"):
+                code = str(result.get("error") or "invalid_contribution_patch")
+                msg_zh = str(result.get("message_zh") or result.get("reason") or code)
+                return outcome_response(Outcome.failed(code, msg_zh, details={"message_zh": msg_zh}))
+            return {"status": "ok", "message": "", "data": result}
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, RecursionError) as error:
+            msg = str(error) or "invalid cep contribution patch"
+            return outcome_response(Outcome.failed("invalid_contribution_patch", msg, details={"message_zh": msg}))
+
+    async def cep_diagnostics(self) -> dict[str, Any]:
+        """Dashboard only. Surface honest CEP v2.5 extension health and authorization diagnostics."""
+        from .web_api import outcome_response
+
+        try:
+            query = request.query or {}
+            selector_keys = {"bot_id", "target_id", "role_id"}
+            allowed_keys = {"extension_id"} | selector_keys
+            if not set(query.keys()) <= allowed_keys:
+                raise TaskError("invalid_diagnostics_query", "unsupported cep diagnostics query parameters")
+            getlist = getattr(query, "getlist", None)
+            if callable(getlist) and any(len(getlist(k)) != 1 for k in query.keys()):
+                raise TaskError("invalid_diagnostics_query", "duplicate query parameter")
+            extension_id = query.get("extension_id")
+            if extension_id is not None:
+                if type(extension_id) is not str or not extension_id.strip() or len(extension_id) > 120:
+                    raise TaskError("invalid_diagnostics_query", "invalid extension_id filter")
+                extension_id = extension_id.strip()
+
+            present_selectors = selector_keys & set(query.keys())
+            selection: dict[str, str] | None = None
+            if present_selectors:
+                if present_selectors != selector_keys:
+                    raise TaskError("invalid_diagnostics_query", "window selection requires bot_id, target_id, and role_id")
+                selection = {}
+                for key in selector_keys:
+                    val = query.get(key)
+                    if type(val) is not str or not val.strip() or len(val) > 160:
+                        raise TaskError("invalid_diagnostics_query", f"invalid {key} selector")
+                    selection[key] = val.strip()
+
+            await authorize_dashboard_request(
+                self.controller,
+                username=current_request_username(request),
+                require_runtime=False,
+            )
+            api = UnifiedCompanionExtensionAPI(self.controller, claim=False)
+            api.extension_bus.bind_loop(asyncio.get_running_loop())
+            if selection is not None:
+                data = await asyncio.to_thread(
+                    api.get_extension_diagnostics_summary,
+                    extension_id=extension_id,
+                    selection=selection,
+                )
+            else:
+                data = api.get_extension_diagnostics_summary(extension_id=extension_id)
+            return {"status": "ok", "message": "", "data": data}
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
     async def manifest(self) -> dict[str, Any]:
         try:
             username = request.username

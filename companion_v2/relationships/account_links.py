@@ -105,10 +105,13 @@ class PrivateAccountLinks:
         if proactive is not None:
             if (type(proactive) is not dict or not {"mode", "preferred"} <= set(proactive)
                     or set(proactive) - {"mode", "preferred", "weights"}
-                    or proactive["mode"] not in ("off", "specified", "random")
+                    or proactive["mode"] not in ("off", "specified", "random", "last_active")
                     or (proactive["mode"] == "specified" and proactive["preferred"] not in members)
-                    or (proactive["mode"] != "specified" and proactive["preferred"] is not None)):
-                raise TaskError("account_link_proactive_invalid", "select off, one specified member, or random eligible account")
+                    or (proactive["mode"] == "last_active" and proactive["preferred"] is not None
+                        and proactive["preferred"] not in members)
+                    or (proactive["mode"] in ("off", "random") and proactive["preferred"] is not None)):
+                raise TaskError("account_link_proactive_invalid",
+                    "select off, one specified member, random eligible account, or last active account")
             proactive = deepcopy(proactive)
             if "weights" in proactive:
                 weights = proactive["weights"]

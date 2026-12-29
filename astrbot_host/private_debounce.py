@@ -488,6 +488,11 @@ class Pending:
     entry_is_sticker: list[bool] = field(default_factory=list)
     text_started: float | None = None
     configured: bool = False
+    settle_deadline: float | None = None
+    _sticker_clamped_deadline: bool = False
+    expired_ready: bool = False
+    semantic_extended_until: float = 0.0
+    onnx_in_flight: bool = False
 
     @property
     def latest_text(self):
@@ -1058,6 +1063,49 @@ class PrivateDebounce:
             pending.entry_is_sticker.append(False)
             if pending.text_started is None and str(item[1] or "").strip():
                 pending.text_started = received
+        # Debounce Iron Rule (a): a pure sticker arriving after a pending text batch
+        # NEVER extends the text debounce timer (new_deadline <= old_deadline).
+        # Debounce Iron Rule (b): an already-expired pending batch waiting for LLM
+        # consumption coalesces cleanly without re-extending wait time infinitely.
+        had_pending_text = pending.text_started is not None
+        pure_sticker_after_text = bool(
+            had_pending_text
+            and incoming_is_sticker
+            and not str(text or "").strip()
+            and not initial_entries
+        )
+        prior_deadline: float | None = None
+        if pending.policy is not None:
+            prior_quiet = max(
+                pending.latest_received + self._quiet_for(pending),
+                pending.semantic_extended_until,
+            )
+            if pending.text_started is not None:
+                prior_total = pending.text_started + pending.policy.total_seconds
+            elif pending.policy.image_wait_seconds is not None:
+                prior_image_total = min(
+                    120.0,
+                    max(pending.policy.total_seconds, pending.policy.effective_image_wait_seconds * 2.0),
+                )
+                prior_total = pending.created + prior_image_total
+            else:
+                prior_total = pending.created + pending.policy.total_seconds
+            prior_deadline = min(prior_quiet, prior_total)
+            if pending.settle_deadline is not None:
+                prior_deadline = min(prior_deadline, pending.settle_deadline)
+        semantic_in_flight = bool(
+            pending.parallel_semantic_task is not None
+            or pending.onnx_in_flight
+        )
+        already_expired_batch = bool(
+            pending.expired_ready
+            or (
+                pending.state == "active"
+                and not semantic_in_flight
+                and prior_deadline is not None
+                and received >= prior_deadline
+            )
+        )
         self._sequence += 1
         ticket = self._sequence
         pending.entries.append((event, text, created_at))
@@ -1075,7 +1123,7 @@ class PrivateDebounce:
             pending.deferral_satisfied = True
         elif pending.deferral_satisfied and str(text or "").strip():
             pending.deferral_satisfied = False
-        if settle_override_seconds is not None:
+        if settle_override_seconds is not None and not pure_sticker_after_text and not already_expired_batch:
             pending.settle_override_seconds = settle_override_seconds
         if rollback_count > pending.rollback_count:
             pending.rollback_count = int(rollback_count)
@@ -1084,7 +1132,28 @@ class PrivateDebounce:
         pending.version += 1
         pending.owner = event
         pending.owner_ticket = ticket
-        pending.latest_received = received
+        if already_expired_batch:
+            pending.expired_ready = True
+            pending._sticker_clamped_deadline = False
+            clamp_target = prior_deadline if prior_deadline is not None else received
+            pending.settle_deadline = (
+                min(pending.settle_deadline, clamp_target)
+                if pending.settle_deadline is not None
+                else clamp_target
+            )
+        elif pure_sticker_after_text:
+            if prior_deadline is not None:
+                pending.settle_deadline = (
+                    min(pending.settle_deadline, prior_deadline)
+                    if pending.settle_deadline is not None
+                    else prior_deadline
+                )
+                pending._sticker_clamped_deadline = True
+        else:
+            pending.latest_received = received
+            pending.semantic_extended_until = 0.0
+            pending.settle_deadline = None
+            pending._sticker_clamped_deadline = False
         pending.wake.set()
         if pending.state == "active":
             self._log_followups(pending)
@@ -2023,6 +2092,8 @@ class PrivateDebounce:
                         total_deadline = pending.created + image_total
                     else:
                         total_deadline = pending.created + policy.total_seconds
+                    if pending.settle_deadline is not None:
+                        total_deadline = min(total_deadline, pending.settle_deadline)
                     if judged_version == version:
                         quiet_deadline = max(quiet_deadline, extended_until)
                     now = self._clock()
@@ -2157,6 +2228,7 @@ class PrivateDebounce:
                                 onnx_text = candidate_text
                                 onnx_remaining = total_deadline - now
                         if not collect_parallel and not run_onnx:
+                            pending.expired_ready = True
                             return "ready"
                     pending.wake.clear()
                     if pending.version != version:
@@ -2222,6 +2294,7 @@ class PrivateDebounce:
                                 )),
                             )
                             extended_until = max(parallel_base_deadline, self._clock()) + ext
+                            pending.semantic_extended_until = extended_until
                             action = "wait"
                         elif turn_state == "uncertain":
                             ext = min(
@@ -2237,9 +2310,11 @@ class PrivateDebounce:
                                 )),
                             )
                             extended_until = max(parallel_base_deadline, self._clock()) + ext
+                            pending.semantic_extended_until = extended_until
                             action = "wait"
                         else:
                             extended_until = 0.0
+                            pending.semantic_extended_until = 0.0
                             action = "reply"
                         if self._log_enabled:
                             logger.info(
@@ -2265,10 +2340,14 @@ class PrivateDebounce:
                         )
                     except (TypeError, ValueError):
                         accepts_session_key = False
-                    if accepts_session_key:
-                        score = await score_fn(onnx_text, onnx_remaining, session_key=pending.key)
-                    else:
-                        score = await score_fn(onnx_text, onnx_remaining)
+                    pending.onnx_in_flight = True
+                    try:
+                        if accepts_session_key:
+                            score = await score_fn(onnx_text, onnx_remaining, session_key=pending.key)
+                        else:
+                            score = await score_fn(onnx_text, onnx_remaining)
+                    finally:
+                        pending.onnx_in_flight = False
                     incomplete = score is not None and score < onnx_classifier.threshold
                     wait_seconds = onnx_classifier.wait_seconds
                     async with self._lock:
@@ -2278,6 +2357,7 @@ class PrivateDebounce:
                         pending.last_judged_text = onnx_text
                         pending.semantic_calls += 1
                         extended_until = pending.latest_received + wait_seconds if incomplete else 0.0
+                        pending.semantic_extended_until = extended_until
                         if self._log_enabled:
                             logger.info(
                                 "私聊语义收口 mode=onnx inputs=%d result=%s action=%s",

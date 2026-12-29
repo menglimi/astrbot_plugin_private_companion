@@ -15,6 +15,7 @@ from companion_v2.foundation.refs import SubjectKind, SubjectRef
 # receipt so a private window record cannot become a global default.
 SHARED_RHYTHM_NAMES = frozenset({
     "enabled", "automatic_enabled", "quiet_enabled", "quiet_start", "quiet_end", "quiet_timezone",
+    "cross_platform_quiet_scope", "cross_platform_quiet_seconds",
     "proactive_hour_activity_enabled", "proactive_hour_activity_curve", "proactive_intensity_preset",
     "proactive_intensity_body_chars", "interval_seconds", "idle_seconds", "enable_proactive_burst",
     "proactive_burst_max_messages", "proactive_burst_gap_min_seconds", "proactive_burst_gap_max_seconds",

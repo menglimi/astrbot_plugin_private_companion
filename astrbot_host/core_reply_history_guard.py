@@ -124,8 +124,12 @@ def _current_turn_start(messages, current_prompt=None):
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         # AstrBot can attach tool-generated images and reminders as user-role
-        # messages inside the current tool turn.
-        if _value(message, "role") != "user" or _value(message, "_turn_continuation", False):
+        # messages inside the current tool turn, and prepend static begin_dialogs.
+        if (
+            _value(message, "role") != "user"
+            or _value(message, "_turn_continuation", False)
+            or _value(message, "_is_begin_dialog", False)
+        ):
             continue
         last_user_index = index
         if not prompt:
@@ -188,12 +192,76 @@ def _trim_assistant_reasoning(message, *, trim_signed=False):
     return replacement, removed_chars, True
 
 
-def _trim_history_reasoning(messages, event, *, where, current_prompt=None, trim_signed=False):
+MAX_KEEP_RECENT_REASONING_TURNS = 20
+
+
+def parse_keep_recent_reasoning_turns(raw_value: Any) -> int:
+    """Parse bounded ``keep_recent_reasoning_turns`` (default 0, range 0..20)."""
+    if type(raw_value) is int:
+        return max(0, min(MAX_KEEP_RECENT_REASONING_TURNS, raw_value))
+    return 0
+
+
+def _reasoning_trim_cutoff(
+    messages: list[Any], current_turn_start: int, keep_recent_turns: int = 0,
+) -> int:
+    """Return the exclusive index up to which historical reasoning should be trimmed.
+
+    When ``keep_recent_turns <= 0``, returns ``current_turn_start`` (100% identical to
+    trimming every completed historical turn). When ``keep_recent_turns > 0``, preserves
+    reasoning blocks inside the last ``N`` completed assistant turns immediately before
+    ``current_turn_start``.
+    """
+    keep = parse_keep_recent_reasoning_turns(keep_recent_turns)
+    if keep <= 0 or current_turn_start <= 0:
+        return max(0, current_turn_start)
+    prefix = messages[:current_turn_start]
+
+    def _is_user_turn_boundary(msg: Any) -> bool:
+        return _value(msg, "role") == "user" and not _value(msg, "_turn_continuation", False)
+
+    if not any(_is_user_turn_boundary(msg) for msg in prefix):
+        asst_indices = [idx for idx, msg in enumerate(prefix) if _value(msg, "role") == "assistant"]
+        if len(asst_indices) <= keep:
+            return 0
+        return asst_indices[-keep]
+    completed_turn_starts: list[int] = []
+    turn_start: int | None = None
+    turn_has_assistant = False
+    for idx, msg in enumerate(prefix):
+        if _is_user_turn_boundary(msg):
+            if turn_start is None:
+                turn_start = idx
+            elif turn_has_assistant:
+                completed_turn_starts.append(turn_start)
+                turn_start = idx
+                turn_has_assistant = False
+        elif _value(msg, "role") == "assistant":
+            if turn_start is None:
+                turn_start = idx
+            turn_has_assistant = True
+    if turn_start is not None and turn_has_assistant:
+        completed_turn_starts.append(turn_start)
+    if len(completed_turn_starts) <= keep:
+        return 0
+    return completed_turn_starts[-keep]
+
+
+def _trim_history_reasoning(
+    messages,
+    event,
+    *,
+    where,
+    current_prompt=None,
+    trim_signed=False,
+    keep_recent_turns: int = 0,
+):
     if not isinstance(messages, list):
         return
     current_turn_start = _current_turn_start(messages, current_prompt)
+    trim_end = _reasoning_trim_cutoff(messages, current_turn_start, keep_recent_turns)
     trimmed = saved_chars = 0
-    for index, message in enumerate(messages[:current_turn_start]):
+    for index, message in enumerate(messages[:trim_end]):
         updated, removed_chars, changed = _trim_assistant_reasoning(
             message, trim_signed=trim_signed and current_turn_start < len(messages),
         )
@@ -302,15 +370,28 @@ def canonicalize_request_tools(req: Any) -> bool:
     return True
 
 
-def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
+def repair_request_history(
+    event: Any,
+    req: Any,
+    *,
+    trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
+    keep_recent_reasoning_turns: int = 0,
+) -> ToolPairingRepair:
     """Repair ``req.contexts`` before the SDK converts it into agent messages."""
     if not _is_companion_turn(event):
         return ToolPairingRepair()
     canonicalize_request_tools(req)
     messages = getattr(req, "contexts", None)
-    _trim_history_reasoning(
-        messages, event, where="request", current_prompt=getattr(req, "prompt", None),
-    )
+    if trim_historical_reasoning:
+        _trim_history_reasoning(
+            messages,
+            event,
+            where="request",
+            current_prompt=getattr(req, "prompt", None),
+            trim_signed=trim_signed_historical_reasoning,
+            keep_recent_turns=keep_recent_reasoning_turns,
+        )
     _strip_legacy_room_labels(messages)
     _normalize_history_pc_instructions(messages, event, where="request")
     report = _repair(messages, event, where="request")
@@ -321,11 +402,18 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
 def repair_run_context_history(
     event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
     trim_signed_historical_reasoning: bool = False,
+    keep_recent_reasoning_turns: int = 0,
 ) -> ToolPairingRepair:
     """Repair the messages the runner will actually send, if a hook got there first."""
     if not _is_companion_turn(event):
         return ToolPairingRepair()
     messages = getattr(run_context, "messages", None)
+    if isinstance(messages, list) and messages:
+        from .core_reply_wire_projection import _project_ensure_begin_dialogs_boundary
+
+        bounded, _inserted = _project_ensure_begin_dialogs_boundary(messages)
+        if bounded is not messages:
+            messages[:] = bounded
     try:
         from .core_reply_tool_dispatch import active_core_runner
         runner = active_core_runner(event, run_context)
@@ -336,6 +424,7 @@ def repair_run_context_history(
         _trim_history_reasoning(
             messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
             trim_signed=trim_signed_historical_reasoning,
+            keep_recent_turns=keep_recent_reasoning_turns,
         )
     _strip_legacy_room_labels(messages)
     _normalize_history_pc_instructions(messages, event, where="run_context")

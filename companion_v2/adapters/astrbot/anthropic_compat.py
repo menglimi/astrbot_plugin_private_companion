@@ -13,6 +13,8 @@ def is_anthropic_provider(provider):
     kind = str(config.get("type") or "").casefold() if isinstance(config, Mapping) else ""
     if kind.startswith(("openai", "googlegenai")):
         return False
+    if any(cls.__name__ == "ProviderAnthropic" for cls in type(provider).__mro__):
+        return True
     protocol = f"{kind} {type(provider).__module__}.{type(provider).__name__}".casefold()
     return "anthropic" in protocol or "claude" in protocol
 

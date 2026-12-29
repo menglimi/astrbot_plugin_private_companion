@@ -20,7 +20,7 @@ from companion_v2.sources.dependencies import (
 from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.read_cache import cached_dual_read, mutate_table
-from companion_v2.storage.repositories import OperationRepository
+from companion_v2.storage.repositories import OperationRepository, _operation_from_row
 from companion_v2.role_work.models import (RoleActivity, RoleActivityState as State, RoleArtifact,
     RoleArtifactKind, RoleArtifactJournalMeaning)
 from companion_v2.role_work.work_models import RoleWorkSpec
@@ -104,7 +104,16 @@ class RoleLifeManagement:
                 return
             cursor = page[-1].activity_id
 
-    def _project_activity(self, a, operator, access, *, now=None):
+    def _project_activity(
+        self,
+        a,
+        operator,
+        access,
+        *,
+        now=None,
+        reading_tasks=None,
+        reading_unknown_calls=None,
+    ):
         unavailable = None
         if a.work.source:
             check = self.app.role_journal.sources.validate_reference_for_audience(a.work.source,
@@ -113,8 +122,12 @@ class RoleLifeManagement:
         task = None
         if a.work.kind == "reading":
             task_id = "reading-task-" + digest([a.work.context_key, a.activity_id, a.work.request_id])
-            row = self.runtime.read_one("SELECT state, record_json FROM execution_tasks WHERE task_id = ?", (task_id,))
-            unknown = self.runtime.read_one("SELECT 1 FROM model_calls WHERE task_id = ? AND state IN ('reserved','dispatched','unknown')", (task_id,))
+            if reading_tasks is not None:
+                row = reading_tasks.get(task_id)
+                unknown = task_id in reading_unknown_calls if reading_unknown_calls is not None else False
+            else:
+                row = self.runtime.read_one("SELECT state, record_json FROM execution_tasks WHERE task_id = ?", (task_id,))
+                unknown = self.runtime.read_one("SELECT 1 FROM model_calls WHERE task_id = ? AND state IN ('reserved','dispatched','unknown')", (task_id,))
             if row:
                 task = {"task_id": task_id, "state": "unknown" if unknown else row["state"],
                         "reason": json.loads(row["record_json"])["reason"]}
@@ -300,6 +313,7 @@ class RoleLifeManagement:
         batch = active_validation_batch(self.runtime, now)
         if batch is not None and rows:
             row_cache = batch.extras.setdefault("role_journal.rows", {})
+            entry_cache = batch.extras.setdefault("role_journal.entries", {})
             entry_keys = []
             for row in rows:
                 ek = row["entry_key"]
@@ -314,6 +328,74 @@ class RoleLifeManagement:
                 tuple(entry_keys),
             ):
                 deriv_cache[drow["entry_key"]] = drow
+            # Pre-batch all ancestor journal rows and referenced sources via IN (...)
+            # to eliminate N+1 point queries across 50-day journal graphs.
+            journal_sources = []
+            seen_journal_sources = set()
+            pending_journal_rows = list(rows)
+            visited_entry_keys = set()
+            while pending_journal_rows:
+                missing_ancestor_keys = []
+                seen_ancestor_keys = set()
+                for jrow in pending_journal_rows:
+                    ek = jrow["entry_key"]
+                    if ek in visited_entry_keys:
+                        continue
+                    visited_entry_keys.add(ek)
+                    if jrow["state"] != JournalState.ACTIVE.value:
+                        continue
+                    cached_entry = entry_cache.get(ek)
+                    if cached_entry is not None and cached_entry[0] == jrow["revision"]:
+                        entry = cached_entry[1]
+                    else:
+                        try:
+                            entry = codec.entry_from_row(jrow)
+                        except (AttributeError, KeyError, TypeError, ValueError):
+                            continue
+                        entry_cache[ek] = (jrow["revision"], entry)
+                    for src in entry.draft.sources:
+                        if src not in seen_journal_sources:
+                            seen_journal_sources.add(src)
+                            journal_sources.append(src)
+                    for act in entry.activity_evidence:
+                        if act.work is not None and act.work.source is not None and act.work.source not in seen_journal_sources:
+                            seen_journal_sources.add(act.work.source)
+                            journal_sources.append(act.work.source)
+                        if act.reading is not None and act.reading.source not in seen_journal_sources:
+                            seen_journal_sources.add(act.reading.source)
+                            journal_sources.append(act.reading.source)
+                    for ref in entry.draft.journals:
+                        dep_ek = digest(ref.key)
+                        if dep_ek in row_cache:
+                            dep_row = row_cache[dep_ek]
+                            if dep_row is not None and dep_ek not in visited_entry_keys and dep_ek not in seen_ancestor_keys:
+                                seen_ancestor_keys.add(dep_ek)
+                                missing_ancestor_keys.append(dep_ek)
+                        elif dep_ek not in seen_ancestor_keys:
+                            seen_ancestor_keys.add(dep_ek)
+                            missing_ancestor_keys.append(dep_ek)
+                to_fetch = [k for k in missing_ancestor_keys if k not in row_cache]
+                for start in range(0, len(to_fetch), 200):
+                    chunk = to_fetch[start:start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    fetched = self.runtime.read_all(
+                        f"SELECT * FROM role_journals WHERE entry_key IN ({ph})",
+                        tuple(chunk),
+                    )
+                    found = set()
+                    for frow in fetched:
+                        fek = frow["entry_key"]
+                        found.add(fek)
+                        row_cache[fek] = frow
+                    for fek in chunk:
+                        if fek not in found:
+                            row_cache[fek] = None
+                pending_journal_rows = [
+                    row_cache[k] for k in missing_ancestor_keys
+                    if row_cache.get(k) is not None and k not in visited_entry_keys
+                ]
+            if journal_sources:
+                prefetch_sources_in_batch(self.runtime, batch, journal_sources)
         dependency_index = self._journal_dependency_index() if rows else {}
         journals = []
         distinct_dates = set()
@@ -397,7 +479,7 @@ class RoleLifeManagement:
                     "code": getattr(value, "failure_code", None)})
         # Trigger receipts survive restarts and contain no journal body.
         triggers = self.app.journal_triggers
-        persisted = self.runtime.read_all("""SELECT operation_id, state FROM operations
+        persisted = self.runtime.read_all("""SELECT * FROM operations
             WHERE owner = ? AND idempotency_key = operation_id || ':' || ?
             ORDER BY created_at DESC, rowid DESC LIMIT 40""", (triggers.OWNER, self.context.key))
         persisted_ids = {row["operation_id"] for row in persisted}
@@ -407,7 +489,7 @@ class RoleLifeManagement:
             (j["kind"], j["local_date"]) for j in journals if j["state"] == JournalState.ACTIVE.value
         }
         for row in persisted:
-            operation = require(self.operations.get(row["operation_id"]))
+            operation = _operation_from_row(row, replayed=False)
             if (operation.operation.scope != self.context.scope
                     or operation.operation.idempotency_key != row["operation_id"] + ":" + self.context.key):
                 continue
@@ -484,6 +566,27 @@ class RoleLifeManagement:
             ]
             if activity_sources:
                 prefetch_sources_in_batch(self.runtime, batch, activity_sources)
+        reading_task_ids = list(dict.fromkeys(
+            "reading-task-" + digest([a.work.context_key, a.activity_id, a.work.request_id])
+            for a in (*activities, *reading_activities)
+            if a.work is not None and a.work.kind == "reading"
+        ))
+        reading_tasks = {}
+        reading_unknown_calls = set()
+        if reading_task_ids:
+            for start in range(0, len(reading_task_ids), 200):
+                chunk = reading_task_ids[start:start + 200]
+                ph = ",".join("?" for _ in chunk)
+                for trow in self.runtime.read_all(
+                    f"SELECT task_id, state, record_json FROM execution_tasks WHERE task_id IN ({ph})",
+                    tuple(chunk),
+                ):
+                    reading_tasks[trow["task_id"]] = trow
+                for mrow in self.runtime.read_all(
+                    f"SELECT DISTINCT task_id FROM model_calls WHERE task_id IN ({ph}) AND state IN ('reserved','dispatched','unknown')",
+                    tuple(chunk),
+                ):
+                    reading_unknown_calls.add(mrow["task_id"])
         return {"role_id": self.owner.persona_id, "participant": scope.native_scope_id,
             "window_label": window_label,
             "host_state": self.app.state, "config": settings, "edit_token": config.edit_token,
@@ -492,10 +595,14 @@ class RoleLifeManagement:
             "next_sleep_at": sleep_schedule["next_sleep_at"], "sleep_schedule": sleep_schedule,
             "next_reading_at": self.life.next_reading_at,
             "body_sleep": body_sleep,
-            "activities": [{**self._project_activity(a, operator, access, now=now),
+            "activities": [{**self._project_activity(a, operator, access, now=now,
+                                                     reading_tasks=reading_tasks,
+                                                     reading_unknown_calls=reading_unknown_calls),
                             "book_progress": books.get(a.work.source)} for a in activities],
             "next_activity": cursor,
-            "reading_activities": [{**self._project_activity(a, operator, access, now=now),
+            "reading_activities": [{**self._project_activity(a, operator, access, now=now,
+                                                             reading_tasks=reading_tasks,
+                                                             reading_unknown_calls=reading_unknown_calls),
                                     "book_progress": books.get(a.work.source)} for a in reading_activities],
             "next_reading_activity": next_reading_activity,
             **({"reading_shelf": shelf} if shelf is not None else {}),

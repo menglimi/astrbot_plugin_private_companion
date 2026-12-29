@@ -242,6 +242,7 @@ window.CompanionSetup = (() => {
   let wizardReopened = false;
   let quickstartOpen = false;
   let unsubscribeExperience = null;
+  let cancelDeferredSlotRender = null;
   let setupHealth = null;
   let setupHealthBusy = false;
   let setupTargets = null;
@@ -638,11 +639,174 @@ window.CompanionSetup = (() => {
     return `<p class="setup-notice" role="status">${escape(notice)}</p>`;
   }
 
+  const HOST_FAILURE_DIAGNOSTICS = {
+    staging_profile_conflict: {
+      badge: "绑定待核对",
+      text: "固定运行档的绑定条件发生变化，请检查 Bot 账号、私聊对象和人格。模型参数变化不会阻止连接。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_binding_changed: {
+      badge: "窗口待核对",
+      text: "Bot 账号、私聊对象或人格绑定发生变化，请重新核对当前窗口。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_platform_changed: {
+      badge: "平台映射不一致",
+      text: "绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致，请前往「账号与会话」核对平台绑定后重试。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_platform_unavailable: {
+      badge: "平台未上线",
+      text: "当前绑定的消息平台实例尚未启动或已在 AstrBot 中移除，请确认平台已启用并在线后再刷新。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_account_offline: {
+      badge: "账号未在线",
+      text: "当前 Bot 账号尚未在线连接 AstrBot，请先确认对应消息平台适配器在线后再重新读取。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_account_unavailable: {
+      badge: "账号未就绪",
+      text: "未检测到可用的 Bot 账号连接，请先在 AstrBot 中确认该消息平台已登录并在线。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_account_changed: {
+      badge: "账号身份变化",
+      text: "绑定的 Bot 账号身份发生变化，请前往「账号与会话」重新核对平台与 Bot 账号。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_account_identity_unavailable: {
+      badge: "身份待就绪",
+      text: "当前消息平台尚未返回可核验的 Bot 账号身份，请确认适配器已完全就绪或重载后再试。",
+      jump: {action: "open-host-page", label: "查看账号状态"},
+    },
+    host_context_unavailable: {
+      badge: "私聊未就绪",
+      text: "尚未解析到角色私聊会话上下文：请确认 Bot 在线，用已绑定的管理员账号给它发一条普通私聊消息，再点「重新读取」。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_native_session_unavailable: {
+      badge: "会话待建立",
+      text: "该平台尚未记录到管理员私聊会话，请先用已绑定账号发一条私聊消息后再点「重新读取」。",
+      jump: {action: "open-host-page", label: "核对账号与会话"},
+    },
+    host_persona_window_unbound: {
+      badge: "人格未映射",
+      text: "该私聊窗口当前使用的人格尚未映射到陪伴角色，请前往「账号与会话」补齐角色映射。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_persona_unmapped: {
+      badge: "人格未绑定",
+      text: "当前 Bot 还没有可用的人格映射，请先在「账号与会话」把角色人格绑定到当前 Bot。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    host_provider_unavailable: {
+      badge: "模型未加载",
+      text: "当前选中的文本模型 Provider 不可用或未加载，请在「插件模型」中改选已加载的模型。",
+      jump: {action: "open-models-page", label: "前往模型与连接"},
+    },
+    model_provider_unavailable: {
+      badge: "模型未就绪",
+      text: "当前选中的后台任务模型不可用，请在下方改选已加载的文本模型或前往「模型与连接」核对。",
+      jump: {action: "open-models-page", label: "前往模型与连接"},
+    },
+    platform_unsupported: {
+      badge: "平台未支持",
+      text: "当前消息平台适配器的平台名格式未受支持，请核对 AstrBot 平台配置或改用标准私聊适配器 / 内置 WebChat。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+    staging_platform_unsupported: {
+      badge: "平台未支持",
+      text: "当前选中的消息平台适配器未受支持，请核对 AstrBot 平台配置或改用标准私聊适配器 / 内置 WebChat。",
+      jump: {action: "open-host-page", label: "前往账号与会话"},
+    },
+  };
+
+  const SANITIZED_KNOWN_PLATFORMS = new Set([
+    "qq", "default", "aiocqhttp", "onebot", "qq_official", "qq_official_webhook",
+    "lark", "telegram", "douyin", "discord", "slack", "kook", "dingtalk", "line",
+    "satori", "mattermost", "misskey", "webchat", "wecom", "wecom_ai_bot",
+    "weixin_oc", "weixin_official_account", "wechat_native", "webridge",
+    "weixin_personal_bshd",
+  ]);
+
+  const UNSUPPORTED_PLATFORM_PLACEHOLDER = /^(?:unknown|none|null|undefined|invalid|unsupported|n\/a)$/i;
+
+  function sanitizedPlatformType(binding) {
+    const rawName = String(binding?.platform_name || "").trim();
+    if (rawName && !UNSUPPORTED_PLATFORM_PLACEHOLDER.test(rawName)) {
+      const label = product()?.platformLabel?.({platform_name: rawName});
+      if (label && label !== "当前平台") return label;
+      return rawName;
+    }
+    const rawId = String(binding?.platform_id || "").trim();
+    const lowerId = rawId.toLowerCase();
+    if (!lowerId) return "未识别";
+    if (lowerId.startsWith("webridge")) return "微信 (webridge)";
+    if (lowerId.startsWith("wechat_native")) return "微信（原生）";
+    if (lowerId.startsWith("weixin_oc")) return "微信开放平台";
+    if (SANITIZED_KNOWN_PLATFORMS.has(lowerId)) {
+      return product()?.platformLabel?.({platform_name: lowerId}) || lowerId;
+    }
+    return "自定义适配器";
+  }
+
+  function safeHumanDiagnosticReason(reason) {
+    if (typeof reason !== "string") return "";
+    const text = reason.trim();
+    if (!text) return "";
+    if (/internal|installation[-_ ]?id|staging[-_ ]?role|dashboard:|traceback|exception|error_type/i.test(text)) {
+      return "";
+    }
+    return /[\u4e00-\u9fa5]/.test(text) ? text : "";
+  }
+
+  function sanitizedDiagnosticSummary() {
+    const failure = state?.host?.last_failure || {};
+    const binding = state?.binding || {};
+    const checks = Array.isArray(setupHealth?.checks)
+      ? setupHealth.checks.map(item => `${item.id}:${item.status}`).join(", ")
+      : "未体检";
+    const lines = [
+      "【陪伴首次连接脱敏排障摘要】",
+      `当前步骤：${currentStep()}`,
+      `已确认绑定：${state?.binding_confirmed ? "是" : "否"}（待确认：${binding.pending ? "是" : "否"}）`,
+      `平台类型：${sanitizedPlatformType(binding)}`,
+      `已初始化：${state?.prepared ? "是" : "否"} · 就绪：${state?.ready ? "是" : "否"}`,
+      `最近失败码：${failure.code || "无"}`,
+      `体检状态：${checks}`,
+    ];
+    return lines.join("\n");
+  }
+
   function connectionDiagnostic() {
     const failure = state?.host?.last_failure;
-    const message = {staging_profile_conflict: "固定运行档的绑定条件发生变化，请检查 Bot 账号、私聊对象和人格。模型参数变化不会阻止连接。",
-      host_binding_changed: "Bot 账号、私聊对象或人格绑定发生变化，请重新核对当前窗口。"}[failure?.code];
-    return message ? `<p class="setup-inline-error" role="alert">${escape(message)}</p>` : "";
+    const code = typeof failure?.code === "string" ? failure.code.trim() : "";
+    const safeReason = safeHumanDiagnosticReason(failure?.reason);
+    if (!code && !safeReason) return "";
+    const known = HOST_FAILURE_DIAGNOSTICS[code];
+    const message = known?.text
+      || safeReason
+      || (code ? product()?.errorLabel?.(code) : "")
+      || "当前连接尚未就绪，请先核对消息平台在线状态与绑定窗口后重试。";
+    const badge = known?.badge || "连接待检查";
+    const jumpMarkup = known?.jump
+      ? `<button type="button" class="button small" data-setup-action="${escape(known.jump.action)}" ${busy ? "disabled" : ""}>${escape(known.jump.label)}</button>`
+      : "";
+    return `<div class="setup-inline-error setup-diagnostic-box" role="alert" data-setup-diagnostic-code="${escape(code || "unknown")}">
+      <div class="setup-diagnostic-copy">
+        <div class="setup-diagnostic-head">
+          <strong>连接诊断</strong>
+          <span class="setup-diagnostic-badge">${escape(badge)}</span>
+        </div>
+        <p>${escape(message)}</p>
+      </div>
+      <div class="setup-diagnostic-actions">
+        ${button("refresh", "重新读取")}
+        ${jumpMarkup}
+        <button type="button" class="button small" data-setup-action="copy-diagnostic-summary" ${busy ? "disabled" : ""}>复制排障摘要</button>
+      </div>
+    </div>`;
   }
 
   function button(action, label, {primary = false, disabled = false} = {}) {
@@ -734,9 +898,16 @@ window.CompanionSetup = (() => {
         context,
       });
     }
+    if (info.state === "third_party_unmanaged") {
+      const name = info.external_name || "第三方记忆插件";
+      const summary = `检测到第三方记忆插件〈${name}〉并行运行；当前内置记忆仍在注入，无需安装「${info.display_name || "我会牢牢记住你"}」，请在「事实与经历 → 整理策略」将记忆归属模式设为 external_passthrough。`;
+      return `<section class="mc-hint-card is-warn" data-mc-hint-card data-mc-hint-state="${escape(info.state)}"><div class="mc-hint-head"><strong class="mc-hint-title">检测到第三方记忆插件并行未托管</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
+    }
     const connected = info.state === "connected" || info.state === "external_other";
     const summary = connected
-      ? `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`
+      ? (info.state === "third_party_unmanaged"
+        ? `已检测到第三方记忆插件〈${info.external_name || "第三方记忆插件"}〉接管，长期记忆由它提供。`
+        : `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`)
       : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」。";
     return `<section class="mc-hint-card ${connected ? "is-ok" : "is-warn"}" data-mc-hint-card data-mc-hint-state="${escape(info.state || "missing")}"><div class="mc-hint-head"><strong class="mc-hint-title">${connected ? "长期记忆搭档已就绪" : "当前仅启用轻量内置记忆"}</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
   }
@@ -1287,7 +1458,7 @@ window.CompanionSetup = (() => {
       <button type="button" class="button small" data-setup-open-block="${escape(item.id)}">展开设置</button>
     </li>`).join("");
     const mcInfo = memoryCompanionStatus();
-    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled"].includes(mcInfo.state)
+    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled", "third_party_unmanaged"].includes(mcInfo.state)
       ? memoryCompanionCardMarkup("setup-ready")
       : "";
     const accepting = Boolean(state?.host?.accepting);
@@ -1330,8 +1501,39 @@ window.CompanionSetup = (() => {
     </div>`;
   }
 
+  function renderWhenSlotIdle(guard = () => Boolean(root)) {
+    if (!root || !guard()) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotBusy = Boolean(slotRenderer?.isSlotBusy?.(root));
+    const focusedSlotControl = root.querySelector?.('[data-cep-contrib-slot="smart_upgrade"] :focus');
+    if (slotBusy || focusedSlotControl) {
+      if (typeof slotRenderer?.whenSlotIdle === "function") {
+        cancelDeferredSlotRender?.();
+        cancelDeferredSlotRender = slotRenderer.whenSlotIdle(root, () => {
+          cancelDeferredSlotRender = null;
+          renderWhenSlotIdle(guard);
+        });
+      } else if (focusedSlotControl && !focusedSlotControl._cepSetupRenderDeferred) {
+        focusedSlotControl._cepSetupRenderDeferred = true;
+        focusedSlotControl.addEventListener("blur", () => {
+          delete focusedSlotControl._cepSetupRenderDeferred;
+          requestAnimationFrame(() => renderWhenSlotIdle(guard));
+        }, { once: true });
+      }
+      return;
+    }
+    render();
+  }
+
   function render() {
     if (!root) return;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
+    if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+      for (const oldSlot of root.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]') || []) {
+        window.CompanionCepSlotRenderer.unmountSlot(oldSlot);
+      }
+    }
     if (progressError || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
         || (state.upgrade?.present && !state.upgrade?.configured) || !STEP_EDITORS[currentStep()]) stopStepEditor();
     stopQuickWorkspace();
@@ -1371,6 +1573,7 @@ window.CompanionSetup = (() => {
     }
     if (state.ready && !wizardReopened) {
       root.innerHTML = renderStartGuide();
+      window.CompanionExperiencePresets?.hydrateDynamicSlots?.(root);
       void window.CompanionExperiencePresets?.refreshLiveStatus();
       return;
     }
@@ -1529,7 +1732,7 @@ window.CompanionSetup = (() => {
         void legacyModule().discoverInstall().then(found => {
           if (ticket !== generation || !root || !found) return;
           legacyFinding = found;
-          render();
+          renderWhenSlotIdle(() => ticket === generation && Boolean(root));
         }).catch(() => {});
       }
       if (result?.proactive_test?.state === "started") void watchProactive();
@@ -1571,19 +1774,31 @@ window.CompanionSetup = (() => {
     } finally { clearTimeout(timer); }
   }
 
-  async function saveProfileDraft() {
+  async function saveProfileDraft({ifChanged = false} = {}) {
+    const activeGeneration = mountGeneration;
+    if (ifChanged && (!profileDraft || !profileSelected.size)) return;
     if (profileState?.read_only) throw new Error("本地档案只读，请在 Bot 上线后重新读取再保存。");
     const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
     const current = profileState?.[target];
     if (!current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) throw new Error("当前草稿或配置版本已变化，请重新读取后生成。");
     const changes = {};
+    const overwriteHint = "所选字段已有内容；打开“覆盖已有字段”后再保存。";
     for (const name of profileSelected) {
-      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
-      if (!String(value).trim()) continue;
-      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
+      const generated = profileDraft.fields[name] ?? "";
+      const value = profileFieldDrafts[name] ?? generated;
+      const saved = String(current.settings?.[name] ?? "");
+      if (!String(value).trim() || (ifChanged && saved === String(value))) continue;
+      if (!profileOverwrite && saved.trim()) {
+        // 完成步骤时，手动改过的字段需明确确认覆盖。
+        if (ifChanged && value !== generated) throw new Error(overwriteHint);
+        continue;
+      }
       changes[name] = value;
     }
-    if (!Object.keys(changes).length) throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : "所选字段已有内容；打开“覆盖已有字段”后再保存。");
+    if (!Object.keys(changes).length) {
+      if (ifChanged) return;
+      throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : overwriteHint);
+    }
     const post = token => api("POST", "/profile/save", {target, operation_key: operationKey("setup-profile"),
       edit_token: token, changes});
     try {
@@ -1595,12 +1810,21 @@ window.CompanionSetup = (() => {
       if (!["supervisor_fenced", "supervisor_generation_conflict"].includes(error?.code)) throw error;
       const refreshed = await api("GET", "/profile", undefined, {bypassCache: true})
         .then(value => value?.[target]).catch(() => null);
+      if (mountGeneration !== activeGeneration) return;
       if (!refreshed?.edit_token) throw error;
+      if (Object.keys(changes).some(name => (refreshed.settings?.[name] ?? "") !== (current.settings?.[name] ?? ""))) {
+        throw error;
+      }
       await post(refreshed.edit_token);
     }
-    profileState = await api("GET", "/profile");
+    if (mountGeneration !== activeGeneration) return;
+    const latest = await api("GET", "/profile");
+    if (mountGeneration !== activeGeneration) return;
+    profileState = latest;
     profileSelected = new Set();
+    for (const name of Object.keys(changes)) delete profileFieldDrafts[name];
     notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
+    return true;
   }
 
   async function saveModelTask(kind) {
@@ -1673,23 +1897,23 @@ window.CompanionSetup = (() => {
           notice = current === "delivered" || current === "received" ? "当前版本主动联系已完成，收到真实投递回执。"
             : current === "failed" ? "主动联系链路明确失败，可以检查配置后重试。"
             : "投递结果未知；请核对目标私聊，不要再次发送。";
-          render();
+          renderWhenSlotIdle(() => Boolean(root));
           return;
         }
         if (changed) {
           lastSnapshot = nextSnapshot;
-          render();
+          renderWhenSlotIdle(() => Boolean(root));
         }
         await new Promise(resolve => setTimeout(resolve, 750));
       }
       if (currentWatch()) {
         notice = "自动查询已暂停，本次测试仍待确认。";
-        render();
+        renderWhenSlotIdle(() => Boolean(root));
       }
     } catch (error) {
       if (!currentWatch()) return;
       notice = errorText(error, "主动联系状态暂时无法读取，请稍后刷新。");
-      render();
+      renderWhenSlotIdle(() => Boolean(root));
     } finally { if (proactiveWatcher === watcher) proactiveWatcher = null; }
   }
 
@@ -1704,6 +1928,21 @@ window.CompanionSetup = (() => {
     } catch (_) {}
     notice = copied ? "已复制绑定指令「我会永远陪着你」，直接粘贴发给 Bot 私聊即可。"
       : "请复制绑定指令：我会永远陪着你";
+    render();
+  }
+
+  async function copyDiagnosticSummary() {
+    const summary = sanitizedDiagnosticSummary();
+    let copied = false;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(summary);
+        copied = true;
+      }
+    } catch (_) {}
+    notice = copied
+      ? "已复制脱敏排障摘要（不含聊天正文、账号 ID 或密钥），可直接用于排障反馈。"
+      : "浏览器限制了自动写入剪贴板，请直接截图当前诊断提示。";
     render();
   }
 
@@ -1845,6 +2084,8 @@ window.CompanionSetup = (() => {
     notice = "";
     render();
     try {
+      let initDeferred = false;
+      let preservedActionNotice = "";
       if (action === "confirm-binding") {
         const result = await api("POST", "/binding/confirm", {});
         await refreshDirectoryQuietly();
@@ -1909,11 +2150,16 @@ window.CompanionSetup = (() => {
         if (step === "model" && action === "complete-step" && isModelDirty()) {
           const saved = await saveSelectedModel({silentNotice: true});
           if (saved?.init_deferred) {
+            initDeferred = true;
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
-            return;
           }
         }
-        if (action === "complete-step" && STEP_EDITORS[step]) {
+        if (!initDeferred && action === "complete-step" && ["knowledge", "relationships"].includes(step)) {
+          const saved = await saveProfileDraft({ifChanged: true});
+          if (mountGeneration !== activeGeneration || currentStep() !== step) return;
+          if (saved) preservedActionNotice = notice;
+        }
+        if (!initDeferred && action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
           for (const instance of stepEditor.state.instances) {
             if (instance.dirty() || instance.state.pending) {
@@ -1924,22 +2170,26 @@ window.CompanionSetup = (() => {
             }
           }
         }
-        const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
-        if (completed?.init_deferred) {
-          notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
-          return;
-        }
-        setupHealth = null;
-        if (wizardReopened) {
-          const nextIdx = stepIndex(step) + 1;
-          if (nextIdx < ORDER.length) activeStep = ORDER[nextIdx];
-        } else {
-          activeStep = "";
+        if (!initDeferred) {
+          const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
+          if (completed?.init_deferred) {
+            initDeferred = true;
+            notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
+          } else {
+            setupHealth = null;
+            if (wizardReopened) {
+              const nextIdx = stepIndex(step) + 1;
+              if (nextIdx < ORDER.length) activeStep = ORDER[nextIdx];
+            } else {
+              activeStep = "";
+            }
+          }
         }
       } else if (action === "finish-setup") {
         const result = await api("POST", "/finish", {start_host: true});
         if (result?.health && Array.isArray(result.health.checks)) setupHealth = result.health;
         if (result?.init_deferred) {
+          initDeferred = true;
           notice = `核心配置已保存。${result.init_reason || "Bot 上线后，请重试启动。"}`;
         } else {
           wizardReopened = false;
@@ -1995,8 +2245,11 @@ window.CompanionSetup = (() => {
         fallbackModelTouched = false;
         visionModelDraft = "";
         visionModelTouched = false;
-        if (result.ready && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        if (result.ready && !preservedActionNotice && !initDeferred && !["save-model", "finish-setup", "reconnect-host"].includes(action)) notice = "";
+        const preservedDeferredNotice = initDeferred ? notice : "";
         await loadStepData(result);
+        if (preservedDeferredNotice) notice = preservedDeferredNotice;
+        else if (preservedActionNotice && !notice) notice = preservedActionNotice;
         render();
         if (result?.proactive_test?.state === "started") void watchProactive();
       }
@@ -2091,6 +2344,18 @@ window.CompanionSetup = (() => {
       window.navigate?.("manage", "maintenance", "diagnostics");
       return;
     }
+    if (action === "open-host-page") {
+      window.navigate?.("manage", "host");
+      return;
+    }
+    if (action === "open-models-page") {
+      window.navigate?.("manage", "models");
+      return;
+    }
+    if (action === "copy-diagnostic-summary") {
+      void copyDiagnosticSummary();
+      return;
+    }
     if (action === "retry-model-routes") { void retryQuickModels(); return; }
     if (action === "open-quickstart") {
       quickstartOpen = true;
@@ -2127,11 +2392,11 @@ window.CompanionSetup = (() => {
       return;
     }
     if (action === "check-health") {
-      void loadSetupHealth({force: true}).then(() => render());
+      void loadSetupHealth({force: true}).then(() => renderWhenSlotIdle(() => Boolean(root)));
       return;
     }
     if (action === "refresh-targets") {
-      void loadSetupTargets({force: true}).then(() => render());
+      void loadSetupTargets({force: true}).then(() => renderWhenSlotIdle(() => Boolean(root)));
       return;
     }
     if (action === "copy-bind-command") {
@@ -2177,9 +2442,19 @@ window.CompanionSetup = (() => {
       }
       return;
     }
+    if (event.target.dataset?.profileField) {
+      profileFieldDrafts[event.target.dataset.profileField] = event.target.value;
+      return;
+    }
+    if (event.target.dataset?.profileSupplement !== undefined) {
+      const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
+      profileSupplement[target] = event.target.value;
+      return;
+    }
   }
   function onChange(event) {
     const input = event.target;
+    if (input?.closest?.("[data-cep-contrib-slot]")) return;
     if (busy) { render(); return; }
     if (input?.dataset?.setupRole === "bot") {
       setupRoleBotKey = input.value;
@@ -2261,9 +2536,10 @@ window.CompanionSetup = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
-    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(() => {
-      if (root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen) render();
-    });
+    const scheduleExperienceRender = () => {
+      renderWhenSlotIdle(() => Boolean(root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen));
+    };
+    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(scheduleExperienceRender);
     state = null;
     notice = "";
     progressError = "";
@@ -2315,6 +2591,8 @@ window.CompanionSetup = (() => {
     mountGeneration++;
     unsubscribeExperience?.();
     unsubscribeExperience = null;
+    cancelDeferredSlotRender?.();
+    cancelDeferredSlotRender = null;
     proactiveWatcher = null;
     quickstartOpen = false;
     window.CompanionQuickstartWizard?.unmount?.();
@@ -2322,6 +2600,11 @@ window.CompanionSetup = (() => {
     stopQuickWorkspace();
     stopStepEditor();
     if (root) {
+      if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+        root.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]')?.forEach(el => {
+          window.CompanionCepSlotRenderer.unmountSlot(el);
+        });
+      }
       root.removeEventListener("click", onClick);
       root.removeEventListener("change", onChange);
       root.removeEventListener("input", onInput);

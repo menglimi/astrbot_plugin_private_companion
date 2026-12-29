@@ -396,7 +396,7 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manifest["core_heads"], list(CORE_HEADS))
         self.assertEqual(manifest["conditional_heads"], list(CONDITIONAL_HEADS))
         self.assertEqual(manifest["head_count"], len(ALL_BUNDLE_HEADS))
-        self.assertEqual(manifest["head_count"], 17)
+        self.assertEqual(manifest["head_count"], 22)
 
     def test_laya_manifest_never_imports_memory_companion(self):
         src = (REPO_ROOT / "astrbot_host" / "laya_manifest.py").read_text(encoding="utf-8")

@@ -13,8 +13,14 @@ runInNewContext(script, {window:host});
 const fields = host.CompanionCepAuthorization.searchEntries();
 
 test("每项扩展权限在冷启动时都有唯一的完整键和明确的开关", () => {
-  assert.equal(fields.length, 16);
+  assert.equal(fields.length, 19);
   assert.ok(fields.some(row => row.field === "afterglow.record"), "must include afterglow.record");
+  for (const extraCap of ["decision.infer", "media.vision.read", "media.vision.write"]) {
+    assert.ok(fields.some(row => row.field === extraCap), `must include CEP v2.5 capability ${extraCap}`);
+  }
+  assert.equal(fields.some(row => row.field === "media.image.generate"), false, "must not duplicate image.generate");
+  const visionEntry = fields.find(row => row.field === "media.vision.read");
+  assert.match(visionEntry.help, /视觉摘要/);
   assert.equal(new Set(fields.map(row => row.path)).size, fields.length);
   for (const {path, field, location, label} of fields) {
     assert.equal(path, "cep." + field);
@@ -249,6 +255,7 @@ test("单扩展自动选中、三组中文卡片、弱化英文键、一键勾�
     ["basic", "基础生活同频", 4],
     ["interactive", "进阶互动", 8],
     ["sensitive", "定位、外发与付费", 4],
+    ["extra", "其他扩展申请能力", 3],
   ]);
   const allVisibleText = sections.map(s => s.visibleText).join("\n");
   for (const rawKey of ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync", "device_context.read", "scene_chat.deliver", "image.generate", "artifacts.read"]) {

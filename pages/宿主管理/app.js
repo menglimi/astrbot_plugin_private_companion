@@ -1300,7 +1300,7 @@
   async function api(method, endpoint, body = {}, timeoutMs = 30000) {
     if (!bridge) throw new Error("AstrBot 页面桥尚未就绪，请从已启用插件的管理页面打开本页。");
     let timer;
-    const pending = method === "GET" ? bridge.apiGet(endpoint, {}) : bridge.apiPost(endpoint, body);
+    const pending = method === "GET" ? bridge.apiGet(endpoint, body) : bridge.apiPost(endpoint, body);
     const timeout = new Promise((_, reject) => {
       timer = window.setTimeout(() => reject(Object.assign(
         new Error("请求未及时返回，操作结果暂时无法确认。"), {code: "host_operation_result_unknown"}
@@ -2141,6 +2141,38 @@
     }
     list.replaceChildren(...children);
     updateGroupTargetControls();
+    refreshNonWhitelistedGroupSummary();
+  }
+  const NONWL_POLICY_SUMMARY = {
+    off: "严格遵循白名单（默认）",
+    admin_split_voice: "管理员触发：仅分段与语音",
+    admin_full_companion: "管理员触发：完整陪伴（推荐）",
+  };
+  let nonwlJumpWired = false;
+  function refreshNonWhitelistedGroupSummary() {
+    const label = $("group-nonwl-policy-label");
+    const jump = $("group-nonwl-jump");
+    if (jump && !nonwlJumpWired) {
+      nonwlJumpWired = true;
+      jump.addEventListener("click", () => {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({
+            channel: "companion-workspace",
+            kind: "navigate",
+            target: {tab: "identity-access", anchor: "identity-nonwl-groups"},
+          }, "*");
+        } else {
+          window.location.hash = "#manage/identity-access";
+        }
+      });
+    }
+    if (!label) return;
+    api("GET", "config", {sections: "group_access"}).then(payload => {
+      const value = payload?.sections?.group_access?.settings?.non_whitelisted_policy;
+      if (typeof value === "string" && Object.hasOwn(NONWL_POLICY_SUMMARY, value)) {
+        label.textContent = NONWL_POLICY_SUMMARY[value];
+      }
+    }).catch(() => {});
   }
   async function saveGroupTargets() {
     if (!bindingConfig || bindingsDirty) {

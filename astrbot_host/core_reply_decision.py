@@ -270,16 +270,21 @@ def core_decision_facts(event, prepared, application, *, at, context_limits=None
         sender_name = display_names.get(sender, "")
         if sender_name:
             facts["speaker_display_name"] = sender_name
+            if not prepared.get("speaker_display_name"):
+                prepared["speaker_display_name"] = sender_name
+        speaker_label = sender_name or (f"群友(*{sender[-4:]})" if len(sender) >= 4 else sender or "群友")
+        if trigger["mentioned"] or trigger.get("quoted_bot") or trigger["native_wakeup"] or group_admission.get("reason") == "direct_word":
+            computed_talking_to = f"{speaker_label} -> 你"
+        elif trigger["mentions_others"]:
+            other_ids = trigger.get("mentioned_other_ids") or ()
+            other_label = display_names.get(str(other_ids[0]), "其他群友") if other_ids else "其他群友"
+            computed_talking_to = f"{speaker_label} -> {other_label}"
+        else:
+            computed_talking_to = f"{speaker_label} -> 群"
+        if not prepared.get("talking_to"):
+            prepared["talking_to"] = computed_talking_to
         if facts["group_participation_policy"].get("peer_framing_enabled") is True:
-            speaker_label = sender_name or (f"群友(*{sender[-4:]})" if len(sender) >= 4 else sender or "群友")
-            if trigger["mentioned"] or trigger.get("quoted_bot") or trigger["native_wakeup"] or group_admission.get("reason") == "direct_word":
-                facts["talking_to"] = f"{speaker_label} -> 你"
-            elif trigger["mentions_others"]:
-                other_ids = trigger.get("mentioned_other_ids") or ()
-                other_label = display_names.get(str(other_ids[0]), "其他群友") if other_ids else "其他群友"
-                facts["talking_to"] = f"{speaker_label} -> {other_label}"
-            else:
-                facts["talking_to"] = f"{speaker_label} -> 群"
+            facts["talking_to"] = computed_talking_to
             persona_raw = str(prepared.get("persona_summary") or prepared.get("instruction") or "").strip()
             if persona_raw:
                 facts["persona_summary"] = " ".join(persona_raw.split())[:300]
@@ -348,6 +353,7 @@ def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
     trigger = prepared.get("group_trigger") or {}
     policy = admission.get("participation_policy") if isinstance(admission, Mapping) else {}
     policy = policy if isinstance(policy, Mapping) else {}
+    admin_bypass = isinstance(admission, Mapping) and admission.get("admin_bypass") is True
     mentioned = (
         (isinstance(admission, Mapping) and admission.get("mentioned") is True)
         or (isinstance(trigger, Mapping) and trigger.get("mentioned") is True)
@@ -357,7 +363,7 @@ def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
         or (isinstance(trigger, Mapping) and trigger.get("native_wakeup") is True)
         or (isinstance(admission, Mapping) and admission.get("reason") == "direct_word")
     )
-    return bool(mentioned or forced), bool(forced)
+    return bool(mentioned or forced or admin_bypass), bool(forced)
 
 
 def is_reply_to_bot_turn(prepared, facts=None) -> bool:
@@ -785,8 +791,15 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             if forced:
                 prepared["prompt_instruction"] = (prepared.get("prompt_instruction", "") +
                     "\n\n本群已开启被 @ 强制应答。直接回应点名或唤醒词所在的消息，无需调用群聊参与判断。").strip()
-            settled = forced or group_admission_pre_gate_active(application, prepared.get("context"))
-            settled_by = "mention_force_reply" if forced else ("explicit_mention" if settled else "")
+            admin_bypass = (
+                isinstance(prepared.get("group_admission"), Mapping)
+                and prepared["group_admission"].get("admin_bypass") is True
+            )
+            settled = forced or admin_bypass or group_admission_pre_gate_active(application, prepared.get("context"))
+            settled_by = (
+                "mention_force_reply" if forced
+                else ("admin_bypass" if admin_bypass else ("explicit_mention" if settled else ""))
+            )
             result = {
                 "status": "skipped", "reason": "explicit_mention",
                 "applied_decision": {"action": "reply"}, "suppress_reply": False,
@@ -874,6 +887,139 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             result = gate_result
     active, instruction = decision_advice(result)
     admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+    gpolicy = (
+        admission.get("participation_policy")
+        if isinstance(admission, Mapping) and isinstance(admission.get("participation_policy"), Mapping)
+        else {}
+    )
+    if (
+        prepared.get("channel") == "group"
+        and not reply_to_bot
+        and gpolicy.get("dynamic_decay_enabled") is True
+        and active.get("action") in SETTLED_GROUP_REPLY_ACTIONS
+    ):
+        from companion_v2.conversation.group_interjection import (
+            compute_dynamic_interjection_cooldown,
+            evaluate_reply_now_naturalness,
+            resolve_interjection_preset,
+        )
+
+        decision_map = result.get("decision") if isinstance(result.get("decision"), Mapping) else {}
+        if "reply_now" not in decision_map:
+            rn_service = service
+            if rn_service is None and callable(resolver):
+                try:
+                    rn_service = await asyncio.to_thread(resolver, prepared.get("context"))
+                except Exception:
+                    rn_service = None
+            classify_fn = getattr(rn_service, "classify_questions", None) if rn_service is not None else None
+            if callable(classify_fn):
+                from companion_v2.decision.prompt import (
+                    group_reply_now_question,
+                    render_group_reply_now_state,
+                )
+
+                current_text = str(
+                    prepared.get("text")
+                    or getattr(prepared.get("native_input"), "text", "")
+                    or getattr(event, "message_str", "")
+                    or ""
+                )
+                rn_limits = resolve_service_decision_context_limits(rn_service)
+                rn_state = render_group_reply_now_state(
+                    current_text,
+                    talking_to=str(prepared.get("talking_to") or (facts.get("talking_to") if isinstance(facts, Mapping) else "") or ""),
+                    recent_group_messages=(facts.get("recent_group_messages") if isinstance(facts, Mapping) else ()) or (),
+                    recent_initiations_count=len(gpolicy.get("recent_acts") or ()),
+                    style_preset=str(gpolicy.get("style_preset") or "tsundere_restrained"),
+                    persona_summary=str(prepared.get("persona_summary") or (facts.get("persona_summary") if isinstance(facts, Mapping) else "") or ""),
+                    context_limits=rn_limits,
+                )
+                try:
+                    rn_resp = await classify_fn(
+                        rn_state,
+                        group_reply_now_question(),
+                        logical_source="group_reply_now",
+                    )
+                except Exception:
+                    rn_resp = None
+                if isinstance(rn_resp, Mapping) and rn_resp.get("status") == "ok":
+                    rn_answers = rn_resp.get("answers")
+                    rn_ans = rn_answers.get("reply_now") if isinstance(rn_answers, Mapping) else None
+                    if isinstance(rn_ans, Mapping):
+                        rn_choice_val = str(rn_ans.get("choice") or "").strip()
+                        if rn_choice_val in ("reply_now", "stay_silent"):
+                            rn_probs = rn_ans.get("probabilities")
+                            rn_prob = None
+                            if isinstance(rn_probs, Mapping) and isinstance(rn_probs.get("reply_now"), (int, float)) and not isinstance(rn_probs.get("reply_now"), bool):
+                                rn_prob = float(rn_probs["reply_now"])
+                            elif rn_choice_val == "reply_now":
+                                raw_ac = rn_ans.get("answer_confidence")
+                                if isinstance(raw_ac, (int, float)) and not isinstance(raw_ac, bool):
+                                    rn_prob = float(raw_ac)
+                            merged_dec = {**dict(decision_map), "reply_now": rn_choice_val}
+                            merged_confs = {
+                                **(dict(result.get("confidences")) if isinstance(result.get("confidences"), Mapping) else {}),
+                                **({"reply_now": rn_prob} if rn_prob is not None else {}),
+                            }
+                            result = {
+                                **result,
+                                "decision": merged_dec,
+                                **({"confidences": merged_confs} if merged_confs else {}),
+                            }
+                            decision_map = merged_dec
+        if "reply_now" in decision_map:
+            raw_rn = decision_map.get("reply_now")
+            raw_choice = raw_rn.get("choice", "") if isinstance(raw_rn, Mapping) else str(raw_rn or "")
+            raw_conf = raw_rn.get("confidence") if isinstance(raw_rn, Mapping) else None
+            if raw_conf is None and isinstance(result.get("confidences"), Mapping):
+                raw_conf = result["confidences"].get("reply_now")
+            if raw_conf is None and result.get("reply_now_confidence") is not None:
+                raw_conf = result.get("reply_now_confidence")
+            preset_id = str(gpolicy.get("style_preset") or "tsundere_restrained")
+            preset = resolve_interjection_preset(preset_id)
+            raw_threshold = gpolicy.get("reply_now_threshold")
+            threshold = float(preset.reply_now_threshold if raw_threshold is None else raw_threshold)
+            raw_min_interval = gpolicy.get("min_interval_minutes")
+            min_interval_minutes = int(preset.base_interval_minutes if raw_min_interval is None else raw_min_interval)
+            raw_used_today = gpolicy.get("used_today")
+            used_today = int(0 if raw_used_today is None else raw_used_today)
+            raw_max_daily = gpolicy.get("max_daily")
+            soft_daily_cap = int(preset.soft_daily_cap if raw_max_daily is None else raw_max_daily)
+            raw_step = gpolicy.get("recent_threshold_step")
+            threshold_step = float(preset.recent_threshold_step if raw_step is None else raw_step)
+            raw_max_mult = gpolicy.get("max_multiplier")
+            max_mult = float(preset.max_cooldown_multiplier if raw_max_mult is None else raw_max_mult)
+            gate = compute_dynamic_interjection_cooldown(
+                base_interval_seconds=max(0, min_interval_minutes) * 60,
+                recent_act_timestamps=gpolicy.get("recent_acts") or (),
+                at=at,
+                used_today=max(0, used_today),
+                soft_daily_cap=max(0, soft_daily_cap),
+                base_reply_now_threshold=threshold,
+                dynamic_decay_enabled=True,
+                preset_id=preset.id,
+                recent_threshold_step=threshold_step,
+                max_multiplier=max_mult,
+            )
+            allow, rn_reason = evaluate_reply_now_naturalness(
+                raw_conf,
+                gate=gate,
+                choice=raw_choice,
+            )
+            result = {
+                **result,
+                "reply_now_naturalness": {
+                    "allow": allow,
+                    "reason": rn_reason,
+                    "choice": raw_choice,
+                    "score": raw_conf,
+                    "gate": gate.to_dict(),
+                },
+            }
+            if not allow:
+                active = {**active, "action": "silent"}
+                result["reason"] = result.get("reason") or f"reply_now_{rn_reason}"
     if (prepared.get("channel") == "group" and not reply_to_bot
             and result.get("status") != "ok"
             and active.get("action") not in SETTLED_GROUP_REPLY_ACTIONS | {"wait", "silent"}):
@@ -943,9 +1089,18 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     wait_watch_info = None
     wait_scheduled = False
     if suppress_reply and is_group_wait:
+        group_decision = prepared.get("group_capability_decision")
+        allow_rhythm = (
+            (group_decision is None or getattr(group_decision, "allow_unsolicited_admission", True))
+            and not (isinstance(admission, Mapping) and admission.get("admin_bypass") is True)
+        )
         rhythm_runtime = (
-            prepared.get("group_rhythm_runtime")
-            or getattr(application, "group_rhythm_runtime", None)
+            (
+                prepared.get("group_rhythm_runtime")
+                or getattr(application, "group_rhythm_runtime", None)
+            )
+            if allow_rhythm
+            else None
         )
         context = prepared.get("context")
         if rhythm_runtime is not None and context is not None and callable(getattr(rhythm_runtime, "schedule_wait", None)):

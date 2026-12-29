@@ -66,6 +66,12 @@ def _stub_event(
     def get_message_str():
         return ev.message_str
 
+    def get_message_type():
+        if _HAS_ASTRBOT_SDK:
+            from astrbot.core.platform.message_type import MessageType
+            return MessageType.FRIEND_MESSAGE if channel == "private" else MessageType.GROUP_MESSAGE
+        return ev.message_obj.type
+
     def get_message_outline():
         parts = []
         for comp in ev.message_obj.message:
@@ -105,8 +111,10 @@ def _stub_event(
         ev.sent.append((args, kwargs))
 
     ev.get_sender_id = get_sender_id
+    ev.is_admin = lambda: False
     ev.get_messages = get_messages
     ev.get_message_str = get_message_str
+    ev.get_message_type = get_message_type
     ev.get_message_outline = get_message_outline
     ev.get_extra = get_extra
     ev.set_extra = set_extra
@@ -1676,6 +1684,104 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
 
         release.set()
         await t1
+
+    async def test_group_cross_speaker_extends_past_soft_timeout_during_pre_agent_core_handoff(self):
+        from astrbot_host.core_reply_perception import CORE_REPLY_CONTEXT_EXTRA
+
+        guard = CoreReplyFollowUpGuard(
+            wait_timeout_seconds=0.06,
+            max_live_wait_timeout_seconds=0.60,
+            host_poll_interval_seconds=0.01,
+            active_runners_getter=lambda: {},
+            host_serializes_media=False,
+        )
+        umo = "onebot_qq:GroupMessage:sf1-handoff"
+        ev1 = _stub_event(
+            umo=umo, sender_id="u-video", text="帮我看看这个视频",
+            components=[NS(type="Plain", text="帮我看看这个视频")],
+            channel="group", message_id="sf1-1",
+        )
+        ev1.set_extra(CORE_REPLY_CONTEXT_EXTRA, {
+            "_core_handoff_complete": True,
+            "_core_request_seen": True,
+        })
+        ev2 = _stub_event(
+            umo=umo, sender_id="u-other", text="在吗",
+            components=[NS(type="Plain", text="在吗")],
+            channel="group", message_id="sf1-2",
+        )
+        ev2.is_at_or_wake_command = True
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def run_prior_handoff():
+            out1 = await guard.enter(ev1, event_ref="sf1-1", channel="group")
+            self.assertEqual(out1["reason"], "immediate")
+            entered.set()
+            await release.wait()
+            guard.finish_turn(ev1)
+
+        t1 = asyncio.create_task(run_prior_handoff())
+        await entered.wait()
+
+        async def run_second_speaker():
+            return await guard.enter(ev2, event_ref="sf1-2", channel="group")
+
+        t2 = asyncio.create_task(run_second_speaker())
+        # Wait past wait_timeout_seconds (0.06s) while host_runner is still False (pre-agent hook).
+        await asyncio.sleep(0.11)
+        self.assertFalse(
+            t2.done(),
+            "cross-speaker waiter must extend past soft timeout while prior turn is in active core_handoff/on_llm_request",
+        )
+
+        # Prior turn finishes before live_hard_deadline -> second speaker releases cleanly without timeout!
+        release.set()
+        await t1
+        out2 = await asyncio.wait_for(t2, timeout=0.5)
+        self.assertEqual(out2["reason"], "prior_turn_finished")
+        self.assertTrue(out2["waited"])
+        guard.finish_turn(ev2)
+
+        # When prior handoff exceeds live_hard_deadline, waiter still times out cleanly (no infinite wait).
+        ev3 = _stub_event(
+            umo=umo, sender_id="u-video", text="另一个视频",
+            components=[NS(type="Plain", text="另一个视频")],
+            channel="group", message_id="sf1-3",
+        )
+        ev3.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"_core_handoff_complete": True})
+        ev4 = _stub_event(
+            umo=umo, sender_id="u-other", text="还在吗",
+            components=[NS(type="Plain", text="还在吗")],
+            channel="group", message_id="sf1-4",
+        )
+        ev4.is_at_or_wake_command = True
+        guard_cap = CoreReplyFollowUpGuard(
+            wait_timeout_seconds=0.04,
+            max_live_wait_timeout_seconds=0.10,
+            host_poll_interval_seconds=0.01,
+            active_runners_getter=lambda: {},
+            host_serializes_media=False,
+        )
+        entered3 = asyncio.Event()
+        release3 = asyncio.Event()
+
+        async def run_capped():
+            await guard_cap.enter(ev3, event_ref="sf1-3", channel="group")
+            entered3.set()
+            await release3.wait()
+            guard_cap.finish_turn(ev3)
+
+        t3 = asyncio.create_task(run_capped())
+        await entered3.wait()
+        out4 = await asyncio.wait_for(
+            guard_cap.enter(ev4, event_ref="sf1-4", channel="group"),
+            timeout=0.5,
+        )
+        self.assertEqual(out4["reason"], "timeout")
+        release3.set()
+        await t3
+        guard_cap.finish_turn(ev4)
 
 
 if __name__ == "__main__":

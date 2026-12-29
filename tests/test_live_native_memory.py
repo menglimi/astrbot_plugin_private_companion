@@ -1,9 +1,11 @@
 """Live native writes, actual reply context and platform identity separation."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
@@ -97,11 +99,96 @@ class LiveNativeMemoryTests(unittest.IsolatedAsyncioTestCase):
         prompt = provider.text_chat.call_args.kwargs["system_prompt"]
         self.assertIn("直播专用记忆上下文", prompt)
         self.assertIn(event.content, prompt)
-        await self.live._stop_twitch_live(log=False)
+        store = self.live._live_state_store
+        stale = store._serialize_compact()
+        store.owner._data_lock = asyncio.Lock()
+        writes = []
+        original_write = store._write_serialized
+
+        def observe_write(snapshot):
+            writes.append((threading.get_ident(), store.owner._data_lock.locked()))
+            original_write(snapshot)
+
+        with patch.object(store, "_write_serialized", side_effect=observe_write):
+            await self.live._stop_twitch_live(log=False)
+        self.assertTrue(writes)
+        for thread_id, locked in writes:
+            self.assertNotEqual(thread_id, threading.get_ident())
+            self.assertFalse(locked)
+        store._write_serialized(stale)
         state = LiveStateStore(self.live).data["live_stream_companion"]["platforms"]["twitch"]
         self.assertEqual(state["memory_items"][0]["text"], event.content)
         self.assertEqual(state["summaries"][0]["platform"], "twitch")
         self.assertIn("Twitch", state["summaries"][0]["summary"])
+
+    async def test_bili_stop_counts_events_received_while_listener_is_closing(self):
+        await self.live._on_bili_live_event(self.event("第一条"))
+
+        async def close_listener():
+            await self.live._on_bili_live_event(self.event("停播前最后一条"))
+
+        self.live._bili_live_client = NS(stop=close_listener)
+        await self.live._stop_bili_live()
+        state = LiveStateStore(self.live).data["live_stream_companion"]
+        self.assertEqual(len(state["summaries"]), 1)
+        self.assertEqual(state["summaries"][0]["counts"], {"danmaku": 2})
+        self.assertEqual(len(self.live._bili_session_events), 0)
+
+    async def test_twitch_restart_does_not_lose_new_session_while_previous_summary_is_saving(self):
+        self.live.config["twitch_enabled"] = True
+        await self.live._on_twitch_live_event(self.event("旧频道", platform="twitch"))
+        store = self.live._live_state_store
+        saving, resume = asyncio.Event(), asyncio.Event()
+        save = store.save_async
+
+        async def delayed_save(*, force=False):
+            if force:
+                saving.set()
+                await resume.wait()
+            await save(force=force)
+
+        async def connect():
+            await self.live._on_twitch_live_event(self.event("新频道", platform="twitch"))
+
+        client = NS(start=connect, stop=AsyncMock())
+        with patch.object(store, "save_async", side_effect=delayed_save), patch(
+                "astrbot_host.native_extensions.live.twitch_mixin.TwitchIrcClient", return_value=client):
+            stop = asyncio.create_task(self.live._stop_twitch_live(log=False))
+            await asyncio.wait_for(saving.wait(), timeout=2)
+            start = asyncio.create_task(self.live._start_twitch_live("new_channel"))
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.gather(stop, start)
+        self.assertTrue(self.live._twitch_session_id)
+        self.assertEqual([event.content for event in self.live._twitch_events], ["新频道"])
+        await self.live._stop_twitch_live(log=False)
+        state = LiveStateStore(self.live).data["live_stream_companion"]["platforms"]["twitch"]
+        self.assertEqual([item["counts"]["danmaku"] for item in state["summaries"]], [1, 1])
+
+    async def test_stop_summary_survives_write_failure_without_duplicate_on_retry(self):
+        await self.live._on_bili_live_event(self.event("还有一条"))
+        store = self.live._live_state_store
+        with patch.object(store, "_write_serialized", side_effect=OSError("busy")):
+            await self.live._write_private_companion_live_summary()
+        self.assertTrue(store._dirty)
+        await self.live._write_private_companion_live_summary()
+        await store.flush_async()
+        summaries = LiveStateStore(self.live).data["live_stream_companion"]["summaries"]
+        self.assertEqual(len(summaries), 1)
+
+    def test_viewer_cleanup_checks_each_platform_and_preserves_undated_records(self):
+        store = self.live._live_state_store
+        now = time.time()
+        state = store.data["live_stream_companion"]
+        state["viewer_observations"] = {"old": {"last_seen": 1}}
+        state["platforms"] = {
+            "twitch": {"viewer_activity": {"old": {"last_seen": 1}, "new": {"last_seen": now}}},
+            "bili": {"viewer_observations": {"old": {"updated_at": 1}, "unknown": {}}},
+        }
+        self.assertEqual(store.prune_stale_viewers(now_ts=now), 3)
+        self.assertEqual(state["viewer_observations"], {})
+        self.assertEqual(list(state["platforms"]["twitch"]["viewer_activity"]), ["new"])
+        self.assertEqual(list(state["platforms"]["bili"]["viewer_observations"]), ["unknown"])
 
     async def test_relationship_context_requires_account_link_and_obeys_switch(self):
         event = self.event("早呀")

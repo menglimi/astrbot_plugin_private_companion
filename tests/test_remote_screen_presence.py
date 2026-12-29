@@ -1396,6 +1396,9 @@ class Tier1PresenceAccuracyTests(unittest.TestCase):
         ):
             self.assertTrue(collector_mod._is_excluded_wasapi_capture_process(cap_excl), cap_excl)
 
+        for render_daemon in ("RtkAudUService64.exe", "nvcontainer.exe", "NVIDIA Broadcast.exe", "voicemeeter.exe"):
+            self.assertTrue(collector_mod._is_excluded_wasapi_render_process(render_daemon), render_daemon)
+
         # Master mute gates SMTC media_active to False
         fake_combase = SimpleNamespace(
             RoInitialize=lambda _mode: 0,
@@ -1411,6 +1414,72 @@ class Tier1PresenceAccuracyTests(unittest.TestCase):
             m_active, m_info = collector_mod._probe_windows_media_once()
         self.assertFalse(m_active)
         self.assertEqual(m_info["status"], "playing")
+
+        # Unattributed WASAPI (wasapi_source=None) must NEVER cross-wire media_active onto stale non-playing SMTC
+        for stale_status in ("unknown", "paused", "stopped"):
+            with self.subTest(case="unattributed_wasapi_vs_stale_smtc", status=stale_status), patch(
+                "tools.remote_screen_collector.ctypes.WinDLL", return_value=fake_combase, create=True,
+            ), patch(
+                "tools.remote_screen_collector._probe_windows_wasapi_in_apartment",
+                return_value=(True, None, False),
+            ), patch(
+                "tools.remote_screen_collector._probe_windows_smtc_in_apartment",
+                return_value={"status": stale_status, "title": "Stale Track", "artist": "Artist", "source_app": "QQ音乐"},
+            ):
+                m_active, m_info = collector_mod._probe_windows_media_once()
+            self.assertFalse(m_active)
+            self.assertIsNone(m_info)
+
+        # Attributed WASAPI replaces stale non-playing SMTC metadata instead of keeping old title/source_app
+        with patch("tools.remote_screen_collector.ctypes.WinDLL", return_value=fake_combase, create=True), patch(
+            "tools.remote_screen_collector._probe_windows_wasapi_in_apartment",
+            return_value=(True, "VLC", False),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_smtc_in_apartment",
+            return_value={"status": "paused", "title": "Old Song", "artist": "Old Artist", "source_app": "QQ音乐"},
+        ):
+            m_active, m_info = collector_mod._probe_windows_media_once()
+        self.assertTrue(m_active)
+        self.assertEqual(m_info, {"status": "playing", "title": None, "artist": None, "source_app": "VLC"})
+
+        # Non-playing SMTC without active WASAPI returns (False, None)
+        with patch("tools.remote_screen_collector.ctypes.WinDLL", return_value=fake_combase, create=True), patch(
+            "tools.remote_screen_collector._probe_windows_wasapi_in_apartment",
+            return_value=(False, None, False),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_smtc_in_apartment",
+            return_value={"status": "paused", "title": "Paused Song", "artist": "Artist", "source_app": "Spotify"},
+        ):
+            m_active, m_info = collector_mod._probe_windows_media_once()
+        self.assertFalse(m_active)
+        self.assertIsNone(m_info)
+
+        # Unlocked probe_presence drops paused/stopped/unknown or muted media metadata
+        for label, m_active_in, m_status in (
+            ("unlocked_paused", False, "paused"),
+            ("unlocked_stopped", False, "stopped"),
+            ("unlocked_unknown", True, "unknown"),
+            ("unlocked_muted_playing", False, "playing"),
+        ):
+            with self.subTest(case=label):
+                raw_unlocked = {
+                    "locked": False,
+                    "idle_seconds": 5,
+                    "display_power": "on",
+                    "app_category": "coding",
+                    "app_name": "VS Code",
+                    "window_title": "main.py",
+                    "privacy_redacted": False,
+                    "media_active": m_active_in,
+                    "media": {"status": m_status, "title": "Song", "artist": "Artist", "source_app": "QQ音乐"},
+                    "power": None,
+                    "gaps": [],
+                }
+                with patch("tools.remote_screen_collector.sys.platform", "win32"), patch(
+                    "tools.remote_screen_collector._probe_windows", return_value=raw_unlocked,
+                ):
+                    res = probe_presence({"device_id": "desk", "presence_share_media": True}, now=self.now)
+                self.assertIsNone(res["media"])
 
         # mic_active keeps user active even with hands off KB/M when display is on
         self.assertEqual(

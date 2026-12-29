@@ -715,6 +715,7 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
             "dedup_enabled": False,
             "max_contacts_24h": 20,
             "generation_mode": "two_stage",
+            "cache_sharing_proactive": False,
             "proactive_cadence_engine": "rules_only",
         }).unwrap()
         self.assertEqual(self.preferences(app).values["writing_history_material_limit"], 5)

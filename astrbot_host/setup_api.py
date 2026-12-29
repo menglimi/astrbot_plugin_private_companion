@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from astrbot.api.web import request
 
-from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
+from companion_v2.adapters.astrbot.memory_owner import resolve_session_memory_companion_status
 from companion_v2.adapters.astrbot.native import native_client_connected, safe_platform_client
 from companion_v2.adapters.astrbot.provider import (
     PROBE_OUTPUT_TOKENS,
@@ -455,6 +455,77 @@ def _settle_failed_stages(stages, stage):
     return failed
 
 
+def resolve_readonly_health_context(controller, session, binding: dict | None = None):
+    """Resolve the confirmed private TaskContext strictly read-only (zero DB writes)."""
+    if controller is None or session is None:
+        return None
+    if not getattr(controller, "_multi_host", False):
+        profile = getattr(session, "profile", None)
+        return getattr(profile, "target", None)
+    authority = getattr(controller, "authority", None)
+    settings = getattr(controller, "settings", None)
+    runtime = getattr(controller, "runtime", None)
+    if authority is None or settings is None or runtime is None:
+        return None
+    binding_dict = binding if isinstance(binding, dict) else {}
+    try:
+        from companion_v2.execution.models import TaskContext
+        from companion_v2.foundation.refs import AudienceRef, ScopeRef
+
+        parked = controller._parked_binding()
+        target = controller._core_target(parked) if parked is not None else None
+        if target is None or target.participant_id == "*":
+            return None
+        role_candidates = []
+        bound_role = binding_dict.get("role_id")
+        if isinstance(bound_role, str) and bound_role.strip():
+            role_candidates.append(settings.canonical_role_id(bound_role.strip()))
+        for persona in getattr(settings, "personas", ()) or ():
+            if persona.bot_id == target.bot_id:
+                canonical = settings.canonical_role_id(persona.role_id)
+                if canonical not in role_candidates:
+                    role_candidates.append(canonical)
+        stored = None
+        with runtime.read_snapshot():
+            for role_id in role_candidates:
+                candidate = authority.read(authority.context_key(target, role_id))
+                if isinstance(candidate, dict):
+                    stored = candidate
+                    break
+            if stored is None:
+                active = authority.read("host.multi.active:" + target.target_id)
+                if isinstance(active, dict):
+                    stored = active
+            if stored is None:
+                prefix = "host.multi.context:"
+                for row in runtime.read_all(
+                    "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
+                    (len(prefix), prefix),
+                ):
+                    try:
+                        candidate = json.loads(row["value"])
+                        scope_probe = ScopeRef.restore(candidate)
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if (scope_probe.kind is ScopeKind.PRIVATE
+                            and scope_probe.platform == target.platform_id
+                            and scope_probe.account_id == target.account_id
+                            and scope_probe.bot_id == target.bot_id
+                            and scope_probe.native_scope_id == target.participant_id):
+                        stored = candidate
+                        break
+            if not isinstance(stored, dict):
+                return None
+            scope = ScopeRef.restore(stored)
+            actor = authority.actor(target, scope.native_scope_id)
+            resolution = authority.personas.resolve(scope, observed_at=controller.now())
+            if resolution.failure is not None:
+                return None
+            return TaskContext(actor, resolution.unwrap().binding, AudienceRef(scope, (actor.subject,)))
+    except Exception:
+        return None
+
+
 class SetupWebAPI:
     def __init__(self, controller):
         self.controller = controller
@@ -608,15 +679,18 @@ class SetupWebAPI:
         video_type = getattr(native_types, "video_provider_type", None)
         return active_chat_provider_info(context, expected_type, video_type=video_type)
 
-    def _memory_companion_document(self, username: str = "") -> dict:
+    def _memory_companion_document(self, username: str = "", *, ctx=None) -> dict:
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
-        ownership = None
-        if session is not None and getattr(session, "application", None) is not None:
-            try:
-                ownership = session.application.memory.context.ownership()
-            except Exception:
-                ownership = None
-        summary = read_memory_companion_status(getattr(self.controller, "context", None), ownership=ownership)
+        if ctx is None and session is not None:
+            if not getattr(self.controller, "_multi_host", False):
+                ctx = getattr(getattr(session, "profile", None), "target", None)
+            else:
+                ctx = self._readonly_health_context(session, {})
+        summary = resolve_session_memory_companion_status(
+            getattr(self.controller, "context", None),
+            session=session,
+            role_context=ctx,
+        )
         dismissed = False
         if username:
             hints = read_user_hint_preferences(getattr(self.controller, "data_root", None), username)
@@ -969,7 +1043,7 @@ class SetupWebAPI:
                 "pending_preset_count": len(pending_presets),
                 "pending_preset_sections": [item["section"] for item in pending_presets],
                 "replayed_preset_sections": replayed_presets,
-                "memory_companion": self._memory_companion_document(username=username),
+                "memory_companion": self._memory_companion_document(username=username, ctx=ctx),
                 "proactive_test": state["proactive_test"], "ready": state["ready"],
                 "finished_at": state.get("finished_at"),
                 "finished_by": state.get("finished_by"),
@@ -2061,72 +2135,7 @@ class SetupWebAPI:
 
     def _readonly_health_context(self, session, binding: dict):
         """Resolve the confirmed private TaskContext strictly read-only (zero DB writes)."""
-        if session is None:
-            return None
-        if not getattr(self.controller, "_multi_host", False):
-            profile = getattr(session, "profile", None)
-            return getattr(profile, "target", None)
-        authority = getattr(self.controller, "authority", None)
-        settings = getattr(self.controller, "settings", None)
-        runtime = getattr(self.controller, "runtime", None)
-        if authority is None or settings is None or runtime is None:
-            return None
-        try:
-            from companion_v2.execution.models import TaskContext
-            from companion_v2.foundation.refs import AudienceRef, ScopeRef
-
-            parked = self.controller._parked_binding()
-            target = self.controller._core_target(parked) if parked is not None else None
-            if target is None or target.participant_id == "*":
-                return None
-            role_candidates = []
-            bound_role = binding.get("role_id")
-            if isinstance(bound_role, str) and bound_role.strip():
-                role_candidates.append(settings.canonical_role_id(bound_role.strip()))
-            for persona in getattr(settings, "personas", ()) or ():
-                if persona.bot_id == target.bot_id:
-                    canonical = settings.canonical_role_id(persona.role_id)
-                    if canonical not in role_candidates:
-                        role_candidates.append(canonical)
-            stored = None
-            with runtime.read_snapshot():
-                for role_id in role_candidates:
-                    candidate = authority.read(authority.context_key(target, role_id))
-                    if isinstance(candidate, dict):
-                        stored = candidate
-                        break
-                if stored is None:
-                    active = authority.read("host.multi.active:" + target.target_id)
-                    if isinstance(active, dict):
-                        stored = active
-                if stored is None:
-                    prefix = "host.multi.context:"
-                    for row in runtime.read_all(
-                        "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
-                        (len(prefix), prefix),
-                    ):
-                        try:
-                            candidate = json.loads(row["value"])
-                            scope_probe = ScopeRef.restore(candidate)
-                        except (TypeError, ValueError, KeyError):
-                            continue
-                        if (scope_probe.kind is ScopeKind.PRIVATE
-                                and scope_probe.platform == target.platform_id
-                                and scope_probe.account_id == target.account_id
-                                and scope_probe.bot_id == target.bot_id
-                                and scope_probe.native_scope_id == target.participant_id):
-                            stored = candidate
-                            break
-                if not isinstance(stored, dict):
-                    return None
-                scope = ScopeRef.restore(stored)
-                actor = authority.actor(target, scope.native_scope_id)
-                resolution = authority.personas.resolve(scope, observed_at=self.controller.now())
-                if resolution.failure is not None:
-                    return None
-                return TaskContext(actor, resolution.unwrap().binding, AudienceRef(scope, (actor.subject,)))
-        except Exception:
-            return None
+        return resolve_readonly_health_context(self.controller, session, binding)
 
     def _health_document(self, *, username: str = "") -> dict:
         status = self._status_document(username=username)
@@ -2265,6 +2274,16 @@ class SetupWebAPI:
             memory_check = {
                 "id": "memory", "label": "长期记忆搭档", "status": "ok",
                 "summary": f"已接入外部记忆插件〈{memory_companion.get('external_name') or '外部记忆插件'}〉",
+                "fix_step": "knowledge",
+            }
+        elif mc_state == "third_party_unmanaged":
+            ext_name = memory_companion.get("external_name") or "第三方记忆插件"
+            memory_check = {
+                "id": "memory", "label": "长期记忆搭档", "status": "warn",
+                "summary": (
+                    f"检测到第三方记忆插件〈{ext_name}〉并行运行；当前内置记忆仍在注入（owner=self），"
+                    "无需安装「我会牢牢记住你」，请在「事实与经历 → 整理策略」将记忆归属模式设为 external_passthrough"
+                ),
                 "fix_step": "knowledge",
             }
         elif mc_state == "disabled":
@@ -2456,8 +2475,19 @@ class SetupWebAPI:
                 platform_name = str(getattr(platform.meta(), "name", "") or "")
             except Exception:
                 platform_name = ""
-        is_webchat = platform_name == "webchat" or getattr(target, "platform_id", "") == "webchat"
+        from companion_v2.adapters.astrbot.native import supported_platform_name
+        norm_platform_name = platform_name.strip().casefold()
+        is_webchat = (
+            norm_platform_name == "webchat"
+            or str(getattr(target, "platform_id", "") or "").strip().casefold() == "webchat"
+        )
         adapter_missing_client = platform is not None and not has_client_getter
+        if platform is not None and platform_name and not supported_platform_name(platform_name):
+            return {
+                "sub_reason": "platform_unsupported",
+                "adapter_missing_client": adapter_missing_client,
+                "hint": f"当前平台适配器「{platform_name}」的平台名格式未受支持，请检查该适配器的平台配置或改用标准私聊适配器/内置 WebChat。",
+            }
         if error.code in ("host_account_offline", "host_platform_unavailable") or not connected:
             sub_reason = "account_offline"
             if is_webchat:
@@ -2591,6 +2621,11 @@ class SetupWebAPI:
                         return session, self._synthetic_system_context(session, binding, target), "", target
                     _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
                     raise TaskError(error.code, str(error), details=diagnosis) from error
+                if error.code == "host_platform_changed":
+                    diagnosis = self._diagnose_context_unavailable(target, error)
+                    if diagnosis.get("sub_reason") == "platform_unsupported":
+                        _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
+                        raise TaskError(error.code, str(error), details=diagnosis) from error
                 raise
             current = await asyncio.to_thread(self._binding)
             if (not current.get("bound") or current.get("pending")

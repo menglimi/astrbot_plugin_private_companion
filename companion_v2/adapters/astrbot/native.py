@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -32,9 +33,46 @@ SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4"
 # eagerly, and a real surface change fails loudly at import instead of being
 # guessed from a version string. An unreviewed host only earns one warning.
 VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29", "4.30"))
-# Only adapters with a native account and participant projection can use these routes.
+# Adapters with dedicated client/transport semantics, plus known first-class
+# non-OneBot adapters such as webridge. Standard third-party AstrBot private
+# adapters are also admitted via ``supported_platform_name`` using their
+# configured platform instance ID as the stable account key.
 SUPPORTED_PLATFORM_NAMES = frozenset((
-    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord", "webchat",
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc",
+    "wechat_native", "webridge", "telegram", "douyin", "discord", "webchat",
+))
+# Dedicated platforms that strictly validate their native client/transport
+# handles (returning None from get_client() means the adapter is offline).
+_STRICT_CLIENT_PLATFORMS = frozenset((
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc",
+    "wechat_native", "telegram", "douyin", "discord",
+))
+# Known clientless bridges that may implement a custom get_client() returning
+# None while still actively serving events via send_by_session().
+_CLIENTLESS_FALLBACK_PLATFORMS = frozenset((
+    "webridge", "weixin_personal_bshd",
+))
+_VALID_PLATFORM_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}$")
+_UNSUPPORTED_PLATFORM_PLACEHOLDERS = frozenset((
+    "unknown", "none", "null", "undefined", "invalid", "unsupported", "n/a",
+))
+# Reserved built-in canonical slugs that generic third-party adapters must never
+# claim as a platform name (prevents cross-platform subject-ID collisions with
+# aiocqhttp -> onebot-user:, weixin_oc -> weixin-user:, qq_official -> qq-official-user:, etc.).
+_RESERVED_BUILTIN_PLATFORM_SLUGS = frozenset((
+    "aiocqhttp",
+    "onebot",
+    "qq-official",
+    "qq-official-webhook",
+    "qqofficial",
+    "lark",
+    "weixin",
+    "weixin-oc",
+    "wechat-native",
+    "telegram",
+    "discord",
+    "douyin",
+    "webchat",
 ))
 OFFICIAL_PLATFORM_NAMES = frozenset(("qq_official", "qq_official_webhook"))
 _REPORTED_UNVERIFIED = set()
@@ -169,8 +207,30 @@ def route_id(value):
     return value
 
 
+def _normalize_platform_name(value):
+    """Canonical lowercase platform name when *value* is a non-padded string."""
+    if type(value) is not str:
+        return ""
+    stripped = value.strip()
+    if not stripped or stripped != value:
+        return ""
+    return stripped.casefold()
+
+
 def supported_platform_name(value):
-    return type(value) is str and value in SUPPORTED_PLATFORM_NAMES
+    norm = _normalize_platform_name(value)
+    if not norm:
+        return False
+    if norm in SUPPORTED_PLATFORM_NAMES:
+        return value == norm
+    if not _VALID_PLATFORM_NAME_RE.fullmatch(value):
+        return False
+    if norm in _UNSUPPORTED_PLATFORM_PLACEHOLDERS:
+        return False
+    slug = norm.replace("_", "-")
+    if slug in _RESERVED_BUILTIN_PLATFORM_SLUGS:
+        return False
+    return True
 
 
 def official_platform_name(value):
@@ -188,15 +248,16 @@ def event_platform_id(event):
 def event_account_id(event):
     """Return the stable account key for one admitted native event.
 
-    OneBot uses ``message.self_id``. The other adapters use the configured
-    platform instance ID, regardless of how the adapter represents the bot.
+    OneBot uses ``message.self_id``. All other supported AstrBot adapters use
+    the configured platform instance ID, regardless of how the adapter
+    represents the bot.
     """
     message = getattr(event, "message_obj", None)
     name = event_platform_name(event)
-    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin", "discord", "webchat"}:
-        return route_id(event_platform_id(event))
     if name == "aiocqhttp":
         return account_number(getattr(message, "self_id", None))
+    if supported_platform_name(name):
+        return route_id(event_platform_id(event))
     raise ValueError("unsupported native event platform")
 
 
@@ -211,25 +272,31 @@ def event_group_id(event):
 
 def native_user_subject_id(platform_name, sender_id):
     sender_id = route_id(sender_id)
-    if platform_name == "aiocqhttp":
+    if not supported_platform_name(platform_name):
+        raise ValueError("unsupported native user platform")
+    norm = _normalize_platform_name(platform_name)
+    if norm == "aiocqhttp":
         return "onebot-user:" + sender_id
-    if official_platform_name(platform_name):
+    if official_platform_name(norm):
         return "qq-official-user:" + sender_id
-    if platform_name == "lark":
+    if norm == "lark":
         return "lark-user:" + sender_id
-    if platform_name == "weixin_oc":
+    if norm == "weixin_oc":
         return "weixin-user:" + sender_id
-    if platform_name == "wechat_native":
+    if norm == "wechat_native":
         return "wechat-native-user:" + sender_id
-    if platform_name == "telegram":
+    if norm == "telegram":
         return "telegram-user:" + sender_id
-    if platform_name == "discord":
+    if norm == "discord":
         return "discord-user:" + account_number(sender_id)
-    if platform_name == "douyin":
+    if norm == "douyin":
         return "douyin-user:" + sender_id
-    if platform_name == "webchat":
+    if norm == "webchat":
         return "webchat-user:" + sender_id
-    raise ValueError("unsupported native user platform")
+    if norm == "webridge":
+        return "webridge-user:" + sender_id
+    slug = norm.replace("_", "-")
+    return f"generic-{slug}-user:" + sender_id
 
 
 
@@ -244,39 +311,46 @@ def platform_client_matches(platform, client):
     the event arrived on, so identity is a meaningful liveness probe.  Lark
     (Feishu) exposes a ``lark.ws.Client`` instead. Its event carries the
     platform's API client, which must still match the selected instance.
+    Generic clientless non-OneBot adapters (such as ``webridge``) use the
+    originating ``platform`` instance itself as their per-instance sentinel.
     """
     try:
-        current = native_platform_client(platform)
+        current, has_getter = safe_platform_client(platform)
     except (AttributeError, TypeError, ValueError):
         return False
     if client is not None and current is client:
         return True
     try:
-        if platform.meta().name == "lark":
-            return current is not None and client is not None and platform.lark_api is client
+        raw_meta_name = platform.meta().name
     except (AttributeError, TypeError, ValueError):
         return False
+    if raw_meta_name == "lark":
+        return current is not None and client is not None and platform.lark_api is client
     return False
 
 def event_session_id(event):
     """Keep the platform session distinct from the authenticated participant."""
-    if event_platform_name(event) == "wechat_native":
+    name = event_platform_name(event)
+    if name == "wechat_native":
         from .wechat_native import event_session
         return native_id(event_session(event))
-    if event_platform_name(event) == "discord":
+    if name == "discord":
         from .discord_private import event_session
         return event_session(event)
-    if event_platform_name(event) == "webchat":
+    if name == "webchat":
         from .webchat import event_session
         return event_session(event)
     return event_peer_id(event)
 
 
 def event_native_client(platform, event):
-    name = event_platform_name(event)
-    if name in {"telegram", "discord"}:
+    raw_name = event_platform_name(event)
+    if not supported_platform_name(raw_name):
+        return None
+    name = _normalize_platform_name(raw_name)
+    if raw_name in {"telegram", "discord"}:
         return getattr(event, "client", None)
-    if name == "webchat":
+    if raw_name == "webchat":
         if platform is None:
             return None
         try:
@@ -290,49 +364,132 @@ def event_native_client(platform, event):
         except (AttributeError, TypeError, ValueError):
             return None
         return safe_platform_client(platform)[0]
-    if name == "weixin_oc" and hasattr(event, "platform"):
+    if raw_name == "weixin_oc" and hasattr(event, "platform"):
         # WeixinOCMessageEvent carries the originating adapter, not a bot.
         if platform is None or event.platform is not platform:
             return None
         return safe_platform_client(platform)[0]
-    if name != "wechat_native":
+    if raw_name == "wechat_native":
+        if platform is None or getattr(event, "adapter", None) is not platform:
+            return None
+        event_session_id(event)
+        return platform.get_client()
+    if raw_name in _STRICT_CLIENT_PLATFORMS:
         return getattr(event, "bot", None)
-    if platform is None or getattr(event, "adapter", None) is not platform:
+    # Generic non-OneBot AstrBot adapter (e.g. webridge, kook, third-party WeChat/IM bridges):
+    # AstrMessageEvent sets ``event.platform = platform_meta`` and omits ``event.bot``;
+    # adapters like kook may attach ``event.client`` matching ``platform.client``.
+    if platform is None:
         return None
-    event_session_id(event)
-    return platform.get_client()
+    try:
+        meta = platform.meta()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    raw_meta_name = getattr(meta, "name", None)
+    if not supported_platform_name(raw_meta_name):
+        return None
+    if _normalize_platform_name(raw_meta_name) != name or getattr(meta, "id", None) != event_platform_id(event):
+        return None
+    explicit = getattr(event, "bot", None)
+    if explicit is None:
+        explicit = getattr(event, "client", None)
+    if explicit is not None:
+        return explicit
+    current, _has_getter = safe_platform_client(platform)
+    return current
+
+
+def _clientless_sentinel_allowed(raw_meta_name) -> bool:
+    """True when a supported non-strict adapter may use a fallback client/sentinel."""
+    if not supported_platform_name(raw_meta_name):
+        return False
+    return _normalize_platform_name(raw_meta_name) not in _STRICT_CLIENT_PLATFORMS
+
+
+def _stub_platform_fallback_client(platform, *, allow_none_attr_sentinel: bool = False):
+    """Resolve the client handle for a non-strict adapter whose get_client() is absent/stubbed.
+
+    Adapters such as AstrBot's built-in ``kook`` inherit the no-op
+    ``Platform.get_client()`` stub while exposing ``self.client`` (or ``self.bot``)
+    and setting that same handle on inbound events. Prefer the explicit client/bot
+    attribute when present so ``safe_platform_client()`` and ``event_native_client()``
+    stay symmetric. If an adapter explicitly declares ``.client`` or ``.bot`` as
+    ``None`` (pre-login / disconnected), return ``None`` unless the adapter is a
+    known clientless bridge; otherwise fall back to ``platform`` itself as the
+    unified sentinel.
+    """
+    has_client_attr = hasattr(platform, "client")
+    has_bot_attr = hasattr(platform, "bot")
+    if has_client_attr:
+        direct = getattr(platform, "client", None)
+        if direct is not None:
+            return direct
+    if has_bot_attr:
+        direct = getattr(platform, "bot", None)
+        if direct is not None:
+            return direct
+    if (has_client_attr or has_bot_attr) and not allow_none_attr_sentinel:
+        return None
+    return platform
+
+
+def _is_stub_platform_get_client(platform):
+    """Detect AstrBot's inherited no-op ``Platform.get_client()`` stub without importing astrbot."""
+    getter = getattr(type(platform), "get_client", None)
+    if getter is None or getattr(getter, "__qualname__", "") != "Platform.get_client":
+        return False
+    code = getattr(getter, "__code__", None)
+    if code is None:
+        return False
+    return len(code.co_names) == 0 and code.co_consts in ((None,), (getter.__doc__, None))
 
 
 def safe_platform_client(platform):
     """Safely invoke ``platform.get_client()`` when present.
 
     Returns ``(client, has_getter)``. Non-OneBot adapters (such as third-party
-    WeChat plugins like ``weixin_personal_bshd``) may omit ``get_client()`` or
-    raise ``NotImplementedError``; callers must never crash with
-    ``AttributeError`` while probing account availability.
+    WeChat plugins like ``webridge`` or ``weixin_personal_bshd``, or built-in
+    stub-getter adapters like ``kook``) may omit ``get_client()``, inherit
+    AstrBot's empty ``Platform.get_client`` stub, or return ``None`` / raise
+    ``NotImplementedError``; for supported non-strict adapters, returns
+    ``(platform.client or platform.bot or platform, True)`` so the resolved
+    handle stays symmetric across ``NativeAccountConnections.online_platforms()``,
+    ``event_native_client()``, ``AccountSessionWebAPI._connection_status()``,
+    and bridge liveness checks.
     """
     if platform is None:
         return None, False
     # AstrBot 4.29's Discord adapter exposes .client and inherits a stub getter.
     # Built-in WebChatAdapter runs in-process without an external client, so the
     # adapter instance itself acts as its per-instance transport sentinel.
+    raw_meta_name = None
+    meta_name = ""
     try:
         meta = getattr(platform, "meta", None)
-        meta_name = getattr(meta(), "name", None) if callable(meta) else None
-        if meta_name == "discord":
+        raw_meta_name = getattr(meta(), "name", None) if callable(meta) else None
+        meta_name = _normalize_platform_name(raw_meta_name)
+        if raw_meta_name == "discord":
             return getattr(platform, "client", None), True
-        if meta_name == "webchat":
+        if raw_meta_name == "webchat":
             return platform, True
     except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
         # Other adapters can expose a working getter before metadata is ready.
         pass
     getter = getattr(platform, "get_client", None)
-    if not callable(getter):
+    allow_none_attr = meta_name in _CLIENTLESS_FALLBACK_PLATFORMS
+    if not callable(getter) or _is_stub_platform_get_client(platform):
+        if _clientless_sentinel_allowed(raw_meta_name):
+            return _stub_platform_fallback_client(platform, allow_none_attr_sentinel=allow_none_attr), True
         return None, False
     try:
-        return getter(), True
+        client = getter()
     except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
+        if _clientless_sentinel_allowed(raw_meta_name):
+            return _stub_platform_fallback_client(platform, allow_none_attr_sentinel=allow_none_attr), True
         return None, False
+    if client is None and supported_platform_name(raw_meta_name) and allow_none_attr:
+        return _stub_platform_fallback_client(platform, allow_none_attr_sentinel=True), True
+    return client, True
 
 
 def _platform_alive_without_client(platform):
@@ -362,15 +519,16 @@ def native_client_connected(platform, account_id, client=None):
         has_getter = True
     else:
         client, has_getter = safe_platform_client(platform)
-    meta_name = getattr(meta, "name", None)
-    if not supported_platform_name(meta_name):
+    raw_meta_name = getattr(meta, "name", None)
+    if not supported_platform_name(raw_meta_name):
         return False
+    meta_name = _normalize_platform_name(raw_meta_name)
     if client is None:
         # Preserve strict client checks for OneBot and adapters that implement
         # get_client() (e.g. an adapter waiting to attach its first client).
-        # Only non-OneBot adapters that genuinely lack get_client() fall back
-        # to platform-level liveness flags.
-        if has_getter or meta_name == "aiocqhttp":
+        # Legacy clientless weixin_oc and generic adapters genuinely lacking
+        # get_client() fall back to platform-level liveness flags.
+        if has_getter or (meta_name in _STRICT_CLIENT_PLATFORMS and meta_name != "weixin_oc"):
             return False
         if getattr(meta, "id", None) != account_id:
             return False
@@ -378,6 +536,8 @@ def native_client_connected(platform, account_id, client=None):
     if meta_name == "webchat":
         from .webchat import webchat_adapter_alive
         return meta.id == account_id and client is platform and webchat_adapter_alive(platform)
+    if client is platform and meta_name not in _STRICT_CLIENT_PLATFORMS:
+        return getattr(meta, "id", None) == account_id and _platform_alive_without_client(platform)
     if meta_name == "discord":
         from .discord_private import bot_id
         try:
@@ -413,13 +573,16 @@ def native_client_connected(platform, account_id, client=None):
             return False
     except Exception:
         return False
+    if meta_name not in _STRICT_CLIENT_PLATFORMS:
+        if getattr(meta, "id", None) != account_id or not _platform_alive_without_client(platform):
+            return False
     return True
 
 
-def persona_instruction(persona):
-    """Retain the exact prompt and optional host-processed persona examples."""
+def _validated_persona_parts(persona):
+    """Validate and return ``(base_prompt, cleaned_dialogs)`` for a host persona."""
     if persona is None:
-        return ""
+        return "", []
     prompt = persona.get("prompt")
     if not isinstance(prompt, str):
         raise TaskError("host_persona_invalid", "selected host persona has no text prompt")
@@ -434,6 +597,12 @@ def persona_instruction(persona):
     ):
         raise TaskError("host_persona_invalid", "persona examples require the verified text format")
     cleaned = [{"role": d["role"], "content": d["content"]} for d in dialogs]
+    return prompt, cleaned
+
+
+def persona_instruction(persona):
+    """Retain the exact prompt and optional host-processed persona examples."""
+    prompt, cleaned = _validated_persona_parts(persona)
     if cleaned:
         prompt += "\n\n以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情：\n" + encode(cleaned)
     return prompt

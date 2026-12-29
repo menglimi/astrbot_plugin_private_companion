@@ -16,6 +16,7 @@ import subprocess
 import threading
 from time import monotonic, perf_counter
 from typing import Any
+import unicodedata
 import wave
 
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
@@ -1016,27 +1017,49 @@ def _is_mp3(audio):
     )
 
 
+_DIRECTION_TAG = re.compile(r"\[[^\]\n]*\]|［[^］\n]*］|<[^>\n]*>")
 _SENTENCE_BOUNDARY = re.compile(
-    LITERAL.pattern + r"|\[[^\]\n]*\]|［[^］\n]*］|<[^>\n]*>|(?P<boundary>……|[。！？])", re.S
+    LITERAL.pattern
+    + r"|\[[^\]\n]*\]|［[^］\n]*］|<[^>\n]*>"
+    + r"|(?P<boundary>[…。！？!?]+(?:[」』”’）)】》〉]+[…。！？!?]+)*[」』”’）)】》〉]*)",
+    re.S,
 )
+
+
+def _has_speakable_text(segment: str) -> bool:
+    cleaned = _DIRECTION_TAG.sub("", segment)
+    return any(
+        not ch.isspace()
+        and unicodedata.category(ch)[0] not in ("P", "Z", "C")
+        and ch not in "~～"
+        for ch in cleaned
+    )
 
 
 def _apply_extension_cues(text, cues):
     """Insert approved cues only outside existing directions and literal spans."""
-    if not cues:
+    if not cues or not _has_speakable_text(text):
         return text
-    markers = iter(DRAMA_CUES[cue] for cue in cues)
-    pieces = []
-    start = 0
+    markers = [DRAMA_CUES[cue] for cue in cues]
+    slots = []
     for match in _SENTENCE_BOUNDARY.finditer(text):
         if not match.lastgroup:
             continue
-        marker = next(markers, None)
-        if not marker:
-            break
-        pieces.extend((text[start:match.end()], marker))
-        start = match.end()
-    return next(markers, "") + "".join(pieces) + text[start:]
+        end = match.end()
+        while end < len(text) and text[end] == '"' and text[:end].count('"') % 2 == 1:
+            end += 1
+        if end < len(text) and text[end] in "…。！？!?":
+            continue
+        if _has_speakable_text(text[:match.start()]) and _has_speakable_text(text[end:]):
+            slots.append(end)
+    lead_count = max(0, len(markers) - len(slots))
+    lead = "".join(markers[:lead_count])
+    pieces = []
+    start = 0
+    for end, marker in zip(slots, markers[lead_count:]):
+        pieces.extend((text[start:end], marker))
+        start = end
+    return lead + "".join(pieces) + text[start:]
 
 
 def _provider_type(provider):
@@ -1529,9 +1552,12 @@ class NativeVoiceReply:
                      prosody_language="",
                      prosody_tidy=False,
                      prosody_shape=None, prosody_controls=False, prosody_extension=None):
-        scope = task_context.scope
-        kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
-        umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
+        scope = getattr(task_context, "scope", None)
+        if scope is not None:
+            kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
+            umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
+        else:
+            umo = singing_umo or ""
         try:
             if singing:
                 config_umo = umo if singing_config_umo is None else singing_config_umo

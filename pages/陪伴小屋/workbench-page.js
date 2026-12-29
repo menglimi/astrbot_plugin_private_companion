@@ -241,6 +241,9 @@ window.CompanionWorkbench = (() => {
     private_access_scope_invalid: "私聊准入设置不能保存在当前作用范围，请切换对应角色或使用管理员账号。",
     private_access_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     private_access_configuration_invalid: "请核对私聊默认权限、冷却时间与拒绝回复文案。",
+    group_access_scope_invalid: "非白名单群规则为插件安装全局设置，请使用管理员账号保存。",
+    group_access_target_changed: "当前配置状态已变化，请重新读取后再保存。",
+    group_access_configuration_invalid: "请核对非白名单群触发策略、管理员范围与记忆写入方式。",
     /* 撤回 / 屏幕 / 熟人卡 / 成长四个分区也走这个内核渲染，域内码同样放在这里。 */
     recall_scope_invalid: "撤回原文转写按会话生效，请选择一个已初始化的私聊对象。",
     recall_target_changed: "当前对象或角色绑定已变化，请重新读取。",

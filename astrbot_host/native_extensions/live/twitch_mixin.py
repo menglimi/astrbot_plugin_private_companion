@@ -36,6 +36,7 @@ class TwitchMixin:
         )
         self._twitch_client: TwitchIrcClient | None = None
         self._twitch_live_task: asyncio.Task | None = None
+        self._twitch_session_lock = asyncio.Lock()
         self._twitch_channel_name = ""
         self._twitch_events: deque[LiveDanmakuEvent] = deque(maxlen=twitch_cache_size)
         self._twitch_pending_reply_events: deque[LiveDanmakuEvent] = deque(maxlen=50)
@@ -72,10 +73,14 @@ class TwitchMixin:
             return f"Twitch 频道名无效：{exc}"
         if not target:
             return "未配置 Twitch 频道名。请填写 twitch_channel 或使用 /twitch_live_start <频道名>。"
-        if self._is_twitch_live_running():
-            if self._twitch_channel_name == target:
+        async with self._twitch_session_lock:
+            if self._is_twitch_live_running() and self._twitch_channel_name == target:
                 return f"Twitch 直播弹幕监听已在运行（频道：{target}）。"
-            await self._stop_twitch_live(log=False)
+            if self._twitch_client or self._twitch_live_task or self._twitch_events:
+                await self._stop_twitch_live_locked(log=False)
+            return await self._start_twitch_listener(target)
+
+    async def _start_twitch_listener(self, target: str) -> str:
         client = TwitchIrcClient(
             target,
             self._on_twitch_live_event,
@@ -92,6 +97,10 @@ class TwitchMixin:
         return f"已启动 Twitch 直播弹幕监听（频道：{target}）"
 
     async def _stop_twitch_live(self, *, log: bool = True) -> str:
+        async with self._twitch_session_lock:
+            return await self._stop_twitch_live_locked(log=log)
+
+    async def _stop_twitch_live_locked(self, *, log: bool) -> str:
         client = self._twitch_client
         task = self._twitch_live_task
         self._twitch_client = None
@@ -122,8 +131,6 @@ class TwitchMixin:
         running = self._is_twitch_live_running()
         if enabled and channel:
             if not running or self._twitch_channel_name != channel:
-                if running:
-                    await self._stop_twitch_live(log=False)
                 await self._start_twitch_live(channel)
         elif running:
             await self._stop_twitch_live(log=False)

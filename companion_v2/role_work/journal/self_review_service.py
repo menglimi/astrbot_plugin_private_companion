@@ -424,6 +424,12 @@ class SelfReviewService:
                 return run_id
 
             run_id = await asyncio.to_thread(_commit_review_sync)
+            if any(item.kind in AUTO_APPLY_KINDS for item in output.guidance):
+                try:
+                    await asyncio.to_thread(self_review.invalidate_pin_cache, self.app, context_key=context.key)
+                except Exception as error:
+                    logger.warning("[CompanionV2] 已提交复盘建议，刷新每日锚定失败 error_type=%s",
+                                   type(error).__name__)
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run_id,
                 receipt_ref=run.task.task_id, operation_id=run.task.task_id)

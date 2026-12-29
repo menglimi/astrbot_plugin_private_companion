@@ -135,6 +135,17 @@ PASSIVE_POSTURE_CHOICES = frozenset({
     "brief_ack",
 })
 STICKER_APPROPRIATE_CHOICES = frozenset({"appropriate", "inappropriate"})
+EXPRESSION_INTENT_CHOICES = (
+    "neutral",
+    "tease_banter",
+    "dry_snark",
+    "warm_comfort",
+    "curious_ask",
+    "brief_ack",
+    "earnest_explain",
+    "playful_dodge",
+)
+GROUP_REPLY_NOW_CHOICES = frozenset({"reply_now", "stay_silent"})
 VISUAL_SCENE_WORTHY_CHOICES = frozenset({"worthy", "skip"})
 MULTIMODAL_GATE_CHOICES = {
     "sticker_appropriate": STICKER_APPROPRIATE_CHOICES,
@@ -172,6 +183,7 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     ),
     "media_request": HeadSpec("media_request", MEDIA_REQUEST_CHOICES, "none", "Explicit media modality intent"),
     "turn_tone": HeadSpec("turn_tone", TURN_TONE_CHOICES, "neutral", "Speaker emotional tone"),
+    "expression_intent": HeadSpec("expression_intent", EXPRESSION_INTENT_CHOICES, "neutral", "Structured style expression intent"),
     "memory_recall_need": HeadSpec("memory_recall_need", MEMORY_RECALL_NEED_CHOICES, "light", "Memory recall depth"),
     "temporal_recall_scope": HeadSpec(
         "temporal_recall_scope",

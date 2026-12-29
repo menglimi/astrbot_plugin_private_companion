@@ -83,13 +83,15 @@ class AstrBotPlatformSender:
         )
 
     def _session(self, scope, *, platform_name=""):
+        norm_name = str(platform_name or "").strip().casefold()
         kind = MessageType.GROUP_MESSAGE if scope.kind is ScopeKind.GROUP else MessageType.FRIEND_MESSAGE
-        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name in {"wechat_native", "discord", "webchat"}
+        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or norm_name in {"wechat_native", "discord", "webchat"}
                       else scope.native_scope_id)
         return MessageSession(scope.platform, kind, session_id)
 
     @staticmethod
     def _chain(component_plan, *, platform_name=""):
+        norm_name = str(platform_name or "").strip().casefold()
         chain = []
         for component in component_plan.components:
             if component.kind == "text":
@@ -102,7 +104,7 @@ class AstrBotPlatformSender:
                 file_value = data.get("file") if isinstance(data, dict) else None
                 if not isinstance(file_value, str) or not file_value.strip():
                     raise ValueError("voice component has no native file")
-                if platform_name == "telegram":
+                if norm_name == "telegram":
                     from .telegram_wire import TelegramVoice
                     chain.append(TelegramVoice(file=file_value))
                 else:
@@ -111,7 +113,7 @@ class AstrBotPlatformSender:
                 chain.append(At(qq=str(component.value)))
             elif component.kind == "face":
                 chain.append(Plain(text=f"[QQ表情 {component.value}]")
-                             if platform_name in ("wechat_native", "telegram", "douyin", "webchat")
+                             if norm_name not in ("aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "discord")
                              else Face(id=int(component.value)))
             else:
                 raise ValueError("component kind is unsupported by the AstrBot session transport")
@@ -210,7 +212,8 @@ class AstrBotPlatformSender:
             if not callable(getattr(platform, "send_by_session", None)):
                 return not_sent("platform_session_transport_unavailable")
 
-            session = self._session(scope, platform_name=platform.meta().name)
+            norm_platform_name = str(getattr(platform.meta(), "name", "") or "").strip().casefold()
+            session = self._session(scope, platform_name=norm_platform_name)
             stage = "voice_render"
             voice_plan, voice_segment, render_state = await self._render_voice(envelope, scope, context)
             if voice_plan is not None and voice_segment is None:
@@ -245,7 +248,7 @@ class AstrBotPlatformSender:
                     component_plan.text_hidden if component_plan is not None else False)
             if not has_message_content:
                 return not_sent("empty_message")
-            chain = self._chain(component_plan, platform_name=platform.meta().name)
+            chain = self._chain(component_plan, platform_name=norm_platform_name)
 
             # Re-read the live route and authorization immediately before the
             # platform-owned side effect. This mirrors the OneBot dispatch fence.
@@ -258,7 +261,7 @@ class AstrBotPlatformSender:
             if envelope.before_dispatch is None:
                 return not_sent("dispatch_fence_missing")
             discord_ids = ()
-            discord = platform.meta().name == "discord"
+            discord = norm_platform_name == "discord"
             dispatched = False
             if not discord:
                 envelope.before_dispatch()
@@ -286,7 +289,7 @@ class AstrBotPlatformSender:
                 if discord and not dispatched:
                     return not_sent(error.code if isinstance(error, TaskError) else "discord_preparation_failed")
                 try:
-                    reason = _telegram_refusal(error, chain) if platform.meta().name == "telegram" else None
+                    reason = _telegram_refusal(error, chain) if norm_platform_name == "telegram" else None
                 except Exception:  # noqa: BLE001 - dispatch already started
                     reason = None
                 if reason:

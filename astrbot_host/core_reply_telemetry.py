@@ -153,6 +153,7 @@ class _RollingHistoryEntry:
     video_count: int
     anchors: tuple[tuple[int, str], ...]
     last_obj_id: int
+    head_hash: str = ""
 
 
 _ROLLING_PREFIX_CACHE: OrderedDict[str, _RollingHistoryEntry] = OrderedDict()
@@ -238,6 +239,19 @@ def _anchor_indices(length: int) -> tuple[int, ...]:
     return (0, length // 2, length - 1)
 
 
+def _compute_history_head_hash(history: list) -> str:
+    """Compute a stable 16-hex SHA-256 fingerprint of the opening Zone B history head (first 2 turns).
+
+    Remains 100% invariant across normal append-only chat turns (len 2 -> 4 -> ... -> 737),
+    and immediately changes if sliding-window head truncation, compaction replacement, or
+    old-message rewriting modifies the start of history.
+    """
+    if not history:
+        return ""
+    head_digests = [_measure_single_message(msg).msg_digest for msg in history[:2]]
+    return hashlib.sha256("|".join(head_digests).encode("ascii")).hexdigest()[:16]
+
+
 def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _RollingHistoryEntry:
     """Compute rolling prefix hash & token metrics in O(1) steady-state when history grows by append."""
     total = len(history)
@@ -245,7 +259,7 @@ def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _Ro
         return _RollingHistoryEntry(
             length=0, rolling_seq_hash=digest([]), multiset_acc=0,
             chars=0, byte_count=0, est_tokens=0, image_count=0, audio_count=0, video_count=0,
-            anchors=(), last_obj_id=0,
+            anchors=(), last_obj_id=0, head_hash="",
         )
 
     cached: _RollingHistoryEntry | None = None
@@ -297,6 +311,11 @@ def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _Ro
             vids += metric.video_count
 
     anchors = tuple((idx, _measure_single_message(history[idx]).msg_digest) for idx in _anchor_indices(total))
+    head_hash = (
+        cached.head_hash
+        if (cached is not None and start_index >= 2 and cached.head_hash)
+        else _compute_history_head_hash(history)
+    )
     entry = _RollingHistoryEntry(
         length=total,
         rolling_seq_hash=seq_hash,
@@ -309,6 +328,7 @@ def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _Ro
         video_count=vids,
         anchors=anchors,
         last_obj_id=id(history[-1]),
+        head_hash=head_hash,
     )
     with _ROLLING_CACHE_LOCK:
         _ROLLING_PREFIX_CACHE[cache_key] = entry
@@ -316,6 +336,37 @@ def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _Ro
         while len(_ROLLING_PREFIX_CACHE) > _INCREMENTAL_CACHE_MAX_SESSIONS:
             _ROLLING_PREFIX_CACHE.popitem(last=False)
     return entry
+
+
+def _history_head_hash_for_messages(messages) -> str:
+    """Compute immutable Zone B opening history-head hash from a message list without mutating CacheSignature."""
+    ordinary = [
+        message for message in (messages or ())
+        if _value(message, "role") != "system"
+    ]
+    last_user_idx = next(
+        (idx for idx in range(len(ordinary) - 1, -1, -1) if _value(ordinary[idx], "role") == "user"),
+        None,
+    )
+    history = (
+        [msg for idx, msg in enumerate(ordinary) if idx != last_user_idx]
+        if last_user_idx is not None
+        else ordinary
+    )
+    return _compute_history_head_hash(history)
+
+
+def _request_history_head_hash(req) -> str:
+    raw_contexts = _value(req, "contexts", []) or []
+    history = [msg for msg in raw_contexts if _value(msg, "role") != "system"]
+    return _compute_history_head_hash(history)
+
+
+def _runner_history_head_hash(runner) -> str:
+    raw_messages = getattr(getattr(runner, "run_context", None), "messages", None)
+    if not raw_messages:
+        return ""
+    return _history_head_hash_for_messages(raw_messages)
 
 
 def incremental_history_signature(model, system_texts: list[str], history: list, current_user_msg, toolset, *, cache_key: str) -> dict:
@@ -592,6 +643,20 @@ def _at(state):
     return stamp(state["now"]())
 
 
+def _emit_token_cache_observation(state, request_entry, *, response=None, runner=None):
+    """Passively forward each completed core reply request once to TokenCacheTelemetryStore."""
+    try:
+        emitted = state.setdefault("_token_cache_emitted", set())
+        pos = request_entry.get("position")
+        if pos in emitted:
+            return
+        emitted.add(pos)
+        from .token_cache_api import observe_core_reply_request
+        observe_core_reply_request(state, request_entry, response=response, runner=runner)
+    except Exception:
+        pass
+
+
 def _snapshot(state):
     submit = state.get("submit")
     if not callable(submit):
@@ -698,10 +763,35 @@ def prepare_core_reply_telemetry(event, req, *, application, submit=None, now=No
         record["request_hook_signature"] = _request_signature(req)
     except Exception:
         record["request_hook_signature"] = None
+    try:
+        hook_zb_head = _request_history_head_hash(req)
+    except Exception:
+        hook_zb_head = ""
     record["signature_scope"] = "provider_request_hook"
+    conv_obj = _value(req, "conversation")
+    conv_cid = _value(conv_obj, "cid", "") if conv_obj is not None else ""
+    req_sid = _value(req, "session_id", "") or _value(req, "conversation_id", "")
+    scope_obj = getattr(context, "scope", None)
+    raw_scope_key = getattr(scope_obj, "key", None)
+    scope_key = raw_scope_key() if callable(raw_scope_key) else raw_scope_key
+    cache_session_key = (
+        str(conv_cid).strip()
+        or str(req_sid).strip()
+        or (str(scope_key).strip() if scope_key else "")
+        or str(getattr(context, "key", "") or "core-reply")
+    )
     state = {"record": record, "context": context, "runtime": application.runtime,
              "submit": submit, "now": clock, "runner": None, "response_ids": set(),
-             "_flush_lock": threading.Lock(), "_pending_flush": None}
+             "_flush_lock": threading.Lock(), "_pending_flush": None,
+             "_token_cache_emitted": set(),
+             "_token_cache_request_meta": {},
+             "_hook_zone_b_prefix_hash": hook_zb_head,
+             "_cache_session_key": cache_session_key,
+             "_has_conversation_id": bool(conv_cid or req_sid),
+             "_prompt_cache_key_present": bool(
+                 _value(req, "prompt_cache_key")
+                 or (isinstance(_value(req, "extra_body"), Mapping) and _value(req, "extra_body").get("prompt_cache_key"))
+             )}
     def preparation_observer(step):
         record["preparation_steps"].append(copy.deepcopy(step))
     core["_preparation_observer"] = preparation_observer
@@ -797,6 +887,14 @@ def observe_core_agent_begin(event, run_context):
                 request["signature"] = _runner_signature(runner, kwargs.get("include_model", True), kwargs.get("provider"))
             except Exception:
                 request["signature_scope"] = "unavailable"
+            try:
+                zb_head = _runner_history_head_hash(runner)
+                if zb_head:
+                    state.setdefault("_token_cache_request_meta", {})[request["position"]] = {
+                        "zone_b_prefix_hash": zb_head,
+                    }
+            except Exception:
+                pass
             state["record"]["requests"].append(request)
             state["record"]["request_observation_available"] = True
             state["record"]["generation_state"] = "running"
@@ -814,6 +912,7 @@ def observe_core_agent_begin(event, run_context):
                             request.update(state="failed" if getattr(response, "role", None) == "err" else "returned",
                                            finished_at=_at(state), latency_ms=_seconds_ms(time.monotonic() - started), usage=_usage(response))
                             state["response_ids"].add(id(response))
+                            _emit_token_cache_observation(state, request, response=response, runner=runner)
                 except Exception:
                     pass
                 yield response
@@ -946,6 +1045,8 @@ def _observe_done(state, runner, response, *, failed=False):
     record["request_observation_complete"] = bool(record["request_observation_available"] and not record["tool_requery_observed"])
     record["usage_scope"] = ("provider_responses_partial" if record["tool_requery_observed"] else "provider_responses"
                              if record["request_observation_available"] else record["requests"][0]["measurement_basis"])
+    for req_entry in record.get("requests") or ():
+        _emit_token_cache_observation(state, req_entry, response=response if req_entry is record["requests"][-1] else None, runner=runner)
     _snapshot(state)
 
 
@@ -987,6 +1088,7 @@ def observe_core_stateless_request(
     ttft_ms=None,
     error=None,
     media=None,
+    task_kind: str = "background",
 ):
     """Record a stateless side-call (such as voice authoring repair) on the active turn."""
     state = _state(event)
@@ -1002,9 +1104,15 @@ def observe_core_stateless_request(
         try:
             candidate = get_model()
             if isinstance(candidate, str):
-                model = candidate
+                model = candidate.strip()
         except Exception:
             model = ""
+    if not model:
+        cfg_model = _value(config, "model", "")
+        if isinstance(cfg_model, str) and cfg_model.strip():
+            model = cfg_model.strip()
+    if not model and "/" in provider_id:
+        model = provider_id.rsplit("/", 1)[1].strip()
     raw_messages = []
     for message in messages or ():
         dump = getattr(message, "model_dump", None)
@@ -1035,6 +1143,16 @@ def observe_core_stateless_request(
         "signature_scope": signature_scope,
         "measurement_basis": "provider_response",
     }
+    if model and re.fullmatch(r"[\w .:/@+_-]{1,160}", model) and "://" not in model:
+        meta_model = model
+    else:
+        meta_model = ""
+    state.setdefault("_token_cache_request_meta", {})[entry["position"]] = {
+        "stateless": True,
+        "task_kind": task_kind or "background",
+        "zone_b_prefix_hash": _history_head_hash_for_messages(raw_messages),
+        **({"provider_model": meta_model} if meta_model else {}),
+    }
     if error is not None:
         entry["failure_code"] = type(error).__name__
     if media is not None:
@@ -1043,6 +1161,7 @@ def observe_core_stateless_request(
     record["request_observation_available"] = True
     if response is not None:
         state["response_ids"].add(id(response))
+    _emit_token_cache_observation(state, entry, response=response)
     if record.get("generation_finished_at") is not None:
         _snapshot(state)
 

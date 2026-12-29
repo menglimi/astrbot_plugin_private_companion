@@ -298,5 +298,28 @@ def _semantic_contract(target):
     return contract
 
 
+def sync_plugin_defaults() -> int:
+    """Sync ``plugin_defaults`` and matching ``plugin_rules`` defaults from ``_conf_schema.json``."""
+    schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+    defaults = {
+        f"{section}.{name}": field["default"]
+        for section, group in schema.items() if isinstance(group, dict) and group.get("type") == "object"
+        for name, field in group.get("items", {}).items() if isinstance(field, dict) and "default" in field
+    }
+    document = json.loads(DESTINATION.read_text(encoding="utf-8"))
+    for rule in document.get("plugin_rules", []):
+        target = rule.get("target")
+        if target in defaults and isinstance(rule.get("contract"), dict) and "default" in rule["contract"]:
+            rule["contract"]["default"] = defaults[target]
+    document["plugin_defaults"] = defaults
+    with DESTINATION.open("w", encoding="utf-8", newline="\n") as stream:
+        json.dump(document, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    return len(defaults)
+
+
 if __name__ == "__main__":
-    print(f"generated {generate()} rules in {DESTINATION.relative_to(ROOT)}")
+    if "--plugin-defaults-only" in sys.argv[1:]:
+        print(f"synced {sync_plugin_defaults()} plugin defaults in {DESTINATION.relative_to(ROOT)}")
+    else:
+        print(f"generated {generate()} rules in {DESTINATION.relative_to(ROOT)}")

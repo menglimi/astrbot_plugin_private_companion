@@ -187,22 +187,55 @@ def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> 
     )
 
 
-def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_bundle=None):
+def _bundle_explicit_sticker(turn_intent_bundle) -> bool:
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is None or not bundle.is_laya_bundle:
+        return False
+    if bundle.has_head("sticker_pref_signal") and bundle.sticker_pref_signal == "opt_out":
+        return False
+    if bundle.has_head("media_request") and bundle.media_request == "text_only":
+        return False
+    return bool(
+        (bundle.has_head("sticker_pref_signal") and bundle.sticker_pref_signal == "explicit_request")
+        or (bundle.has_head("media_request") and bundle.media_request == "sticker")
+    )
+
+
+def _prepared_read_only_reaction(prepared, event=None) -> bool:
+    decision = prepared.get("group_capability_decision") if isinstance(prepared, dict) else None
+    if decision is None and event is not None:
+        from .group_scope_resolver import get_frozen_group_decision
+        decision = get_frozen_group_decision(event)
+    return bool(decision is not None and not getattr(decision, "persist_in_group_directory", True))
+
+
+def prepare_reaction_turn(
+    semantic,
+    context,
+    original,
+    turn_id,
+    *,
+    turn_intent_bundle=None,
+    read_only: bool = False,
+):
     """Freeze eligibility before AstrBot selects its streaming mode."""
     if semantic is None or original is None:
         return False
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    try:
-        semantic.reaction_preferences.prepare_native(
-            context, turn_id, event_id=original.event_id, text=original.text, at=original.at,
-            defer_feedback=True, turn_intent_bundle=bundle,
-        )
-    except TypeError:
-        semantic.reaction_preferences.prepare_native(
-            context, turn_id, event_id=original.event_id,
-            text=original.text, at=original.at,
-        )
+    if not read_only:
+        try:
+            semantic.reaction_preferences.prepare_native(
+                context, turn_id, event_id=original.event_id, text=original.text, at=original.at,
+                defer_feedback=True, turn_intent_bundle=bundle,
+            )
+        except TypeError:
+            semantic.reaction_preferences.prepare_native(
+                context, turn_id, event_id=original.event_id,
+                text=original.text, at=original.at,
+            )
     if bundle is not None and bundle.is_laya_bundle:
+        if bundle.has_head("sticker_pref_signal") and bundle.sticker_pref_signal == "opt_out":
+            return False
         if bundle.has_head("media_request") and bundle.media_request == "text_only":
             return False
         explicit_sticker = (
@@ -212,6 +245,11 @@ def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_b
         if (not explicit_sticker and bundle.has_head("turn_posture")
                 and bundle.turn_posture in {"distressed", "hostile"}):
             return False
+        if read_only and explicit_sticker:
+            prefs = getattr(semantic, "reaction_preferences", None)
+            allowed_fn = getattr(prefs, "allowed", None)
+            allowed = True if not callable(allowed_fn) else bool(allowed_fn(context, turn_id))
+            return bool(semantic.reaction_capable(context) and allowed)
     return semantic.reaction_available(context, turn_id)
 
 
@@ -281,8 +319,8 @@ def _reaction_turn_note(
                 note += "\n语音标签与末尾 <pc_reaction_expression> 彼此独立，按各自格式输出。"
             else:
                 note += ('\n当本轮允许表情判定且启用语音时，两者彼此独立。完整格式示例：'
-                         '<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。'
-                         '<pc_reaction_expression>{"intent":"温柔道晚安，关心对方休息"}</pc_reaction_expression>。'
+                         '<pc_tts>分かった、あとで確認するよ</pc_tts>知道了，待会儿我看一下'
+                         '<pc_reaction_expression>{"intent":"轻松应答，表示已知晓"}</pc_reaction_expression>。'
                          '实际回复按本轮语境和角色语气生成，不照抄示例。')
         if allowed_slots and blocked_slots:
             note += (
@@ -307,6 +345,14 @@ def prefetch_core_reaction_inputs(prepared, semantic, turn_id):
         prefs = getattr(semantic, "reaction_preferences", None)
         allowed_fn = getattr(prefs, "allowed", None)
         allowed_override = bool(callable(allowed_fn) and allowed_fn(context, turn_id))
+        if (
+            allowed_override
+            and _prepared_read_only_reaction(prepared)
+            and _bundle_explicit_sticker(
+                prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+            )
+        ):
+            enabled = True
     return (capable, enabled, engine, allowed_override)
 
 
@@ -316,6 +362,8 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
         return
     prepared = core["prepared"]
     context = prepared["context"]
+    turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    explicit_request = _bundle_explicit_sticker(turn_bundle)
     if precomputed is not None:
         capable, enabled, engine, allowed_override = precomputed
     else:
@@ -326,11 +374,17 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
             getattr(app, "runtime", None), context, prepared=prepared, field="sticker_gate_engine",
         )
         allowed_override = None
+        if capable and not enabled and explicit_request and _prepared_read_only_reaction(prepared, event):
+            prefs = getattr(semantic, "reaction_preferences", None)
+            allowed_fn = getattr(prefs, "allowed", None)
+            allowed_override = True if not callable(allowed_fn) else bool(allowed_fn(context, turn_id))
+            if allowed_override:
+                enabled = True
     user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
     turn_gate = evaluate_sticker_turn_gate(
         user_text=user_text,
         laya_decision=prepared.get("laya_decision"),
-        turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
+        turn_intent_bundle=turn_bundle,
         engine=engine,
     )
     previous = core.get("_reaction_reply")
@@ -403,6 +457,7 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
     core["_reaction_reply"] = previous | {
         "semantic": semantic, "context": context, "turn_id": turn_id,
         "capable": capable, "enabled": enabled,
+        "explicit_request": explicit_request,
         "user_text": user_text,
         "multimodal_gate": turn_gate.to_dict(),
         "allowed_slots": tuple(allowed_mt_slots),
@@ -641,14 +696,23 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
                 prepared.get("event_ref", "unknown"), gate.reason, gate.tier, gate.engine,
             )
             return None
+        read_only_reaction = _prepared_read_only_reaction(prepared, event)
+        explicit_request = bool(
+            reaction.get("explicit_request") or _bundle_explicit_sticker(gate_turn_bundle)
+        )
         kwargs = {"review_reply": True} if reaction.get("review_reply") else {}
         search_fn = semantic.reactions.search_native
         try:
             params = inspect.signature(search_fn).parameters
-            if "gate_checked" in params or any(
+            has_var_kw = any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
+            )
+            if "gate_checked" in params or has_var_kw:
                 kwargs["gate_checked"] = True
+            if read_only_reaction and ("persist_offer" in params or has_var_kw):
+                kwargs["persist_offer"] = False
+            if explicit_request and ("explicit_request" in params or has_var_kw):
+                kwargs["explicit_request"] = True
         except (TypeError, ValueError):
             pass
         outer_timeout = _reaction_retrieval_timeout_seconds(settings, reaction_settings=reaction_cfg)
@@ -656,8 +720,21 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
             context, turn_id, "reply-attachment", reaction["intent"], **kwargs),
             timeout=outer_timeout)
         await authorize()
+        native_images_fn = semantic.reactions.native_images
+        native_images_kwargs = {}
+        if read_only_reaction:
+            try:
+                ni_params = inspect.signature(native_images_fn).parameters
+                if "verify_offer" in ni_params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in ni_params.values()
+                ):
+                    native_images_kwargs["verify_offer"] = False
+            except (TypeError, ValueError):
+                pass
         images = await asyncio.to_thread(
-            semantic.reactions.native_images, context, turn_id, "reply-attachment", payload
+            lambda: native_images_fn(
+                context, turn_id, "reply-attachment", payload, **native_images_kwargs
+            )
         )
         if not images:
             reaction["reason"] = "no_matching_image"
@@ -670,7 +747,7 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
         object.__setattr__(image, "_companion_v2_reaction_attachment", reaction)
         reaction.update(payload=payload, content_hash=original.descriptor.content_hash,
                         delivery_mode=delivery_mode, image_format=settings["reactions_image_format"],
-                        reason="prepared", dispatch_state="pending")
+                        reason="prepared", dispatch_state="pending", read_only=read_only_reaction)
         review = payload["items"][0].get("review", {})
         logger.info(
             "[CompanionV2][media] stage=retrieval event_ref=%s media=reaction state=prepared review=%s review_code=%s review_engine=%s",
@@ -990,7 +1067,7 @@ async def prepare_deferred_core_reaction_image(
                 )
             return None
         for key in ("attempted", "reason", "payload", "content_hash", "delivery_mode",
-                    "image_format", "dispatch_state"):
+                    "image_format", "dispatch_state", "read_only"):
             if key in prepared:
                 reaction[key] = prepared[key]
         if image is not None:
@@ -1038,7 +1115,8 @@ def observe_core_reaction_returned(event, message, *, submit):
     reaction["dispatch_state"] = "returned"
     semantic = reaction["semantic"]
     observed_at = semantic.app.now()
-    if callable(submit):
+    read_only = bool(reaction.get("read_only")) or _prepared_read_only_reaction(core.get("prepared"), event)
+    if callable(submit) and not read_only:
         submit(lambda: semantic.reactions.mark_reply_returned(
             reaction["context"], reaction["turn_id"], "reply-attachment", reaction["payload"],
             reaction["content_hash"], observed_at))

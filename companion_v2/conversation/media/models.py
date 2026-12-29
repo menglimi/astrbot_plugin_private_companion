@@ -12,6 +12,8 @@ from companion_v2.foundation.refs import SourceRef
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
+MAX_SOURCE_IMAGE_EDGE = 16384
+MAX_SOURCE_IMAGE_PIXELS = 40_000_000
 MAX_INPUT_IMAGES = 8
 # One image.edit call may bind this many current/saved references.  GPT image
 # models accept up to 16 input images; per-message intake stays bounded by
@@ -70,6 +72,227 @@ class CapturedImage:
 def fits_budget(images):
     return (len(images) <= MAX_TURN_IMAGES and sum(i.retained_bytes for i in images) <= MAX_TURN_BYTES
             and sum(i.rendered_count for i in images) <= MAX_TURN_FRAMES)
+
+
+def _image_has_transparency(image) -> bool:
+    return "A" in image.getbands() or "transparency" in image.info
+
+
+def _to_opaque_rgb(image, has_alpha: bool):
+    from PIL import Image
+
+    if not has_alpha:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+    canvas.paste(rgba, mask=rgba.getchannel("A"))
+    return canvas
+
+
+def _downscale_edges(current_edge: int, max_edge: int) -> tuple[int, ...]:
+    cap = min(current_edge - 1, max_edge)
+    if cap < 1:
+        return ()
+    if cap >= 960:
+        candidates = [edge for edge in (2048, 1600, 1280, 960, 640, 480, 320) if edge <= cap]
+        return tuple(candidates)
+    candidates = []
+    for ratio in (0.8, 0.64, 0.5, 0.35, 0.25):
+        edge = max(1, int(current_edge * ratio))
+        if edge <= cap and (not candidates or edge < candidates[-1]):
+            candidates.append(edge)
+    return tuple(candidates)
+
+
+def _encode_static_candidate(
+    image,
+    *,
+    has_alpha: bool,
+    allowed_mimes: frozenset[str],
+    max_bytes: int,
+    webp_qualities: tuple[int, ...],
+    jpeg_qualities: tuple[int, ...],
+) -> tuple[bytes, str, int, int, str] | None:
+    import io
+
+    if "image/webp" in allowed_mimes:
+        webp_source = image.convert("RGBA" if has_alpha else "RGB")
+        for quality in webp_qualities:
+            try:
+                buf = io.BytesIO()
+                webp_source.save(buf, format="WEBP", quality=quality, method=4)
+                data = buf.getvalue()
+                if data and len(data) <= max_bytes:
+                    return data, "image/webp", image.width, image.height, hashlib.sha256(data).hexdigest()
+            except Exception:
+                break
+    if "image/png" in allowed_mimes and (has_alpha or "image/jpeg" not in allowed_mimes):
+        try:
+            buf = io.BytesIO()
+            image.convert("RGBA" if has_alpha else "RGB").save(buf, format="PNG", optimize=True)
+            data = buf.getvalue()
+            if data and len(data) <= max_bytes:
+                return data, "image/png", image.width, image.height, hashlib.sha256(data).hexdigest()
+        except Exception:
+            pass
+    if "image/jpeg" in allowed_mimes:
+        rgb = _to_opaque_rgb(image, has_alpha)
+        for quality in jpeg_qualities:
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if data and len(data) <= max_bytes:
+                return data, "image/jpeg", image.width, image.height, hashlib.sha256(data).hexdigest()
+    if "image/gif" in allowed_mimes and not ({"image/webp", "image/png", "image/jpeg"} & set(allowed_mimes)):
+        try:
+            from PIL import Image
+
+            buf = io.BytesIO()
+            adaptive = getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1)
+            image.convert("P", palette=adaptive).save(buf, format="GIF")
+            data = buf.getvalue()
+            if data and len(data) <= max_bytes:
+                return data, "image/gif", image.width, image.height, hashlib.sha256(data).hexdigest()
+        except Exception:
+            pass
+    return None
+
+
+def fit_static_image_bytes(
+    raw: bytes,
+    mime_type: str,
+    width: int,
+    height: int,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    max_edge: int = 8192,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+    max_source_edge: int | None = None,
+    max_source_pixels: int | None = None,
+    allowed_mimes: frozenset[str] = MIME_TYPES,
+    error_code: str = "image_manifest_invalid",
+) -> tuple[bytes, str, int, int, str]:
+    """Fit a static image within byte, edge, pixel, and MIME budgets, quality-first."""
+    if (
+        type(raw) is not bytes
+        or not raw
+        or type(max_bytes) is not int
+        or max_bytes <= 0
+        or type(max_edge) is not int
+        or max_edge <= 0
+        or type(max_pixels) is not int
+        or max_pixels <= 0
+        or not allowed_mimes
+    ):
+        raise TaskError(error_code, "image bytes or target budget is invalid")
+    source_edge_cap = max(MAX_SOURCE_IMAGE_EDGE, max_edge) if max_source_edge is None else max_source_edge
+    source_pixels_cap = max(MAX_SOURCE_IMAGE_PIXELS, max_pixels) if max_source_pixels is None else max_source_pixels
+    if (
+        type(source_edge_cap) is not int
+        or source_edge_cap <= 0
+        or type(source_pixels_cap) is not int
+        or source_pixels_cap <= 0
+    ):
+        raise TaskError(error_code, "image source decode bounds are invalid")
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError as exc:
+        raise TaskError(error_code, "Pillow is required to inspect and fit static images") from exc
+    import io
+    import math
+    import warnings
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as img:
+                actual_mime = Image.MIME.get(img.format, "")
+                if not actual_mime:
+                    raise TaskError(error_code, "unable to identify image format")
+                if bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1) or 1) != 1:
+                    raise TaskError(error_code, "animated image cannot be converted as static")
+                header_w, header_h = img.size
+                if (
+                    type(header_w) is not int
+                    or type(header_h) is not int
+                    or header_w <= 0
+                    or header_h <= 0
+                    or max(header_w, header_h) > source_edge_cap
+                    or header_w * header_h > source_pixels_cap
+                ):
+                    raise TaskError(error_code, "image dimensions exceed safe decoding limits")
+                try:
+                    exif_orientation = int(img.getexif().get(0x0112, 1) or 1)
+                except Exception:
+                    exif_orientation = 1
+                if (
+                    actual_mime in allowed_mimes
+                    and exif_orientation == 1
+                    and 1 <= header_w <= max_edge
+                    and 1 <= header_h <= max_edge
+                    and header_w * header_h <= max_pixels
+                    and len(raw) <= max_bytes
+                ):
+                    with Image.open(io.BytesIO(raw)) as verified:
+                        verified.verify()
+                    img.load()
+                    return raw, actual_mime, header_w, header_h, hashlib.sha256(raw).hexdigest()
+                img.load()
+                transposed = ImageOps.exif_transpose(img)
+                has_alpha = _image_has_transparency(transposed) or _image_has_transparency(img)
+                normalized = transposed.convert("RGBA" if has_alpha else "RGB")
+                w, h = normalized.size
+                if max(w, h) > max_edge or w * h > max_pixels:
+                    scale = min(max_edge / max(w, h), math.sqrt(max_pixels / (w * h)))
+                    new_w = max(1, min(max_edge, int(w * scale)))
+                    new_h = max(1, min(max_edge, int(h * scale)))
+                    while new_w * new_h > max_pixels and max(new_w, new_h) > 1:
+                        if new_w >= new_h and new_w > 1:
+                            new_w -= 1
+                        elif new_h > 1:
+                            new_h -= 1
+                    working = normalized.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                else:
+                    working = normalized
+    except TaskError:
+        raise
+    except (
+        ValueError,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
+        raise TaskError(error_code, "unable to decode oversized image") from exc
+
+    encoded = _encode_static_candidate(
+        working,
+        has_alpha=has_alpha,
+        allowed_mimes=allowed_mimes,
+        max_bytes=max_bytes,
+        webp_qualities=(92, 85, 78),
+        jpeg_qualities=(92, 85, 78, 70),
+    )
+    if encoded is not None:
+        return encoded
+
+    for target_edge in _downscale_edges(max(working.width, working.height), max_edge):
+        scaled = working.copy()
+        scaled.thumbnail((target_edge, target_edge), Image.Resampling.LANCZOS)
+        if scaled.width * scaled.height > max_pixels:
+            continue
+        encoded = _encode_static_candidate(
+            scaled,
+            has_alpha=has_alpha,
+            allowed_mimes=allowed_mimes,
+            max_bytes=max_bytes,
+            webp_qualities=(85, 75),
+            jpeg_qualities=(85, 75),
+        )
+        if encoded is not None:
+            return encoded
+    raise TaskError(error_code, "image exceeds size budget even after downscaling")
 
 
 def check_manifest(images, *, allow_empty=False):

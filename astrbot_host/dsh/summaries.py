@@ -38,6 +38,7 @@ async def model_json(service, system, payload):
         provider,
         prompt=json.dumps(payload, ensure_ascii=False), system_prompt=system,
         contexts=[], max_tokens=1200,
+        controller=getattr(getattr(service, "plugin", None), "staging", None),
         config=getattr(getattr(service, "plugin", None), "config", None),
     ), timeout=45)
     if getattr(response, "tools_call_name", None):

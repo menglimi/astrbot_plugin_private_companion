@@ -17,7 +17,11 @@ import weakref
 from astrbot.core.message.components import Node, Plain, Record
 from astrbot.core.message.message_event_result import MessageChain
 
-from companion_v2.conversation.segmentation import SegmentationPolicy, part_gap_seconds
+from companion_v2.conversation.segmentation import (
+    TRAILING_BUBBLE_COMMA_CHARS,
+    SegmentationPolicy,
+    part_gap_seconds,
+)
 from companion_v2.conversation.segment_control import (
     LLM_SEGMENT_MARKER,
     control_token_ranges,
@@ -67,6 +71,7 @@ from .core_reply_presentation import (
 from .core_reply_steering import (
     SteeringInterruptedError,
     claim_steering_first_bubble,
+    evaluate_post_gen_freshness_gate,
     get_steering_handle,
     is_steering_aborted,
     iter_stream_with_steering,
@@ -97,6 +102,10 @@ PRIVATE_PROMPT = (
 
 
 def segmentation_instruction(event, request=None):
+    from .group_scope_resolver import get_frozen_group_decision
+    decision = get_frozen_group_decision(event)
+    if decision is not None and not decision.allow_segmentation:
+        return ""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     segment = (core.get("_reply_segmentation") or core.get("_group_segmentation")
                if isinstance(core, dict) else None)
@@ -1165,6 +1174,179 @@ async def _part_pacing(event, core, state, part):
     yield
 
 
+def _is_group_turn_directly_addressed(prepared: Mapping[str, Any] | None) -> bool:
+    if not isinstance(prepared, Mapping):
+        return True
+    trigger = prepared.get("group_trigger")
+    if isinstance(trigger, Mapping):
+        if trigger.get("mentioned") or trigger.get("quoted_bot") or trigger.get("native_wakeup"):
+            return True
+    admission = prepared.get("group_admission")
+    if isinstance(admission, Mapping):
+        reason = str(admission.get("reason") or "").strip().lower()
+        if reason in {"mention", "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}:
+            return True
+    return False
+
+
+def _collect_new_group_messages_for_freshness(event, prepared: Mapping[str, Any], core: Mapping[str, Any]) -> tuple[list[Any], float]:
+    """Collect live new human group messages arrived since turn start + generation elapsed seconds."""
+    import time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    from .core_reply_outbound import (
+        GROUP_INBOUND_MONOTONIC_EXTRA,
+        GROUP_INBOUND_SEQ_EXTRA,
+        _group_scroll_key,
+        group_scroll_distance_tracker,
+    )
+
+    explicit_new = core.get("_post_gen_new_group_messages") or prepared.get("freshness_new_messages")
+    new_msgs: list[Any] = list(explicit_new) if isinstance(explicit_new, (list, tuple)) else []
+    getter = getattr(event, "get_extra", None)
+    inbound_seq = (
+        prepared.get("group_inbound_seq")
+        if type(prepared.get("group_inbound_seq")) is int
+        else (getter(GROUP_INBOUND_SEQ_EXTRA) if callable(getter) else None)
+    )
+    if not new_msgs and type(inbound_seq) is int and inbound_seq > 0:
+        scroll_key = _group_scroll_key(event, prepared)
+        if scroll_key:
+            new_msgs = group_scroll_distance_tracker().new_human_messages_since(
+                scroll_key,
+                inbound_seq=inbound_seq,
+                limit=8,
+            )
+
+    explicit_elapsed = core.get("_post_gen_elapsed_seconds")
+    if isinstance(explicit_elapsed, (int, float)) and not isinstance(explicit_elapsed, bool):
+        elapsed = max(0.0, float(explicit_elapsed))
+    else:
+        started_mono = core.get("_turn_started_monotonic")
+        if not isinstance(started_mono, (int, float)):
+            started_mono = getter(GROUP_INBOUND_MONOTONIC_EXTRA) if callable(getter) else None
+        if isinstance(started_mono, (int, float)):
+            elapsed = max(0.0, _time.monotonic() - float(started_mono))
+        else:
+            native = prepared.get("native_input")
+            received_at = getattr(native, "at", None)
+            if isinstance(received_at, _dt) and received_at.tzinfo is not None:
+                elapsed = max(0.0, (_dt.now(_tz.utc) - received_at).total_seconds())
+            else:
+                elapsed = 0.0
+    return new_msgs, elapsed
+
+
+def _resolve_freshness_laya_evaluator(prepared: Mapping[str, Any], core: Mapping[str, Any]):
+    evaluator = core.get("_freshness_laya_evaluator") or prepared.get("freshness_laya_evaluator")
+    if callable(evaluator):
+        return evaluator
+    decision_service = prepared.get("_laya_bundle_service")
+    app = core.get("application") or prepared.get("application")
+    if decision_service is None and app is not None:
+        decision_service = getattr(app, "decision", None)
+    if decision_service is None and app is not None:
+        tools = getattr(app, "tools", None)
+        decision_service = getattr(tools, "decision", None)
+    if decision_service is None and app is not None:
+        resolver = getattr(app, "laya_decision_resolver", None)
+        if callable(resolver):
+            try:
+                decision_service = resolver(prepared.get("context"))
+            except Exception:
+                decision_service = None
+    if decision_service is not None:
+        classify_fn = getattr(decision_service, "classify_questions", None)
+        if callable(classify_fn):
+            async def _classify_freshness(state_json: str, questions: dict[str, Any]):
+                return await classify_fn(
+                    state_json,
+                    questions,
+                    logical_source="post_gen_freshness_gate",
+                )
+
+            _classify_freshness._laya_service = decision_service  # type: ignore[attr-defined]
+            return _classify_freshness
+    return None
+
+
+async def run_post_gen_freshness_gate_for_event(
+    event,
+    draft_reply: str,
+    *,
+    core: dict[str, Any] | None = None,
+    prepared: Mapping[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+) -> bool:
+    """Run ``evaluate_post_gen_freshness_gate`` pre-TTS & pre-bubble-1; return True to keep sending.
+
+    When the gate rejects a stale draft, marks ``silent_suppressed=True``, cancels any
+    pending voice prefetch, and ensures 0 text AND 0 voice are emitted.
+    """
+    active_core = core if isinstance(core, dict) else (
+        event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    )
+    if not isinstance(active_core, dict):
+        return True
+    if active_core.get("_post_gen_freshness_checked"):
+        return not bool(active_core.get("post_gen_freshness_discarded"))
+    active_prepared = prepared if isinstance(prepared, Mapping) else active_core.get("prepared")
+    if not isinstance(active_prepared, Mapping) or active_prepared.get("channel") != "group":
+        return True
+    pres = active_prepared.get("presentation_settings")
+    pres = pres if isinstance(pres, Mapping) else {}
+    enabled = bool(pres.get("group_post_gen_freshness_gate_enabled", False))
+    if not enabled or _is_group_turn_directly_addressed(active_prepared):
+        return True
+    seg_state = state if isinstance(state, dict) else (
+        active_core.get("_reply_segmentation") or active_core.get("_group_segmentation")
+    )
+    first_emitted = bool(isinstance(seg_state, Mapping) and int(seg_state.get("sent") or 0) > 0)
+    new_msgs, elapsed = _collect_new_group_messages_for_freshness(event, active_prepared, active_core)
+    evaluator = _resolve_freshness_laya_evaluator(active_prepared, active_core)
+    trigger_text = str(
+        active_prepared.get("text")
+        or getattr(active_prepared.get("native_input"), "text", "")
+        or getattr(event, "message_str", "")
+        or ""
+    )
+    decision = await evaluate_post_gen_freshness_gate(
+        draft_reply=draft_reply,
+        new_group_messages=new_msgs,
+        generation_elapsed_seconds=elapsed,
+        enabled=True,
+        scope_kind="group",
+        first_bubble_emitted=first_emitted,
+        trigger_text=trigger_text,
+        laya_evaluator=evaluator,
+        state=active_core,
+    )
+    active_core["_post_gen_freshness_checked"] = True
+    active_core["_post_gen_freshness_decision"] = decision
+    if not decision.keep:
+        active_core["silent_suppressed"] = True
+        active_core["post_gen_freshness_discarded"] = True
+        if isinstance(seg_state, dict):
+            seg_state["stopped"] = True
+        try:
+            await cancel_core_voice_segment_prefetch(active_core)
+        except Exception:
+            pass
+        rich_task = active_core.get("_rich_send_plan_task")
+        if rich_task is not None and callable(getattr(rich_task, "done", None)) and not rich_task.done():
+            try:
+                rich_task.cancel()
+            except Exception:
+                pass
+        logger.info(
+            "[CompanionV2] 群聊发前时效新鲜度复核丢弃过时草稿 reason=%s new_msgs=%d elapsed=%.1fs",
+            decision.reason,
+            len(new_msgs),
+            elapsed,
+        )
+        return False
+    return True
+
+
 async def _send_part(event, state, part, args=(), kwargs=None):
     from .core_reply import private_reply_interrupted
 
@@ -1173,6 +1355,14 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         if core.get("silent_suppressed"):
             state["stopped"] = True
         return None
+    if int(state.get("sent") or 0) == 0:
+        draft_text = part if isinstance(part, str) else sent_core_text(part)
+        if not await run_post_gen_freshness_gate_for_event(event, draft_text, core=core, state=state):
+            state["stopped"] = True
+            return None
+        if core.get("_rich_send_plan_task") is not None and core.get("_rich_send_plan") is None:
+            from .core_reply_outbound import await_core_reply_rich_send_plan
+            await await_core_reply_rich_send_plan(event, core=core)
     try:
         from .core_reply import _message_has_media
         async with _part_pacing(event, core, state, part):
@@ -1240,7 +1430,10 @@ async def _send_part(event, state, part, args=(), kwargs=None):
 
 
 def activate_core_reply_segmentation(event):
+    from .core_reply import _is_core_reply_result, is_core_reply_delivery_closed
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not _is_core_reply_result(event) or is_core_reply_delivery_closed(event):
+        return
     state = (core.get("_reply_segmentation") or core.get("_group_segmentation")
              if isinstance(core, dict) else None)
     if state:
@@ -1344,6 +1537,19 @@ def core_stream_requires_buffering(event):
         from .core_reply_reaction_delivery import reaction_delivery_mode
         if reaction_delivery_mode(reaction) == "separate_before":
             return True
+    # Unmentioned group first-bubble pre-TTS buffer: hold draft until freshness gate
+    # & voluntary silence checks complete so stale/silent drafts emit 0 text AND 0 voice.
+    # Mentioned/quoted replies bypass buffering for snappy low-TTFB responsiveness.
+    pres = prepared.get("presentation_settings")
+    pres = pres if isinstance(pres, Mapping) else {}
+    from companion_v2.conversation.group_view_rhythm import should_buffer_unmentioned_group_first_bubble
+    if should_buffer_unmentioned_group_first_bubble(
+        channel=str(prepared.get("channel") or ""),
+        freshness_gate_enabled=bool(pres.get("group_post_gen_freshness_gate_enabled", False)),
+        voluntary_silence_enabled=bool(pres.get("group_voluntary_silence_enabled", False)),
+        is_directly_addressed=_is_group_turn_directly_addressed(prepared),
+    ):
+        return True
     return False
 
 
@@ -1525,11 +1731,20 @@ class _StreamingVoiceProtocolFilter:
         self._visible_len = 0
         self._voice_open: dict | None = None
         self._voice_spans: list[tuple[int, str, str, bool]] = []
+        self._voice_span_targets: list[dict | None] = []
+        self._voice_span_block_seqs: list[int] = []
+        self._target_block_seq = 0
+        self._block_end_offsets: dict[int, int] = {}
         self._voice_singing = False
         self._pending_fallback: dict | None = None
         self._restatement: VoiceRestatementFilter | None = None
         self._translation_echo: TranslationEchoFilter | None = None
         self._target_start = 0
+        self._published_floor = 0
+        self._last_span_visible_floor = 0
+        self._prev_span_had_following_translation = False
+        self._suppressed_span_indices: set[int] = set()
+        self._floor_clamped_span_indices: set[int] = set()
         self._code_fence: tuple[str, int] | None = None
         self._at_line_start = True
         self._fence_line_buf = ""
@@ -1552,6 +1767,19 @@ class _StreamingVoiceProtocolFilter:
     def voice_singing(self) -> bool:
         return bool(self._voice_singing or (self._voice_open and self._voice_open.get("singing")))
 
+    @property
+    def suppressed_voice_span_indices(self) -> frozenset[int]:
+        return frozenset(self._suppressed_span_indices)
+
+    @property
+    def floor_clamped_voice_span_indices(self) -> frozenset[int]:
+        return frozenset(self._floor_clamped_span_indices)
+
+    def advance_published_floor(self, offset: int) -> None:
+        """Advance the minimum visible offset available for late bare-tag anchoring."""
+        if isinstance(offset, int) and offset > self._published_floor:
+            self._published_floor = min(offset, self._visible_len)
+
     def voice_spans(self):
         spans = list(self._voice_spans)
         if self._voice_open is not None:
@@ -1565,6 +1793,25 @@ class _StreamingVoiceProtocolFilter:
                     self._voice_open["singing"],
                 ))
         return tuple(spans)
+
+    def voice_span_targets(self) -> tuple[dict | None, ...]:
+        targets = list(self._voice_span_targets)
+        if self._voice_open is not None:
+            spoken = "".join(self._voice_open["chunks"])
+            if spoken.strip():
+                targets.append(self._voice_open.get("reply_target"))
+        return tuple(targets)
+
+    def voice_span_block_seqs(self) -> tuple[int, ...]:
+        seqs = list(self._voice_span_block_seqs)
+        if self._voice_open is not None:
+            spoken = "".join(self._voice_open["chunks"])
+            if spoken.strip():
+                seqs.append(int(self._voice_open.get("block_seq", self._target_block_seq)))
+        return tuple(seqs)
+
+    def block_end_offsets(self) -> dict[int, int]:
+        return dict(self._block_end_offsets)
 
     def _emit_visible(self, out: list[str], text: str) -> None:
         if not text:
@@ -1656,6 +1903,7 @@ class _StreamingVoiceProtocolFilter:
             text = echo.feed(text, final=end_translation)
             if echo.rewind:
                 self._anchor_span(len(self._voice_spans) - 1, self._visible_len - echo.rewind)
+                self._prev_span_had_following_translation = False
             if end_translation or echo.rewind:
                 self._translation_echo = None
         if not text:
@@ -1724,21 +1972,64 @@ class _StreamingVoiceProtocolFilter:
             before = ""
             if not index or self._voice_spans[index - 1][0] < self._target_start:
                 before = self.visible_text[self._target_start:]
+            elif not self._prev_span_had_following_translation:
+                before = self.visible_text[max(self._target_start, self._last_span_visible_floor):]
             if not self._voice_spans[index][3]:
                 self._translation_echo = TranslationEchoFilter(before)
+            self._last_span_visible_floor = self._visible_len
+            self._prev_span_had_following_translation = True
             self._emit_body(out, post.lstrip(" \t"))
             return
         if force or marker_pos >= 0 or has_kana or len(post.strip()) >= 16:
             self._pending_fallback = None
             self._flush_body(out, eof=force)
-            fallback = visible_speech(pending["raw"]).strip()
-            if fallback:
-                self._anchor_span(pending["span_index"], self._visible_len)
-                self._emit_visible(out, fallback)
-                if post and not self._voice_spans[pending["span_index"]][3]:
-                    self._restatement = VoiceRestatementFilter(pending["raw"])
-            if post:
-                self._emit_body(out, post, end_translation=force)
+            # In foreign_text_mode == "translation", never leak raw untranslated
+            # foreign <pc_tts> text as the visible Chinese bubble. Keep the authored
+            # voice span anchored cleanly (preferring unclaimed preceding Chinese
+            # prose) and forward any explicit post-tag text outside the wrapper.
+            index = pending["span_index"]
+            if not index or self._voice_spans[index - 1][0] < self._target_start:
+                orig_floor = self._target_start
+                prev_following = False
+            else:
+                orig_floor = max(self._target_start, self._last_span_visible_floor)
+                prev_following = self._prev_span_had_following_translation
+            floor = max(orig_floor, self._published_floor)
+            floor_clamped = (
+                floor > orig_floor
+                and LLM_SEGMENT_MARKER not in self.visible_text[orig_floor:self._visible_len]
+            )
+            before = self.visible_text[floor:]
+            anchor_off = self._visible_len
+            preceding = None
+            if before:
+                from companion_v2.conversation.voice_reply import _preceding_chinese_anchor
+
+                speech_for_anchor = wrap_authored_speech(pending["raw"], lang=pending.get("lang"))
+                preceding = _preceding_chinese_anchor(
+                    before,
+                    speech_for_anchor,
+                    prev_was_following_translation=prev_following,
+                )
+                if preceding is not None:
+                    anchor_off = floor + preceding
+            cleaned_post = post.lstrip(" \t") if post else ""
+            if preceding is None and cleaned_post:
+                lead_len = len(cleaned_post) - len(cleaned_post.lstrip())
+                rest_after_ws = cleaned_post[lead_len:]
+                if lead_len > 0 and rest_after_ws and not rest_after_ws.startswith(LLM_SEGMENT_MARKER):
+                    self._emit_body(out, cleaned_post[:lead_len], end_translation=False)
+                    anchor_off = self._visible_len
+                    cleaned_post = rest_after_ws
+            self._anchor_span(index, anchor_off)
+            if preceding is None:
+                self._suppressed_span_indices.add(index)
+            if floor_clamped:
+                self._floor_clamped_span_indices.add(index)
+            self._last_span_visible_floor = self._visible_len
+            self._prev_span_had_following_translation = False
+            if cleaned_post:
+                self._emit_body(out, cleaned_post, end_translation=force)
 
     def _anchor_span(self, span_index: int, offset: int) -> None:
         if 0 <= span_index < len(self._voice_spans):
@@ -1769,6 +2060,8 @@ class _StreamingVoiceProtocolFilter:
             span_index = len(self._voice_spans)
             spoken_out = wrap_authored_speech(spoken, lang=lang, cue=active.get("cue"))
             self._voice_spans.append((active["start"], spoken_out, lang, singing))
+            self._voice_span_targets.append(active.get("reply_target"))
+            self._voice_span_block_seqs.append(int(active.get("block_seq", self._target_block_seq)))
             if singing:
                 self._voice_singing = True
             if self._translate:
@@ -1778,14 +2071,20 @@ class _StreamingVoiceProtocolFilter:
                         self._emit_visible(out, spoken_vis)
                         if not at_eof and not singing:
                             self._restatement = VoiceRestatementFilter(spoken)
+                    self._last_span_visible_floor = self._visible_len
+                    self._prev_span_had_following_translation = False
                 else:
                     self._pending_fallback = {
                         "span_index": span_index,
                         "raw": spoken,
+                        "lang": lang,
                         "post": "",
                     }
-            elif spoken_vis and not at_eof and not singing:
-                self._restatement = VoiceRestatementFilter(spoken)
+            else:
+                self._last_span_visible_floor = self._visible_len
+                self._prev_span_had_following_translation = False
+                if spoken_vis and not at_eof and not singing:
+                    self._restatement = VoiceRestatementFilter(spoken)
 
     def _consume_inner_output(self, chunk: str, out: list[str]) -> None:
         if not chunk:
@@ -1809,13 +2108,19 @@ class _StreamingVoiceProtocolFilter:
                 self._resolve_pending_fallback(out, force=True)
                 self._flush_body(out)
                 self._target_start = self._visible_len
+                self._last_span_visible_floor = self._visible_len
+                self._prev_span_had_following_translation = False
                 if is_close:
+                    self._block_end_offsets[self._target_block_seq] = self._visible_len
                     self._reply_target_open = None
+                    self._target_block_seq += 1
                     if self._active_events is not None:
                         self._active_events.append(("target_close", None))
                 elif not is_self:
+                    self._block_end_offsets[self._target_block_seq] = self._visible_len
                     parsed_attrs = parse_reply_target_attrs(attrs)
                     self._reply_target_open = parsed_attrs
+                    self._target_block_seq += 1
                     if self._active_events is not None:
                         self._active_events.append(("target_open", parsed_attrs))
                 pos = match.end()
@@ -1832,6 +2137,12 @@ class _StreamingVoiceProtocolFilter:
                     "lang": cue.lang,
                     "cue": cue,
                     "singing": bool(_STREAM_STYLE_SING_RE.search(attrs)),
+                    "block_seq": self._target_block_seq,
+                    "reply_target": (
+                        dict(self._reply_target_open)
+                        if isinstance(self._reply_target_open, Mapping)
+                        else None
+                    ),
                     "chunks": [],
                     "stripper": (
                         None
@@ -1901,6 +2212,8 @@ class _StreamingVoiceProtocolFilter:
         self._flush_fence_buf(out, eof=False)
         self._flush_body_stripper(out)
         self._target_start = self._visible_len
+        self._last_span_visible_floor = self._visible_len
+        self._prev_span_had_following_translation = False
         return "".join(out)
 
     def flush_segment_routed(self) -> list[tuple[str, Any]]:
@@ -1927,8 +2240,10 @@ class _StreamingVoiceProtocolFilter:
         self._active_events = events
         try:
             self.finish()
+            self._block_end_offsets[self._target_block_seq] = self._visible_len
             if self._reply_target_open is not None:
                 self._reply_target_open = None
+                self._target_block_seq += 1
                 events.append(("target_close", None))
         finally:
             self._active_events = None
@@ -1966,6 +2281,397 @@ def _whole_spans_need_language_repair(spans, policy) -> bool:
             if detected and detected != policy.language:
                 return True
     return False
+
+
+def _resolve_stream_voice_runtime(core: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Resolve ``{renderer, delivery}`` side-effect-free for post-text voice dispatch."""
+    existing = core.get("_voice_async_runtime")
+    if isinstance(existing, Mapping) and callable(existing.get("renderer")):
+        return existing
+    resolver = core.get("voice_runtime_resolver")
+    if callable(resolver):
+        try:
+            resolved = resolver()
+        except Exception:
+            resolved = None
+        if isinstance(resolved, Mapping) and callable(resolved.get("renderer")):
+            if isinstance(core, dict):
+                core["_voice_async_runtime"] = dict(resolved)
+            return resolved
+    return existing if isinstance(existing, Mapping) else None
+
+
+def _select_voice_only_fallback_span_indices(
+    spans,
+    policy,
+    *,
+    sent_any_text: bool = False,
+    suppressed_indices=None,
+    used_indices=None,
+    published_final_bubble: bool = False,
+    diagnostics=None,
+    visible_text: str = "",
+    floor_clamped_indices=None,
+    authored_cursor: int = 0,
+    first_delivered_slot: str = "",
+    last_delivered_slot: str = "",
+    first_active_slot: str = "",
+    last_active_slot: str = "",
+    span_slots=(),
+    span_block_seqs=(),
+    first_published_block_seq: int = -1,
+    last_published_block_seq: int = -1,
+    last_published_span_indices=(),
+    first_bubble_end_offset: int = 0,
+    last_bubble_start_offset: int = -1,
+    delivered_bubble_count: int = 0,
+) -> tuple[int, ...]:
+    """Select span indices for voice-only fallback delivery respecting ``segment_mode``."""
+    if not spans or not isinstance(policy, VoiceReplyPolicy):
+        return ()
+    if not sent_any_text:
+        if len(spans) <= 1:
+            return tuple(range(len(spans)))
+        if policy.segment_mode == "first":
+            owner0 = span_slots[0] if span_slots else ""
+            block0 = span_block_seqs[0] if span_block_seqs else -1
+            off0 = spans[0][0] if isinstance(spans[0], tuple) else 0
+            grouped = [0]
+            for idx in range(1, len(spans)):
+                if span_slots and idx < len(span_slots) and span_slots[idx] != owner0:
+                    break
+                if (
+                    block0 >= 0
+                    and span_block_seqs
+                    and idx < len(span_block_seqs)
+                    and span_block_seqs[idx] != block0
+                ):
+                    break
+                sp_off = spans[idx][0] if isinstance(spans[idx], tuple) else off0
+                if (
+                    isinstance(visible_text, str)
+                    and off0 <= sp_off
+                    and LLM_SEGMENT_MARKER in visible_text[off0:sp_off]
+                ):
+                    break
+                grouped.append(idx)
+            return tuple(grouped)
+        if policy.segment_mode == "last":
+            last_idx = len(spans) - 1
+            owner_last = span_slots[last_idx] if last_idx < len(span_slots) else ""
+            block_last = (
+                span_block_seqs[last_idx]
+                if span_block_seqs and last_idx < len(span_block_seqs)
+                else -1
+            )
+            off_last = (
+                spans[last_idx][0]
+                if isinstance(spans[last_idx], tuple)
+                else len(visible_text)
+            )
+            grouped = [last_idx]
+            for idx in range(last_idx - 1, -1, -1):
+                if span_slots and idx < len(span_slots) and span_slots[idx] != owner_last:
+                    break
+                if (
+                    block_last >= 0
+                    and span_block_seqs
+                    and idx < len(span_block_seqs)
+                    and span_block_seqs[idx] != block_last
+                ):
+                    break
+                sp_off = spans[idx][0] if isinstance(spans[idx], tuple) else off_last
+                if (
+                    isinstance(visible_text, str)
+                    and sp_off <= off_last
+                    and LLM_SEGMENT_MARKER in visible_text[sp_off:off_last]
+                ):
+                    break
+                grouped.append(idx)
+            grouped.reverse()
+            return tuple(grouped)
+        return tuple(range(len(spans)))
+    suppressed = set(suppressed_indices or ())
+    used = set(used_indices or ())
+    floor_clamped = set(floor_clamped_indices or ())
+    # Also treat non-recalled spans whose anchor fell behind the published cursor
+    # without being claimed as fallback-eligible defense-in-depth.
+    eligible = set(suppressed)
+    if authored_cursor > 0:
+        for idx, sp in enumerate(spans):
+            if idx not in used:
+                offset = sp[0] if isinstance(sp, tuple) else 0
+                if offset < authored_cursor:
+                    eligible.add(idx)
+    unclaimed = tuple(
+        idx
+        for idx in range(len(spans))
+        if idx in eligible and idx not in used
+    )
+    dispatched_states = {"ready", "multimodal_gate_suppressed", "cooldown", "synthesis_failed"}
+    already_handled = any(
+        isinstance(item, Mapping) and item.get("state") in dispatched_states
+        for item in (diagnostics or ())
+    )
+    if policy.segment_mode == "each":
+        return unclaimed
+    if policy.segment_mode == "last":
+        last_idx = len(spans) - 1
+        effective_last_slot = last_active_slot or last_delivered_slot
+        last_span_block = (
+            span_block_seqs[last_idx]
+            if span_block_seqs and last_idx < len(span_block_seqs)
+            else -1
+        )
+        if not already_handled:
+            if last_idx in eligible and last_idx not in used:
+                last_owner = span_slots[last_idx] if last_idx < len(span_slots) else ""
+                slot_ok = (
+                    (not effective_last_slot)
+                    or (not span_slots)
+                    or (last_owner == effective_last_slot)
+                )
+                earlier_block = (
+                    last_span_block >= 0
+                    and last_published_block_seq >= 0
+                    and last_span_block < last_published_block_seq
+                )
+                if slot_ok and not earlier_block:
+                    is_voice_only_final_block = bool(
+                        (
+                            last_span_block >= 0
+                            and last_published_block_seq >= 0
+                            and last_span_block > last_published_block_seq
+                        )
+                        or (effective_last_slot and last_delivered_slot != effective_last_slot)
+                    )
+                    last_offset = (
+                        spans[last_idx][0]
+                        if isinstance(spans[last_idx], tuple)
+                        else len(visible_text)
+                    )
+                    tail_after = visible_text[last_offset:] if isinstance(visible_text, str) else ""
+                    tail_visible = tail_after.replace(LLM_SEGMENT_MARKER, "").strip()
+                    has_bubble_after_marker = (
+                        LLM_SEGMENT_MARKER in tail_after
+                        and bool(
+                            tail_after.split(LLM_SEGMENT_MARKER, 1)[1]
+                            .replace(LLM_SEGMENT_MARKER, "")
+                            .strip()
+                        )
+                    )
+                    within_or_after_last_bubble = (
+                        last_bubble_start_offset < 0 or last_offset >= last_bubble_start_offset
+                    )
+                    if is_voice_only_final_block or (
+                        within_or_after_last_bubble
+                        and (not tail_visible or not has_bubble_after_marker)
+                    ):
+                        same_bubble: list[int] = []
+                        if (
+                            not published_final_bubble
+                            and not is_voice_only_final_block
+                            and last_published_span_indices
+                            and (
+                                last_bubble_start_offset < 0
+                                or LLM_SEGMENT_MARKER not in (
+                                    visible_text[last_bubble_start_offset:last_offset]
+                                    if isinstance(visible_text, str)
+                                    else ""
+                                )
+                            )
+                        ):
+                            for i in sorted(set(last_published_span_indices)):
+                                if not (0 <= i < len(spans)):
+                                    continue
+                                if (
+                                    effective_last_slot
+                                    and span_slots
+                                    and not (i < len(span_slots) and span_slots[i] == effective_last_slot)
+                                ):
+                                    continue
+                                if (
+                                    last_span_block >= 0
+                                    and span_block_seqs
+                                    and i < len(span_block_seqs)
+                                    and span_block_seqs[i] != last_span_block
+                                ):
+                                    continue
+                                same_bubble.append(i)
+                        # Include all same-slot/same-block/same-bubble eligible unclaimed spans
+                        # up to last_idx so 2+ trailing bare spans in the final bubble are not dropped.
+                        for idx in range(last_idx + 1):
+                            if idx != last_idx and not (idx in eligible and idx not in used):
+                                continue
+                            if (
+                                effective_last_slot
+                                and span_slots
+                                and not (idx < len(span_slots) and span_slots[idx] == effective_last_slot)
+                            ):
+                                continue
+                            if (
+                                last_span_block >= 0
+                                and span_block_seqs
+                                and idx < len(span_block_seqs)
+                                and span_block_seqs[idx] != last_span_block
+                            ):
+                                continue
+                            sp_off = spans[idx][0] if isinstance(spans[idx], tuple) else last_offset
+                            if (
+                                not is_voice_only_final_block
+                                and last_bubble_start_offset >= 0
+                                and sp_off < last_bubble_start_offset
+                            ):
+                                continue
+                            if (
+                                isinstance(visible_text, str)
+                                and sp_off <= last_offset
+                                and LLM_SEGMENT_MARKER in visible_text[sp_off:last_offset]
+                            ):
+                                continue
+                            same_bubble.append(idx)
+                        if last_idx not in same_bubble:
+                            same_bubble.append(last_idx)
+                        return tuple(sorted(set(same_bubble)))
+            elif not published_final_bubble and last_idx in set(last_published_span_indices or ()):
+                last_owner = span_slots[last_idx] if last_idx < len(span_slots) else ""
+                earlier_block = (
+                    last_span_block >= 0
+                    and last_published_block_seq >= 0
+                    and last_span_block < last_published_block_seq
+                )
+                if not earlier_block and (
+                    (not effective_last_slot) or (not span_slots) or (last_owner == effective_last_slot)
+                ):
+                    return tuple(
+                        i
+                        for i in sorted(set(last_published_span_indices))
+                        if 0 <= i < len(spans)
+                        and (
+                            not effective_last_slot
+                            or not span_slots
+                            or (i < len(span_slots) and span_slots[i] == effective_last_slot)
+                        )
+                        and (
+                            last_span_block < 0
+                            or not span_block_seqs
+                            or i >= len(span_block_seqs)
+                            or span_block_seqs[i] == last_span_block
+                        )
+                    )
+        return ()
+    if policy.segment_mode == "first":
+        effective_first_slot = first_active_slot or first_delivered_slot
+        first_span_block = span_block_seqs[0] if span_block_seqs else -1
+        if not already_handled:
+            first_owner = span_slots[0] if span_slots else ""
+            slot_ok = (
+                (not effective_first_slot)
+                or (not span_slots)
+                or (first_owner == effective_first_slot)
+            )
+            later_block = (
+                first_span_block >= 0
+                and first_published_block_seq >= 0
+                and first_span_block > first_published_block_seq
+            )
+            if not slot_ok or later_block:
+                return ()
+            is_voice_only_first_block = bool(
+                (
+                    first_span_block >= 0
+                    and first_published_block_seq >= 0
+                    and first_span_block < first_published_block_seq
+                )
+                or (effective_first_slot and first_delivered_slot != effective_first_slot)
+            )
+            first_offset = spans[0][0] if isinstance(spans[0], tuple) else 0
+            head_before = visible_text[:first_offset] if isinstance(visible_text, str) else ""
+
+            def _collect_first_bubble_spans() -> tuple[int, ...]:
+                grouped = [0]
+                for idx in range(1, len(spans)):
+                    if not (idx in eligible and idx not in used):
+                        continue
+                    if (
+                        effective_first_slot
+                        and span_slots
+                        and not (idx < len(span_slots) and span_slots[idx] == effective_first_slot)
+                    ):
+                        break
+                    if (
+                        first_span_block >= 0
+                        and span_block_seqs
+                        and idx < len(span_block_seqs)
+                        and span_block_seqs[idx] != first_span_block
+                    ):
+                        break
+                    sp_off = spans[idx][0] if isinstance(spans[idx], tuple) else first_offset
+                    if (
+                        isinstance(visible_text, str)
+                        and first_offset <= sp_off
+                        and LLM_SEGMENT_MARKER in visible_text[first_offset:sp_off]
+                    ):
+                        break
+                    if (
+                        not is_voice_only_first_block
+                        and first_bubble_end_offset > 0
+                        and delivered_bubble_count >= 2
+                        and sp_off >= first_bubble_end_offset
+                    ):
+                        break
+                    grouped.append(idx)
+                return tuple(grouped)
+
+            if 0 in eligible and 0 not in used:
+                if is_voice_only_first_block:
+                    return _collect_first_bubble_spans()
+                if LLM_SEGMENT_MARKER in head_before and head_before.split(LLM_SEGMENT_MARKER, 1)[0].strip():
+                    return ()
+                if (
+                    first_bubble_end_offset > 0
+                    and delivered_bubble_count >= 2
+                    and first_offset >= first_bubble_end_offset
+                ):
+                    return ()
+                return _collect_first_bubble_spans()
+            if 0 in floor_clamped and 0 not in suppressed:
+                if is_voice_only_first_block:
+                    return _collect_first_bubble_spans()
+                intervening = (
+                    visible_text[first_bubble_end_offset:first_offset]
+                    if first_bubble_end_offset > 0 and isinstance(visible_text, str)
+                    else ""
+                )
+                if first_bubble_end_offset <= 0 or not intervening.strip():
+                    return _collect_first_bubble_spans()
+        return ()
+    return ()
+
+
+def _select_voice_only_fallback_spans(
+    spans,
+    policy,
+    *,
+    sent_any_text: bool = False,
+    suppressed_indices=None,
+    used_indices=None,
+    published_final_bubble: bool = False,
+    diagnostics=None,
+    visible_text: str = "",
+):
+    """Apply ``segment_mode`` selection when delivering voice-only fallback spans."""
+    indices = _select_voice_only_fallback_span_indices(
+        spans,
+        policy,
+        sent_any_text=sent_any_text,
+        suppressed_indices=suppressed_indices,
+        used_indices=used_indices,
+        published_final_bubble=published_final_bubble,
+        diagnostics=diagnostics,
+        visible_text=visible_text,
+    )
+    return tuple(spans[idx] for idx in indices)
 
 
 def _resolve_whole_voice_spans(protocol, core, policy=None):
@@ -2061,6 +2767,15 @@ async def send_managed_core_stream(event, generator):
             )
             if buffered is None:
                 return None
+            # Run post-generation freshness gate BEFORE TTS extraction & bubble sending
+            # so stale drafts emit 0 text AND 0 voice (zero wasted TTS calls!).
+            buffered_draft_text = sent_core_text(buffered)
+            if not await run_post_gen_freshness_gate_for_event(
+                event, buffered_draft_text, core=core, prepared=prepared, state=state
+            ):
+                if state is not None:
+                    state["stopped"] = True
+                return None
             buffered = capture_core_voice_message(event, buffered)
             voice_policy = prepared.get("voice_reply_policy")
             if not isinstance(voice_policy, VoiceReplyPolicy):
@@ -2094,6 +2809,7 @@ async def send_managed_core_stream(event, generator):
         text_stream = TextSegmentStream(policy)
         text_sequence = 0
         sent_any_text = False
+        published_final_bubble = False
         from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
         from .core_reply_outbound import resolve_multitarget_route
         multitarget_bundle = (
@@ -2105,8 +2821,20 @@ async def send_managed_core_stream(event, generator):
         slot_first_sent: set[str] = set()
         slot_deliveries: dict[str, dict[str, Any]] = {}
         slot_delivery_order: list[str] = []
+        slot_encounter_order: list[str] = []
         slot_visible_ranges: list[tuple[str, int, int]] = []
+        recalled_visible_ranges: list[tuple[int, int]] = []
         tracked_visible_cursor = 0
+        published_visible_cursor = 0
+        first_bubble_end_offset = 0
+        last_bubble_start_offset = -1
+        last_bubble_end_offset = 0
+        last_published_slot = ""
+        current_target_block_seq = 0
+        first_published_block_seq = -1
+        last_published_block_seq = -1
+        first_published_slot_block: tuple[int, str] | None = None
+        last_published_slot_block: tuple[int, str] | None = None
         recalled_any_slot = False
 
         def _on_control_block(canonical, _attrs, _body, raw):
@@ -2128,27 +2856,77 @@ async def send_managed_core_stream(event, generator):
         else:
             protocol = InternalExpressionProtocolFilter(on_block=_on_control_block)
 
+        def _resolve_span_slot_info(target_attrs):
+            if not (isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots")):
+                return "", False
+            if target_attrs is None:
+                return "", False
+            route = resolve_multitarget_route(multitarget_bundle, target_attrs)
+            if not isinstance(route, Mapping):
+                return "", False
+            if route.get("recalled"):
+                return str(route.get("slot") or ""), True
+            if route.get("valid"):
+                return str(route.get("slot") or ""), False
+            return "", False
+
         def _sync_incremental_voice():
             if not has_active_voice or async_whole_voice:
                 return
             spans = protocol.voice_spans()
             if not spans:
                 return
+            raw_targets = protocol.voice_span_targets() if hasattr(protocol, "voice_span_targets") else ()
+            span_slots = []
+            recalled_span_indices: set[int] = set()
+            for idx in range(len(spans)):
+                target_attrs = raw_targets[idx] if idx < len(raw_targets) else None
+                slot_id, is_recalled = _resolve_span_slot_info(target_attrs)
+                span_slots.append(slot_id)
+                if is_recalled:
+                    recalled_span_indices.add(idx)
             authored_spans = tuple(
                 (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
                 for offset, spoken, lang, _singing in spans
+            )
+            span_block_seqs = (
+                protocol.voice_span_block_seqs()
+                if hasattr(protocol, "voice_span_block_seqs")
+                else ()
+            )
+            suppressed_span_indices = frozenset(
+                getattr(protocol, "suppressed_voice_span_indices", ())
+            )
+            block_end_offsets = (
+                protocol.block_end_offsets()
+                if hasattr(protocol, "block_end_offsets")
+                else {}
             )
             existing = core.get("_voice_authored")
             if isinstance(existing, dict) and existing.get("_incremental_stream"):
                 existing["visible"] = protocol.visible_text
                 existing["spans"] = authored_spans
+                existing["span_slots"] = tuple(span_slots)
+                existing["span_block_seqs"] = tuple(span_block_seqs)
+                existing["suppressed_indices"] = suppressed_span_indices
+                existing["block_end_offsets"] = block_end_offsets
+                existing["recalled_indices"] = frozenset(recalled_span_indices)
+                existing["recalled_visible_ranges"] = tuple(recalled_visible_ranges)
+                if published_visible_cursor > existing.get("cursor", 0):
+                    existing["cursor"] = published_visible_cursor
                 existing["singing"] = protocol.voice_singing
             else:
                 core["_voice_authored"] = {
                     "_incremental_stream": True,
                     "visible": protocol.visible_text,
                     "spans": authored_spans,
-                    "cursor": 0,
+                    "span_slots": tuple(span_slots),
+                    "span_block_seqs": tuple(span_block_seqs),
+                    "suppressed_indices": suppressed_span_indices,
+                    "block_end_offsets": block_end_offsets,
+                    "recalled_indices": frozenset(recalled_span_indices),
+                    "recalled_visible_ranges": tuple(recalled_visible_ranges),
+                    "cursor": published_visible_cursor,
                     "used": set(),
                     "singing": protocol.voice_singing,
                 }
@@ -2158,7 +2936,10 @@ async def send_managed_core_stream(event, generator):
             core["_voice_async_whole_deferred"] = True
 
         async def publish(parts, *, final=False):
-            nonlocal text_sequence, sent_any_text
+            nonlocal text_sequence, sent_any_text, published_final_bubble, published_visible_cursor
+            nonlocal first_bubble_end_offset, last_bubble_start_offset, last_bubble_end_offset, last_published_slot
+            nonlocal first_published_block_seq, last_published_block_seq
+            nonlocal first_published_slot_block, last_published_slot_block
             if not parts:
                 return
             from .core_reply_idempotency import evaluate_completed_turn_suppression
@@ -2185,6 +2966,7 @@ async def send_managed_core_stream(event, generator):
                     core["voice_segment_index"] = text_sequence
                     core["voice_segment_count"] = (text_sequence + 1) if is_last_bubble else (text_sequence + 2)
                     core["outbound_first_text_segment"] = 0
+                    core["_voice_active_block_seq"] = current_target_block_seq
                     if isinstance(active_route, Mapping):
                         slot_id = str(active_route.get("slot") or "")
                         is_first_for_slot = bool(
@@ -2197,19 +2979,79 @@ async def send_managed_core_stream(event, generator):
                     else:
                         core.pop("_multitarget_active_route", None)
                     sent_before = state["sent"]
+                    authored_before = core.get("_voice_authored")
+                    if isinstance(authored_before, dict):
+                        authored_before["last_matched_indices"] = ()
+                        authored_before["last_matched_spans"] = ()
                     try:
                         await _send_part(event, state, chain)
                     finally:
                         core.pop("voice_segment_index", None)
                         core.pop("voice_segment_count", None)
                         core.pop("outbound_first_text_segment", None)
+                        core.pop("_voice_active_block_seq", None)
                         core.pop("_multitarget_active_route", None)
                     if state["sent"] > sent_before:
                         text_sequence += 1
                         sent_any_text = True
+                        if first_published_block_seq < 0:
+                            first_published_block_seq = current_target_block_seq
+                        last_published_block_seq = current_target_block_seq
+                        if is_last_bubble:
+                            published_final_bubble = True
+                        if body.strip():
+                            from .core_reply_voice import _find_authored_span_skipping_ranges
+                            stripped_body = body.strip()
+                            _vis_full = protocol.visible_text
+                            _p_start, _p_end = _find_authored_span_skipping_ranges(
+                                _vis_full,
+                                stripped_body,
+                                published_visible_cursor,
+                                recalled_visible_ranges,
+                            )
+                            if (
+                                _p_start >= 0
+                                and getattr(policy, "strip_trailing_bubble_comma", True)
+                                and _p_end < len(_vis_full)
+                                and _vis_full[_p_end] in TRAILING_BUBBLE_COMMA_CHARS
+                                and stripped_body[-1] not in TRAILING_BUBBLE_COMMA_CHARS
+                            ):
+                                _after_comma = _vis_full[_p_end + 1:].lstrip(" \t\r\n")
+                                _cur_block_end = (
+                                    protocol.block_end_offsets().get(current_target_block_seq)
+                                    if hasattr(protocol, "block_end_offsets")
+                                    else None
+                                )
+                                if (
+                                    not _after_comma
+                                    or _after_comma.startswith(LLM_SEGMENT_MARKER)
+                                    or (not policy.llm_controlled and _vis_full[_p_end] in {";", "；"})
+                                    or (
+                                        isinstance(_cur_block_end, int)
+                                        and _p_end + 1 <= _cur_block_end
+                                        and not _vis_full[_p_end + 1:_cur_block_end].strip()
+                                    )
+                                ):
+                                    _p_end += 1
+                            if _p_start >= 0:
+                                last_bubble_start_offset = _p_start
+                                last_bubble_end_offset = _p_end
+                                if text_sequence == 1:
+                                    first_bubble_end_offset = _p_end
+                            if _p_end > published_visible_cursor:
+                                published_visible_cursor = _p_end
+                                advance_floor = getattr(protocol, "advance_published_floor", None)
+                                if callable(advance_floor):
+                                    advance_floor(published_visible_cursor)
                         if isinstance(active_route, Mapping) and active_route.get("valid") and active_route.get("slot"):
                             sid = str(active_route["slot"])
                             slot_first_sent.add(sid)
+                            last_published_slot = sid
+                            if first_published_slot_block is None:
+                                first_published_slot_block = (current_target_block_seq, sid)
+                            last_published_slot_block = (current_target_block_seq, sid)
+                            if sid not in slot_encounter_order:
+                                slot_encounter_order.append(sid)
                             entry = slot_deliveries.get(sid)
                             if entry is None:
                                 entry = {
@@ -2225,6 +3067,7 @@ async def send_managed_core_stream(event, generator):
 
         async def consume_routed(routed_events):
             nonlocal text_stream, active_route, tracked_visible_cursor, recalled_any_slot
+            nonlocal current_target_block_seq
             for ev_kind, payload in routed_events:
                 if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
                     state["stopped"] = True
@@ -2233,14 +3076,20 @@ async def send_managed_core_stream(event, generator):
                     flushed = text_stream.finish()
                     if flushed:
                         await publish(flushed, final=False)
+                    current_target_block_seq += 1
                     text_stream = TextSegmentStream(policy)
                     active_route = resolve_multitarget_route(multitarget_bundle, payload)
                     if isinstance(active_route, Mapping) and active_route.get("recalled"):
                         recalled_any_slot = True
+                    elif isinstance(active_route, Mapping) and active_route.get("valid") and active_route.get("slot"):
+                        enc_sid = str(active_route["slot"])
+                        if enc_sid and enc_sid not in slot_encounter_order:
+                            slot_encounter_order.append(enc_sid)
                 elif ev_kind == "target_close":
                     flushed = text_stream.finish()
                     if flushed:
                         await publish(flushed, final=False)
+                    current_target_block_seq += 1
                     text_stream = TextSegmentStream(policy)
                     active_route = resolve_multitarget_route(multitarget_bundle, None)
                 elif ev_kind == "text" and payload:
@@ -2248,6 +3097,7 @@ async def send_managed_core_stream(event, generator):
                     tracked_visible_cursor += len(payload)
                     if isinstance(active_route, Mapping) and active_route.get("recalled"):
                         recalled_any_slot = True
+                        recalled_visible_ranges.append((start_off, tracked_visible_cursor))
                         continue
                     if isinstance(active_route, Mapping) and active_route.get("valid") and active_route.get("slot"):
                         slot_visible_ranges.append((str(active_route["slot"]), start_off, tracked_visible_cursor))
@@ -2285,12 +3135,185 @@ async def send_managed_core_stream(event, generator):
                 voice_spec = None
                 deferred_repair = core.pop("_voice_deferred_repair", None)
                 resolved_spans, raw_spans = _resolve_whole_voice_spans(protocol, core, voice_policy)
-                if async_whole_voice and (sent_any_text or resolved_spans or deferred_repair is not None):
-                    runtime = core.get("_voice_async_runtime")
-                    renderer = runtime.get("renderer") if isinstance(runtime, dict) else None
-                    delivery = runtime.get("delivery") if isinstance(runtime, dict) else None
+                raw_targets = protocol.voice_span_targets() if hasattr(protocol, "voice_span_targets") else ()
+                raw_block_seqs = (
+                    protocol.voice_span_block_seqs()
+                    if hasattr(protocol, "voice_span_block_seqs")
+                    else ()
+                )
+                authored_state = core.get("_voice_authored") if isinstance(core, Mapping) else None
+                used_indices = authored_state.get("used", ()) if isinstance(authored_state, Mapping) else ()
+                last_published_indices = (
+                    authored_state.get("last_matched_indices", ())
+                    if isinstance(authored_state, Mapping)
+                    else ()
+                )
+                last_matched_spans = (
+                    authored_state.get("last_matched_spans", ())
+                    if isinstance(authored_state, Mapping)
+                    else ()
+                )
+                suppressed_indices = getattr(protocol, "suppressed_voice_span_indices", ())
+                floor_clamped_indices = getattr(protocol, "floor_clamped_voice_span_indices", ())
+                protocol_aligned = bool(raw_spans and len(resolved_spans) == len(raw_spans))
+                recalled_span_indices: set[int] = set()
+                raw_span_slots: list[str] = []
+                live_last_matched_map: dict[int, tuple[int, Any]] = {}
+                if protocol_aligned:
+                    for idx in range(len(raw_spans)):
+                        target_attrs = raw_targets[idx] if idx < len(raw_targets) else None
+                        slot_id, is_recalled = _resolve_span_slot_info(target_attrs)
+                        raw_span_slots.append(slot_id)
+                        if is_recalled:
+                            recalled_span_indices.add(idx)
+                    live_pairs = [
+                        (idx, resolved_spans[idx])
+                        for idx in range(len(resolved_spans))
+                        if idx not in recalled_span_indices
+                    ]
+                    orig_to_live = {orig: live for live, (orig, _sp) in enumerate(live_pairs)}
+                    live_resolved_spans = tuple(sp for _orig, sp in live_pairs)
+                    live_suppressed = {orig_to_live[i] for i in suppressed_indices if i in orig_to_live}
+                    live_floor_clamped = {orig_to_live[i] for i in floor_clamped_indices if i in orig_to_live}
+                    live_used = {orig_to_live[i] for i in used_indices if i in orig_to_live}
+                    live_last_published = {orig_to_live[i] for i in last_published_indices if i in orig_to_live}
+                    for item in last_matched_spans:
+                        if isinstance(item, tuple) and len(item) >= 3 and item[0] in orig_to_live:
+                            live_last_matched_map[orig_to_live[item[0]]] = (item[1], item[2])
+                    live_span_slots = tuple(raw_span_slots[orig] for orig, _sp in live_pairs)
+                    live_span_block_seqs = (
+                        tuple(raw_block_seqs[orig] for orig, _sp in live_pairs)
+                        if len(raw_block_seqs) == len(raw_spans)
+                        else ()
+                    )
+                    live_raw_spans = tuple(raw_spans[orig] for orig, _sp in live_pairs)
+                else:
+                    live_resolved_spans = resolved_spans
+                    live_suppressed = set(suppressed_indices)
+                    live_floor_clamped = set(floor_clamped_indices)
+                    live_used = set(used_indices)
+                    live_last_published = set(last_published_indices)
+                    for item in last_matched_spans:
+                        if isinstance(item, tuple) and len(item) >= 3:
+                            live_last_matched_map[item[0]] = (item[1], item[2])
+                    live_span_slots = ()
+                    live_span_block_seqs = ()
+                    live_raw_spans = raw_spans
+
+                active_slot_ids = set(slot_delivery_order) | {
+                    sid for sid in live_span_slots if sid
+                }
+                active_slot_order = [
+                    sid for sid in slot_encounter_order if sid in active_slot_ids
+                ]
+                for sid in slot_delivery_order:
+                    if sid not in active_slot_order:
+                        active_slot_order.append(sid)
+                for sid in live_span_slots:
+                    if sid and sid not in active_slot_order:
+                        active_slot_order.append(sid)
+                first_active_slot = active_slot_order[0] if active_slot_order else ""
+                last_active_slot = active_slot_order[-1] if active_slot_order else ""
+                # Compute chronological first/last active slots from monotonic block sequences
+                # stamped on delivered non-recalled bubbles and non-recalled live voice spans,
+                # so revisited slots (e.g. S1 -> S2 -> S1) resolve to the true final/first block.
+                first_block_candidates: list[tuple[int, int, str]] = []
+                last_block_candidates: list[tuple[int, int, str]] = []
+                if first_published_slot_block is not None:
+                    first_block_candidates.append(
+                        (first_published_slot_block[0], 0, first_published_slot_block[1])
+                    )
+                if last_published_slot_block is not None:
+                    last_block_candidates.append(
+                        (last_published_slot_block[0], 1, last_published_slot_block[1])
+                    )
+                if live_span_block_seqs and live_span_slots:
+                    for sp_idx, sp_sid in enumerate(live_span_slots):
+                        if sp_sid and sp_idx < len(live_span_block_seqs):
+                            b_seq = live_span_block_seqs[sp_idx]
+                            first_block_candidates.append((b_seq, 1, sp_sid))
+                            last_block_candidates.append((b_seq, 0, sp_sid))
+                if first_block_candidates:
+                    first_active_slot = min(first_block_candidates)[2]
+                if last_block_candidates:
+                    last_active_slot = max(last_block_candidates)[2]
+
+                authored_cursor_pos = max(
+                    published_visible_cursor,
+                    int(authored_state.get("cursor", 0) or 0) if isinstance(authored_state, Mapping) else 0,
+                )
+                selected_fallback_indices = (
+                    _select_voice_only_fallback_span_indices(
+                        live_resolved_spans,
+                        voice_policy,
+                        sent_any_text=sent_any_text,
+                        suppressed_indices=live_suppressed,
+                        used_indices=live_used,
+                        published_final_bubble=published_final_bubble,
+                        diagnostics=core.get("_voice_reply_diagnostics") if isinstance(core, Mapping) else None,
+                        visible_text=protocol.visible_text or "",
+                        floor_clamped_indices=live_floor_clamped,
+                        authored_cursor=authored_cursor_pos,
+                        first_delivered_slot=slot_delivery_order[0] if slot_delivery_order else "",
+                        last_delivered_slot=last_published_slot or (slot_delivery_order[-1] if slot_delivery_order else ""),
+                        first_active_slot=first_active_slot,
+                        last_active_slot=last_active_slot,
+                        span_slots=live_span_slots,
+                        span_block_seqs=live_span_block_seqs,
+                        first_published_block_seq=first_published_block_seq,
+                        last_published_block_seq=last_published_block_seq,
+                        last_published_span_indices=live_last_published,
+                        first_bubble_end_offset=first_bubble_end_offset,
+                        last_bubble_start_offset=last_bubble_start_offset,
+                        delivered_bubble_count=text_sequence,
+                    )
+                    if (has_active_voice and not async_whole_voice and live_resolved_spans)
+                    else ()
+                )
+                fallback_spans = tuple(
+                    live_last_matched_map[i] if i in live_last_matched_map else live_resolved_spans[i]
+                    for i in selected_fallback_indices
+                )
+                fallback_span_slots = (
+                    tuple(live_span_slots[i] for i in selected_fallback_indices)
+                    if live_span_slots
+                    else ()
+                )
+                fallback_span_block_seqs = (
+                    tuple(live_span_block_seqs[i] for i in selected_fallback_indices)
+                    if live_span_block_seqs
+                    else ()
+                )
+                if len(live_raw_spans) == len(live_resolved_spans):
+                    _fallback_raw = []
+                    for i in selected_fallback_indices:
+                        r_off, r_spoken, r_lang, r_sing = live_raw_spans[i]
+                        if i in live_last_matched_map:
+                            m_off, m_speech = live_last_matched_map[i]
+                            m_lang = getattr(m_speech, "lang", "") or r_lang
+                            _fallback_raw.append((m_off, m_speech, m_lang, r_sing))
+                        else:
+                            _fallback_raw.append((r_off, r_spoken, r_lang, r_sing))
+                    fallback_raw_spans = tuple(_fallback_raw)
+                else:
+                    fallback_raw_spans = ()
+                needs_voice_only_fallback = bool(fallback_spans)
+                if (
+                    (async_whole_voice and (sent_any_text or live_resolved_spans or deferred_repair is not None))
+                    or needs_voice_only_fallback
+                ):
+                    runtime = _resolve_stream_voice_runtime(core)
+                    renderer = runtime.get("renderer") if isinstance(runtime, Mapping) else None
+                    delivery = runtime.get("delivery") if isinstance(runtime, Mapping) else None
                     if callable(renderer):
-                        spans = resolved_spans
+                        spans = fallback_spans if needs_voice_only_fallback else live_resolved_spans
+                        active_raw_spans = fallback_raw_spans if needs_voice_only_fallback else live_raw_spans
+                        active_span_slots = fallback_span_slots if needs_voice_only_fallback else live_span_slots
+                        active_span_block_seqs = (
+                            fallback_span_block_seqs
+                            if needs_voice_only_fallback
+                            else live_span_block_seqs
+                        )
                         repair_fn = None
                         if isinstance(deferred_repair, dict) and (
                             not spans or _whole_spans_need_language_repair(spans, voice_policy)
@@ -2319,36 +3342,77 @@ async def send_managed_core_stream(event, generator):
                         is_multitarget_turn = bool(
                             isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots")
                         )
+                        active_slot_set = set(slot_delivery_order) | {
+                            sp_sid
+                            for sp_sid in active_span_slots
+                            if sp_sid
+                            and isinstance(slot_meta_map.get(sp_sid), Mapping)
+                            and not slot_meta_map[sp_sid].get("recalled")
+                        }
+                        candidate_slot_order = [
+                            sid for sid in slot_encounter_order if sid in active_slot_set
+                        ]
+                        for sid in slot_delivery_order:
+                            if sid not in candidate_slot_order:
+                                candidate_slot_order.append(sid)
+                        for sp_sid in active_span_slots:
+                            if sp_sid in active_slot_set and sp_sid not in candidate_slot_order:
+                                candidate_slot_order.append(sp_sid)
                         if (
-                            len(slot_delivery_order) >= 2
-                            or (recalled_any_slot and len(slot_delivery_order) == 1)
-                            or (is_multitarget_turn and len(slot_delivery_order) == 1)
+                            len(candidate_slot_order) >= 2
+                            or (recalled_any_slot and len(candidate_slot_order) == 1)
+                            or (is_multitarget_turn and len(candidate_slot_order) == 1)
                         ):
-                            for sid in slot_delivery_order:
-                                info = slot_deliveries[sid]
+                            for sid in candidate_slot_order:
+                                info = slot_deliveries.get(sid)
+                                slot_meta = slot_meta_map.get(sid) if isinstance(slot_meta_map, Mapping) else None
                                 slot_ranges = [
                                     (s_off, e_off)
                                     for r_sid, s_off, e_off in slot_visible_ranges
                                     if r_sid == sid
                                 ]
-                                slot_spans = tuple(
-                                    (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
-                                    for offset, spoken, lang, _singing in raw_spans
-                                    if any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
-                                )
-                                slot_singing = bool(singsing and any(
-                                    sp_sing for offset, _spoken, _lang, sp_sing in raw_spans
-                                    if any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
-                                ))
-                                slot_vis = "\n".join(info["chunks"]).strip()
+                                matched_slot_spans = []
+                                matched_order_keys = []
+                                slot_singing = False
+                                for sp_i, (offset, spoken, lang, sp_sing) in enumerate(active_raw_spans):
+                                    if active_span_slots and sp_i < len(active_span_slots):
+                                        belongs = (active_span_slots[sp_i] == sid)
+                                    else:
+                                        belongs = any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
+                                    if belongs:
+                                        matched_slot_spans.append(
+                                            (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
+                                        )
+                                        sp_bseq = (
+                                            active_span_block_seqs[sp_i]
+                                            if sp_i < len(active_span_block_seqs)
+                                            else 0
+                                        )
+                                        matched_order_keys.append((offset, sp_bseq, sp_i))
+                                        if singsing and sp_sing:
+                                            slot_singing = True
+                                slot_spans = tuple(matched_slot_spans)
+                                slot_vis = "\n".join(info["chunks"]).strip() if isinstance(info, Mapping) else ""
+                                if needs_voice_only_fallback and not slot_spans:
+                                    continue
                                 if slot_vis or slot_spans:
-                                    slot_meta = slot_meta_map.get(sid) if isinstance(slot_meta_map, Mapping) else None
+                                    sender_id = (
+                                        str(info.get("sender_id") or "")
+                                        if isinstance(info, Mapping)
+                                        else str((slot_meta or {}).get("sender_id") or "")
+                                    )
+                                    quote_msg_id = (
+                                        str(info.get("quote_msg_id") or "")
+                                        if isinstance(info, Mapping)
+                                        else str((slot_meta or {}).get("quote_msg_id") or "")
+                                    )
                                     spec_entry = {
                                         "slot": sid,
-                                        "sender_id": info["sender_id"],
-                                        "quote_msg_id": info["quote_msg_id"],
+                                        "sender_id": sender_id,
+                                        "quote_msg_id": quote_msg_id,
                                         "visible_text": slot_vis,
                                         "spans": slot_spans,
+                                        "span_order_keys": tuple(matched_order_keys),
                                         "singing": slot_singing,
                                     }
                                     if isinstance(slot_meta, Mapping):
@@ -2366,7 +3430,15 @@ async def send_managed_core_stream(event, generator):
                                         if slot_meta.get("recalled"):
                                             spec_entry["recalled"] = True
                                     built_specs.append(spec_entry)
-                        if recalled_any_slot and not built_specs:
+                            if (
+                                not needs_voice_only_fallback
+                                and voice_policy.uses_model_tags
+                                and built_specs
+                            ):
+                                authored_slot_specs = [entry for entry in built_specs if entry.get("spans")]
+                                if authored_slot_specs:
+                                    built_specs = authored_slot_specs
+                        if (recalled_any_slot or (is_multitarget_turn and candidate_slot_order)) and not built_specs:
                             voice_spec = None
                         elif len(built_specs) == 1:
                             only_spec = built_specs[0]

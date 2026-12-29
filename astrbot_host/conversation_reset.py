@@ -42,18 +42,18 @@ def install_native_reset_marker(native_context):
     originals = {binding: getattr(*binding) for binding in bindings}
 
     @wraps(original_clear)
-    async def clear(context, umo, agent_runner_type):
-        await original_clear(context, umo, agent_runner_type)
+    async def clear(context, umo, agent_runner_type, *args, **kwargs):
+        await original_clear(context, umo, agent_runner_type, *args, **kwargs)
         event = active.get()
         if event is not None and context is native_context and event.unified_msg_origin == umo:
             event.set_extra(SUCCESS_MARKER, True)
 
     def decorate(original):
         @wraps(original)
-        async def command(instance, event):
+        async def command(instance, event, *args, **kwargs):
             token = active.set(event if instance.context is native_context else None)
             try:
-                return await original(instance, event)
+                return await original(instance, event, *args, **kwargs)
             finally:
                 active.reset(token)
         return command
@@ -80,7 +80,7 @@ async def observe_context_reset(controller, event):
     if getter(OBSERVED_MARKER, False) is True:
         return Outcome.success({"handled": True, "replayed": True})
     target = controller.target_for_event(event)
-    if target is None or controller._terminated:
+    if target is None or getattr(target, "ephemeral", False) or controller._terminated:
         return Outcome.success({"handled": False})
     try:
         # The exact native event, client identity and configured target were

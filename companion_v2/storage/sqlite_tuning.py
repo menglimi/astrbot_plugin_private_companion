@@ -10,12 +10,19 @@ import sqlite3
 import sys
 from threading import Lock
 
+from companion_v2.storage.wal_probe import (
+    DEFAULT_JOURNAL_MODE,
+    VALID_JOURNAL_MODES,
+    apply_safe_journal_mode,
+    normalize_journal_mode,
+)
+
 
 _GIB = 1024 * 1024 * 1024
 _MIB = 1024 * 1024
 LOW_MEMORY_THRESHOLD_BYTES = int(2.5 * _GIB)
 HIGH_MEMORY_THRESHOLD_BYTES = 6 * _GIB
-ULTRA_MEMORY_THRESHOLD_BYTES = 14 * _GIB
+ULTRA_MEMORY_THRESHOLD_BYTES = 12 * _GIB
 VALID_SYNCHRONOUS_MODES = frozenset(("NORMAL", "FULL"))
 # Linux cgroup v1 reports an effectively unlimited sentinel near 2^63 - 4096.
 _CGROUP_UNLIMITED_THRESHOLD = 1 << 60
@@ -39,6 +46,7 @@ class SqliteTuningProfile:
     reader_cache_size_kib: int = 0
     journal_size_limit: int = 32 * _MIB
     synchronous: str = "NORMAL"
+    journal_mode: str = DEFAULT_JOURNAL_MODE
 
     def effective_reader_cache_size_kib(self) -> int:
         return self.reader_cache_size_kib if self.reader_cache_size_kib > 0 else self.cache_size_kib
@@ -46,6 +54,9 @@ class SqliteTuningProfile:
     def effective_synchronous(self) -> str:
         mode = str(self.synchronous or "NORMAL").upper()
         return mode if mode in VALID_SYNCHRONOUS_MODES else "NORMAL"
+
+    def effective_journal_mode(self) -> str:
+        return normalize_journal_mode(self.journal_mode, default=DEFAULT_JOURNAL_MODE)
 
 
 _LOW_MEMORY_PROFILE = SqliteTuningProfile(
@@ -244,7 +255,7 @@ def tuning_profile(
             sidecar_mmap_size=_MEDIUM_MEMORY_PROFILE.sidecar_mmap_size,
             journal_size_limit=_MEDIUM_MEMORY_PROFILE.journal_size_limit,
         )
-    if total_memory_bytes < ULTRA_MEMORY_THRESHOLD_BYTES:
+    if total_memory_bytes <= ULTRA_MEMORY_THRESHOLD_BYTES:
         pool_size = min(10, max(6, cpus))
         if pool_size == _HIGH_MEMORY_PROFILE.reader_pool_size:
             return _HIGH_MEMORY_PROFILE
@@ -281,17 +292,20 @@ def apply_sidecar_pragmas(
     read_only: bool = False,
     busy_timeout_ms: int | None = 5000,
     foreign_keys: bool = False,
+    db_path: Path | str | None = None,
 ) -> None:
-    """Apply WAL-friendly, hardware-adaptive PRAGMAs to a sidecar SQLite connection."""
+    """Apply WAL-safe, hardware-adaptive PRAGMAs to a sidecar SQLite connection."""
     selected = profile or active_sqlite_tuning_profile()
     if foreign_keys:
         connection.execute("PRAGMA foreign_keys = ON")
     if busy_timeout_ms is not None:
         connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     if enable_wal:
-        mode = connection.execute("PRAGMA journal_mode").fetchone()
-        if mode is None or str(mode[0]).lower() != "wal":
-            connection.execute("PRAGMA journal_mode = WAL")
+        apply_safe_journal_mode(
+            connection,
+            db_path=db_path,
+            requested_mode=selected.effective_journal_mode(),
+        )
     connection.execute(f"PRAGMA synchronous = {selected.effective_synchronous()}")
     connection.execute(f"PRAGMA cache_size = -{int(selected.sidecar_cache_size_kib)}")
     connection.execute(f"PRAGMA mmap_size = {int(selected.sidecar_mmap_size)}")

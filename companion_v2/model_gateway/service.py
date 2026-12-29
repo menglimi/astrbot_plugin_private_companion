@@ -103,7 +103,7 @@ BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "APIConnectionError", "RemoteProtocolError",
 })
 BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
-_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection"})
+_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection", "proactive_prose"})
 
 
 def is_background_structured_format(output_format: object) -> bool:
@@ -544,24 +544,47 @@ class LocalModelGateway:
         """Apply the self page to the task role while preserving the host persona guard."""
         if run.task.spec.kind not in TASK_ROLE_REFERENCE_KINDS:
             return request
+        observed_at = self.tasks.now()
         reference = self.role_reference.instruction(
-            run.task.spec.context, self.tasks.now(), captured_persona=request.role_instruction,
+            run.task.spec.context, observed_at, captured_persona=request.role_instruction,
         )
         if not reference or reference == request.role_instruction:
             return request
         # Check the captured AstrBot persona even when the model sees the self page.
         guard = request.role_guard_instruction if request.role_guard_instruction is not None else request.role_instruction
-        updated_shared_prefix = request.shared_system_prefix
-        if updated_shared_prefix is not None and request.output_format not in ("proactive_contact", "proactive_plan"):
-            from companion_v2.role_work.background_prefix import build_background_zone_a
-            bundle, _suffix = build_background_zone_a(request.role_binding, reference)
-            if bundle is not None and bundle.rendered_system_text:
-                updated_shared_prefix = bundle.rendered_system_text
+        output_format = getattr(request, "output_format", "")
+        updated_shared_prefix = getattr(request, "shared_system_prefix", None)
+        if updated_shared_prefix is not None:
+            if output_format in ("proactive_contact", "proactive_plan", "proactive_judge", "proactive_prose"):
+                merge_fn = getattr(self.role_reference, "merge_into_prefix", None)
+                if callable(merge_fn):
+                    merged = merge_fn(updated_shared_prefix, run.task.spec.context, observed_at)
+                    if merged:
+                        updated_shared_prefix = merged
+                else:
+                    from companion_v2.role_profile.task_reference import (
+                        extract_role_profile_section,
+                        merge_role_profile_into_prefix,
+                    )
+                    section = extract_role_profile_section(reference)
+                    if section:
+                        updated_shared_prefix = merge_role_profile_into_prefix(updated_shared_prefix, section)
+            else:
+                from companion_v2.role_work.background_prefix import build_background_zone_a
+                bundle, _suffix = build_background_zone_a(request.role_binding, reference)
+                if bundle is not None and bundle.rendered_system_text:
+                    updated_shared_prefix = bundle.rendered_system_text
+        if hasattr(request, "shared_system_prefix"):
+            return replace(
+                request,
+                role_instruction=reference,
+                role_guard_instruction=guard,
+                shared_system_prefix=updated_shared_prefix,
+            )
         return replace(
             request,
             role_instruction=reference,
             role_guard_instruction=guard,
-            shared_system_prefix=updated_shared_prefix,
         )
 
     def estimate(self, run: TaskRun, request: PromptRequest):
@@ -949,7 +972,10 @@ class LocalModelGateway:
                 await asyncio.to_thread(_reserve_and_dispatch)
                 begin_round = None
 
+                captured_sig = [None]
+
                 def record_cache_signature(signature):
+                    captured_sig[0] = signature
                     self.ledger.record_cache_signature(run, call_id, provider.binding, signature)
 
                 prefix_committed = False
@@ -962,7 +988,7 @@ class LocalModelGateway:
                     return committed
 
                 def record_prompt_snapshot(messages):
-                    if envelope.original.output_format != "proactive_contact":
+                    if envelope.original.output_format not in ("proactive_contact", "proactive_prose"):
                         return
                     try:
                         self._record_proactive_prompt_snapshot(
@@ -978,7 +1004,7 @@ class LocalModelGateway:
                         provider.generate(replace(provider_envelope, before_dispatch=before_dispatch,
                                                   record_cache_signature=record_cache_signature,
                                                   record_prompt_snapshot=(record_prompt_snapshot
-                                                      if envelope.original.output_format == "proactive_contact" else None),
+                                                      if envelope.original.output_format in ("proactive_contact", "proactive_prose") else None),
                                                   on_reply_prefix=publish_prefix if on_reply_prefix is not None else None,
                                                   reply_prefix_ready=reply_prefix_ready)),
                         timeout=provider_timeout)
@@ -1087,18 +1113,77 @@ class LocalModelGateway:
 
                 def _settle_and_recheck(call_identifier=call_id, binding=provider.binding, resp=response,
                                         elapsed_ms=(perf_counter() - started) * 1000):
-                    known = self.ledger.settle(call_identifier, binding, resp, observed_at=self.tasks.now(),
+                    settled_at = self.tasks.now()
+                    known = self.ledger.settle(call_identifier, binding, resp, observed_at=settled_at,
                                                latency_ms=elapsed_ms)
+                    discarded = False
                     try:
                         with self.runtime.read_snapshot():
                             before_dispatch()
                     except TaskError:
+                        discarded = True
                         now_at = self.tasks.now()
                         self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
                                             observed_at=now_at)
                         if is_background and not known:
                             self.ledger.release(call_identifier, reason=RELEASE_WITHOUT_USAGE, observed_at=now_at)
                         raise
+                    finally:
+                        try:
+                            data_root = getattr(self.runtime, "data_root", None) or getattr(self.runtime, "_data_root", None)
+                            if data_root is not None:
+                                from companion_v2.telemetry.token_cache_telemetry import (
+                                    normalize_task_kind,
+                                    record_directory_event,
+                                )
+                                sig_obj = captured_sig[0]
+                                sig_dict = sig_obj.to_record() if hasattr(sig_obj, "to_record") else (sig_obj if isinstance(sig_obj, dict) else None)
+                                task_spec = getattr(run.task, "spec", None)
+                                task_ctx = getattr(task_spec, "context", None) or getattr(run.task, "context", None)
+                                raw_kind = str(
+                                    getattr(task_spec, "kind", None)
+                                    or plan.audit.get("profile", {}).get("kind", "")
+                                    or "background"
+                                )
+                                norm_kind = normalize_task_kind(raw_kind)
+                                base_sk = str(getattr(task_ctx, "key", None) or run.task.task_id)
+                                isolated_sk = base_sk if norm_kind == "main_chat" else f"gw:{norm_kind}:{base_sk}"
+                                pid = str(getattr(binding, "provider", "") or "")
+                                provider_cfg = getattr(provider, "config", None)
+                                cfg_model = (
+                                    str(provider_cfg.get("model") or provider_cfg.get("model_id") or "")
+                                    if isinstance(provider_cfg, dict)
+                                    else ""
+                                )
+                                mid = str(
+                                    getattr(provider_envelope, "model_override", None)
+                                    or getattr(provider, "model", "")
+                                    or cfg_model
+                                    or ""
+                                ).strip()
+                                if not mid and "/" in pid:
+                                    mid = pid.rsplit("/", 1)[1].strip()
+                                if not mid and pid:
+                                    mid = pid
+                                orig_req = getattr(provider_envelope, "original", None)
+                                record_directory_event(
+                                    data_root,
+                                    usage=getattr(resp, "usage", None),
+                                    fingerprints=sig_dict,
+                                    session_key=isolated_sk,
+                                    provider_id=pid,
+                                    model_id=mid,
+                                    task_kind=raw_kind,
+                                    prompt_cache_key_present=bool(
+                                        getattr(provider_envelope, "cache_key", None)
+                                        or getattr(orig_req, "prefix_cache_key", "")
+                                    ),
+                                    latency_ms=int(round(elapsed_ms)),
+                                    status="ok" if (not discarded and getattr(resp, "status", "") == "generated") else "error",
+                                    timestamp=settled_at,
+                                )
+                        except Exception:
+                            pass
                     return known
 
                 usage_known = await asyncio.to_thread(_settle_and_recheck)

@@ -174,6 +174,14 @@ class ArchitectureAndCompatibilityTests(unittest.TestCase):
 
 
 class PrivacyBoundaryEnforcerTests(unittest.TestCase):
+    def test_public_error_text_masks_authorization(self):
+        from companion_v2.sources.privacy import redact_secret_text
+
+        for text in ("Authorization: Basic dGVzdDp0ZXN0", "socks5h://user:private-value@example.test:1080"):
+            safe = redact_secret_text(text)
+            self.assertNotIn("private-value", safe)
+            self.assertNotIn("dGVzdDp0ZXN0", safe)
+
     def setUp(self) -> None:
         self.enforcer = PrivacyBoundaryEnforcer()
 
@@ -356,7 +364,9 @@ class PrivacyBoundaryEnforcerTests(unittest.TestCase):
             self.assertIn("empty_text", dec.reasons)
 
     def test_public_text_guard_blocks_internal_terms_and_intimate_aliases(self):
-        internal = self.enforcer.public_text_guard("刚刚在私聊里听老大说今天要改系统提示")
+        internal = self.enforcer.public_text_guard(
+            "刚刚在私聊里听老大说今天要改系统提示", intimate_aliases=("老大",)
+        )
         self.assertFalse(internal.allowed)
         self.assertIn("internal_term_leak", internal.reasons)
         self.assertNotIn("私聊", internal.sanitized_text)

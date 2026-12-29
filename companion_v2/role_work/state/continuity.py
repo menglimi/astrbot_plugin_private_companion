@@ -15,11 +15,15 @@ from .ownership import role_schedule_key
 
 
 LIFE_LEASE_PREFIX = "role.state.life_lease.v1:"
+LIFE_LEASE_PAUSED_PREFIX = "role.state.life_lease.paused.v1:"
 _PRIVATE_ACTIVITY_PREFIX = "window.state.life_lease.v1:"
+_PRIVATE_PAUSED_ACTIVITY_PREFIX = "window.state.life_lease.paused.v1:"
 SELF_UTTERANCES_PREFIX = "window.state.recent_self_utterances.v2:"
 
 LIFE_LEASE_MIN_MINUTES = 5
 LIFE_LEASE_MAX_MINUTES = 240
+LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES = 180
+LIFE_LEASE_PAUSED_MAX_TTL_MINUTES = 360
 LIFE_LEASE_ACTIVITY_MAX_CHARS = 80
 MID_CHAT_ROUTINE_LEASE_MAX_MINUTES = 15
 
@@ -61,6 +65,10 @@ def life_lease_key(context: Any) -> str:
     return LIFE_LEASE_PREFIX + role_schedule_key(context)
 
 
+def paused_life_lease_key(context: Any) -> str:
+    return LIFE_LEASE_PAUSED_PREFIX + role_schedule_key(context)
+
+
 def self_utterances_key(context: Any) -> str:
     # Legacy role-wide excerpts carry no proof of their originating window.
     return SELF_UTTERANCES_PREFIX + context.key
@@ -80,13 +88,26 @@ def normalize_life_lease(raw: Any) -> dict[str, Any] | None:
     """Validate and bound a model-authored ``life_lease`` object.
 
     Accepted shapes:
-    - Release: ``{"done": true}``
+    - Release / cancel: ``{"done": true}`` or ``{"cancelled": true}`` / ``{"cancel": true}``
+    - Pause active activity (1-deep): ``{"pause": true}`` / ``{"paused": true}`` (optional ``ttl_minutes`` 5..360)
+    - Resume paused activity: ``{"resume": true}``
     - Active lease: ``{"activity": "<brief label>", "minutes": <int 5..240>}``
     """
     if not isinstance(raw, Mapping):
         return None
-    if raw.get("done") is True:
+    if raw.get("done") is True or raw.get("cancelled") is True or raw.get("cancel") is True:
         return {"done": True}
+    if raw.get("pause") is True or raw.get("paused") is True:
+        ttl = LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES
+        raw_ttl = raw.get("ttl_minutes")
+        if not isinstance(raw_ttl, bool) and isinstance(raw_ttl, (int, float)):
+            try:
+                ttl = max(LIFE_LEASE_MIN_MINUTES, min(LIFE_LEASE_PAUSED_MAX_TTL_MINUTES, int(round(float(raw_ttl)))))
+            except (TypeError, ValueError, OverflowError):
+                ttl = LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES
+        return {"pause": True, "ttl_minutes": ttl}
+    if raw.get("resume") is True:
+        return {"resume": True}
     activity = _clean_single_line(raw.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
     if not activity:
         return None
@@ -114,14 +135,24 @@ def apply_life_lease(
     at: datetime,
     source_scope: str | None = None,
 ) -> dict[str, Any] | None:
-    """Persist or release the role's generic ``life_lease`` in ``runtime_metadata``."""
+    """Persist, pause, resume, or release the role's generic ``life_lease`` in ``runtime_metadata``."""
     if runtime is None or context is None:
         return None
     normalized = normalize_life_lease(lease_payload)
     if normalized is None:
         return None
+    if normalized.get("pause") is True:
+        return pause_active_life_lease(
+            runtime,
+            context,
+            at=at,
+            ttl_minutes=normalized.get("ttl_minutes", LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES),
+        )
+    if normalized.get("resume") is True:
+        return resume_paused_life_lease(runtime, context, at=at, source_scope=source_scope)
     now = normalize_utc(at, field="life lease timestamp")
     key = life_lease_key(context)
+    paused_key = paused_life_lease_key(context)
     done = normalized.get("done") is True
     record = {"updated_at": stamp(now)}
     if done:
@@ -139,8 +170,16 @@ def apply_life_lease(
         upsert = """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
         connection.execute(upsert, (key, encode(record)))
+        # Starting a new activity lease OR recording a monotonic done/cancelled
+        # veto both supersede any previously paused 1-deep activity slot so an
+        # older paused activity never resurrects after the newer one expires.
+        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_key,))
         if context.scope.kind is ScopeKind.PRIVATE:
             label_key = _PRIVATE_ACTIVITY_PREFIX + context.key
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?",
+                (_PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key,),
+            )
             if done:
                 connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (label_key,))
             elif _scope_kind_label(context, source_scope) == "private":
@@ -152,7 +191,7 @@ def apply_life_lease(
 
 
 def clear_life_lease(runtime: Any, context: Any, *, at: datetime | None = None) -> bool:
-    """Explicitly clear any stored life lease for this role.
+    """Explicitly clear any stored life lease (and paused slot) for this role.
 
     When ``at`` is supplied, persists a monotonic ``done`` tombstone at
     ``max(at, previous.updated_at)`` so late-arriving async reply observations
@@ -161,9 +200,16 @@ def clear_life_lease(runtime: Any, context: Any, *, at: datetime | None = None) 
     if runtime is None or context is None:
         return False
     key = life_lease_key(context)
+    paused_key = paused_life_lease_key(context)
     with runtime.transaction() as connection:
         if connection is None:
             return False
+        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_key,))
+        if context.scope.kind is ScopeKind.PRIVATE:
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?",
+                (_PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key,),
+            )
         if at is not None:
             now = normalize_utc(at, field="life lease clear time")
             previous = _lease_record(connection.execute(
@@ -190,6 +236,252 @@ def clear_life_lease(runtime: Any, context: Any, *, at: datetime | None = None) 
         if context.scope.kind is ScopeKind.PRIVATE:
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (_PRIVATE_ACTIVITY_PREFIX + context.key,))
     return bool(deleted)
+
+
+def pause_active_life_lease(
+    runtime: Any,
+    context: Any,
+    *,
+    at: datetime,
+    ttl_minutes: int = LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES,
+    reason: str = "mid_activity_chat",
+) -> dict[str, Any] | None:
+    """Suspend the currently active ``life_lease`` into a bounded 1-deep resume slot.
+
+    Allows the role to engage warmly in mid-activity chat and organically resume
+    the interrupted activity afterward (default 180-minute TTL), while keeping
+    monotonic ``done`` / ``cancelled`` vetoes authoritative.
+    """
+    if runtime is None or context is None:
+        return None
+    now = normalize_utc(at, field="life lease pause timestamp")
+    bounded_ttl = max(
+        LIFE_LEASE_MIN_MINUTES,
+        min(LIFE_LEASE_PAUSED_MAX_TTL_MINUTES, int(ttl_minutes)),
+    )
+    key = life_lease_key(context)
+    paused_key = paused_life_lease_key(context)
+    with runtime.transaction() as connection:
+        active = _lease_record(connection.execute(
+            "SELECT value FROM runtime_metadata WHERE key = ?", (key,),
+        ).fetchone())
+        if not active or active.get("done") is True:
+            return None
+        locked_until = _parse_iso_utc(active.get("locked_until"), fallback_tz=now.tzinfo)
+        started_at = _parse_iso_utc(active.get("updated_at"), fallback_tz=now.tzinfo) or now
+        if locked_until is None or now >= locked_until or now < started_at:
+            return None
+        remaining_minutes = max(
+            LIFE_LEASE_MIN_MINUTES,
+            min(LIFE_LEASE_MAX_MINUTES, int(round((locked_until - now).total_seconds() / 60.0))),
+        )
+        expires_at = now + timedelta(minutes=bounded_ttl)
+        paused_record = {
+            "paused_at": stamp(now),
+            "expires_at": stamp(expires_at),
+            "remaining_minutes": remaining_minutes,
+            "original_updated_at": stamp(started_at),
+            "original_locked_until": stamp(locked_until),
+            "reason": _clean_single_line(reason, limit=48) or "mid_activity_chat",
+        }
+        upsert = """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
+        # Overwrite the single bounded 1-deep slot (never grows an unbounded stack).
+        connection.execute(upsert, (paused_key, encode(paused_record)))
+        # Release active lock with paused marker (NOT a done tombstone).
+        connection.execute(upsert, (key, encode({"updated_at": stamp(now), "paused": True})))
+
+        activity_label = ""
+        if context.scope.kind is ScopeKind.PRIVATE:
+            label_key = _PRIVATE_ACTIVITY_PREFIX + context.key
+            label_row = _lease_record(connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?", (label_key,),
+            ).fetchone())
+            if (
+                label_row.get("updated_at") == active.get("updated_at")
+                and label_row.get("locked_until") == active.get("locked_until")
+            ):
+                activity_label = _clean_single_line(label_row.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (label_key,))
+            paused_label_key = _PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key
+            if activity_label:
+                from companion_v2.conversation.reset import ConversationWindow
+                window_key = ConversationWindow.from_scope(context.scope).key if context.scope.is_resolved else ""
+                connection.execute(
+                    upsert,
+                    (
+                        paused_label_key,
+                        encode({
+                            **paused_record,
+                            "activity": activity_label,
+                            "scope_key": context.scope.key,
+                            **({"window_key": window_key} if window_key else {}),
+                        }),
+                    ),
+                )
+            else:
+                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_label_key,))
+    result = {**paused_record, "paused": True}
+    if activity_label:
+        result["activity"] = activity_label
+    return result
+
+
+def read_paused_private_activity_label(
+    runtime: Any,
+    context: Any,
+    paused_lease: Mapping[str, Any],
+) -> str:
+    """Return the paused activity label for its original private window and exact pause instant."""
+    if runtime is None or context is None or context.scope.kind is not ScopeKind.PRIVATE:
+        return ""
+    row = runtime.read_one(
+        "SELECT value FROM runtime_metadata WHERE key = ?",
+        (_PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key,),
+    )
+    label = _lease_record(row)
+    if any(not paused_lease.get(k) or label.get(k) != paused_lease[k] for k in ("paused_at", "expires_at")):
+        return ""
+    return _clean_single_line(label.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
+
+
+def read_paused_life_lease(
+    runtime: Any,
+    context: Any,
+    *,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """Return the 1-deep paused activity lease when unexpired and not vetoed by a monotonic ``done``."""
+    if runtime is None or context is None:
+        return None
+    current = normalize_utc(now, field="paused life lease check time")
+    row = runtime.read_one(
+        "SELECT value FROM runtime_metadata WHERE key = ?",
+        (paused_life_lease_key(context),),
+    )
+    saved = _lease_record(row)
+    paused_at = _parse_iso_utc(saved.get("paused_at"), fallback_tz=current.tzinfo)
+    expires_at = _parse_iso_utc(saved.get("expires_at"), fallback_tz=current.tzinfo)
+    if paused_at is None or expires_at is None or current >= expires_at or current < paused_at:
+        return None
+    # Honor any newer monotonic done/cancelled tombstone OR any newer non-paused
+    # active lease (even after that newer lease naturally expired).
+    active_row = runtime.read_one(
+        "SELECT value FROM runtime_metadata WHERE key = ?",
+        (life_lease_key(context),),
+    )
+    active = _lease_record(active_row)
+    active_updated = _parse_iso_utc(active.get("updated_at"), fallback_tz=current.tzinfo)
+    if active.get("done") is True:
+        if active_updated is None or active_updated >= paused_at:
+            return None
+    elif active.get("locked_until") and active_updated is not None and active_updated >= paused_at:
+        return None
+    remaining_minutes = max(
+        LIFE_LEASE_MIN_MINUTES,
+        min(LIFE_LEASE_MAX_MINUTES, int(saved.get("remaining_minutes") or LIFE_LEASE_MIN_MINUTES)),
+    )
+    ttl_remaining = max(1, int(round((expires_at - current).total_seconds() / 60.0)))
+    # Project only the clock (matching read_active_life_lease privacy invariant).
+    # Private prompt renderers load the activity label separately via
+    # ``read_paused_private_activity_label`` only inside the original private window.
+    return {
+        "paused_at": stamp(paused_at),
+        "expires_at": stamp(expires_at),
+        "remaining_minutes": remaining_minutes,
+        "paused_minutes": max(0, (current - paused_at) // timedelta(minutes=1)),
+        "ttl_remaining_minutes": ttl_remaining,
+        "reason": _clean_single_line(saved.get("reason"), limit=48) or "mid_activity_chat",
+    }
+
+
+def resume_paused_life_lease(
+    runtime: Any,
+    context: Any,
+    *,
+    at: datetime,
+    source_scope: str | None = None,
+) -> dict[str, Any] | None:
+    """Restore a non-expired 1-deep paused activity lease unless superseded by ``done``/``cancelled``."""
+    if runtime is None or context is None:
+        return None
+    now = normalize_utc(at, field="life lease resume timestamp")
+    key = life_lease_key(context)
+    paused_key = paused_life_lease_key(context)
+    with runtime.transaction() as connection:
+        paused = _lease_record(connection.execute(
+            "SELECT value FROM runtime_metadata WHERE key = ?", (paused_key,),
+        ).fetchone())
+        paused_at = _parse_iso_utc(paused.get("paused_at"), fallback_tz=now.tzinfo)
+        expires_at = _parse_iso_utc(paused.get("expires_at"), fallback_tz=now.tzinfo)
+        if paused_at is not None and now < paused_at:
+            return None
+        if paused_at is None or expires_at is None or now >= expires_at:
+            if paused:
+                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_key,))
+                if context.scope.kind is ScopeKind.PRIVATE:
+                    connection.execute(
+                        "DELETE FROM runtime_metadata WHERE key = ?",
+                        (_PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key,),
+                    )
+            return None
+        current_active = _lease_record(connection.execute(
+            "SELECT value FROM runtime_metadata WHERE key = ?", (key,),
+        ).fetchone())
+        last_update = _parse_iso_utc(current_active.get("updated_at"), fallback_tz=now.tzinfo)
+        superseded_by_done = (
+            current_active.get("done") is True and (last_update is None or last_update >= paused_at)
+        )
+        superseded_by_newer_lease = bool(
+            current_active.get("locked_until") and last_update is not None and last_update >= paused_at
+        )
+        if superseded_by_done or superseded_by_newer_lease:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_key,))
+            if context.scope.kind is ScopeKind.PRIVATE:
+                connection.execute(
+                    "DELETE FROM runtime_metadata WHERE key = ?",
+                    (_PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key,),
+                )
+            return None
+        if last_update is not None and now < last_update:
+            return None
+        remaining_minutes = max(
+            LIFE_LEASE_MIN_MINUTES,
+            min(LIFE_LEASE_MAX_MINUTES, int(paused.get("remaining_minutes") or LIFE_LEASE_MIN_MINUTES)),
+        )
+        resumed_record = {
+            "updated_at": stamp(now),
+            "locked_until": stamp(now + timedelta(minutes=remaining_minutes)),
+            "resumed_from": stamp(paused_at),
+        }
+        upsert = """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value"""
+        connection.execute(upsert, (key, encode(resumed_record)))
+        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_key,))
+
+        activity_label = ""
+        if context.scope.kind is ScopeKind.PRIVATE:
+            paused_label_key = _PRIVATE_PAUSED_ACTIVITY_PREFIX + context.key
+            label_row = _lease_record(connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?", (paused_label_key,),
+            ).fetchone())
+            if (
+                label_row.get("paused_at") == paused.get("paused_at")
+                and label_row.get("expires_at") == paused.get("expires_at")
+            ):
+                activity_label = _clean_single_line(label_row.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (paused_label_key,))
+            if activity_label and _scope_kind_label(context, source_scope) == "private":
+                connection.execute(
+                    upsert,
+                    (_PRIVATE_ACTIVITY_PREFIX + context.key, encode({**resumed_record, "activity": activity_label})),
+                )
+    return {
+        **resumed_record,
+        "remaining_minutes": remaining_minutes,
+        "resumed": True,
+        **({"activity": activity_label} if activity_label else {}),
+    }
 
 
 def read_active_life_lease(
@@ -402,18 +694,25 @@ def read_recent_self_utterances(
 def continuity_snapshot(runtime: Any, context: Any, *, now: datetime) -> dict[str, Any]:
     """Return a compact, privacy-safe continuity snapshot for external bridges and state reads."""
     lease = read_active_life_lease(runtime, context, now=now)
+    paused = read_paused_life_lease(runtime, context, now=now)
     utterances = read_recent_self_utterances(runtime, context, now=now)
-    return {
+    snap: dict[str, Any] = {
         "life_lease": lease,
         "active_episode": lease,
         "recent_self_utterances": list(utterances),
     }
+    if paused is not None:
+        snap["paused_life_lease"] = paused
+    return snap
 
 
 __all__ = [
     "LIFE_LEASE_ACTIVITY_MAX_CHARS",
     "LIFE_LEASE_MAX_MINUTES",
     "LIFE_LEASE_MIN_MINUTES",
+    "LIFE_LEASE_PAUSED_DEFAULT_TTL_MINUTES",
+    "LIFE_LEASE_PAUSED_MAX_TTL_MINUTES",
+    "LIFE_LEASE_PAUSED_PREFIX",
     "LIFE_LEASE_PREFIX",
     "SELF_UTTERANCES_PREFIX",
     "SELF_UTTERANCE_MAX_CHARS",
@@ -425,9 +724,14 @@ __all__ = [
     "life_lease_guards_external_override",
     "life_lease_key",
     "normalize_life_lease",
+    "pause_active_life_lease",
+    "paused_life_lease_key",
     "read_active_life_lease",
+    "read_paused_life_lease",
+    "read_paused_private_activity_label",
     "read_private_activity_label",
     "read_recent_self_utterances",
     "record_self_utterance",
+    "resume_paused_life_lease",
     "self_utterances_key",
 ]

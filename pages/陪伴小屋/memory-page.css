@@ -926,7 +926,7 @@
 }
 @media(max-width:650px){
   .memory-route-tabs{display:flex;width:100%;margin-inline:0;padding:var(--sp-1)}
-  .memory-route-tab{flex:1 1 auto;min-height:40px;padding:0 var(--sp-3)}
+  .memory-route-tab{flex:1 1 auto;min-height:44px;padding:0 var(--sp-3)}
   .mem-head-title h2{font-size:var(--fs-head)}
   .mem-query-form{grid-template-columns:minmax(0,1fr)}
   .mem-block-body,.mem-detail{padding:var(--sp-3)}
@@ -941,6 +941,9 @@
   .mem-linkage-counts{grid-template-columns:repeat(2,minmax(0,1fr))}
   .mem-meta-grid,.mem-meta-grid.is-fact-meta{grid-template-columns:repeat(2,minmax(0,1fr))}
   .mem-detail-badges{margin-left:0}
+}
+@media(max-width:760px),(pointer:coarse){
+  .memory-route-tab{min-height:44px}
 }
 
 /* ===== 降级：减少动态 ===== */

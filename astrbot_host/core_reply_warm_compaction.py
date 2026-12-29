@@ -66,7 +66,12 @@ _AUDIO_TOKEN_ESTIMATE = 500
 _UNDERREPORT_RATIO = 0.5
 _UNDERREPORT_MIN_LOCAL_TOKENS = 2048
 _EMOJI_RE = re.compile("[\u200d\u2600-\u27bf\ufe00-\ufe0f\U0001f000-\U0001faff]")
-_PRIVATE_WIRE_KEYS = frozenset({"_turn_continuation", "_no_save", "_pc_compaction_summary"})
+_PRIVATE_WIRE_KEYS = frozenset({
+    "_turn_continuation",
+    "_no_save",
+    "_is_begin_dialog",
+    "_pc_compaction_summary",
+})
 
 
 def _attr(obj: Any, name: str, default: Any = None) -> Any:

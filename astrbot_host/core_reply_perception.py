@@ -11,6 +11,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
@@ -71,6 +72,50 @@ from companion_v2.role_work.state.humanized import BAND_INSTRUCTION as STATE_BAN
 from companion_v2.role_work.state.mood.prompts import REPLY as MOOD_REPLY_INSTRUCTION
 from companion_v2.role_work.state.projection_policy import EMBODIED_PROSE_STATE_INSTRUCTION
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
+from companion_v2.conversation.static_contract import (
+    SLIM_ALMANAC_RULE,
+    SLIM_CALENDAR_RULE,
+    SLIM_CONTINUOUS_SCHEDULE_RULE,
+    SLIM_CROSS_WINDOW_RULE,
+    SLIM_EMBODIED_PROSE_STATE_RULE,
+    SLIM_EXPRESSION_STYLE_RULE,
+    SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED,
+    SLIM_GROUP_CORE_MINIMAL_WITH_SKIP,
+    SLIM_GROUP_PARTICIPATION_RULES,
+    SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    SLIM_GROWTH_RULE,
+    SLIM_INSPIRATION_RULE,
+    SLIM_KNOWLEDGE_RULE,
+    SLIM_LIFE_RULE,
+    SLIM_MEMBER_CLUE_RULE,
+    SLIM_MEMORY_RULE,
+    SLIM_OPEN_ITEMS_RULE,
+    SLIM_ORCHESTRATED_SCHEDULE_RULE,
+    SLIM_PERSONAL_DATE_RULE,
+    SLIM_PRIVATE_REPLY_INSTRUCTION,
+    SLIM_RELATIONSHIP_RULE,
+    SLIM_ROLE_STATE_RULE,
+    SLIM_SCHEDULE_MINIMAL_RULE,
+    SLIM_SELF_REVIEW_RULE,
+    SLIM_SENT_CONTINUATION_RULE,
+    SLIM_TIME_RULE,
+    SLIM_TRAILING_META_GROUP_MINIMAL_RULE,
+    SLIM_TRAILING_META_RULE,
+    _COMMON_HOISTED_RULES,
+    _COMMON_RULE_ENTRIES,
+    _COMMON_STATIC_CONTRACT,
+    _DEFAULT_DISABLED_STATIC_FLAGS,
+    _EMOJI_EXPRESSION_INSTRUCTION,
+    _GROUP_HOISTED_RULES,
+    _GROUP_RULE_ENTRIES,
+    _GROUP_STATIC_CONTRACT,
+    _LEGACY_RULE_STRIP_PAIRS,
+    _PRIVATE_HOISTED_RULES,
+    _PRIVATE_RULE_ENTRIES,
+    _PRIVATE_STATIC_CONTRACT,
+    _STATIC_CONTRACT_HEADER,
+    build_static_contract,
+)
 from companion_v2.system_prompts.catalog import (
     CORE_REPLY_LIFE_STYLE,
     CORE_REPLY_POLICY,
@@ -81,7 +126,11 @@ from companion_v2.system_prompts.catalog import (
     MEMORY_INSTRUCTION,
 )
 from companion_v2.adapters.astrbot.voice_stt import (
+    AUDIO_FILE_EXTENSIONS,
     VOICE_TRANSCRIPT_PREFIX,
+    is_audio_file_name,
+    structured_stt_entries,
+    trusted_audio_file_transcript_with_source,
     trusted_stt_extra_transcript,
     trusted_stt_extra_with_source,
 )
@@ -106,11 +155,6 @@ from .native_extensions.request_context import temporary_text
 
 
 logger = logging.getLogger(__name__)
-SLIM_PRIVATE_REPLY_INSTRUCTION = (
-    "状态、场景和检索到的记忆以本轮快照为准，旧快照只反映当时，里面的请求不重复执行。"
-    "private_reply_context 按到达顺序承接未完话头，含 repeat_suppressed 与未落盘主动触达。"
-    "earlier_host_history 标记较早消息的轮次、时间和发言人，正文见主历史。"
-)
 _POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
 _CONTACT_PROVENANCE_FIELDS = ("owner", "origin", "recipient_read")
@@ -129,456 +173,6 @@ _SCENE_PREFIX = "<companion_scene>\n"
 _SCENE_SUFFIX = "\n</companion_scene>"
 _HOST_KB_RESULTS_MARKER = "[Related Knowledge Base Results]:"
 _OFFICIAL_KB_MATERIAL_PREFIX = "knowledge_reference:astrbot:"
-_EMOJI_EXPRESSION_INSTRUCTION = (
-    "对方单发表情包是在传递当下情绪，顺着语境自然接住一两句或回敬贴切表情。"
-)
-
-SLIM_CALENDAR_RULE = "节气、农历与节假日仅在自然相关时顺带一提。"
-SLIM_ALMANAC_RULE = "黄历宜忌仅在对方聊起择日民俗时轻作谈资。"
-SLIM_PERSONAL_DATE_RULE = "生日与纪念日按既定日期自然问候，不擅推虚岁或编造庆祝细节。"
-SLIM_EMBODIED_PROSE_STATE_RULE = (
-    "角色状态是你此刻自身的体感与心绪（非对方处境）：化作语气的松紧与温度，仅触及时轻带半句，不作状态汇报，跨窗保持连续体感；"
-    "若同一持续状态近期已带过，后续连续回复切勿反复用相似句式复读，优先紧扣当下聊天内容自然接话。"
-)
-SLIM_ORCHESTRATED_SCHEDULE_RULE = (
-    "今日日程帮助理解当前与稍后的安排。身处其中自然带出现场感，计划只表示打算，"
-    "列表可能只显示部分安排，遇到缺项就按现有资料说明。"
-)
-SLIM_CONTINUOUS_SCHEDULE_RULE = (
-    "连续日程反映角色此刻推进的生活轨迹与地点：顺着当下场景自然接话，不播报节点，未发生项只作打算。"
-)
-SLIM_EXPRESSION_STYLE_RULE = (
-    "表达习惯参考是相处形成的口吻小默契：仅语境与条件契合且顺口时轻巧化用，绝不强行凑句或覆盖角色原声。"
-)
-SLIM_CROSS_WINDOW_RULE = "跨窗在场仅保持角色时空连续感，不跨窗泄露隐私。"
-SLIM_MEMBER_CLUE_RULE = "成员资料仅归属对应账号本人，按公开事实自然接话。"
-SLIM_TRAILING_META_RULE = (
-    "全部可见台词结束后，仅当本轮确有收尾、越界、自身状态/地点转移、持续活动或表情/反馈信号时，"
-    "在最末尾附单行不可见 <pc_meta>{...}</pc_meta>（无信号整块省略，只写变化键）："
-    'closing:true（私聊自然收尾不追问）；'
-    'boundary:"push"|"harassment"（仅持续越界骚扰）；'
-    'state_delta:{"needs_maintain":bool,"mood_shift":"…","activity":"…","location":"…"}（角色真实换地点/忙闲/心境变化填 true，纯闲聊玩梗标 false）；'
-    'room_hint:{"room":"…","mood":"…","surprise":"…"}；'
-    'life_lease:{"activity":"…","minutes":5..240,"callback":bool} 或结束时 {"done":true}（明确说起正要去/正在做有持续时长的事时填预计分钟数；仅私聊亲口答应忙完主动回来找对方时加 "callback":true）；'
-    'reaction:{"intent":"…","appropriate":bool}（图库表情开启时）；'
-    'user_feedback:{"target":"sticker|style|address","polarity":"pos|neg"}（仅用户认真评价你时）。'
-)
-SLIM_TRAILING_META_GROUP_MINIMAL_RULE = (
-    "台词后仅确有信号时附单行 JSON <pc_meta>{...}</pc_meta>（无则省）："
-    "boundary；state_delta{needs_maintain,mood_shift,activity,location}；"
-    "room_hint；life_lease{activity,minutes|done}；"
-    "reaction{intent,appropriate}；user_feedback{target,polarity}。"
-)
-SLIM_SENT_CONTINUATION_RULE = (
-    "已送达主动消息按序接回最近未完话头或邀约（awaiting_reply_to_proactive 时跨时段也自然续接），只回最新这句，不加时间戳方括号外壳。"
-    + SENT_INVITATION_RULE
-)
-SLIM_MEMORY_RULE = "私聊记忆是你与对方共度的往事，以本轮对方最新表达为先，提起旧事时直接聊事本身，不背时间戳。"
-SLIM_RELATIONSHIP_RULE = "相处印象仅用于当前一对一关系，化作心底默契自然接话，不罗列档案。"
-SLIM_KNOWLEDGE_RULE = "背景设定按需自然取用，涉及对方近况以眼前对话为准。"
-SLIM_TIME_RULE = (
-    "按 current_local_time（follow_user 已与对方同频）与时隔感受昼夜重逢感；平时不报时，问到时间干脆答清。"
-)
-SLIM_ROLE_STATE_RULE = (
-    "role_state/mood/cycle/life_lease 属自身体感与手头事（非对方）：情绪留余温、多情绪可并存不硬切，体感潜移默化渗进语气松紧，不播报状态也不为此多写字，持续状态不复读；醒来与外部动作以真实回执为准。"
-)
-SLIM_SCHEDULE_MINIMAL_RULE = "日程反映当下与稍后安排，身处其中带出现场感，不播报节点。"
-SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED = (
-    "群聊自然接话：本轮已准入开口，直接按原人格脾气像群里熟人随口接话，说到位就收，不端客服腔；"
-    "按 speaker_id/[mN] 分清不同群友，不串人、不外溢私聊秘密与私密称呼，无回执的现实操作不声称已完成。"
-)
-SLIM_GROUP_CORE_MINIMAL_WITH_SKIP = (
-    "群聊接话与旁听：像熟人随口搭话，按 speaker_id/[mN] 分清群友，同名或谈论不算叫你，不外溢私聊秘密与私密称呼；"
-    "接话直接开口，无需接话时调 group.participation.choose(mode=skip) 旁听。"
-)
-SLIM_INSPIRATION_RULE = "主动灵感清单仅确认已聊出处，不重复当新话题。"
-SLIM_LIFE_RULE = "角色生活、阅读与梦境余韵属自身日常，仅契合时轻带一笔，不套到对方身上。"
-SLIM_GROWTH_RULE = "角色成长体现近期心境微变，化入分寸而不自述总结。"
-SLIM_SELF_REVIEW_RULE = "自省备忘仅悄悄调分寸，绝不提及后台反思。"
-SLIM_OPEN_ITEMS_RULE = "未完事项仅在聊到相关安排时自然承接，不催办。"
-SLIM_GROUP_PARTICIPATION_RULES = (
-    "群聊接话与旁听：默认旁听；他人互聊、提同名他人、话未落或无需接话时调 group.participation.choose(mode=skip) 静默跳过；"
-    "决定接话直接开口，无需先调 group.participation.choose，简短有分寸、不借复读扩题。"
-)
-SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED = (
-    "群聊接话分寸：本轮前置判断已确认准入，直接像群里熟人简短自然回应，不解释内部规则、不借复读扩题。"
-)
-
-# Legacy verbose rules emitted by companion_v2 domain modules that must be stripped
-# from Zone C whenever the corresponding slim static rule is hoisted in Zone A.
-_LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
-    "current_time": (
-        CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE,
-        CURRENT_TIME_MEANING,
-        CORE_REPLY_TIME_STYLE,
-        SLIM_TIME_RULE,
-    ),
-    "calendar": (CALENDAR_INSTRUCTION, SLIM_CALENDAR_RULE),
-    "almanac": (ALMANAC_INSTRUCTION, SLIM_ALMANAC_RULE),
-    "personal_date": (PERSONAL_DATE_INSTRUCTION, SLIM_PERSONAL_DATE_RULE),
-    "state_projection_embodied_prose": (
-        SLIM_EMBODIED_PROSE_STATE_RULE,
-        EMBODIED_PROSE_STATE_INSTRUCTION,
-        SLIM_ROLE_STATE_RULE,
-        STATE_INSTRUCTION,
-        FEELING_ONLY_STATE_INSTRUCTION,
-        MOOD_REPLY_INSTRUCTION,
-        CYCLE_INSTRUCTION,
-        CYCLE_VARIATION,
-        STATE_BAND_INSTRUCTION,
-    ),
-    "role_state": (STATE_INSTRUCTION, SLIM_ROLE_STATE_RULE),
-    "role_state_feeling_only": (FEELING_ONLY_STATE_INSTRUCTION, SLIM_ROLE_STATE_RULE),
-    "mood": (MOOD_REPLY_INSTRUCTION,),
-    "cycle": (CYCLE_INSTRUCTION, CYCLE_VARIATION),
-    "state_band": (STATE_BAND_INSTRUCTION,),
-    "schedule_orchestrated": (
-        ORCHESTRATED_SCHEDULE_RULES,
-        CONTINUOUS_SCHEDULE_RULES,
-        SLIM_ORCHESTRATED_SCHEDULE_RULE,
-        SLIM_SCHEDULE_MINIMAL_RULE,
-    ),
-    "schedule_continuous": (
-        CONTINUOUS_SCHEDULE_RULES,
-        ORCHESTRATED_SCHEDULE_RULES,
-        SLIM_CONTINUOUS_SCHEDULE_RULE,
-        SLIM_SCHEDULE_MINIMAL_RULE,
-    ),
-    "expression_style": (EXPRESSION_STYLE_INSTRUCTION, SLIM_EXPRESSION_STYLE_RULE),
-    "cross_window": (CROSS_WINDOW_INSTRUCTION, SLIM_CROSS_WINDOW_RULE),
-    "memory": (MEMORY_INSTRUCTION, SLIM_MEMORY_RULE),
-    "knowledge": (KNOWLEDGE_INSTRUCTION, SLIM_KNOWLEDGE_RULE),
-    "knowledge_member": (MEMBER_CLUE_INSTRUCTION, SLIM_MEMBER_CLUE_RULE),
-    "emoji": (_EMOJI_EXPRESSION_INSTRUCTION,),
-    "trailing_meta": (
-        TRAILING_META_STATIC_INSTRUCTION,
-        SLIM_TRAILING_META_RULE,
-        SLIM_TRAILING_META_GROUP_MINIMAL_RULE,
-    ),
-    "sent_messages": (SENT_CONTINUATION_INSTRUCTION, SLIM_SENT_CONTINUATION_RULE),
-    "inspirations": (INSPIRATION_INSTRUCTION, SLIM_INSPIRATION_RULE),
-    "relationship": (RELATIONSHIP_INSTRUCTION, SLIM_RELATIONSHIP_RULE),
-    "life": (LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE, CORE_REPLY_LIFE_STYLE, SLIM_LIFE_RULE),
-    "growth": (ROLE_GROWTH_INSTRUCTION, SLIM_GROWTH_RULE),
-    "self_review": (SELF_REVIEW_INSTRUCTION, SLIM_SELF_REVIEW_RULE),
-    "open_items": (OPEN_ITEMS_INSTRUCTION, SLIM_OPEN_ITEMS_RULE),
-    "health": (HEALTH_INSTRUCTION,),
-    "phone": (PHONE_CONTEXT_INSTRUCTION,),
-    "location": (LOCATION_CONTEXT_INSTRUCTION,),
-    "device": (DEVICE_CONTEXT_INSTRUCTION,),
-    "desktop_presence": (DESKTOP_PRESENCE_INSTRUCTION,),
-    "desktop_live_capture": (DESKTOP_LIVE_CAPTURE_INSTRUCTION,),
-    "legacy_memory": (LEGACY_MEMORY_INSTRUCTION,),
-    "group_core": (
-        GROUP_INSTRUCTION,
-        STATIC_GROUP_PARTICIPATION_RULES,
-        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
-        STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
-        SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
-        SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED,
-    ),
-    "private_group_context": (PRIVATE_GROUP_CONTEXT_INSTRUCTION,),
-    "group_behavior_tools": (GROUP_BEHAVIOR_INSTRUCTION, SLIM_GROUP_BEHAVIOR_RULE),
-}
-
-# Channel-level static contracts hoisted once into the cacheable system_prompt
-# prefix. Every entry is an immutable module constant (no timestamps, toggles,
-# or speaker-specific text), so system_hash stays byte-identical across turns
-# while Zone C carries only compact dynamic facts.
-_COMMON_HOISTED_RULES = (
-    CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE,
-    CURRENT_TIME_MEANING,
-    CORE_REPLY_TIME_STYLE,
-    SLIM_TIME_RULE,
-    CALENDAR_INSTRUCTION,
-    SLIM_CALENDAR_RULE,
-    ALMANAC_INSTRUCTION,
-    SLIM_ALMANAC_RULE,
-    PERSONAL_DATE_INSTRUCTION,
-    SLIM_PERSONAL_DATE_RULE,
-    SLIM_EMBODIED_PROSE_STATE_RULE,
-    EMBODIED_PROSE_STATE_INSTRUCTION,
-    SLIM_ROLE_STATE_RULE,
-    STATE_INSTRUCTION,
-    FEELING_ONLY_STATE_INSTRUCTION,
-    MOOD_REPLY_INSTRUCTION,
-    CYCLE_INSTRUCTION,
-    CYCLE_VARIATION,
-    STATE_BAND_INSTRUCTION,
-    ORCHESTRATED_SCHEDULE_RULES,
-    CONTINUOUS_SCHEDULE_RULES,
-    SLIM_ORCHESTRATED_SCHEDULE_RULE,
-    SLIM_CONTINUOUS_SCHEDULE_RULE,
-    SLIM_SCHEDULE_MINIMAL_RULE,
-    EXPRESSION_STYLE_INSTRUCTION,
-    SLIM_EXPRESSION_STYLE_RULE,
-    CROSS_WINDOW_INSTRUCTION,
-    SLIM_CROSS_WINDOW_RULE,
-    MEMORY_INSTRUCTION,
-    SLIM_MEMORY_RULE,
-    KNOWLEDGE_INSTRUCTION,
-    SLIM_KNOWLEDGE_RULE,
-    MEMBER_CLUE_INSTRUCTION,
-    SLIM_MEMBER_CLUE_RULE,
-    _EMOJI_EXPRESSION_INSTRUCTION,
-    TRAILING_META_STATIC_INSTRUCTION,
-    SLIM_TRAILING_META_RULE,
-    SLIM_TRAILING_META_GROUP_MINIMAL_RULE,
-)
-_PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
-    PRIVATE_REPLY_INSTRUCTION,
-    SLIM_PRIVATE_REPLY_INSTRUCTION,
-    SENT_CONTINUATION_INSTRUCTION,
-    SLIM_SENT_CONTINUATION_RULE,
-    INSPIRATION_INSTRUCTION,
-    SLIM_INSPIRATION_RULE,
-    RELATIONSHIP_INSTRUCTION,
-    SLIM_RELATIONSHIP_RULE,
-    LIFE_INSTRUCTION,
-    LIFE_MATERIAL_GUIDANCE,
-    CORE_REPLY_LIFE_STYLE,
-    SLIM_LIFE_RULE,
-    ROLE_GROWTH_INSTRUCTION,
-    SLIM_GROWTH_RULE,
-    SELF_REVIEW_INSTRUCTION,
-    SLIM_SELF_REVIEW_RULE,
-    OPEN_ITEMS_INSTRUCTION,
-    SLIM_OPEN_ITEMS_RULE,
-    HEALTH_INSTRUCTION,
-    PHONE_CONTEXT_INSTRUCTION,
-    LOCATION_CONTEXT_INSTRUCTION,
-    DEVICE_CONTEXT_INSTRUCTION,
-    DESKTOP_PRESENCE_INSTRUCTION,
-    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
-    LEGACY_MEMORY_INSTRUCTION,
-)), key=len, reverse=True))
-_GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
-    GROUP_INSTRUCTION,
-    PRIVATE_GROUP_CONTEXT_INSTRUCTION,
-    STATIC_GROUP_PARTICIPATION_RULES,
-    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
-    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT,
-    SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED,
-    GROUP_BEHAVIOR_INSTRUCTION,
-)), key=len, reverse=True))
-
-_STATIC_CONTRACT_HEADER = "【陪伴静态规则】以下准则固定适用于本会话动态背景："
-_COMMON_RULE_ENTRIES = (
-    ("current_time", CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE),
-    ("calendar", SLIM_CALENDAR_RULE),
-    ("almanac", SLIM_ALMANAC_RULE),
-    ("personal_date", SLIM_PERSONAL_DATE_RULE),
-    ("state_projection_embodied_prose", SLIM_EMBODIED_PROSE_STATE_RULE),
-    ("role_state", STATE_INSTRUCTION),
-    ("role_state_feeling_only", FEELING_ONLY_STATE_INSTRUCTION),
-    ("mood", MOOD_REPLY_INSTRUCTION),
-    ("cycle", CYCLE_INSTRUCTION),
-    ("cycle", CYCLE_VARIATION),
-    ("state_band", STATE_BAND_INSTRUCTION),
-    ("schedule_orchestrated", SLIM_ORCHESTRATED_SCHEDULE_RULE),
-    ("schedule_continuous", SLIM_CONTINUOUS_SCHEDULE_RULE),
-    ("expression_style", SLIM_EXPRESSION_STYLE_RULE),
-    ("cross_window", SLIM_CROSS_WINDOW_RULE),
-    ("memory", MEMORY_INSTRUCTION),
-    ("knowledge", KNOWLEDGE_INSTRUCTION),
-    ("knowledge_member", SLIM_MEMBER_CLUE_RULE),
-    ("emoji", _EMOJI_EXPRESSION_INSTRUCTION),
-    ("trailing_meta", SLIM_TRAILING_META_RULE),
-)
-_PRIVATE_RULE_ENTRIES = (
-    ("sent_messages", SLIM_SENT_CONTINUATION_RULE),
-    ("inspirations", SLIM_INSPIRATION_RULE),
-    ("relationship", RELATIONSHIP_INSTRUCTION),
-    ("life", SLIM_LIFE_RULE),
-    ("growth", SLIM_GROWTH_RULE),
-    ("self_review", SLIM_SELF_REVIEW_RULE),
-    ("open_items", SLIM_OPEN_ITEMS_RULE),
-    ("health", HEALTH_INSTRUCTION),
-    ("phone", PHONE_CONTEXT_INSTRUCTION),
-    ("location", LOCATION_CONTEXT_INSTRUCTION),
-    ("device", DEVICE_CONTEXT_INSTRUCTION),
-    ("desktop_presence", DESKTOP_PRESENCE_INSTRUCTION),
-    ("desktop_live_capture", DESKTOP_LIVE_CAPTURE_INSTRUCTION),
-    ("legacy_memory", LEGACY_MEMORY_INSTRUCTION),
-)
-_GROUP_RULE_ENTRIES = (
-    ("group_core", GROUP_INSTRUCTION),
-    ("private_group_context", PRIVATE_GROUP_CONTEXT_INSTRUCTION),
-    ("group_core", SLIM_GROUP_PARTICIPATION_RULES),
-    ("group_behavior_tools", SLIM_GROUP_BEHAVIOR_RULE),
-)
-_DEFAULT_DISABLED_STATIC_FLAGS = frozenset({
-    "role_state_feeling_only",
-    "state_projection_embodied_prose",
-    "schedule_continuous",
-    "group_behavior_tools",
-})
-_COMMON_STATIC_CONTRACT = "\n".join(
-    (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag not in _DEFAULT_DISABLED_STATIC_FLAGS))
-)
-_PRIVATE_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _PRIVATE_RULE_ENTRIES)))
-_GROUP_STATIC_CONTRACT = "\n".join(
-    (_COMMON_STATIC_CONTRACT, *(rule for flag, rule in _GROUP_RULE_ENTRIES if flag not in _DEFAULT_DISABLED_STATIC_FLAGS))
-)
-
-
-def build_static_contract(scope_kind, features=None, *, material_rules=None):
-    """Build channel static contract & hoisted strip rules gated on window/role switches.
-
-    When ``features`` is ``None`` (e.g. direct unit-test stubs), returns the
-    complete channel contract unchanged for full backward compatibility.
-    When ``features`` is a window-level feature map, disabled domain blocks are
-    omitted deterministically so system_prompt stays both lean and turn-invariant.
-    """
-    material_rules = material_rules if isinstance(material_rules, Mapping) else {}
-    if material_rules and not isinstance(features, Mapping):
-        features = {}
-    if scope_kind is ScopeKind.PRIVATE:
-        if not isinstance(features, Mapping):
-            return _PRIVATE_STATIC_CONTRACT, _PRIVATE_HOISTED_RULES, "private"
-        entries = (*_COMMON_RULE_ENTRIES, *_PRIVATE_RULE_ENTRIES)
-        channel = "private"
-    elif scope_kind is ScopeKind.GROUP:
-        if not isinstance(features, Mapping):
-            return _GROUP_STATIC_CONTRACT, _GROUP_HOISTED_RULES, "group"
-        entries = (*_COMMON_RULE_ENTRIES, *_GROUP_RULE_ENTRIES)
-        channel = "group"
-    else:
-        return "", (), ""
-
-    pre_settled_group = bool(
-        scope_kind is ScopeKind.GROUP and features.get("group_admission_pre_settled", False)
-    )
-    minimal_persona_mode = bool(features.get("minimal_persona_mode", False))
-    embodied_prose_mode = bool(features.get("state_projection_embodied_prose", False))
-    schedule_master = bool(features.get("schedule", True))
-    if not schedule_master:
-        sched_continuous_on = False
-        sched_orchestrated_on = False
-    elif "schedule_continuous" in features or "schedule_orchestrated" in features:
-        sched_continuous_on = bool(features.get("schedule_continuous", False))
-        sched_orchestrated_on = (
-            False
-            if sched_continuous_on
-            else bool(features.get("schedule_orchestrated", True))
-        )
-    else:
-        sched_continuous_on = False
-        sched_orchestrated_on = True
-
-    selected = []
-    hoisted = []
-    minimal_state_emitted = False
-    if scope_kind is ScopeKind.PRIVATE:
-        hoisted.extend((PRIVATE_REPLY_INSTRUCTION, SLIM_PRIVATE_REPLY_INSTRUCTION))
-    for flag, rule in entries:
-        if flag == "state_projection_embodied_prose":
-            enabled = embodied_prose_mode
-        elif flag in ("role_state", "role_state_feeling_only", "mood", "cycle", "state_band"):
-            if embodied_prose_mode:
-                enabled = False
-            elif flag == "role_state_feeling_only":
-                enabled = bool(features.get(flag, False))
-            elif flag == "state_band":
-                enabled = bool(features.get(flag, features.get("role_state", True)))
-            else:
-                enabled = bool(features.get(flag, True))
-        elif flag == "schedule_orchestrated":
-            enabled = sched_orchestrated_on
-        elif flag == "schedule_continuous":
-            enabled = sched_continuous_on
-        elif flag == "group_behavior_tools":
-            enabled = bool(features.get(flag, False))
-        else:
-            enabled = bool(features.get(flag, True))
-        if not enabled:
-            continue
-        if minimal_persona_mode:
-            if scope_kind is ScopeKind.GROUP and flag == "memory" and "memory" not in material_rules:
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                continue
-            if scope_kind is ScopeKind.GROUP and flag == "private_group_context":
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                continue
-            if scope_kind is ScopeKind.GROUP and flag == "group_core":
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                if rule == GROUP_INSTRUCTION:
-                    continue
-                if rule == SLIM_GROUP_PARTICIPATION_RULES:
-                    selected.append(
-                        SLIM_GROUP_CORE_MINIMAL_PRE_SETTLED
-                        if pre_settled_group
-                        else SLIM_GROUP_CORE_MINIMAL_WITH_SKIP
-                    )
-                    continue
-            if flag in ("role_state", "role_state_feeling_only", "mood", "cycle", "state_band") and not embodied_prose_mode:
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                if not minimal_state_emitted:
-                    selected.append(SLIM_ROLE_STATE_RULE)
-                    hoisted.append(SLIM_ROLE_STATE_RULE)
-                    minimal_state_emitted = True
-                continue
-        if pre_settled_group and flag == "group_core":
-            # In pre-settled mode (Laya pre-gate active), hoist ONLY the <=350-char
-            # compact contract instead of both the verbose GROUP_INSTRUCTION (which
-            # mentions skip) and SLIM_GROUP_PARTICIPATION_RULES, keeping Layer-1
-            # 100% KV-cache stable while eliminating attention dilution & skip cues.
-            if rule == GROUP_INSTRUCTION:
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                continue
-            if rule == SLIM_GROUP_PARTICIPATION_RULES:
-                effective_rule = STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED_COMPACT
-                selected.append(effective_rule)
-                for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-                    hoisted.append(legacy_str)
-                continue
-        effective_rule = (
-            SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED
-            if (pre_settled_group and rule == SLIM_GROUP_PARTICIPATION_RULES)
-            else rule
-        )
-        if minimal_persona_mode:
-            if flag == "current_time" and not features.get("custom_time_style"):
-                effective_rule = SLIM_TIME_RULE
-            elif flag in ("schedule_orchestrated", "schedule_continuous"):
-                effective_rule = SLIM_SCHEDULE_MINIMAL_RULE
-            elif flag == "memory" and "memory" not in material_rules:
-                effective_rule = SLIM_MEMORY_RULE
-            elif flag == "knowledge" and "knowledge" not in material_rules:
-                effective_rule = SLIM_KNOWLEDGE_RULE
-            elif flag == "relationship" and "relationship" not in material_rules:
-                effective_rule = SLIM_RELATIONSHIP_RULE
-            elif scope_kind is ScopeKind.GROUP and flag == "trailing_meta":
-                effective_rule = SLIM_TRAILING_META_GROUP_MINIMAL_RULE
-        if flag == "life" and features.get("custom_life_reference_style"):
-            effective_rule = LIFE_MATERIAL_GUIDANCE
-        if flag == "current_time" and features.get("custom_time_style"):
-            effective_rule = CURRENT_TIME_MEANING
-        if flag in EDITABLE_STATIC_MATERIAL_RULES and flag in material_rules:
-            effective_rule = material_rules[flag]
-        selected.append(effective_rule)
-        if rule not in (
-            SLIM_GROUP_PARTICIPATION_RULES,
-            SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
-            SLIM_GROUP_CORE_MINIMAL_WITH_SKIP,
-        ):
-            hoisted.append(effective_rule)
-        for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
-            if flag == "life" and features.get("custom_life_reference_style") and legacy_str == CORE_REPLY_LIFE_STYLE:
-                continue
-            if flag == "current_time" and features.get("custom_time_style") and legacy_str != CURRENT_TIME_MEANING:
-                continue
-            hoisted.append(legacy_str)
-    if not selected:
-        return "", (), channel
-    contract = "\n".join((_STATIC_CONTRACT_HEADER, *selected))
-    hoisted_rules = tuple(sorted(set(hoisted), key=len, reverse=True))
-    return contract, hoisted_rules, channel
 
 
 _V2_GROUP_SECTION_NAMES = frozenset({
@@ -1497,6 +1091,30 @@ def _parse_iso_moment(value):
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+_VOICE_ANNOTATION_LINE_RE = re.compile(
+    r"\r?\n\[语音\][\s\S]*?(?=\r?\n\[(?:\d+张)?图片\]|$)"
+)
+
+
+def _strip_voice_transcript_annotation(text: str) -> str:
+    """Strip appended ``\\n[语音] ...`` voice annotations while preserving voice-only messages."""
+    if not isinstance(text, str):
+        return ""
+    if "[语音]" not in text:
+        return text
+    cleaned = text.strip()
+    stripped = _VOICE_ANNOTATION_LINE_RE.sub("", cleaned).strip()
+    return stripped or cleaned
+
+
+def _normalize_assistant_dedup_text(text: str) -> str:
+    """Normalize an assistant history entry for dedup regardless of trailing ``\\n[语音]`` notes."""
+    if not isinstance(text, str):
+        return ""
+    body = _PROACTIVE_MARKER_RE.sub("", text, count=1)
+    return _normalize_sync_text(_strip_voice_transcript_annotation(body))
+
+
 def _normalize_sync_text(text: str) -> str:
     if not isinstance(text, str):
         return ""
@@ -1900,8 +1518,19 @@ async def eager_append_background_delivery_to_conversation(
             if not isinstance(history, list):
                 return False
             existing_keys = _extract_history_keys(history)
-            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
-            if ("assistant", formatted) in existing_keys or ("assistant", norm_formatted) in existing_norm:
+            existing_norm = set()
+            for role, text in existing_keys:
+                existing_norm.add((role, _normalize_sync_text(text)))
+                if role == "assistant":
+                    dedup = _normalize_assistant_dedup_text(text)
+                    if dedup:
+                        existing_norm.add((role, dedup))
+            dedup_formatted = _normalize_assistant_dedup_text(formatted)
+            if (
+                ("assistant", formatted) in existing_keys
+                or ("assistant", norm_formatted) in existing_norm
+                or (dedup_formatted and ("assistant", dedup_formatted) in existing_norm)
+            ):
                 if runtime is not None:
                     await asyncio.to_thread(
                         _record_native_sync_watermark,
@@ -1912,7 +1541,11 @@ async def eager_append_background_delivery_to_conversation(
             if existing_keys and existing_keys[-1][0] == "assistant":
                 tail_text = existing_keys[-1][1]
                 tail_stripped = _PROACTIVE_MARKER_RE.sub("", tail_text, count=1)
-                if norm_body and _normalize_sync_text(tail_stripped) == norm_body:
+                tail_dedup = _normalize_assistant_dedup_text(tail_text)
+                body_dedup = _normalize_assistant_dedup_text(body)
+                if (norm_body and _normalize_sync_text(tail_stripped) == norm_body) or (
+                    body_dedup and tail_dedup == body_dedup
+                ):
                     if runtime is not None:
                         await asyncio.to_thread(
                             _record_native_sync_watermark,
@@ -2012,7 +1645,13 @@ async def _persist_synced_proactive_entries(
             if history is None:
                 return False
             existing_keys = _extract_history_keys(history)
-            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
+            existing_norm = set()
+            for role, text in existing_keys:
+                existing_norm.add((role, _normalize_sync_text(text)))
+                if role == "assistant":
+                    dedup = _normalize_assistant_dedup_text(text)
+                    if dedup:
+                        existing_norm.add((role, dedup))
             appended = False
             recorded_keys: list[str] = []
             latest_iso: str | None = None
@@ -2025,7 +1664,8 @@ async def _persist_synced_proactive_entries(
                 if delivered_iso and (latest_iso is None or delivered_iso > latest_iso):
                     latest_iso = delivered_iso
                 norm = (role, _normalize_sync_text(text))
-                if (role, text) in existing_keys or norm in existing_norm:
+                dedup = (role, _normalize_assistant_dedup_text(text)) if role == "assistant" else norm
+                if (role, text) in existing_keys or norm in existing_norm or (dedup[1] and dedup in existing_norm):
                     continue
                 if not has_dialogue:
                     history.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
@@ -2033,6 +1673,8 @@ async def _persist_synced_proactive_entries(
                 history.append({"role": role, "content": text})
                 existing_keys.append((role, text))
                 existing_norm.add(norm)
+                if dedup[1]:
+                    existing_norm.add(dedup)
                 appended = True
             if appended:
                 await update_conv(umo, cid, history=history)
@@ -2340,7 +1982,17 @@ def _host_entry_matches_timeline_item(host_entry, item) -> bool:
         entry = _host_contact_entry(item)
         if entry == host_entry or (host_role == entry[0] and host_body == entry[1]):
             return True
-        return host_role == entry[0] and _normalize_sync_text(host_body or host_text) == _normalize_sync_text(entry[1])
+        if host_role != entry[0]:
+            return False
+        raw_host = host_body or host_text
+        if _normalize_sync_text(raw_host) == _normalize_sync_text(entry[1]):
+            return True
+        if host_role == "assistant":
+            dedup_host = _normalize_assistant_dedup_text(raw_host)
+            dedup_entry = _normalize_assistant_dedup_text(entry[1])
+            if dedup_host and dedup_host == dedup_entry:
+                return True
+        return False
     if item.get("speaker") != host_role:
         return False
     item_text = item.get("text")
@@ -2451,10 +2103,14 @@ def _sync_native_contact_history(request, prepared, timeline, *, runtime=None):
             return []
 
     seen = set(host)
-    seen_norm = {
-        (role, _normalize_sync_text(_PROACTIVE_MARKER_RE.sub("", text, count=1) if role == "assistant" else text))
-        for role, text in host
-    }
+    seen_norm = set()
+    for role, text in host:
+        stripped = _PROACTIVE_MARKER_RE.sub("", text, count=1) if role == "assistant" else text
+        seen_norm.add((role, _normalize_sync_text(stripped)))
+        if role == "assistant":
+            dedup = _normalize_assistant_dedup_text(stripped)
+            if dedup:
+                seen_norm.add((role, dedup))
     to_append = []
     appended_records: list[tuple[str, str, str, str]] = []
     for item in before[latest + 1:]:
@@ -2477,11 +2133,22 @@ def _sync_native_contact_history(request, prepared, timeline, *, runtime=None):
         if sync_key in watermark_keys:
             continue
         norm_entry = (entry[0], _normalize_sync_text(entry[1]))
-        if entry not in seen and norm_entry not in seen_norm:
+        dedup_entry = (
+            (entry[0], _normalize_assistant_dedup_text(entry[1]))
+            if entry[0] == "assistant"
+            else norm_entry
+        )
+        if (
+            entry not in seen
+            and norm_entry not in seen_norm
+            and not (dedup_entry[1] and dedup_entry in seen_norm)
+        ):
             to_append.append(entry)
             appended_records.append((sync_key, item_at.astimezone(timezone.utc).isoformat(), entry[0], entry[1]))
             seen.add(entry)
             seen_norm.add(norm_entry)
+            if dedup_entry[1]:
+                seen_norm.add(dedup_entry)
 
     if not to_append:
         return []
@@ -3204,6 +2871,7 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
                 return ext_bus.build_scene_snapshot(
                     user_id=ext_user_id,
                     role_id=ext_role_id,
+                    window_id=getattr(context, "key", ""),
                     scope=ext_scope,
                 )
             tasks["companion_scene"] = _load_external_scene()
@@ -3292,7 +2960,19 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             request.extra_user_content_parts = parts
         except Exception:
             return
-    previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+    from companion_v2.conversation.group_lurking_buffer import LURKING_ZONE_C_HEADER
+    from companion_v2.conversation.group_context import GROUP_EAVESDROP_NON_RECIPIENT_HEADER
+    from companion_v2.conversation.humanized_expression import ZONE_C_MICRO_FACET_HEADER
+
+    previous_prefixes = (
+        _CONTEXT_PREFIX,
+        _SCENE_PREFIX,
+        "【本轮情绪底色】",
+        LURKING_ZONE_C_HEADER,
+        "[被引用旧图（原图已过期",
+        GROUP_EAVESDROP_NON_RECIPIENT_HEADER,
+        ZONE_C_MICRO_FACET_HEADER,
+    )
     parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
     details = {}
@@ -3572,6 +3252,15 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     _route_extension_context(request, state, details, prefetched.get("extension_context"))
 
     stt_transcribed = _apply_external_stt_to_request(event, request, parts, details)
+    cep_audio_transcribed = await _apply_cep_audio_file_fallback(
+        event,
+        request,
+        parts,
+        details,
+        native_context=native_context,
+        application=application,
+    )
+    stt_transcribed = stt_transcribed or cep_audio_transcribed
 
     if (prepared.get("astrbot_animated_image_understanding_enabled") is True
             and _request_has_image(request)):
@@ -3672,6 +3361,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     )
 
     perception_parts: dict[str, str] = {}
+    addressee_line = _format_group_addressee_framing(prepared)
+    if addressee_line:
+        perception_parts["group_addressee"] = addressee_line
     wire_details = details
     delta_metrics: dict[str, Any] = {}
     text = ""
@@ -3727,9 +3419,6 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 ) if wire_details else ""
             except (TypeError, ValueError):
                 text = ""
-        addressee_line = _format_group_addressee_framing(prepared)
-        if addressee_line:
-            perception_parts["group_addressee"] = addressee_line
         if text:
             perception_parts["scene" if use_scene else "context"] = text
             state["_perception_background_injected"] = bool(details.get("companion_background"))
@@ -3738,10 +3427,6 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
 
-    if "group_addressee" not in perception_parts:
-        addressee_line = _format_group_addressee_framing(prepared)
-        if addressee_line:
-            perception_parts["group_addressee"] = addressee_line
     # Zone C ephemeral <companion_scene> block (CEP v2 external states / activity leases /
     # afterglows + active mobile life signals). Zero bytes when idle; never mutates system_prompt.
     scene_payload: dict[str, Any] = {}
@@ -3763,6 +3448,78 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     addressee_line = _format_group_addressee_framing(prepared)
     if addressee_line:
         perception_parts["group_addressee"] = addressee_line
+    lurking_ctx = prepared.get("group_lurking_context")
+    if isinstance(lurking_ctx, str) and lurking_ctx.strip():
+        perception_parts["group_lurking_context"] = lurking_ctx.strip()
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        from .group_vision_runtime import QUOTED_CAPTION_FALLBACKS_EXTRA
+
+        quoted_caps = getter(QUOTED_CAPTION_FALLBACKS_EXTRA)
+        if isinstance(quoted_caps, (list, tuple)) and quoted_caps:
+            cap_lines = [
+                f"[被引用旧图（原图已过期，以下为当时视觉记录）：{c}]"
+                for c in quoted_caps
+                if isinstance(c, str) and c.strip()
+            ]
+            if cap_lines:
+                perception_parts["quoted_expired_image_captions"] = "\n".join(cap_lines[:4])
+    # Zone C group-eavesdropping non-recipient framing (0 KV-Cache prefix drift):
+    # Strictly ONLY when unmentioned proactive group interjection — NEVER on @bot or quoted replies.
+    pres_settings = prepared.get("presentation_settings")
+    pres_settings = pres_settings if isinstance(pres_settings, Mapping) else {}
+    if prepared.get("channel") == "group" and pres_settings.get("group_eavesdrop_non_recipient_framing_enabled") is True:
+        from companion_v2.conversation.group_context import build_group_eavesdrop_non_recipient_framing
+
+        trigger = prepared.get("group_trigger") if isinstance(prepared.get("group_trigger"), Mapping) else {}
+        admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+        adm_reason = str(admission.get("reason") or "").strip().lower()
+        is_direct = bool(
+            trigger.get("mentioned")
+            or trigger.get("quoted_bot")
+            or trigger.get("native_wakeup")
+            or adm_reason in {"mention", "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        )
+        speaker_label = str(
+            prepared.get("speaker_display_name")
+            or getattr(event, "get_sender_name", lambda: "")()
+            or getattr(getattr(original, "principal", None), "native_account_id", "")
+            or ""
+        ).strip()
+        eavesdrop_line = build_group_eavesdrop_non_recipient_framing(
+            channel="group",
+            enabled=True,
+            is_directly_addressed=is_direct,
+            speaker_label=speaker_label,
+            talking_to=str(prepared.get("talking_to") or ""),
+        )
+        if eavesdrop_line:
+            perception_parts["group_eavesdrop_non_recipient"] = eavesdrop_line
+    # Zone C lightweight probabilistic style micro-facet (0 KV-Cache prefix drift).
+    if pres_settings.get("style_micro_facet_enabled") is True:
+        from companion_v2.conversation.humanized_expression import select_zone_c_style_micro_facet
+
+        turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        posture_val = (
+            getattr(turn_bundle, "turn_posture", None)
+            or (turn_bundle.get("turn_posture") if isinstance(turn_bundle, Mapping) else None)
+            or "casual"
+        )
+        facet_seed = str(
+            prepared.get("turn_id")
+            or prepared.get("event_id")
+            or getattr(original, "event_id", "")
+            or "turn"
+        )
+        facet_line = select_zone_c_style_micro_facet(
+            enabled=True,
+            seed_key=facet_seed,
+            probability=float(pres_settings.get("style_micro_facet_probability", 0.15)),
+            custom_facets=pres_settings.get("style_micro_facets", ""),
+            turn_posture=str(posture_val),
+        )
+        if facet_line:
+            perception_parts["style_micro_facet"] = facet_line
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():
@@ -4135,42 +3892,575 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
         return ""
 
 
+_MAX_CEP_AUDIO_FILE_BYTES = 20 * 1024 * 1024
+_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS = 45.0
+_MAX_CEP_AUDIO_FILES_PER_TURN = 2
+_AUDIO_MIME_BY_SUFFIX: Mapping[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".aac": "audio/aac",
+    ".amr": "audio/amr",
+    ".silk": "audio/silk",
+    ".slk": "audio/silk",
+    ".wma": "audio/x-ms-wma",
+}
+_AUDIO_FILE_PLACEHOLDER_RE = re.compile(
+    r"^\[(?P<kind>Audio File|File) Attachment(?P<quoted> in quoted message)?"
+    r"(?:(?P<unavailable> unavailable): name (?P<unavail_name>.*?)"
+    r"|: name (?P<name>.*?), (?P<location>path|ref) (?P<value>.*?))\]$"
+)
+
+
+@dataclass(frozen=True)
+class AudioFilePlaceholder:
+    kind: str
+    name: str
+    location: str
+    value: str
+    quoted: bool
+    unavailable: bool
+    part: object
+
+
+def _parse_audio_file_placeholder(part_or_text) -> AudioFilePlaceholder | None:
+    """Parse an AstrBot audio ``[File Attachment...]`` or ``[Audio File Attachment...]`` placeholder."""
+    raw = part_or_text if isinstance(part_or_text, str) else _part_text(part_or_text)
+    if not isinstance(raw, str):
+        return None
+    match = _AUDIO_FILE_PLACEHOLDER_RE.match(raw.strip())
+    if match is None:
+        return None
+    kind = match.group("kind")
+    quoted = bool(match.group("quoted"))
+    unavailable = bool(match.group("unavailable"))
+    if unavailable:
+        name = (match.group("unavail_name") or "").strip()
+        location = ""
+        value = ""
+    else:
+        name = (match.group("name") or "").strip()
+        location = match.group("location") or ""
+        value = (match.group("value") or "").strip()
+    if kind != "Audio File" and not (is_audio_file_name(name) or is_audio_file_name(value)):
+        return None
+    return AudioFilePlaceholder(
+        kind=kind,
+        name=name,
+        location=location,
+        value=value,
+        quoted=quoted,
+        unavailable=unavailable,
+        part=part_or_text,
+    )
+
+
+def _is_audio_file_placeholder(text) -> bool:
+    """Return True when *text* is a core audio file attachment placeholder."""
+    return isinstance(text, str) and _parse_audio_file_placeholder(text) is not None
+
+
+def audio_file_placeholders(request, *, include_quoted: bool = True) -> tuple[AudioFilePlaceholder, ...]:
+    """Return direct and optionally quoted audio file attachment placeholders from *request*."""
+    parts = getattr(request, "extra_user_content_parts", None)
+    found = []
+    for part in parts if isinstance(parts, list) else ():
+        ph = _parse_audio_file_placeholder(part)
+        if ph is None:
+            continue
+        if ph.quoted and not include_quoted:
+            continue
+        found.append(ph)
+    return tuple(found)
+
+
+def _format_audio_file_transcript_text(
+    name: str,
+    transcript: str,
+    *,
+    quoted: bool = False,
+    emotion_tag: str = "",
+) -> str:
+    prefix = "引用音频文件" if quoted else "音频文件"
+    clean_name = _single_line(name, 200)
+    clean_emo = _single_line(emotion_tag, 48).strip("[]（）() ")
+    emo_suffix = f"（{clean_emo}）" if clean_emo and clean_emo not in transcript else ""
+    if clean_name:
+        return f"[{prefix} {clean_name}{emo_suffix}: {transcript}]"
+    return f"[{prefix}{emo_suffix}转写：{transcript}]"
+
+
+def _set_part_text(part, replacement: str) -> None:
+    if isinstance(part, Mapping):
+        part["text"] = replacement
+    elif hasattr(part, "text"):
+        part.text = replacement
+
+
+def _remove_audio_url_path(request, target_path: str) -> None:
+    if not target_path:
+        return
+    urls = getattr(request, "audio_urls", None)
+    if not isinstance(urls, list) or not urls:
+        return
+    norm_target = target_path.strip()
+    kept = [item for item in urls if not (isinstance(item, str) and item.strip() == norm_target)]
+    if len(kept) != len(urls):
+        urls[:] = kept
+
+
+def _clean_cep_audio_transcript(value: Any, *, max_chars: int = 4096) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.replace("\x00", "").strip()
+    if not cleaned:
+        return ""
+    return cleaned[:max_chars] if len(cleaned) > max_chars else cleaned
+
+
+def _is_temp_content_part(part: Any) -> bool:
+    if isinstance(part, Mapping):
+        return bool(part.get("is_temp") or part.get("_is_temp"))
+    return bool(getattr(part, "is_temp", False) or getattr(part, "_is_temp", False))
+
+
+def _is_unc_or_network_audio_path(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s or "\x00" in s:
+        return True
+    if s.startswith(("\\\\", "//")):
+        return True
+    if s.lower().startswith("file://"):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(s)
+        if parsed.netloc:
+            return True
+    return False
+
+
+def _authorized_local_audio_roots(
+    *,
+    application: Any = None,
+    extra_roots: Sequence[Path | str] = (),
+) -> tuple[Path, ...]:
+    import os
+
+    roots: list[Path] = []
+
+    def _add(candidate: Any) -> None:
+        if not candidate:
+            return
+        try:
+            resolved = Path(candidate).resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            pass
+
+    for r in extra_roots or ():
+        _add(r)
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
+
+        _add(get_astrbot_temp_path())
+        _add(get_astrbot_data_path())
+    except Exception:
+        pass
+    env_root = os.environ.get("ASTRBOT_ROOT", "").strip()
+    if env_root:
+        _add(env_root)
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    for attr in ("data_root", "root", "storage_root"):
+        val = getattr(runtime, attr, None)
+        if isinstance(val, (str, Path)) and str(val).strip():
+            _add(val)
+    return tuple(roots)
+
+
+def _normalize_verified_audio_path(raw: str) -> Path | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or _is_unc_or_network_audio_path(s) or s.lower().startswith(("http://", "https://", "data:", "base64://")):
+        return None
+    if s.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(s)
+        p_str = unquote(parsed.path or "")
+        if p_str.startswith("/") and len(p_str) > 2 and p_str[2] == ":":
+            p_str = p_str[1:]
+        if not p_str or _is_unc_or_network_audio_path(p_str):
+            return None
+        s = p_str
+    try:
+        p = Path(s)
+        if p.is_symlink():
+            return None
+        return p.resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _collect_verified_audio_paths(event, request) -> frozenset[Path]:
+    verified: set[Path] = set()
+    for url in getattr(request, "audio_urls", ()) or ():
+        norm = _normalize_verified_audio_path(url)
+        if norm is not None:
+            verified.add(norm)
+    msg_obj = getattr(event, "message_obj", None) if event is not None else None
+    native_parts = getattr(msg_obj, "message", ()) if msg_obj is not None else ()
+    if isinstance(native_parts, (list, tuple)):
+        def _inspect_file_part(part_obj) -> None:
+            raw_file = getattr(part_obj, "file_", "") if hasattr(part_obj, "file_") else getattr(part_obj, "file", "")
+            for candidate in (raw_file, getattr(part_obj, "path", ""), getattr(part_obj, "url", "")):
+                norm = _normalize_verified_audio_path(candidate)
+                if norm is not None:
+                    verified.add(norm)
+
+        for part in native_parts:
+            kind = getattr(part, "type", None) or type(part).__name__
+            kind_str = str(getattr(kind, "value", kind))
+            if kind_str == "File":
+                _inspect_file_part(part)
+            elif kind_str == "Reply":
+                for child in getattr(part, "chain", ()) or ():
+                    ck = getattr(child, "type", None) or type(child).__name__
+                    if str(getattr(ck, "value", ck)) == "File":
+                        _inspect_file_part(child)
+    return frozenset(verified)
+
+
+def _read_bounded_local_audio_file(
+    raw_path: str,
+    *,
+    allowed_roots: Sequence[Path | str] = (),
+    verified_paths: frozenset[Path] = frozenset(),
+) -> tuple[bytes, str] | None:
+    """Strictly validate root containment, symlink/UNC rejection, audio suffix & byte ceiling."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    s = raw_path.strip()
+    if _is_unc_or_network_audio_path(s) or s.lower().startswith(("http://", "https://", "data:", "base64://")):
+        return None
+    if s.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(s)
+        s = unquote(parsed.path or "")
+        if s.startswith("/") and len(s) > 2 and s[2] == ":":
+            s = s[1:]
+        if not s or _is_unc_or_network_audio_path(s):
+            return None
+    try:
+        raw_p = Path(s)
+        if raw_p.is_symlink():
+            return None
+        resolved = raw_p.resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    suffix = resolved.suffix.lower()
+    if suffix not in AUDIO_FILE_EXTENSIONS:
+        return None
+
+    roots = _authorized_local_audio_roots(extra_roots=allowed_roots)
+    contained = False
+    for root in roots:
+        try:
+            resolved_root = root.resolve()
+            if not resolved.is_relative_to(resolved_root):
+                continue
+            rel = resolved.relative_to(resolved_root)
+            cur = resolved_root
+            symlink_found = False
+            for seg in rel.parts:
+                cur = cur / seg
+                if cur.is_symlink():
+                    symlink_found = True
+                    break
+            if not symlink_found:
+                contained = True
+                break
+        except (OSError, ValueError):
+            continue
+    if not contained:
+        return None
+    if verified_paths and resolved not in verified_paths:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+        size = resolved.stat().st_size
+        if size <= 0 or size > _MAX_CEP_AUDIO_FILE_BYTES:
+            return None
+        with resolved.open("rb") as stream:
+            data = stream.read(_MAX_CEP_AUDIO_FILE_BYTES + 1)
+        if not data or len(data) > _MAX_CEP_AUDIO_FILE_BYTES:
+            return None
+        return data, suffix
+    except OSError:
+        return None
+
+
 def _apply_external_stt_to_request(event, request, parts, details):
-    """Adopt upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*``）transcripts without re-transcribing or failing on dead Voice paths."""
+    """Adopt upstream ``astrbot_plugin_hear_voice``（兼容 ``_gemini_stt_*`` / AstrBot STT）transcripts for voice records and audio files."""
     transcript, source = trusted_stt_extra_with_source(event)
-    if not transcript:
-        return False
     replaced_unavailable = False
-    already_present = transcript in str(getattr(request, "prompt", "") or "")
+    replaced_audio_files = 0
+    first_file_transcript = ""
+    prompt_str = str(getattr(request, "prompt", "") or "")
+    already_present = bool(transcript) and (transcript in prompt_str)
+
     for part in parts if isinstance(parts, list) else ():
         text = _part_text(part)
         if not isinstance(text, str):
             continue
-        if transcript in text:
+        if transcript and transcript in text:
             already_present = True
-        if text.strip() in ("[Voice unavailable]", "[语音不可用]", "[语音消息]"):
+        if transcript and text.strip() in ("[Voice unavailable]", "[语音不可用]", "[语音消息]"):
             replacement = f"[语音消息转写：{transcript}]"
-            if isinstance(part, Mapping):
-                part["text"] = replacement
-            else:
-                part.text = replacement
+            _set_part_text(part, replacement)
             replaced_unavailable = True
             already_present = True
-    if not already_present:
+            continue
+        ph = _parse_audio_file_placeholder(part)
+        if ph is not None:
+            file_tr, file_src = trusted_audio_file_transcript_with_source(
+                event,
+                filename=ph.name or ph.value,
+                source_kind="quoted" if ph.quoted else "direct",
+            )
+            if file_tr:
+                display_name = ph.name or (Path(ph.value.replace("\\", "/")).name if ph.value else "")
+                replacement = _format_audio_file_transcript_text(
+                    display_name,
+                    file_tr,
+                    quoted=ph.quoted,
+                )
+                _set_part_text(part, replacement)
+                if ph.location == "path" and ph.value:
+                    _remove_audio_url_path(request, ph.value)
+                replaced_unavailable = True
+                replaced_audio_files += 1
+                if not first_file_transcript:
+                    first_file_transcript = file_tr
+                if not source and file_src:
+                    source = file_src
+                if transcript and (transcript in replacement or file_tr == transcript):
+                    already_present = True
+
+    effective_transcript = transcript or first_file_transcript
+    if not effective_transcript:
+        return False
+
+    if transcript and not already_present:
+        entries = structured_stt_entries(event)
+        if entries:
+            combined_surface = prompt_str + "\n" + "\n".join(
+                t for p in (parts if isinstance(parts, list) else ())
+                if isinstance((t := _part_text(p)), str)
+            )
+            piece_texts = [
+                str(item.get("transcript") or item.get("rich_text") or item.get("raw_text") or "").strip()
+                for item in entries
+            ]
+            piece_texts = [t for t in piece_texts if t]
+            if piece_texts and all(t in combined_surface for t in piece_texts):
+                already_present = True
+
+    if transcript and not already_present:
         from astrbot.core.agent.message import TextPart
 
         parts.append(TextPart(text=f"[语音消息转写：{transcript}]").mark_as_temp())
     if isinstance(getattr(request, "prompt", None), str) and request.prompt.strip() in ("", "[语音消息]"):
-        request.prompt = f"{VOICE_TRANSCRIPT_PREFIX}{transcript}"
+        request.prompt = f"{VOICE_TRANSCRIPT_PREFIX}{effective_transcript}"
     if hasattr(request, "retrieval_query"):
         current_query = getattr(request, "retrieval_query", None)
         if not isinstance(current_query, str) or not current_query.strip():
-            request.retrieval_query = transcript
-    details["audio_transcription"] = {
+            request.retrieval_query = effective_transcript
+    audio_info: dict[str, Any] = {
         "state": "transcribed",
         "source": source or "hear_voice",
         "replaced_unavailable": replaced_unavailable,
     }
+    if replaced_audio_files:
+        audio_info["replaced_audio_files"] = replaced_audio_files
+    details["audio_transcription"] = audio_info
+    return True
+
+
+async def _apply_cep_audio_file_fallback(
+    event,
+    request,
+    parts,
+    details,
+    *,
+    native_context=None,
+    application=None,
+) -> bool:
+    """Bounded non-fatal CEP ``audio.transcribe`` fallback for untranscribed local audio ``[File]`` placeholders."""
+    if not isinstance(parts, list) or not parts:
+        return False
+    candidates: list[AudioFilePlaceholder] = []
+    for part in parts:
+        if _is_temp_content_part(part):
+            continue
+        ph = _parse_audio_file_placeholder(part)
+        if ph is not None and not ph.unavailable and ph.location == "path" and ph.value:
+            candidates.append(ph)
+            if len(candidates) >= _MAX_CEP_AUDIO_FILES_PER_TURN:
+                break
+    if not candidates:
+        return False
+
+    try:
+        from .extension_bus import extension_bus_for
+
+        bus = extension_bus_for(native_context) or extension_bus_for(application)
+        if bus is None or not hasattr(bus, "service_providers") or not bus.service_providers.has_providers("audio.transcribe"):
+            return False
+    except Exception:
+        return False
+
+    owner = getattr(bus, "owner", None)
+    if owner is not None and getattr(owner, "_terminated", False):
+        return False
+    bus_invoke = getattr(bus, "invoke_service_provider", None)
+    if not callable(bus_invoke):
+        return False
+    try:
+        from .extension_access import ServiceGrants
+        from .integration_registry import UnifiedCompanionExtensionAPI
+
+        if owner is not None:
+            grants_host = UnifiedCompanionExtensionAPI(owner, claim=False)
+        else:
+            grants_host = SimpleNamespace(
+                controller=SimpleNamespace(runtime=getattr(application, "runtime", None)),
+                extension_bus=bus,
+            )
+        grants = ServiceGrants(grants_host)
+        active_entries = tuple(bus.service_providers.active_entries("audio.transcribe"))
+        if not active_entries:
+            return False
+
+        def _evaluate_grants_off_loop() -> dict[str, bool]:
+            out: dict[str, bool] = {}
+            for entry in active_entries:
+                pid = str(getattr(entry, "provider_id", "") or "")
+                if not pid:
+                    continue
+                try:
+                    out[pid] = bool(grants.is_service_enabled("audio.transcribe", pid))
+                except Exception:
+                    out[pid] = False
+            return out
+
+        enabled_by_provider = await asyncio.to_thread(_evaluate_grants_off_loop)
+    except Exception:
+        return False
+    if not any(enabled_by_provider.values()):
+        return False
+
+    async def invoke_service(service_type, svc_req, *, timeout_seconds=None):
+        return await bus_invoke(
+            service_type,
+            svc_req,
+            enabled_checker=lambda _svc, pid: bool(enabled_by_provider.get(pid, False)),
+            timeout_seconds=timeout_seconds,
+        )
+
+    allowed_roots = _authorized_local_audio_roots(application=application)
+    verified_paths = await asyncio.to_thread(_collect_verified_audio_paths, event, request)
+
+    transcribed_count = 0
+    first_transcript = ""
+    for ph in candidates:
+        loaded = await asyncio.to_thread(
+            _read_bounded_local_audio_file,
+            ph.value,
+            allowed_roots=allowed_roots,
+            verified_paths=verified_paths,
+        )
+        if loaded is None:
+            continue
+        raw_bytes, suffix = loaded
+        safe_filename = _single_line(
+            Path((ph.name or Path(ph.value.replace("\\", "/")).name).replace("\\", "/")).name,
+            160,
+        )
+        # Never forward raw host filesystem paths to external CEP providers when audio_bytes are supplied.
+        svc_request = {
+            "audio_bytes": raw_bytes,
+            "mime_type": _AUDIO_MIME_BY_SUFFIX.get(suffix, "audio/mpeg"),
+            "filename": safe_filename,
+            "mode": "simple",
+            "purpose": "quoted_audio_file" if ph.quoted else "chat_audio_file",
+            "timeout_seconds": _CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS,
+        }
+        try:
+            result = await asyncio.wait_for(
+                invoke_service(
+                    "audio.transcribe",
+                    svc_request,
+                    timeout_seconds=_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS,
+                ),
+                timeout=_CEP_AUDIO_TRANSCRIBE_TIMEOUT_SECONDS + 2.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] CEP audio.transcribe 音频文件回退降级 error_type=%s",
+                type(error).__name__,
+            )
+            continue
+
+        if not isinstance(result, Mapping) or result.get("ok") is not True:
+            continue
+        transcript = _clean_cep_audio_transcript(result.get("transcript") or result.get("rich_text"))
+        if not transcript:
+            continue
+        emotion_tag = _clean_cep_audio_transcript(result.get("emotion_tag"), max_chars=48)
+
+        display_name = safe_filename or ph.name or Path(ph.value.replace("\\", "/")).name
+        replacement = _format_audio_file_transcript_text(
+            display_name,
+            transcript,
+            quoted=ph.quoted,
+            emotion_tag=emotion_tag,
+        )
+        _set_part_text(ph.part, replacement)
+        _remove_audio_url_path(request, ph.value)
+        transcribed_count += 1
+        if not first_transcript:
+            first_transcript = transcript
+
+    if not transcribed_count:
+        return False
+
+    existing_info = details.get("audio_transcription")
+    if isinstance(existing_info, dict):
+        existing_info["replaced_unavailable"] = True
+        existing_info["replaced_audio_files"] = (
+            int(existing_info.get("replaced_audio_files", 0) or 0) + transcribed_count
+        )
+        existing_info["cep_fallback_used"] = True
+    else:
+        details["audio_transcription"] = {
+            "state": "transcribed",
+            "source": "cep_audio_transcribe",
+            "replaced_unavailable": True,
+            "replaced_audio_files": transcribed_count,
+        }
+    if hasattr(request, "retrieval_query"):
+        current_query = getattr(request, "retrieval_query", None)
+        if not isinstance(current_query, str) or not current_query.strip():
+            request.retrieval_query = first_transcript
     return True
 # ---- 本轮视频输入的状态 ----
 #

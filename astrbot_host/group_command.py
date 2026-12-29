@@ -129,7 +129,7 @@ async def receive_group_llm_command(controller, event, *, target=None):
         return None
     if target is None:
         target = controller.settings.group_target(route.platform_id, route.login, route.peer)
-    if target is None or getattr(target, "group_id", None) != route.peer:
+    if target is None or getattr(target, "ephemeral", False) or getattr(target, "group_id", None) != route.peer:
         return None
     key = group_block_key(platform_id=target.platform_id, account_id=target.account_id,
                           bot_id=target.bot_id, group_id=target.group_id)

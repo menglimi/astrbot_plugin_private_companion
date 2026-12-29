@@ -25,6 +25,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, requir
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, SubjectKind, SubjectRef
+from .extension_bus import bind_extension_vision_cache
 from .integration_registry import IntegrationRegistry
 from companion_v2.storage.runtime import StorageRuntime
 from companion_v2.proactive.search_settings import SearchSettingsStore
@@ -1309,6 +1310,7 @@ class AstrBotMultiController:
         from .host_fault_notice import notify_host_fault
 
         session = self.session
+        bind_extension_vision_cache(self, session.application)
         session.application.on_driver_fault = lambda detail: notify_host_fault(self, session, detail)
         phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)
         await asyncio.to_thread(self.session.application.phone_settings.adopt_role_aliases, phone_roles, self.now())
@@ -1908,6 +1910,17 @@ class AstrBotMultiController:
             "SELECT generation FROM configuration_consumers WHERE consumer_id = ?", ("model_gateway",))
         return task, model
 
+    async def resolve_group_capability_for_event(self, event, *, connected=True):
+        """Resolve and freeze the single pure-domain ``GroupCapabilityDecision`` on *event*."""
+        from .group_scope_resolver import resolve_group_capability_for_event
+        return await resolve_group_capability_for_event(self, event, connected=connected)
+
+    def group_capability_decision(self, event):
+        """Return the frozen (or synchronously resolved) ``GroupCapabilityDecision`` for *event*."""
+        from .group_scope_resolver import resolve_group_capability_sync
+        decision, _ = resolve_group_capability_sync(self, event, connected=False, freeze=False)
+        return decision
+
     def target_for_event(self, event, *, connected=True):
         """The configured target this native event belongs to, if any.
 
@@ -1925,11 +1938,27 @@ class AstrBotMultiController:
             if getattr(message.type, "value", None) == "GroupMessage":
                 route = group_event_route(event)
                 target = self.settings.group_target(route.platform_id, route.account_id, route.group_id)
+                if target is None:
+                    from .group_scope_resolver import resolve_group_capability_sync
+                    decision, ephemeral_target = resolve_group_capability_sync(
+                        self,
+                        event,
+                        connected=connected,
+                        freeze=False,
+                        require_frozen_for_ephemeral=True,
+                    )
+                    if (
+                        decision is not None
+                        and decision.claim_turn
+                        and decision.is_admin_bypass
+                        and getattr(ephemeral_target, "ephemeral", False)
+                    ):
+                        return ephemeral_target
+                    return None
                 platform = self.context.get_platform_inst(meta.id)
-                platform_client, _ = safe_platform_client(platform)
-                if (target is None or platform is None or platform_client is not event_native_client(platform, event)
-                        or (connected and not native_client_connected(
-                            platform, route.account_id, event_native_client(platform, event)))):
+                ev_client = event_native_client(platform, event) if platform is not None else None
+                if (platform is None or not platform_client_matches(platform, ev_client)
+                        or (connected and not native_client_connected(platform, route.account_id, ev_client))):
                     return None
                 return target
             sender, login = event_peer_id(event), event_account_id(event)
@@ -2046,37 +2075,73 @@ class AstrBotMultiController:
     async def observe_group_early(self, event):
         """Run the V1-style group preflight before reply admission.
 
-        The early hook is deliberately limited to an exact configured,
-        authenticated group route.  It only captures the bounded text
-        skeleton and materializes the group persona binding; attachment
-        preparation, model generation and delivery remain in ``receive``.
+        Consults the single pure-domain ``GroupCapabilityDecision`` SSOT:
+        - Whitelisted groups run full early observation as before;
+        - Unmanaged non-whitelisted groups (including all non-admin stranger
+          messages and untriggered admin messages) exit immediately with 0
+          lurking writes and 0 VLM calls;
+        - ``admin_split_voice`` exits cleanly with 0 DB writes;
+        - ``admin_full_companion`` runs ONLY for this admin's explicitly
+          triggered turn with background VLM & unsolicited guardrails locked off.
         """
         from .group_settings import GroupTarget
 
         if (not self._accepting or self._terminated or self.session is None
                 or self.session.application.state != "running"):
             return Outcome.failed("host_not_claimed", "the shared host is not accepting group input")
-        try:
-            target = self.target_for_event(event)
-        except (TaskError, ValueError, AttributeError, TypeError):
-            target = None
-        if not isinstance(target, GroupTarget):
-            return Outcome.failed("host_target_unavailable", "the native group route is not configured")
         from .core_reply import record_bot_self_sent_message_id, record_group_chat_activity
         sender_id_getter = getattr(event, "get_sender_id", None)
         self_id_getter = getattr(event, "get_self_id", None)
         sender_id = str(sender_id_getter() or "").strip() if callable(sender_id_getter) else ""
         self_id = str(self_id_getter() or "").strip() if callable(self_id_getter) else ""
-        if sender_id and self_id and sender_id == self_id:
+        is_self_echo = bool(sender_id and self_id and sender_id == self_id)
+        if is_self_echo and isinstance(event, self.native_types.event):
             msg_obj = getattr(event, "message_obj", None)
             echo_mid = str(getattr(msg_obj, "message_id", "") or "").strip()
             if echo_mid:
                 echo_text = str(getattr(event, "message_str", "") or "").strip()
                 record_bot_self_sent_message_id(event, echo_mid, text=echo_text)
-        else:
+        try:
+            decision, target = await self.resolve_group_capability_for_event(event)
+        except (TaskError, ValueError, AttributeError, TypeError):
+            decision, target = None, None
+        if decision is None or not decision.claim_turn or not isinstance(target, GroupTarget):
+            return Outcome.failed("host_target_unavailable", "the native group route is not configured")
+        if decision.lightweight_presentation_only:
+            return Outcome.success({
+                "lightweight_presentation_only": True,
+                "origin": decision.origin.value,
+            })
+        if not is_self_echo:
             record_group_chat_activity(event)
-        self.session.group_courtesy.observe(event, target)
-        return await self.session.prepare_group(event, target)
+        if decision.allow_unsolicited_admission:
+            self.session.group_courtesy.observe(event, target)
+        return await self.session.prepare_group(event, target, decision=decision)
+
+    def freeze_unmanaged_group_decision(self, event):
+        """Freeze an ``UNMANAGED`` decision on *event* in the controller's own namespace."""
+        from .group_scope_resolver import freeze_unmanaged_group_decision
+        return freeze_unmanaged_group_decision(self, event)
+
+    async def prepare_lightweight_group_presentation(self, event, target=None, *, decision=None):
+        """Prepare zero-DB-write segmentation + voice presentation for ``admin_split_voice`` turns."""
+        session = self.session
+        if not self._accepting or self._terminated or session is None:
+            return Outcome.failed("host_not_claimed", "the shared host is not running")
+        if decision is None:
+            decision = self.group_capability_decision(event)
+        if target is None:
+            target = self.target_for_event(event)
+        if decision is None or not decision.lightweight_presentation_only or not isinstance(target, GroupTarget):
+            return Outcome.failed("host_not_claimed", "lightweight group presentation is not active for this event")
+        return await session.prepare_lightweight_group_presentation(event, target, decision=decision)
+
+    async def authorize_lightweight_group_presentation(self, event, target, prepared, *, decision=None):
+        """Re-verify live host running state, bypass policy/scope/mode, and connection lease."""
+        from .group_scope_resolver import authorize_lightweight_group_presentation
+        return await authorize_lightweight_group_presentation(
+            self, event, target, prepared, decision=decision
+        )
 
     async def process_relay_group_presence(self, event, target, context):
         """Deliver delayed group relays after the sender is authenticated."""
@@ -2100,7 +2165,8 @@ class AstrBotMultiController:
             return Outcome.failed("host_not_claimed", "group reply candidate requires an active configured target")
         return await session.prepare_group(event, target, reply_candidate=True,
                                            merged_event_ids=merged_event_ids,
-                                           latest_native_text=latest_native_text)
+                                           latest_native_text=latest_native_text,
+                                           decision=self.group_capability_decision(event))
 
     async def group_debounce_settings_for_event(self, event, target=None):
         """Read this group's live debounce policy (window > role > legacy host config)."""
@@ -2260,9 +2326,31 @@ class AstrBotMultiController:
             # snapshotted at admission is compared with the configured route,
             # so a dropped client cannot masquerade as a changed target.
             target = self.target_for_event(event, connected=False)
+            is_ephemeral_bypass = bool(
+                getattr(requested_target, "ephemeral", False)
+                or (
+                    isinstance(prepared, Mapping)
+                    and (
+                        getattr(prepared.get("group_capability_decision"), "is_admin_bypass", False)
+                        or str(prepared.get("target_id") or "").startswith("ephemeral-group-")
+                    )
+                )
+            )
             if target is not None and requested_target is not None and requested_target != target:
+                if is_ephemeral_bypass and session is not None:
+                    release = getattr(session, "release_ephemeral_turn_for_prepared", None)
+                    if callable(release):
+                        release(prepared)
                 raise TaskError("host_target_mismatch", "the requested core reply target is not the current native route")
             if not self.claims(event) or session is None:
+                if is_ephemeral_bypass and session is not None and target is None:
+                    release = getattr(session, "release_ephemeral_turn_for_prepared", None)
+                    if callable(release):
+                        release(prepared)
+                    return Outcome.failed(
+                        "host_group_target_required",
+                        "non-whitelisted group bypass is disabled",
+                    )
                 return self._delivery_denial(event, target)
             return await session.authorize_core_reply(event, target, prepared)
         except TaskError as error:

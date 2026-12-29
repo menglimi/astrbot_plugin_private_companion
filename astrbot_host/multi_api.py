@@ -48,6 +48,7 @@ from .tuning_api import TuningWebAPI
 from .soul_api import SoulWebAPI, PREFIX as SOUL_PREFIX
 from .works_api import WorksWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
+from .token_cache_api import TokenCacheWebAPI
 from .soul_sandbox_api import SoulSandboxWebAPI
 from .context_editor_api import ContextEditorWebAPI
 from .display_names import display_names
@@ -59,7 +60,7 @@ from .huawei_health.api import HuaweiHealthWebAPI
 logger = logging.getLogger(__name__)
 
 INSTALLATION_CONFIGURATION_SECTIONS = ("proactive.contact", "reaction", "budget",
-                                       "private_access_installation")
+                                       "private_access_installation", "group_access")
 TARGET_CONFIGURATION_SECTIONS = tuple(name for name in SECTIONS
     if name not in INSTALLATION_CONFIGURATION_SECTIONS)
 # Group windows have no private scope, but role-owned fixed prompt blocks still
@@ -381,6 +382,7 @@ class MultiHostWebAPI:
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
         routes += DeliveryAuditWebAPI(self.controller).routes()
+        routes += TokenCacheWebAPI(self.controller).routes()
         routes += SoulSandboxWebAPI(self.controller).routes()
         routes += ContextEditorWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
@@ -389,6 +391,10 @@ class MultiHostWebAPI:
         installation_perception = NativePerceptionWebAPI(InstallationControllerView(self.controller))
         routes.append((NATIVE_PERCEPTION_PREFIX + "/materials", installation_perception.material_pool,
                        ["GET"], "Read role-wide shared materials"))
+        routes.append((NATIVE_PERCEPTION_PREFIX + "/prospective", installation_perception.prospective_items,
+                       ["GET"], "Read active shared glossary and prospective intentions"))
+        routes.append((NATIVE_PERCEPTION_PREFIX + "/prospective/dismiss", installation_perception.dismiss_prospective,
+                       ["POST"], "Gently dismiss one shared glossary or prospective intention"))
         routes.append((PREFIX + "/preview", self.api_preview, ["GET"], "Companion V2 conversation preview"))
         routes.append((PREFIX + "/batches", self.api_batches, ["GET"], "Companion V2 recent target batches"))
         for action, method in (("probe", "probe"), ("initialize", "initialize_profile"), ("start", "start"),

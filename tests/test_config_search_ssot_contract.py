@@ -130,6 +130,7 @@ def _build_full_field_registry() -> FieldRegistry:
             *app_mod.qzone_configuration_fields(),
             *app_mod.phone_configuration_fields(),
             *app_mod.private_access_configuration_fields(),
+            *app_mod.group_access_configuration_fields(),
             *app_mod.relay_configuration_fields(),
             *app_mod.system_prompt_configuration_fields(),
             *app_mod.content_authoring_configuration_fields(),
@@ -301,6 +302,7 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
             "models.surface.network.use_environment_proxy",
             "models.surface.network.proxy_api_requests",
             "models.surface.content_policy_fallback",
+            "models.surface.timeout_failover",
             "output.postprocess.mode",
             "output.postprocess.model",
             "output.postprocess.target_long_edge",
@@ -430,6 +432,15 @@ class ConfigSearchSSOTContractTests(unittest.TestCase):
         kv_meta = resolve_plugin_config_meta("runtime.kv_history_compaction_enabled")
         self.assertIsNotNone(kv_meta)
         self.assertEqual(kv_meta.route.subtab, "cache")
+
+    def test_template_list_children_are_searchable_in_the_static_catalog(self):
+        catalog = build_static_cold_search_catalog()
+        aliases = {item["path"]: item.get("aliases", []) for item in catalog["plugin_config"]}
+        fields = {"extension_id", "role_id", "user_id", "window_id"}
+        self.assertTrue(fields.issubset(aliases["cep_v2_activity_grants"]))
+        live = next(item for item in catalog["native_extensions"] if item["id"] == "live")
+        hotkeys = next(item for item in live["items"] if item["path"] == "l2d_hotkeys")
+        self.assertIn("hotkey_id", hotkeys["aliases"])
 
     def test_tier1_static_cold_catalog_fresh_and_secret_free(self) -> None:
         # Must stay in sync with tools/sync_framework_page.py --check

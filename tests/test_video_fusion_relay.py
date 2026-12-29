@@ -203,7 +203,7 @@ class OpenAICompatVideoRelayTests(unittest.IsolatedAsyncioTestCase):
         host = NS(
             get_provider_by_id=providers.get,
             get_config=lambda **_kw: {"provider_settings": {}, "agent_runner": {"config": {"model": {}}}},
-            get_all_providers=lambda: [sta1n, openai_fallback, gemini_full],
+            get_all_providers=lambda: [sta1n, openai_fallback, gemini_full, openai_primary],
         )
         router = NS(
             profiles={VIDEO_KIND: object()},

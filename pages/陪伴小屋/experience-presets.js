@@ -11,6 +11,7 @@ window.CompanionExperiencePresets = (() => {
   const EXPERIENCE_VERSION = 4;
   const REPLY = "conversation.presentation";
   const GROUP_PART = "conversation.group_participation";
+  const CONTACT = "proactive.contact";
   const STATE = "role.state";
   const LIFE = "life";
   const EXPRESSION = "expression.learning";
@@ -63,13 +64,43 @@ window.CompanionExperiencePresets = (() => {
     { value: 2, label: "保守 2 次/天（旧默认）" },
     { value: 4, label: "适中 4 次/天" },
     { value: 6, label: "自然 6 次/天（推荐）" },
-    { value: 10, label: "活跃 10 次/天" },
+    { value: 10, label: "傲娇克制 10 次/天（软上限）" },
+    { value: 18, label: "自然群友 18 次/天" },
+    { value: 32, label: "活跃接梗 32 次/天" },
   ]);
   const INTERJECT_INTERVAL_OPTIONS = Object.freeze([
     { value: 180, label: "180 分钟（旧默认）" },
     { value: 60, label: "60 分钟（温和）" },
     { value: 45, label: "45 分钟（推荐）" },
+    { value: 18, label: "18 分钟（傲娇克制基准）" },
     { value: 20, label: "20 分钟（活跃群）" },
+    { value: 8, label: "8 分钟（高频热群）" },
+  ]);
+  const INTERJECT_STYLE_PRESET_OPTIONS = Object.freeze([
+    { value: "tsundere_restrained", label: "傲娇高冷克制档（推荐 · ~10次/天 · 18分钟动态衰减）" },
+    { value: "natural_peer", label: "自然群友档（~18次/天 · 8分钟动态衰减）" },
+    { value: "lively_peer", label: "活跃接梗档（~32次/天 · 3分钟动态衰减）" },
+    { value: "classic", label: "经典静态（旧默认）" },
+    { value: "custom", label: "自定义（按自由参数生效）" },
+  ]);
+  const INFLIGHT_BURST_WINDOW_OPTIONS = Object.freeze([
+    { value: 6, label: "6 秒（快速收口）" },
+    { value: 10, label: "10 秒（推荐）" },
+    { value: 15, label: "15 秒（宽容思考）" },
+    { value: 25, label: "25 秒（慢打字）" },
+    { value: 45, label: "45 秒（超长补图）" },
+  ]);
+  const REPLY_NOW_THRESHOLD_OPTIONS = Object.freeze([
+    { value: 0.45, label: "0.45（较积极）" },
+    { value: 0.58, label: "0.58（均衡标准）" },
+    { value: 0.62, label: "0.62（傲娇克制推荐）" },
+    { value: 0.72, label: "0.72（高度克制）" },
+  ]);
+  const REACTION_STYLE_OPTIONS = Object.freeze([
+    { value: "natural", label: "自然互动（推荐）" },
+    { value: "reserved", label: "克制内敛" },
+    { value: "lively", label: "活泼热络" },
+    { value: "off", label: "关闭（经典默认）" },
   ]);
   const REPEAT_INTERRUPT_MODE_OPTIONS = Object.freeze([
     { value: "hybrid", label: "混合模式（推荐 · 人设即兴 + 预热池零延迟兜底）" },
@@ -142,6 +173,45 @@ window.CompanionExperiencePresets = (() => {
     { value: 200, label: "200 条（推荐）" },
     { value: 320, label: "320 条（大容量）" },
   ]);
+  const CROSS_PLATFORM_QUIET_SCOPE_OPTIONS = Object.freeze([
+    { value: "linked_only", label: "仅已关联同人账号（推荐 · 多用户安全）" },
+    { value: "off", label: "关闭跨平台防打扰" },
+  ]);
+  const CROSS_PLATFORM_QUIET_SECONDS_OPTIONS = Object.freeze([
+    { value: 0, label: "0 秒（跟随对话后等候）" },
+    { value: 900, label: "900 秒（15 分钟）" },
+    { value: 1800, label: "1800 秒（30 分钟 · 推荐）" },
+    { value: 3600, label: "3600 秒（1 小时）" },
+  ]);
+  const COMPOSE_PROTOCOL_OPTIONS = Object.freeze([
+    { value: "reactive_continuation_v2", label: "多轮热续写（推荐·复用前台缓存与语感）" },
+    { value: "legacy_json", label: "经典结构化 JSON" },
+  ]);
+  const GROUP_LURKING_PERSIST_OPTIONS = Object.freeze([
+    { value: 300, label: "300 条（省内存）" },
+    { value: 700, label: "700 条（均衡推荐）" },
+    { value: 1500, label: "1500 条（活跃群）" },
+    { value: 2500, label: "2500 条（高性能大内存）" },
+  ]);
+  const GROUP_LURKING_INJECT_OPTIONS = Object.freeze([
+    { value: 120, label: "120 条（轻量）" },
+    { value: 300, label: "300 条（均衡推荐）" },
+    { value: 600, label: "600 条（长上下文高配）" },
+  ]);
+  const GROUP_VISION_CAPTION_MODE_OPTIONS = Object.freeze([
+    { value: "eager_background", label: "后台预看图（推荐 · 静默提前看懂群图与表情包去重）" },
+    { value: "pre_expiry_lazy", label: "先保鲜按需看图（0 闲时消耗 · 引用旧图不瞎）" },
+    { value: "off", label: "关闭自管看图（🌿 经典原味默认）" },
+  ]);
+  const GROUP_VISION_STICKER_POLICY_OPTIONS = Object.freeze([
+    { value: "dedup_once", label: "同图只看一次（推荐 · 省 90%+ 费用）" },
+    { value: "skip", label: "跳过表情包（仅看照片）" },
+    { value: "always", label: "每张都看" },
+  ]);
+  const GROUP_VISION_COEXISTENCE_OPTIONS = Object.freeze([
+    { value: "auto_yield", label: "智能避让（推荐 · 宿主开看图时仅做本地保鲜）" },
+    { value: "companion_primary", label: "陪伴主导（全权接管群图理解）" },
+  ]);
 
   // The server expands a named preset. These labels also cover hosts that do
   // not yet publish the concrete parameters and their saved overrides.
@@ -162,6 +232,7 @@ window.CompanionExperiencePresets = (() => {
     planning_density: { sparse: 1, balanced: 2, full_day: 3 },
     attention_drift_level: { off: 0, subtle: 1, lively: 2, scattered: 3 },
     attention_anchor_policy: { strict: 1, balanced: 2, loose: 3 },
+    attention_reaction_style: { off: 0, reserved: 1, natural: 2, lively: 3 },
     reply_quote_policy: { classic: 1, smart_gap: 2, probabilistic: 3, smart_pushed: 4 },
     group_auto_quote_policy: { auto: 1, probabilistic: 2, smart_pushed: 3, always: 4 },
   });
@@ -231,6 +302,18 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true,
         aliases: ["群友视角", "同辈视角", "Laya同辈视角", "去审题感", "peer_framing"],
         note: "让 Laya 以同群群友而非后台客服的视角理解上下文与接话时机。" }),
+    field(REPLY, "group_eavesdrop_non_recipient_framing_enabled", "群聊非点名旁听防误认护栏（Zone C）", true, false,
+      { tier: "advanced", groupOnly: true,
+        aliases: ["非点名旁听护栏", "群聊防误认", "似是而非", "防自证", "旁听非收件人"],
+        note: "仅在未点名主动群聊插话时注明原句是对群友说的而非质问你，自然接梗吐槽而不防御自证；零前缀缓存影响。" }),
+    field(REPLY, "inflight_same_sender_burst_merge_enabled", "10 秒同发送者在途连发取消合并", true, false,
+      { tier: "advanced",
+        aliases: ["同发送者在途合并", "10秒连发合并", "在途取消合并", "连发补图合并"],
+        note: "首条文字与语音发出前，同一人连续补发文字或图片时取消旧草稿并合并为一轮完整回应，告别分叉连回。" }),
+    field(REPLY, "same_target_antirepeat_enabled", "同对象二次跟进防复读提醒（Zone C）", true, false,
+      { tier: "advanced",
+        aliases: ["同对象防复读", "二次跟进防复读", "防复读提醒"],
+        note: "短时间再次回应同一人时提醒顺着新信息推进、避免复读刚说过的话，零前缀缓存影响。" }),
     field(REPLY, "passive_cadence_opener_diversity_enabled", "日常回复开场句式自然去重", true, false,
       { tier: "advanced", requires: ["passive_cadence_enabled"],
         aliases: ["开场去重", "防固定开头", "开场句式多样性", "句式去重", "opener_diversity"],
@@ -238,6 +321,10 @@ window.CompanionExperiencePresets = (() => {
     field(REPLY, "strip_action_brackets_enabled", "自动清理动作戏括号", true, false, { tier: "advanced" }),
     field(REPLY, "attention_drift_level", "话题联想活泼度", "subtle", "off", { tier: "advanced" }),
     field(REPLY, "attention_anchor_policy", "话题联想收束方式", "balanced", undefined, { tier: "advanced" }),
+    field(REPLY, "attention_reaction_style", "回应节奏与热络倾向（第 3 漂移轴）", "natural", "off",
+      { tier: "advanced", choices: REACTION_STYLE_OPTIONS,
+        aliases: ["回应热络倾向", "第3漂移轴", "第三漂移轴", "reaction_style"],
+        note: "控制日常回应的情绪投入与互动热络度，与话题联想幅度、回扣策略正交配合。" }),
     field(LIFE, "rest_sleep_action", "睡着后收到消息怎么处理", "hold_until_wake", "defer_15m",
       { tier: "advanced", privateOnly: true, requires: ["enabled", "sleep_enabled", "enable_rest_reply_simulation"] }),
     field(STATE, "state_projection_style", "状态融入对话的方式", "embodied_prose", "structured",
@@ -290,6 +377,21 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced",
         aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle"],
         note: "同阶段一次推理并行输出语气、姿态、记忆与贴纸偏好，减少多次往返延迟。" }),
+    field(CONTACT, "cross_platform_quiet_scope", "跨平台活跃防打扰范围", "linked_only", "linked_only",
+      { tier: "core", privateOnly: true,
+        choices: CROSS_PLATFORM_QUIET_SCOPE_OPTIONS,
+        aliases: ["跨平台防打扰", "跨平台活跃防打扰", "QQ微信防撞车", "跨端防打扰", "cross_platform_quiet_scope"],
+        note: "默认仅对「关系网 → 关联用户」中明确关联的同人账号生效（100% 多用户安全）；绝不自动开启「同角色全部私聊」。" }),
+    field(CONTACT, "cross_platform_quiet_seconds", "跨平台活跃静默时长（秒）", 1800, 0,
+      { tier: "core", privateOnly: true,
+        choices: CROSS_PLATFORM_QUIET_SECONDS_OPTIONS,
+        aliases: ["跨平台静默时长", "跨端静默秒数", "跨平台冷却", "cross_platform_quiet_seconds"],
+        note: "灵动升级设为 1800 秒（30 分钟）：另一平台刚聊完至少静默 30 分钟；设为 0 表示跟随「对话结束后至少等候」。" }),
+    field(CONTACT, "compose_protocol", "主动消息起草协议", "reactive_continuation_v2", "legacy_json",
+      { tier: "core", privateOnly: true,
+        choices: COMPOSE_PROTOCOL_OPTIONS,
+        aliases: ["主动消息起草协议", "多轮热续写", "主动热续写", "纯文本主动", "compose_protocol", "reactive_continuation_v2", "legacy_json"],
+        note: "规划通过后直接复用前台完整角色档案与近期多轮对话自然续写纯文本，提升拟人语感与缓存命中；官方预警、余额提醒与管理诊断始终保留结构化协议。" }),
 
     // === L2 可选进阶体验（默认保留用户当前选择，可按需勾选/选档） ===
     extra(MODEL_RT, "background_streaming_policy", "后台任务流式传输策略", "inherit",
@@ -315,6 +417,27 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用话题联想幅度。" }),
     extra(REPLY, "group_attention_anchor_policy", "群聊话题回扣策略（覆盖）", "balanced",
       { tier: "advanced", groupOnly: true, note: "单独调整群聊。留空时跟随通用收束方式。" }),
+    extra(REPLY, "group_attention_reaction_style", "群聊回应热络倾向（覆盖）", "natural",
+      { tier: "advanced", groupOnly: true, choices: REACTION_STYLE_OPTIONS,
+        aliases: ["群聊回应热络倾向", "群聊第三漂移轴"],
+        note: "单独调整群聊的回应热络倾向；留空时跟随通用设置。" }),
+    extra(REPLY, "style_micro_facet_enabled", "轻量化风格微切面（Zone C 零缓存漂移）", true,
+      { tier: "advanced",
+        aliases: ["风格微切面", "轻量化风格微切面", "Zone C微切面"],
+        note: "轻松闲聊轮次按概率于用户侧注入一条简短风格微切面，丰富层次且不破坏前缀缓存；严肃或低落语境自动避让。" }),
+    extra(REPLY, "inflight_same_sender_burst_window_seconds", "同发送者在途连发合并窗口（秒）", 10,
+      { tier: "expert", choices: INFLIGHT_BURST_WINDOW_OPTIONS,
+        requires: ["inflight_same_sender_burst_merge_enabled"],
+        aliases: ["连发合并窗口", "在途合并秒数", "10秒连发窗口"],
+        note: "允许取消未发草稿并合并同发送者补充的时间窗口（0–60 秒，默认 10 秒）。" }),
+    extra(REPLY, "private_burst_probabilistic_quote_enabled", "私聊多条连发概率引用定位", true,
+      { tier: "advanced", privateOnly: true, requires: ["reply_quote_enabled"],
+        aliases: ["私聊连发引用", "概率引用定位", "私聊多条连发概率引用"],
+        note: "私聊对方连发多条消息时，回应较早那一条按概率自动附上引用定位；单问单答几乎不打扰。" }),
+    extra(REPLY, "rich_send_orchestrator_enabled", "热前缀并行富媒体编排器（可选高级）", true,
+      { tier: "expert",
+        aliases: ["热前缀并行富媒体编排", "并行富媒体编排器", "rich_send_orchestrator"],
+        note: "🌿 经典原味默认关闭。按需开启后正文生成期间并行筹备引用/@/表情编排，绝不改写已生成正文且超时无损降级。" }),
     extra(REPLY, "group_air_guard_enabled", "群聊空气护栏", true, { tier: "advanced", groupOnly: true }),
     extra(REPLY, "reply_quote_group_enabled", "群聊内启用引用", true,
       { tier: "advanced", groupOnly: true, requires: ["reply_quote_enabled"] }),
@@ -345,6 +468,21 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced", groupOnly: true,
         aliases: ["新鲜度复核", "时效复核", "生成后复核", "still_fits", "防过时回复"],
         note: "长回复生成完毕发出前再次确认原话题是否已被刷走，避免硬发一句已过时的旧答。" }),
+    extra(GROUP_PART, "group_interject_style_preset", "群聊主动插话风格档位（傲娇高冷克制档）", "tsundere_restrained",
+      { tier: "advanced", groupOnly: true, choices: INTERJECT_STYLE_PRESET_OPTIONS,
+        requires: ["enable_group_interjection"],
+        aliases: ["主动插话风格档位", "傲娇高冷克制档", "tsundere_restrained", "群聊插话预设", "group_interject_style_preset"],
+        note: "默认经典静态兼容旧配置；推荐「傲娇高冷克制档」（约 10 次/天软上限 + 18 分钟基准冷却 + 动态衰减 + reply_now 自然度门槛）。" }),
+    extra(GROUP_PART, "group_interject_dynamic_decay_enabled", "群聊主动插话动态衰减冷却", true,
+      { tier: "advanced", groupOnly: true,
+        requires: ["enable_group_interjection"],
+        aliases: ["动态衰减冷却", "插话动态衰减", "软上限", "dynamic_decay", "group_interject_dynamic_decay_enabled"],
+        note: "按近期插话频次指数拉长冷却并在超过软上限后平滑抬高自然度门槛，告别死板硬锁死。" }),
+    extra(GROUP_PART, "group_interject_reply_now_threshold", "群聊此刻插话自然度门槛（reply_now）", 0.62,
+      { tier: "expert", groupOnly: true, choices: REPLY_NOW_THRESHOLD_OPTIONS,
+        requires: ["enable_group_interjection"],
+        aliases: ["此刻插话自然度门槛", "reply_now", "Laya 插话自然度", "group_interject_reply_now_threshold"],
+        note: "Laya 评估当前这句是否适合此刻自然插话的门槛（0.15–0.95，傲娇克制档推荐 0.62）。" }),
     extra(GROUP_PART, "group_interject_max_daily", "群聊每日主动插话额度", 6,
       { tier: "advanced", groupOnly: true, choices: INTERJECT_DAILY_OPTIONS,
         requires: ["enable_group_interjection"],
@@ -375,6 +513,39 @@ window.CompanionExperiencePresets = (() => {
         requires: ["enable_group_repeat_follow"],
         aliases: ["打断冷却间隔", "复读打断冷却", "防连刷冷却", "group_repeat_interrupt_cooldown_minutes"],
         note: "同一群聊两次打断复读之间至少间隔的分钟数（默认 5 分钟，0 表示不限冷却）。" }),
+    extra(GROUP_PART, "group_lurking_history_enabled", "启用陪伴自托管群聊记录（多平台可选升级）", true,
+      { tier: "advanced", groupOnly: true,
+        aliases: ["自托管群历史", "群聊潜水历史", "群潜水持久化", "自托管群聊记录", "group_lurking_history_enabled"],
+        note: "🌿 经典原味默认关闭以保持各平台向后兼容；勾选开启后由陪伴自托管 SQLite 无损持久化群聊潜水记录并严格增量注入。兼容 OneBot/Telegram/Discord/webridge/WebChat，无消息 ID 或引用结构的平台自动优雅降级为纯文本与标准附件。" }),
+    extra(GROUP_PART, "group_lurking_persist_max_messages", "群聊自托管持久化最大条数", 700,
+      { tier: "expert", groupOnly: true, choices: GROUP_LURKING_PERSIST_OPTIONS,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["持久化最大消息数量", "群聊持久化条数", "潜水保留条数", "group_lurking_persist_max_messages"],
+        note: "单群本地 SQLite 最大保留条数（50–10000 条），支持重启恢复与旧消息引用回查。" }),
+    extra(GROUP_PART, "group_lurking_inject_max_messages", "群聊增量注入上下文上限", 300,
+      { tier: "expert", groupOnly: true, choices: GROUP_LURKING_INJECT_OPTIONS,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["注入上下文最大消息数量", "群聊注入条数", "潜水注入上限", "group_lurking_inject_max_messages"],
+        note: "仅增量注入上次回复之后的新群消息（16–2000 条），无隐藏 4,500 字静默截断。" }),
+    extra(GROUP_PART, "group_lurking_dedupe_host_icl", "自动去重 AstrBot 重复群聊记录", true,
+      { tier: "advanced", groupOnly: true,
+        requires: ["group_lurking_history_enabled"],
+        aliases: ["去重群历史", "剥离重复群记录", "group_icl 去重", "group_lurking_dedupe_host_icl"],
+        note: "若同时开着 AstrBot 内置 group_icl，先抢救提取其中图片摘要再剥离重叠内容，避免双重付 Token。" }),
+    extra(GROUP_PART, "group_vision_caption_mode", "群聊图片预看图与防过期保鲜模式", "off",
+      { tier: "advanced", groupOnly: true, choices: GROUP_VISION_CAPTION_MODE_OPTIONS,
+        aliases: ["群图看图模式", "后台预看图", "先保鲜按需看图", "替代 image_caption", "group_vision_caption_mode"],
+        note: "🌿 经典原味默认关闭；勾选后可选「后台预看图」（静默理解并支持未引用直接追问）或「先保鲜按需看图」（0 闲时消耗，7 天 WebP 防链接过期）。兼容多平台标准图片附件，无 rkey/OneBot 接口的平台自动平滑降级。" }),
+    extra(GROUP_PART, "group_vision_sticker_policy", "群聊表情包看图去重策略", "dedup_once",
+      { tier: "expert", groupOnly: true, choices: GROUP_VISION_STICKER_POLICY_OPTIONS,
+        requires: ["group_vision_caption_mode"],
+        aliases: ["表情包看图策略", "同图只看一次", "群表情去重", "group_vision_sticker_policy"],
+        note: "同图按 SHA-256 全局只看一次永久复用（省 90%+ 费用），也可选跳过表情包或每张都看。" }),
+    extra(GROUP_PART, "group_vision_coexistence_mode", "与 AstrBot 看图共存策略", "auto_yield",
+      { tier: "expert", groupOnly: true, choices: GROUP_VISION_COEXISTENCE_OPTIONS,
+        requires: ["group_vision_caption_mode"],
+        aliases: ["看图共存策略", "智能避让 image_caption", "陪伴主导看图", "group_vision_coexistence_mode"],
+        note: "智能避让：检测到宿主开启 image_caption 时仅做 0-Token 本地保鲜不重复调用视觉模型。" }),
     extra(LAYA_CFG, "followup_confidence_threshold", "群聊连续接话置信阈值", 45,
       { tier: "expert", choices: FOLLOWUP_THRESHOLD_OPTIONS,
         aliases: ["连续接话阈值", "续接阈值"],
@@ -595,6 +766,7 @@ window.CompanionExperiencePresets = (() => {
     return window.CompanionReplyPage?.choices?.[fieldName]
       || window.CompanionStateMaintenance?.fieldChoices?.(fieldName)
       || window.CompanionConfigEditors?.spec?.life?.choices?.[fieldName]
+      || window.CompanionConfigEditors?.spec?.[CONTACT]?.choices?.[fieldName]
       || window.CompanionConfigEditors?.spec?.["expression.learning"]?.choices?.[fieldName];
   }
 
@@ -915,6 +1087,7 @@ window.CompanionExperiencePresets = (() => {
   const EXPERIENCE_GROUP_LABELS = Object.freeze({
     [REPLY]: "对话与表达节奏",
     [GROUP_PART]: "群聊主动插话与参与",
+    [CONTACT]: "主动联系与防打扰",
     [LIFE]: "作息与睡眠策略",
     [STATE]: "日程与状态融入",
     [EXPRESSION]: "表达习惯学习",
@@ -1040,6 +1213,19 @@ window.CompanionExperiencePresets = (() => {
       balanced: "自然收束（聊完轻巧拉回）",
       loose: "随性延展（顺着新话头聊开）",
     }),
+    attention_reaction_style: Object.freeze({
+      off: "关闭（经典默认）",
+      reserved: "克制内敛",
+      natural: "自然互动",
+      lively: "活泼热络",
+    }),
+    group_interject_style_preset: Object.freeze({
+      classic: "经典静态（旧默认）",
+      tsundere_restrained: "傲娇高冷克制档",
+      natural_peer: "自然群友",
+      lively_peer: "活跃接梗",
+      custom: "自定义",
+    }),
     private_debounce_semantic_mode: Object.freeze({
       off: "关闭",
       onnx: "本地 ONNX 语义防抖",
@@ -1061,6 +1247,29 @@ window.CompanionExperiencePresets = (() => {
     tool_result_compaction_preset: Object.freeze({
       off: "关闭",
       conservative_lossless: "保守无损折叠（可回查原文）",
+    }),
+    cross_platform_quiet_scope: Object.freeze({
+      off: "关闭跨平台防打扰",
+      linked_only: "仅已关联同人账号（推荐 · 多用户安全）",
+      same_role_private: "同角色全部私聊（仅限单人自用 Bot）",
+    }),
+    compose_protocol: Object.freeze({
+      reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
+      legacy_json: "经典结构化 JSON",
+    }),
+    group_vision_caption_mode: Object.freeze({
+      eager_background: "后台预看图（推荐）",
+      pre_expiry_lazy: "先保鲜按需看图",
+      off: "关闭自管看图",
+    }),
+    group_vision_sticker_policy: Object.freeze({
+      dedup_once: "同图只看一次（推荐）",
+      skip: "跳过表情包",
+      always: "每张都看",
+    }),
+    group_vision_coexistence_mode: Object.freeze({
+      auto_yield: "智能避让（推荐）",
+      companion_primary: "陪伴主导",
     }),
   });
 
@@ -1306,6 +1515,19 @@ window.CompanionExperiencePresets = (() => {
     if (fieldName === "group_interject_min_interval_minutes" && Number.isFinite(value)) {
       return Number(value) === 0 ? "0 分钟（不限间隔）" : `${value} 分钟`;
     }
+    if (fieldName === "cross_platform_quiet_seconds" && Number.isFinite(value)) {
+      const sec = Number(value);
+      if (sec <= 0) return "0 秒（跟随对话后等候）";
+      if (sec % 3600 === 0) return `${sec} 秒（${sec / 3600} 小时）`;
+      if (sec % 60 === 0) return `${sec} 秒（${sec / 60} 分钟）`;
+      return `${sec} 秒`;
+    }
+    if (fieldName === "inflight_same_sender_burst_window_seconds" && Number.isFinite(value)) {
+      return Number(value) === 0 ? "0 秒（关闭窗口）" : `${value} 秒`;
+    }
+    if (fieldName === "group_interject_reply_now_threshold" && Number.isFinite(value)) {
+      return Number(value).toFixed(2);
+    }
     if ((fieldName === "tool_rate_limit_per_min" || fieldName === "group_rate_limit_per_min") && Number.isFinite(value)) {
       return Number(value) === 0 ? "0（不限频）" : `${value} 次/分`;
     }
@@ -1395,7 +1617,7 @@ window.CompanionExperiencePresets = (() => {
   }
 
   function layerLabelFor(group, writeLayer, routes) {
-    if (group.startsWith("host.") || group === SEMANTIC || group === LAYA_CFG) return "全局设置";
+    if (group.startsWith("host.") || group === SEMANTIC || group === LAYA_CFG || group === CONTACT) return "全局设置";
     if (group === LIFE) return "当前私聊";
     if (group === GROUP_PART) return routes?.isGroup ? "当前群聊" : "角色默认";
     if (group === EXPRESSION) return "角色表达";
@@ -1467,6 +1689,16 @@ window.CompanionExperiencePresets = (() => {
         layer: section.write_layer || section.configuration_layer || section.scope || "role",
       };
     }
+    if (group === CONTACT && !routes.isGroup) {
+      const raw = unwrapEnvelope(await req("GET", "config", { sections: CONTACT }));
+      const section = raw?.sections?.[CONTACT];
+      if (!section?.settings) return unavailable;
+      return {
+        available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || "installation",
+      };
+    }
     if (group === LAYA_CFG && routes.model) {
       const raw = unwrapEnvelope(await req("GET", routes.model + "/laya"));
       if (!raw || typeof raw !== "object" || raw.revision == null) return unavailable;
@@ -1507,17 +1739,19 @@ window.CompanionExperiencePresets = (() => {
     const layer = ["role", "window"].includes(writeLayer) ? writeLayer : defaultWriteLayerFor(routes);
     // Hero status badge (preview=false) must include all L1 groups (host MODEL_RT/BUDGET,
     // EXPRESSION, LAYA_CFG) so home badge parity matches the diff dialog 100%.
-    const [reply, life, state, host, semantic, expression, groupPart, layaCfg] = await Promise.all([
+    const [reply, life, state, host, semantic, expression, groupPart, layaCfg, contactCfg] = await Promise.all([
       readGroup(REPLY, routes, layer), readGroup(LIFE, routes, "window"), readGroup(STATE, routes, layer),
       routes.hostOptions ? req("GET", routes.hostOptions).then(unwrapEnvelope).catch(() => null) : null,
       preview ? readGroup(SEMANTIC, routes, "") : null,
       readGroup(EXPRESSION, routes, ""),
       preview && routes.groupConfig ? readGroup(GROUP_PART, routes, "") : null,
       routes.model ? readGroup(LAYA_CFG, routes, "") : null,
+      !routes.isGroup ? readGroup(CONTACT, routes, "installation") : null,
     ]);
     const groups = {
       [REPLY]: reply,
       [GROUP_PART]: groupPart,
+      [CONTACT]: contactCfg,
       [LIFE]: life,
       [STATE]: state,
       [SEMANTIC]: semantic,
@@ -1708,7 +1942,7 @@ window.CompanionExperiencePresets = (() => {
     if (spec.privateOnly && routes.isGroup) return "请先切换到私聊。";
     if (spec.groupOnly && !routes.isGroup && writeLayer === "window") return "请切到群聊或编辑角色默认。";
     if (spec.roleOnly && writeLayer === "window") return "仅支持角色默认。";
-    if (!routes.concreteWindow && !spec.group.startsWith("host.") && spec.group !== SEMANTIC && spec.group !== LAYA_CFG) {
+    if (!routes.concreteWindow && !spec.group.startsWith("host.") && spec.group !== SEMANTIC && spec.group !== LAYA_CFG && spec.group !== CONTACT) {
       return "请先选择具体会话。";
     }
     if (!live?.available || !live.token) return "暂时无法读取，请刷新重试。";
@@ -1734,6 +1968,7 @@ window.CompanionExperiencePresets = (() => {
       : group === GROUP_PART ? window.CompanionConfigEditors?.spec?.group_participation?.labels?.[field]
       : group === STATE ? window.CompanionStateMaintenance?.label?.(field)
       : group === LIFE ? window.CompanionConfigEditors?.spec?.life?.labels?.[field]
+      : group === CONTACT ? window.CompanionConfigEditors?.spec?.[CONTACT]?.labels?.[field]
       : group === EXPRESSION ? window.CompanionConfigEditors?.spec?.[EXPRESSION]?.labels?.[field] : null;
     const blocked = unavailableReason(spec, live, snapshot);
     const already = cur === next;
@@ -1838,6 +2073,7 @@ window.CompanionExperiencePresets = (() => {
     if (group === LIFE) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.life?.edit_token || "";
     if (group === GROUP_PART) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.group_participation?.edit_token || "";
     if (group === EXPRESSION) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.[EXPRESSION]?.edit_token || "";
+    if (group === CONTACT) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.[CONTACT]?.edit_token || "";
     if (group === STATE) {
       const key = layer === "window" ? "edit_token" : "role_edit_token";
       return res?.[key] || res?.status?.[key] || "";
@@ -1870,6 +2106,10 @@ window.CompanionExperiencePresets = (() => {
       if (!routes.groupConfig) throw new Error("missing_group_config_target");
       endpoint = routes.groupConfig + "/configure";
       payload.section = "group_participation";
+      if (reset.length) payload.reset = reset;
+    } else if (group === CONTACT) {
+      endpoint = "config/configure";
+      payload.section = CONTACT;
       if (reset.length) payload.reset = reset;
     } else if (group === LIFE || group === EXPRESSION) {
       if (!routes.config || routes.configApiBorrowed || routes.isGroup) throw new Error("missing_private_target");
@@ -2374,6 +2614,7 @@ window.CompanionExperiencePresets = (() => {
         ${fold("blocked", "需要切换或配置", diff.blockedRows)}
         ${safeguards}
         ${links}
+        ${featured ? '<div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="dialog" hidden></div>' : ""}
         ${ecosystem}
         ${diff.includesTrueSleep ? `<div class="qs-exp-sleep-note" data-exp-sleep>${ICON_MOON}<span>选择「真睡到醒再补看」后，角色会在醒来时再处理睡眠期间的私聊。</span></div>` : ""}
         ${diff.hints.length ? `<details class="qs-exp-fold" data-exp-fold="hints"><summary>生效条件<span>${diff.hints.length} 条</span></summary>
@@ -2555,7 +2796,7 @@ window.CompanionExperiencePresets = (() => {
           selectAll.disabled = !subset.some(row => row.available && row.currentValue !== proposedValue(row, choices));
         }
         const hint = one("[data-exp-foot-hint]");
-        const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG).length;
+        const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG || row.group === CONTACT).length;
         if (hint) {
           hint.textContent = outside ? `另有 ${outside} 项在筛选外` : global ? `含 ${global} 项全局设置` : "只写入已选项";
           hint.classList.toggle("is-important", !!(outside || global));
@@ -2571,6 +2812,7 @@ window.CompanionExperiencePresets = (() => {
       const finish = result => {
         for (const id of copyTimers) clearTimeout(id);
         copyTimers.clear();
+        window.CompanionCepSlotRenderer?.unmountSlot?.(one('[data-cep-contrib-slot="smart_upgrade"]'));
         if (dialog.open) dialog.close();
         dialog.remove();
         if (opener?.isConnected) opener.focus({ preventScroll: true });
@@ -2656,6 +2898,11 @@ window.CompanionExperiencePresets = (() => {
         const query = one("[data-exp-filter]")?.value || "";
         const scroll = one(".qs-exp-dialog-body")?.scrollTop || 0;
         const opened = all("[data-exp-fold][open]").map(node => node.dataset.expFold);
+        if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+          dialog.querySelectorAll?.("[data-cep-contrib-slot]")?.forEach(slotEl => {
+            window.CompanionCepSlotRenderer.unmountSlot(slotEl);
+          });
+        }
         dialog.innerHTML = experienceDiffDialogMarkup(preset, diff, {
           routes: live.routes, writeLayer: live.writeLayer, selectedKeys: selected,
           optionalSelections: choices, shadowKeys,
@@ -2665,6 +2912,7 @@ window.CompanionExperiencePresets = (() => {
         if (input) input.value = query;
         filter(query);
         update();
+        hydrateDynamicSlots(dialog);
         const body = one(".qs-exp-dialog-body");
         if (body) body.scrollTop = scroll;
       };
@@ -2685,6 +2933,7 @@ window.CompanionExperiencePresets = (() => {
         }
       });
       dialog.addEventListener("change", event => {
+        if (event.target?.closest?.("[data-cep-contrib-slot]")) return;
         if (busy) return;
         if (!retry) setStatus("");
         const box = event.target;
@@ -3025,6 +3274,7 @@ window.CompanionExperiencePresets = (() => {
         </header>
         <div class="exp-hero-grid">${cards}</div>
         ${undoBar}
+        <div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="hero" hidden></div>
       </section>`;
     }
 
@@ -3103,43 +3353,88 @@ window.CompanionExperiencePresets = (() => {
     </section>`;
   }
 
+  function hydrateDynamicSlots(container, options = {}) {
+    if (!container?.querySelectorAll) return;
+    if (typeof window === "undefined" || typeof window.CompanionCepSlotRenderer?.mountSlot !== "function") return;
+    const hosts = container.querySelectorAll('[data-cep-contrib-slot="smart_upgrade"]');
+    for (const slotHost of hosts) {
+      void window.CompanionCepSlotRenderer.mountSlot(slotHost, "smart_upgrade", {
+        onToast: showGlobalToast,
+        ...options,
+      });
+    }
+  }
+
   // A live status response can arrive between pointerdown and click, or while
   // Space is held. Replacing the button then discards the pending activation.
   const deferredHosts = new WeakSet();
-  function refreshHost(host) {
+  function refreshHost(host, { hydrate = true } = {}) {
     const variant = host.dataset?.experiencePresetsHost;
     if (!variant || host.isConnected === false || deferredHosts.has(host)) return false;
-    const button = host.querySelector?.("button:active, button[data-experience-preset]:focus");
-    if (button) {
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotBusy = Boolean(slotRenderer?.isSlotBusy?.(host));
+    const activeControl = host.querySelector?.(
+      'button:active, button[data-experience-preset]:focus, [data-cep-contrib-slot="smart_upgrade"] :focus'
+    );
+    if (slotBusy || activeControl) {
       deferredHosts.add(host);
       const resume = () => {
         deferredHosts.delete(host);
-        refreshHost(host);
+        refreshHost(host, { hydrate });
       };
-      if (button.matches("button[data-experience-preset]:focus")) {
-        button.addEventListener("blur", () => requestAnimationFrame(resume), {once: true});
+      if (slotBusy && typeof slotRenderer?.whenSlotIdle === "function") {
+        slotRenderer.whenSlotIdle(host, resume);
+      } else if (activeControl && activeControl.matches('button[data-experience-preset]:focus, [data-cep-contrib-slot="smart_upgrade"] :focus')) {
+        activeControl.addEventListener("blur", () => requestAnimationFrame(resume), {once: true});
       } else {
         requestAnimationFrame(resume);
       }
       return false;
     }
-    host.outerHTML = renderCard({variant, surface: host.dataset.expSurface || ""});
+    if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
+      for (const oldSlot of host.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]') || []) {
+        window.CompanionCepSlotRenderer.unmountSlot(oldSlot);
+      }
+    }
+    const html = renderCard({variant, surface: host.dataset.expSurface || ""});
+    let newHost = null;
+    if (typeof document !== "undefined" && typeof document.createElement === "function" && typeof host.replaceWith === "function") {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const candidate = tpl.content?.firstElementChild || null;
+      if (candidate) {
+        host.replaceWith(candidate);
+        newHost = candidate;
+      }
+    }
+    if (!newHost) {
+      const prevSibling = host.previousElementSibling;
+      const parent = host.parentElement;
+      host.outerHTML = html;
+      newHost = prevSibling ? prevSibling.nextElementSibling : (parent?.firstElementChild || null);
+    }
+    if (hydrate && newHost) hydrateDynamicSlots(newHost);
     return true;
   }
 
   function syncHost(container) {
     if (!container?.querySelectorAll) return false;
-    const hosts = container.querySelectorAll("[data-experience-presets-host]");
+    const hosts = Array.from(container.querySelectorAll("[data-experience-presets-host]"));
     if (!hosts.length) return false;
     let updated = false;
-    for (const host of hosts) if (refreshHost(host)) updated = true;
+    for (const host of hosts) {
+      if (refreshHost(host, { hydrate: true })) {
+        updated = true;
+      }
+    }
     return updated;
   }
 
   function showGlobalToast(message) {
     if (!message || typeof document === "undefined") return;
-    if (typeof window !== "undefined" && typeof window.toast === "function") {
-      window.toast(message);
+    const showToast = typeof window !== "undefined" ? (window.CompanionToast || window.toast) : null;
+    if (typeof showToast === "function") {
+      showToast(message);
       return;
     }
     const toastEl = document.getElementById?.("toast");
@@ -3260,6 +3555,7 @@ window.CompanionExperiencePresets = (() => {
     getLastExperienceUndo,
     renderCard,
     syncHost,
+    hydrateDynamicSlots,
     handleActionClick,
     subscribe,
     searchEntries,

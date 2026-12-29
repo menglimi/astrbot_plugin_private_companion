@@ -997,10 +997,13 @@ def consume(runtime, context, *, now, settings=None, force: bool = False):
         if still_resting:
             return ()  # Still asleep: keep it for the wake, never surface it early.
     latest_sleep = _latest_sleep_activity(runtime, context)
-    entries = tuple(_filter_backlog_entries(state["backlog"], now=now, latest_sleep=latest_sleep))
+    previous = state["backlog"]
+    entries = tuple(_filter_backlog_entries(previous, now=now, latest_sleep=latest_sleep))
     state = dict(state)
     state["backlog"] = []
     save(runtime, context, state)
+    logger.info("V2 rest backlog action=consumed count=%d expired=%d force=%s",
+                len(entries), len(previous) - len(entries), force)
     return entries
 
 

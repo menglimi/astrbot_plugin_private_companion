@@ -30,14 +30,41 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 
+from companion_v2.cep import (
+    ALLOWED_CONTRIBUTION_SLOTS,
+    ActivityEventBus,
+    CEP_PROTOCOL_TAG as CEP_V25_PROTOCOL_TAG,
+    CEP_PROTOCOL_VERSION as CEP_V25_PROTOCOL_VERSION,
+    CepContributionRegistry,
+)
+from companion_v2.cep.capabilities import (
+    EXTENSION_CAPABILITY_DECISION_INFER,
+    EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
+    EXTENSION_CAPABILITY_MEDIA_VISION_WRITE,
+    VisionCaptionCache,
+)
+
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_token_equal(expected: Any, candidate: Any) -> bool:
+    if not isinstance(expected, str) or not isinstance(candidate, str):
+        return False
+    if not expected or not candidate:
+        return False
+    return hmac.compare_digest(
+        expected.encode("utf-8", "surrogatepass"),
+        candidate.encode("utf-8", "surrogatepass"),
+    )
 
 CEP_V1_PROTOCOL_VERSION = "cep.v1"
 CEP_V2_PROTOCOL_VERSION = "cep.v2"
 CEP_PROTOCOL_VERSION = CEP_V2_PROTOCOL_VERSION
-SUPPORTED_CEP_VERSIONS = (CEP_V1_PROTOCOL_VERSION, CEP_V2_PROTOCOL_VERSION)
-_CEP_VERSION_RE = re.compile(r"^cep\.v[0-9]+$")
+SUPPORTED_CEP_VERSIONS = (CEP_V1_PROTOCOL_VERSION, CEP_V2_PROTOCOL_VERSION, CEP_V25_PROTOCOL_TAG)
+_CEP_VERSION_RE = re.compile(r"^cep\.v[0-9]+(?:\.[0-9]+)?$")
+_CEP_BARE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 EXTERNAL_STATE_PROTOCOL_VERSION = "companion.external-state.v1"
 EXTERNAL_PROACTIVE_PROTOCOL_VERSION = "companion.external-proactive.v1"
 GAME_SESSION_PROTOCOL_VERSION = "companion.game-session.v1"
@@ -121,7 +148,14 @@ ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
     EXTENSION_CAPABILITY_MEMORY_SYNC,
     EXTENSION_CAPABILITY_ROLE_CONTEXT_READ,
+    EXTENSION_CAPABILITY_DECISION_INFER,
+    EXTENSION_CAPABILITY_MEDIA_VISION_READ,
+    EXTENSION_CAPABILITY_MEDIA_VISION_WRITE,
 })
+
+_CAPABILITY_ALIASES: dict[str, str] = {
+    EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE: EXTENSION_CAPABILITY_IMAGE_GENERATE,
+}
 
 ALLOWED_CAPABILITY_SLOTS = frozenset({
     "understanding.web",
@@ -231,7 +265,7 @@ CAPABILITY_PANEL_MAX_ACTIONS = 4
 CAPABILITY_PANEL_MAX_SECONDARY_SLOTS = 2
 CAPABILITY_PANEL_MAX_TITLE_CHARS = 48
 CAPABILITY_PANEL_MAX_SUBTITLE_CHARS = 120
-SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS = 25.0
+SERVICE_PROVIDER_MAX_TIMEOUT_SECONDS = 60.0
 SERVICE_ARTICLE_MAX_CHARS = 24000
 SERVICE_AUDIO_TRANSCRIBE_MAX_CHARS = 8192
 
@@ -340,6 +374,8 @@ STANDARD_EVENT_TOPICS = frozenset({
     "room.state_synced",
     "extension.media_moment.active_chat",
     "extension.permissions_changed",
+    "vision.caption.ready",
+    "vision.caption.lookup",
 })
 
 RESERVED_GATEWAY_PREFIXES = frozenset({
@@ -892,6 +928,7 @@ class ContextProviderEntry:
     timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS
     stability: str = "turn_dynamic"
     cache_ttl_seconds: float = 0.0
+    owner_extension_id: str = ""
 
 
 class ContextProviderRegistry:
@@ -916,6 +953,7 @@ class ContextProviderRegistry:
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
         stability: str = "turn_dynamic",
         cache_ttl_seconds: float = 0.0,
+        owner_extension_id: str = "",
     ) -> str:
         if stability not in ("stable", "session", "turn_dynamic"):
             raise ValueError("unknown context provider stability")
@@ -951,6 +989,7 @@ class ContextProviderRegistry:
                 timeout_seconds=timeout,
                 stability=stability,
                 cache_ttl_seconds=ttl if stability != "turn_dynamic" else 0.0,
+                owner_extension_id=_clean_text(owner_extension_id, 120) if owner_extension_id else provider_id,
             )
             return token
 
@@ -999,6 +1038,20 @@ class ContextProviderRegistry:
                     del self._entries[provider_id]
                     return True
             return False
+
+    def unregister_extension(self, extension_id: str) -> int:
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            return 0
+        target = extension_id.strip()
+        removed = 0
+        with self._lock:
+            for provider_id, entry in tuple(self._entries.items()):
+                owner = entry.owner_extension_id or provider_id
+                if owner == target:
+                    self._evict(provider_id)
+                    del self._entries[provider_id]
+                    removed += 1
+        return removed
 
     def has_providers(self) -> bool:
         return not self._closed and bool(self._entries)
@@ -1245,6 +1298,7 @@ class EventSubscription:
     callback: Callable[..., Any]
     subscriber_id: str
     is_active: Callable[[], Any] | None = None
+    owner_extension_id: str = ""
 
 
 class ExtensionEventBus:
@@ -1393,6 +1447,7 @@ class ExtensionEventBus:
         *,
         subscriber_id: str | None = None,
         is_active: Callable[[], Any] | None = None,
+        owner_extension_id: str = "",
     ) -> str:
         if not isinstance(topic, str) or not topic.strip() or topic != topic.strip():
             raise ValueError("event topic must be a non-blank string")
@@ -1401,6 +1456,7 @@ class ExtensionEventBus:
         if is_active is not None and not callable(is_active):
             raise ValueError("is_active must be callable or None")
         sub_id = _clean_text(subscriber_id, 80) if subscriber_id else ""
+        owner_id = _clean_text(owner_extension_id, 120) if owner_extension_id else sub_id
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("extension event bus is closed")
@@ -1411,6 +1467,7 @@ class ExtensionEventBus:
                 callback=callback,
                 subscriber_id=sub_id or token,
                 is_active=is_active,
+                owner_extension_id=owner_id,
             )
             self._by_topic.setdefault(topic, {})[token] = entry
             self._token_topic[token] = topic
@@ -1430,6 +1487,23 @@ class ExtensionEventBus:
                 if not bucket:
                     self._by_topic.pop(topic, None)
             return True
+
+    def unsubscribe_subscriber(self, subscriber_id: str) -> int:
+        if not isinstance(subscriber_id, str) or not subscriber_id.strip():
+            return 0
+        target = subscriber_id.strip()
+        removed = 0
+        with self._lock:
+            for topic, bucket in tuple(self._by_topic.items()):
+                for token, entry in tuple(bucket.items()):
+                    owner = entry.owner_extension_id or entry.subscriber_id
+                    if owner == target:
+                        bucket.pop(token, None)
+                        self._token_topic.pop(token, None)
+                        removed += 1
+                if not bucket:
+                    self._by_topic.pop(topic, None)
+        return removed
 
     def has_subscribers(self, topic: str) -> bool:
         if self._closed:
@@ -1808,6 +1882,19 @@ class GatewayExtensionRegistry:
                     return True
             return False
 
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for namespace, entry in tuple(self._entries.items()):
+                owner = entry.plugin_id or entry.namespace
+                if owner == target:
+                    del self._entries[namespace]
+                    removed += 1
+        return removed
+
     def has_extensions(self) -> bool:
         return not self._closed and bool(self._entries)
 
@@ -2089,6 +2176,7 @@ class UIExtensionCardEntry:
     plugin: Any = None
     furniture: dict[str, Any] | None = None
     get_telemetry: Callable[..., Any] | None = None
+    owner_extension_id: str = ""
 
 
 class UIExtensionCardRegistry:
@@ -2126,6 +2214,7 @@ class UIExtensionCardRegistry:
         if is_active is not None and not callable(is_active):
             raise ValueError("card_spec['is_active'] must be callable or None")
         plugin_id = _clean_text(card_spec.get("plugin_id"), 120)
+        owner_extension_id = _clean_text(card_spec.get("owner_extension_id"), 120) or plugin_id or card_id
         plugin_obj = card_spec.get("plugin")
         furniture = _normalize_furniture_spec(
             card_spec.get("furniture"),
@@ -2156,6 +2245,7 @@ class UIExtensionCardRegistry:
                 plugin=plugin_obj,
                 furniture=furniture,
                 get_telemetry=get_telemetry,
+                owner_extension_id=owner_extension_id,
             )
             self._telemetry_cache.clear()
             self._telemetry_lkg.clear()
@@ -2180,6 +2270,23 @@ class UIExtensionCardRegistry:
                     self._telemetry_timeout_state.clear()
                     return True
             return False
+
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for card_id, entry in tuple(self._entries.items()):
+                owner = entry.owner_extension_id or entry.plugin_id or card_id
+                if owner == target:
+                    del self._entries[card_id]
+                    removed += 1
+            if removed:
+                self._telemetry_cache.clear()
+                self._telemetry_lkg.clear()
+                self._telemetry_timeout_state.clear()
+        return removed
 
     def _active_ordered_entries(self) -> list[UIExtensionCardEntry]:
         if self._closed or not self._entries:
@@ -2438,6 +2545,7 @@ class MobileGameProviderEntry:
     priority: int = 50
     is_active: Callable[[], Any] | None = None
     namespace: str = ""
+    owner_extension_id: str = ""
 
 
 @dataclass(slots=True)
@@ -2451,6 +2559,7 @@ class MediaResolverProviderEntry:
     timeout_seconds: float
     namespace: str = ""
     description: str = ""
+    owner_extension_id: str = ""
 
 
 class MediaResolverRegistry:
@@ -2473,6 +2582,7 @@ class MediaResolverRegistry:
         timeout_seconds: float = 20.0,
         namespace: str | None = None,
         description: str = "",
+        owner_extension_id: str = "",
     ) -> str:
         if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
             raise ValueError("provider_id must be a non-blank string")
@@ -2501,6 +2611,7 @@ class MediaResolverRegistry:
                 timeout_seconds=timeout,
                 namespace=ns,
                 description=desc,
+                owner_extension_id=_clean_text(owner_extension_id, 120) if owner_extension_id else pid,
             )
             return token
 
@@ -2516,6 +2627,19 @@ class MediaResolverRegistry:
                     del self._entries[pid]
                     return True
             return False
+
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for pid, entry in tuple(self._entries.items()):
+                owner = entry.owner_extension_id or pid
+                if owner == target:
+                    del self._entries[pid]
+                    removed += 1
+        return removed
 
     def active_providers(self) -> list[MediaResolverProviderEntry]:
         if self._closed or not self._entries:
@@ -2598,6 +2722,7 @@ class MobileGameProviderRegistry:
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
         namespace: str | None = None,
+        owner_extension_id: str = "",
     ) -> str:
         if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
             raise ValueError("provider_id must be a non-blank string")
@@ -2620,6 +2745,7 @@ class MobileGameProviderRegistry:
                 priority=prio,
                 is_active=is_active,
                 namespace=ns,
+                owner_extension_id=_clean_text(owner_extension_id, 120) if owner_extension_id else provider_id,
             )
             return token
 
@@ -2641,6 +2767,21 @@ class MobileGameProviderRegistry:
             return False
         self._notify_unregistered([removed_id])
         return True
+
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed_ids: list[str] = []
+        with self._lock:
+            for provider_id, entry in tuple(self._entries.items()):
+                owner = entry.owner_extension_id or provider_id
+                if owner == target:
+                    del self._entries[provider_id]
+                    removed_ids.append(provider_id)
+        if removed_ids:
+            self._notify_unregistered(removed_ids)
+        return len(removed_ids)
 
     def active_entries(self) -> list[MobileGameProviderEntry]:
         if self._closed or not self._entries:
@@ -2675,6 +2816,8 @@ class MobileActionEntry:
     description: str = ""
     timeout_seconds: float = 15.0
     is_active: Callable[[], Any] | None = None
+    plugin_id: str = ""
+    owner_extension_id: str = ""
 
 
 class MobileActionRegistry:
@@ -2695,6 +2838,8 @@ class MobileActionRegistry:
         description: str = "",
         timeout_seconds: float = 15.0,
         is_active: Callable[[], Any] | None = None,
+        plugin_id: str = "",
+        owner_extension_id: str = "",
     ) -> str:
         ns = str(namespace or "").strip().lower()
         act = str(action or "").strip()
@@ -2708,6 +2853,8 @@ class MobileActionRegistry:
             raise ValueError("is_active must be callable or None")
         timeout = max(1.0, min(60.0, _validate_timeout(timeout_seconds)))
         desc = _clean_text(description, 160)
+        pid = _clean_text(plugin_id, 120) if plugin_id else ""
+        owner_id = _clean_text(owner_extension_id, 120) if owner_extension_id else (pid or ns)
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("mobile action registry is closed")
@@ -2720,6 +2867,8 @@ class MobileActionRegistry:
                 description=desc,
                 timeout_seconds=timeout,
                 is_active=is_active,
+                plugin_id=pid,
+                owner_extension_id=owner_id,
             )
             return token
 
@@ -2732,6 +2881,19 @@ class MobileActionRegistry:
                     del self._entries[key]
                     return True
             return False
+
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for key, entry in tuple(self._entries.items()):
+                owner = entry.owner_extension_id or entry.plugin_id or entry.namespace
+                if owner == target:
+                    del self._entries[key]
+                    removed += 1
+        return removed
 
     def active_actions(self, namespace: str | None = None) -> list[MobileActionEntry]:
         if self._closed or not self._entries:
@@ -2847,7 +3009,7 @@ def _normalize_capability_set(raw: Any) -> frozenset[str]:
     for item in items:
         if not isinstance(item, str):
             raise ValueError("capability must be a string")
-        cleaned = item.strip().lower()
+        cleaned = _CAPABILITY_ALIASES.get(item.strip().lower(), item.strip().lower())
         if cleaned not in ALLOWED_EXTENSION_DATA_CAPABILITIES:
             raise ValueError(f"unsupported extension capability '{cleaned}'")
         out.add(cleaned)
@@ -2975,7 +3137,7 @@ class ExtensionRegistry:
                 raise ValueError("extension registry is closed")
             existing = self._entries.get(clean_id)
             if existing is not None and not host_auth:
-                if not caller_token or not hmac.compare_digest(existing.token, caller_token):
+                if not caller_token or not _safe_token_equal(existing.token, caller_token):
                     raise PermissionError("extension_id_already_registered")
             token = f"ext:{clean_id}:{secrets.token_hex(24)}"
             now_ts = time.time()
@@ -3002,33 +3164,68 @@ class ExtensionRegistry:
                 )
             return token
 
+    def unregister_and_resolve(
+        self,
+        token_or_id: str,
+        *,
+        extension_token: str = "",
+        grant_authority: Any = None,
+        plugin: Any = None,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
+    ) -> tuple[bool, str]:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False, ""
+        raw = token_or_id.strip()
+        caller_token = extension_token.strip() if isinstance(extension_token, str) else ""
+        host_auth = self._is_host_authorized(grant_authority)
+        verified_live_plugin: bool | None = None
+        if not host_auth and not caller_token and plugin is not None and callable(plugin_verifier):
+            try:
+                verified_live_plugin = bool(plugin_verifier(raw, plugin))
+            except Exception:
+                verified_live_plugin = False
+        with self._lock:
+            for ext_id, entry in tuple(self._entries.items()):
+                if _safe_token_equal(entry.token, raw):
+                    del self._entries[ext_id]
+                    return True, ext_id
+            existing = self._entries.get(raw)
+            if existing is not None:
+                if not host_auth:
+                    if caller_token:
+                        if not _safe_token_equal(existing.token, caller_token):
+                            raise PermissionError("extension_credential_mismatch")
+                    elif plugin is not None:
+                        if existing.plugin is not None:
+                            if existing.plugin is not plugin:
+                                raise PermissionError("extension_credential_mismatch")
+                        elif not verified_live_plugin:
+                            raise PermissionError("extension_credential_mismatch")
+                    else:
+                        if grant_authority is not None:
+                            raise PermissionError("extension_credential_mismatch")
+                        raise PermissionError("extension_credential_required")
+                del self._entries[raw]
+                return True, raw
+            return False, ""
+
     def unregister(
         self,
         token_or_id: str,
         *,
         extension_token: str = "",
         grant_authority: Any = None,
+        plugin: Any = None,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
     ) -> bool:
-        if not isinstance(token_or_id, str) or not token_or_id:
-            return False
-        raw = token_or_id.strip()
-        caller_token = extension_token.strip() if isinstance(extension_token, str) else ""
-        host_auth = self._is_host_authorized(grant_authority)
-        with self._lock:
-            for ext_id, entry in tuple(self._entries.items()):
-                if hmac.compare_digest(entry.token, raw):
-                    del self._entries[ext_id]
-                    return True
-            existing = self._entries.get(raw)
-            if existing is not None:
-                if not host_auth:
-                    if not caller_token:
-                        raise PermissionError("extension_credential_required")
-                    if not hmac.compare_digest(existing.token, caller_token):
-                        raise PermissionError("extension_credential_mismatch")
-                del self._entries[raw]
-                return True
-            return False
+        removed, _ = self.unregister_and_resolve(
+            token_or_id,
+            extension_token=extension_token,
+            grant_authority=grant_authority,
+            plugin=plugin,
+            plugin_verifier=plugin_verifier,
+        )
+        return removed
 
     def set_enabled(
         self,
@@ -3050,7 +3247,7 @@ class ExtensionRegistry:
             if not host_auth:
                 if not caller_token:
                     raise PermissionError("extension_credential_required")
-                if not hmac.compare_digest(existing.token, caller_token):
+                if not _safe_token_equal(existing.token, caller_token):
                     raise PermissionError("extension_credential_mismatch")
             self._entries[clean_id] = ExtensionRegistration(
                 extension_id=existing.extension_id,
@@ -3327,7 +3524,7 @@ class ExtensionRegistry:
             return None, err
         if not isinstance(extension_token, str) or not extension_token.strip():
             return None, "extension_credential_required"
-        if not extension_token.isascii() or not hmac.compare_digest(entry.token, extension_token.strip()):
+        if not _safe_token_equal(entry.token, extension_token.strip()):
             return None, "extension_credential_mismatch"
         return entry, "authorized"
 
@@ -3342,6 +3539,7 @@ class ExtensionRegistry:
         if entry is None:
             return None, err
         clean_cap = str(capability or "").strip().lower()
+        clean_cap = _CAPABILITY_ALIASES.get(clean_cap, clean_cap)
         if not clean_cap or clean_cap not in entry.capabilities:
             return None, "capability_denied"
         with self._lock:
@@ -3365,7 +3563,7 @@ class ExtensionRegistry:
             with self._lock:
                 live = self._entries.get(entry_or_id.extension_id)
                 grant = self._host_grants.get(entry_or_id.extension_id)
-            if live is None or not hmac.compare_digest(live.token, entry_or_id.token):
+            if live is None or not _safe_token_equal(live.token, entry_or_id.token):
                 return False, "unregistered_extension"
             if not live.enabled or not _check_is_active(live.is_active):
                 return False, "unregistered_extension"
@@ -3506,6 +3704,8 @@ def negotiate_cep_capabilities(
         if not isinstance(raw, str):
             return ""
         text = raw.strip().lower()
+        if _CEP_BARE_VERSION_RE.fullmatch(text):
+            text = f"cep.v{text}"
         return text if _CEP_VERSION_RE.fullmatch(text) else ""
 
     if isinstance(client_versions, str):
@@ -3541,14 +3741,15 @@ def negotiate_cep_capabilities(
         _add_host_ver(legacy_catalog)
 
     has_v2_version_fields = False
-    raw_supported = host_capabilities.get("supported_cep_versions")
-    if isinstance(raw_supported, (list, tuple, set, frozenset)):
-        for item in raw_supported:
-            v = _clean_version(item)
-            if v:
-                has_v2_version_fields = True
-                _add_host_ver(v)
-    for key in ("cep", "cep_v2_version"):
+    for list_key in ("supported_cep_versions", "supported_versions"):
+        raw_supported = host_capabilities.get(list_key)
+        if isinstance(raw_supported, (list, tuple, set, frozenset)):
+            for item in raw_supported:
+                v = _clean_version(item)
+                if v:
+                    has_v2_version_fields = True
+                    _add_host_ver(v)
+    for key in ("cep", "cep_v2_version", "cep_v25_version", "protocol_version"):
         v = _clean_version(host_capabilities.get(key))
         if v:
             has_v2_version_fields = True
@@ -3572,6 +3773,8 @@ def negotiate_cep_capabilities(
             using_legacy_fields=bool(legacy_version and not has_v2_version_fields),
         )
 
+    is_v2_plus = chosen != CEP_V1_PROTOCOL_VERSION
+
     def _clean_str_list(raw: Any, label: str) -> tuple[list[str] | None, str]:
         if raw is None or raw == ():
             return [], ""
@@ -3594,14 +3797,17 @@ def negotiate_cep_capabilities(
     if prim_err or req_prims is None:
         return _fail(prim_err or "invalid_required_primitives")
     if req_prims:
-        raw_host_prims = host_capabilities.get("cep_primitives")
-        if chosen == CEP_V2_PROTOCOL_VERSION:
-            raw_host_prims = host_capabilities.get("cep_v2_primitives", raw_host_prims)
-        host_prims = (
-            {str(p).strip() for p in raw_host_prims if isinstance(p, str) and p.strip()}
-            if isinstance(raw_host_prims, (list, tuple, set, frozenset))
-            else set()
-        )
+        host_prims: set[str] = set()
+        raw_legacy_prims = host_capabilities.get("cep_primitives")
+        if isinstance(raw_legacy_prims, (list, tuple, set, frozenset)):
+            host_prims.update(str(p).strip() for p in raw_legacy_prims if isinstance(p, str) and p.strip())
+        if is_v2_plus:
+            raw_v2_prims = host_capabilities.get("cep_v2_primitives")
+            if isinstance(raw_v2_prims, (list, tuple, set, frozenset)):
+                host_prims.update(str(p).strip() for p in raw_v2_prims if isinstance(p, str) and p.strip())
+            method_sigs = host_capabilities.get("method_signatures")
+            if isinstance(method_sigs, Mapping):
+                host_prims.update(str(k).strip() for k in method_sigs.keys() if isinstance(k, str) and k.strip())
         missing_prims = [p for p in req_prims if p not in host_prims]
         if missing_prims:
             return _fail(
@@ -3617,14 +3823,19 @@ def negotiate_cep_capabilities(
     if cap_err or req_caps is None:
         return _fail(cap_err or "invalid_required_capabilities")
     if req_caps:
-        raw_host_caps = (host_capabilities.get("extension_data_capabilities")
-                         if chosen == CEP_V2_PROTOCOL_VERSION else ())
-        host_caps = (
-            {str(c).strip().lower() for c in raw_host_caps if isinstance(c, str) and c.strip()}
-            if isinstance(raw_host_caps, (list, tuple, set, frozenset))
-            else set()
-        )
-        missing_caps = [c for c in req_caps if c.lower() not in host_caps]
+        host_caps: set[str] = set()
+        if is_v2_plus:
+            for cap_key in ("extension_data_capabilities", "capabilities"):
+                raw_host_caps = host_capabilities.get(cap_key)
+                if isinstance(raw_host_caps, (list, tuple, set, frozenset)):
+                    for c in raw_host_caps:
+                        if isinstance(c, str) and c.strip():
+                            low = c.strip().lower()
+                            host_caps.add(_CAPABILITY_ALIASES.get(low, low))
+        missing_caps = [
+            c for c in req_caps
+            if _CAPABILITY_ALIASES.get(c.lower(), c.lower()) not in host_caps
+        ]
         if missing_caps:
             return _fail(
                 "missing_capabilities",
@@ -3912,6 +4123,31 @@ class ExternalStateRegistry:
                 self._entries.pop(key, None)
                 removed.append(entry)
 
+        for entry in removed:
+            self._emit_safe({
+                "action": "clear",
+                "namespace": entry.namespace,
+                "slot": entry.slot,
+                "scope": entry.scope,
+                "role_id": entry.role_id,
+                "revision": entry.revision,
+                "updated_at": round(now_ts, 3),
+                **({"user_id": entry.user_id} if entry.scope == "private" and entry.user_id else {}),
+            })
+        return len(removed)
+
+    def clear_extension(self, extension_id: str, *, now: float | None = None) -> int:
+        if self._closed or not self._entries or not isinstance(extension_id, str) or not extension_id.strip():
+            return 0
+        target = extension_id.strip()
+        now_ts = float(now if now is not None else time.time())
+        removed: list[ExternalStateEntry] = []
+        with self._lock:
+            self._prune_locked(now_ts)
+            for key, entry in tuple(self._entries.items()):
+                if entry.owner_extension_id == target:
+                    self._entries.pop(key, None)
+                    removed.append(entry)
         for entry in removed:
             self._emit_safe({
                 "action": "clear",
@@ -4452,6 +4688,31 @@ class ActivityLeaseRegistry:
             })
         return len(removed)
 
+    def clear_extension(self, extension_id: str, *, now: float | None = None) -> int:
+        if self._closed or not self._entries or not isinstance(extension_id, str) or not extension_id.strip():
+            return 0
+        target = extension_id.strip()
+        now_ts = float(now if now is not None else time.time())
+        removed: list[ActivityLeaseEntry] = []
+        with self._lock:
+            for lid, entry in tuple(self._entries.items()):
+                if entry.owner_extension_id == target or entry.source_plugin == target:
+                    self._entries.pop(lid, None)
+                    removed.append(entry)
+        for entry in removed:
+            self._emit_safe({
+                "action": "ended",
+                "lease_id": entry.lease_id,
+                "user_id": entry.user_id,
+                "role_id": entry.role_id,
+                "source_plugin": entry.source_plugin,
+                "kind": entry.kind,
+                "label": entry.label,
+                "outcome": "unregistered",
+                "ended_at": round(now_ts, 3),
+            })
+        return len(removed)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -4843,6 +5104,23 @@ class ProactiveAbilityRegistry:
                         self._last_triggered.pop(key, None)
                 return True
             return False
+
+    def unregister_extension(self, extension_id: str) -> int:
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            return 0
+        target = extension_id.strip()
+        removed_ids: list[str] = []
+        with self._lock:
+            for aid, entry in tuple(self._entries.items()):
+                if entry.extension_id == target or entry.plugin_id == target:
+                    del self._entries[aid]
+                    removed_ids.append(aid)
+            if removed_ids:
+                removed_set = set(removed_ids)
+                for key in tuple(self._last_triggered):
+                    if key[0] in removed_set:
+                        self._last_triggered.pop(key, None)
+        return len(removed_ids)
 
     def list_abilities(self) -> list[dict[str, Any]]:
         if self._closed or not self._entries:
@@ -5623,6 +5901,19 @@ class CapabilityPanelRegistry:
                     return True
             return False
 
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for pid, entry in tuple(self._entries.items()):
+                if entry.plugin_id == target:
+                    del self._entries[pid]
+                    self._status_cache.pop(pid, None)
+                    removed += 1
+        return removed
+
     def has_panels(self) -> bool:
         return (not self._closed) and bool(self._entries)
 
@@ -6199,6 +6490,18 @@ class ServiceProviderRegistry:
                     removed = True
         return removed
 
+    def unregister_plugin(self, plugin_id: str) -> int:
+        if not isinstance(plugin_id, str) or not plugin_id.strip():
+            return 0
+        target = plugin_id.strip()
+        removed = 0
+        with self._lock:
+            for key, entry in tuple(self._entries.items()):
+                if entry.plugin_id == target:
+                    del self._entries[key]
+                    removed += 1
+        return removed
+
     def has_providers(self, service_type: str | None = None) -> bool:
         if self._closed or not self._entries:
             return False
@@ -6337,6 +6640,7 @@ class ServiceProviderRegistry:
             "transcript": transcript,
             "rich_text": rich_text,
             "emotion": _clean_text(raw.get("emotion"), 64),
+            "emotion_tag": _clean_text(raw.get("emotion_tag"), 48),
             "speaker": _clean_text(raw.get("speaker"), 64),
             "speed": _clean_text(raw.get("speed"), 48),
             "ambient": _clean_text(raw.get("ambient"), 120),
@@ -6494,6 +6798,10 @@ class CompanionExtensionBus:
             host_active=self.is_live,
             metadata_resolver=self._resolve_star_metadata,
         )
+        # CEP v2.5 pure-domain registries (standalone-ready, zero host coupling)
+        self.contributions = CepContributionRegistry(host_active=self.is_live)
+        self.activity_events = ActivityEventBus(host_active=self.is_live)
+        self.vision_captions = VisionCaptionCache()
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -6520,7 +6828,14 @@ class CompanionExtensionBus:
         except Exception:
             return False
 
-    def register_rollback_extras(self, provider_id: str, *, keys, is_active=None) -> str:
+    def register_rollback_extras(
+        self,
+        provider_id: str,
+        *,
+        keys,
+        is_active=None,
+        owner_extension_id: str = "",
+    ) -> str:
         """Opt in to carrying exact, provider-owned receipt keys across soft rollbacks."""
         if not isinstance(provider_id, str) or not re.fullmatch(r"[A-Za-z0-9][\w.-]*", provider_id):
             raise ValueError("expected an extension namespace")
@@ -6533,11 +6848,12 @@ class CompanionExtensionBus:
             raise ValueError("rollback keys must be exact names in the provider namespace")
         if is_active is not None and not callable(is_active):
             raise ValueError("is_active must be callable")
+        owner_id = _clean_text(owner_extension_id, 120) if owner_extension_id else provider_id
         token = f"rollback:{provider_id}:{uuid4().hex}"
         with self._rollback_lock:
             if not self.is_live():
                 raise ValueError("extension host is stopped")
-            self._rollback_extras[provider_id] = (token, tuple(dict.fromkeys(keys)), is_active)
+            self._rollback_extras[provider_id] = (token, tuple(dict.fromkeys(keys)), is_active, owner_id)
         return token
 
     def unregister_rollback_extras(self, token: str) -> bool:
@@ -6552,7 +6868,8 @@ class CompanionExtensionBus:
         with self._rollback_lock:
             registrations = tuple(self._rollback_extras.values())
         missing = object()
-        for _, keys, active in registrations:
+        for reg in registrations:
+            _, keys, active = reg[:3]
             if not self.is_live() or not _check_is_active(active):
                 continue
             for key in keys:
@@ -6578,6 +6895,7 @@ class CompanionExtensionBus:
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
         stability: str = "turn_dynamic",
         cache_ttl_seconds: float = 0.0,
+        owner_extension_id: str = "",
     ) -> str:
         return self.context_providers.register(
             provider_id,
@@ -6589,6 +6907,7 @@ class CompanionExtensionBus:
             timeout_seconds=timeout_seconds,
             stability=stability,
             cache_ttl_seconds=cache_ttl_seconds,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_context_provider(self, token_or_id: str) -> bool:
@@ -6602,8 +6921,15 @@ class CompanionExtensionBus:
         *,
         subscriber_id: str | None = None,
         is_active: Callable[[], Any] | None = None,
+        owner_extension_id: str = "",
     ) -> str:
-        return self.events.subscribe(topic, callback, subscriber_id=subscriber_id, is_active=is_active)
+        return self.events.subscribe(
+            topic,
+            callback,
+            subscriber_id=subscriber_id,
+            is_active=is_active,
+            owner_extension_id=owner_extension_id,
+        )
 
     def unsubscribe_event(self, token: str) -> bool:
         return self.events.unsubscribe(token)
@@ -6702,6 +7028,7 @@ class CompanionExtensionBus:
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
         namespace: str | None = None,
+        owner_extension_id: str = "",
     ) -> str:
         return self.mobile_game_providers.register(
             provider_id,
@@ -6709,6 +7036,7 @@ class CompanionExtensionBus:
             priority=priority,
             is_active=is_active,
             namespace=namespace,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_mobile_game_provider(self, token_or_id: str) -> bool:
@@ -6726,6 +7054,7 @@ class CompanionExtensionBus:
         timeout_seconds: float = 20.0,
         namespace: str | None = None,
         description: str = "",
+        owner_extension_id: str = "",
     ) -> str:
         return self.media_resolvers.register(
             provider_id,
@@ -6736,6 +7065,7 @@ class CompanionExtensionBus:
             timeout_seconds=timeout_seconds,
             namespace=namespace,
             description=description,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_media_resolver(self, token_or_id: str) -> bool:
@@ -6754,6 +7084,8 @@ class CompanionExtensionBus:
         description: str = "",
         timeout_seconds: float = 15.0,
         is_active: Callable[[], Any] | None = None,
+        plugin_id: str = "",
+        owner_extension_id: str = "",
     ) -> str:
         return self.mobile_actions.register(
             namespace,
@@ -6762,6 +7094,8 @@ class CompanionExtensionBus:
             description=description,
             timeout_seconds=timeout_seconds,
             is_active=is_active,
+            plugin_id=plugin_id,
+            owner_extension_id=owner_extension_id,
         )
 
     def unregister_mobile_action(self, token_or_key: str) -> bool:
@@ -6868,18 +7202,235 @@ class CompanionExtensionBus:
             grant_authority=grant_authority,
         )
 
+    def _cleanup_extension_resources(self, extension_id: str) -> bool:
+        """Purge all bus resources owned by ``extension_id`` to prevent zombie handles on reload."""
+        clean_id = extension_id.strip() if isinstance(extension_id, str) else ""
+        if not clean_id:
+            return False
+        contrib_receipt = self.contributions.unregister_extension(clean_id)
+        removed_activity_subs = self.activity_events.unsubscribe_extension(clean_id)
+        removed_abilities = self.proactive_abilities.unregister_extension(clean_id)
+        removed_leases = self.activity_leases.clear_extension(clean_id)
+        removed_panels = self.capability_panels.unregister_plugin(clean_id)
+        removed_services = self.service_providers.unregister_plugin(clean_id)
+        removed_events = self.events.unsubscribe_subscriber(clean_id)
+        removed_states = self.external_states.clear_extension(clean_id)
+        removed_ctx_providers = self.context_providers.unregister_extension(clean_id)
+        removed_gateways = self.gateway_extensions.unregister_plugin(clean_id)
+        removed_ui_cards = self.ui_cards.unregister_plugin(clean_id)
+        removed_mobile_games = self.mobile_game_providers.unregister_plugin(clean_id)
+        removed_mobile_actions = self.mobile_actions.unregister_plugin(clean_id)
+        removed_media_resolvers = self.media_resolvers.unregister_plugin(clean_id)
+        removed_rollbacks = 0
+        with self._rollback_lock:
+            for pid, reg in tuple(self._rollback_extras.items()):
+                owner = reg[3] if len(reg) >= 4 else pid
+                if owner == clean_id:
+                    self._rollback_extras.pop(pid, None)
+                    removed_rollbacks += 1
+        return bool(
+            contrib_receipt.get("removed_contributions")
+            or contrib_receipt.get("removed_diagnostics")
+            or contrib_receipt.get("cleanup_callbacks_run")
+            or removed_activity_subs
+            or removed_abilities
+            or removed_leases
+            or removed_panels
+            or removed_services
+            or removed_events
+            or removed_states
+            or removed_ctx_providers
+            or removed_gateways
+            or removed_ui_cards
+            or removed_mobile_games
+            or removed_mobile_actions
+            or removed_media_resolvers
+            or removed_rollbacks
+        )
+
+    def _has_extension_resources(self, extension_id: str) -> bool:
+        clean_id = extension_id.strip() if isinstance(extension_id, str) else ""
+        if not clean_id:
+            return False
+        if self.contributions.has_extension_resources(clean_id):
+            return True
+        if self.activity_events.subscriber_count(extension_id=clean_id) > 0:
+            return True
+        if self.activity_events.list_active_activities(extension_id=clean_id):
+            return True
+        with self.capability_panels._lock:
+            if any(e.plugin_id == clean_id for e in self.capability_panels._entries.values()):
+                return True
+        with self.service_providers._lock:
+            if any(e.plugin_id == clean_id for e in self.service_providers._entries.values()):
+                return True
+        with self.proactive_abilities._lock:
+            if any(e.extension_id == clean_id for e in self.proactive_abilities._entries.values()):
+                return True
+        with self.activity_leases._lock:
+            if any(e.owner_extension_id == clean_id for e in self.activity_leases._entries.values()):
+                return True
+        with self.external_states._lock:
+            if any(e.owner_extension_id == clean_id for e in self.external_states._entries.values()):
+                return True
+        with self.events._lock:
+            if any(
+                (s.owner_extension_id or s.subscriber_id) == clean_id
+                for bucket in self.events._by_topic.values()
+                for s in bucket.values()
+            ):
+                return True
+        with self.context_providers._lock:
+            if any(
+                (e.owner_extension_id or pid) == clean_id
+                for pid, e in self.context_providers._entries.items()
+            ):
+                return True
+        with self.gateway_extensions._lock:
+            if any(
+                (e.plugin_id or e.namespace) == clean_id
+                for e in self.gateway_extensions._entries.values()
+            ):
+                return True
+        with self.ui_cards._lock:
+            if any(
+                (e.owner_extension_id or e.plugin_id or cid) == clean_id
+                for cid, e in self.ui_cards._entries.items()
+            ):
+                return True
+        with self.mobile_game_providers._lock:
+            if any(
+                (e.owner_extension_id or pid) == clean_id
+                for pid, e in self.mobile_game_providers._entries.items()
+            ):
+                return True
+        with self.mobile_actions._lock:
+            if any(
+                (e.owner_extension_id or e.plugin_id or e.namespace) == clean_id
+                for e in self.mobile_actions._entries.values()
+            ):
+                return True
+        with self.media_resolvers._lock:
+            if any(
+                (e.owner_extension_id or pid) == clean_id
+                for pid, e in self.media_resolvers._entries.items()
+            ):
+                return True
+        with self._rollback_lock:
+            if any(
+                (reg[3] if len(reg) >= 4 else pid) == clean_id
+                for pid, reg in self._rollback_extras.items()
+            ):
+                return True
+        return False
+
+    def _has_authenticated_extension_resources(self, extension_id: str) -> bool:
+        """Return True only when caller-authenticated resources exist (contributions, panels, services).
+
+        Matches ``_plugin_instance_owns_resources`` and ``_token_owns_resources`` 1-to-1 so
+        unauthenticated CEP v1 registrations (subscribe_event, context_providers, etc.) cannot
+        block legacy CEP v1+v2 ``register_extension(same_id)`` calls or DoS other extensions.
+        """
+        clean_id = extension_id.strip() if isinstance(extension_id, str) else ""
+        if not clean_id:
+            return False
+        if self.contributions.has_extension_resources(clean_id):
+            return True
+        with self.capability_panels._lock:
+            if any(e.plugin_id == clean_id for e in self.capability_panels._entries.values()):
+                return True
+        with self.service_providers._lock:
+            if any(e.plugin_id == clean_id for e in self.service_providers._entries.values()):
+                return True
+        return False
+
+    def _plugin_instance_owns_resources(self, extension_id: str, plugin: Any) -> bool:
+        """Verify ownership strictly against caller-authenticated registries (contributions, panels, services)."""
+        if plugin is None or not isinstance(extension_id, str) or not extension_id.strip():
+            return False
+        clean_id = extension_id.strip()
+        if self.contributions.verify_owner_or_token(clean_id, owner_ref=plugin):
+            return True
+        with self.capability_panels._lock:
+            if any(e.plugin_id == clean_id and e.plugin is plugin for e in self.capability_panels._entries.values()):
+                return True
+        with self.service_providers._lock:
+            if any(e.plugin_id == clean_id and e.plugin is plugin for e in self.service_providers._entries.values()):
+                return True
+        return False
+
+    def _token_owns_resources(self, extension_id: str, caller_token: str) -> bool:
+        """Verify ownership strictly against caller-authenticated tokens (contributions, panels, services).
+
+        Unauthenticated CEP v1 registrations (subscribe_event, context_providers, gateway_extensions,
+        ui_cards, mobile_game_providers, mobile_actions, media_resolvers, rollback_extras) accept
+        unverified owner_extension_id strings and MUST NEVER be accepted as extension ownership proof.
+        """
+        if not isinstance(caller_token, str) or not caller_token.strip():
+            return False
+        tok = caller_token.strip()
+        clean_id = extension_id.strip() if isinstance(extension_id, str) else ""
+        if not clean_id:
+            return False
+        if self.contributions.verify_owner_or_token(clean_id, token=tok):
+            return True
+        with self.capability_panels._lock:
+            if any(
+                e.plugin_id == clean_id and _safe_token_equal(e.token, tok)
+                for e in self.capability_panels._entries.values()
+            ):
+                return True
+        with self.service_providers._lock:
+            if any(
+                e.plugin_id == clean_id and _safe_token_equal(e.token, tok)
+                for e in self.service_providers._entries.values()
+            ):
+                return True
+        return False
+
     def unregister_extension(
         self,
         token_or_id: str,
         *,
         extension_token: str = "",
         grant_authority: Any = None,
+        plugin: Any = None,
+        plugin_verifier: Callable[[str, Any], bool] | None = None,
     ) -> bool:
-        return self.extensions.unregister(
+        removed, resolved_ext_id = self.extensions.unregister_and_resolve(
             token_or_id,
             extension_token=extension_token,
             grant_authority=grant_authority,
+            plugin=plugin,
+            plugin_verifier=plugin_verifier,
         )
+        if removed:
+            cleaned = self._cleanup_extension_resources(resolved_ext_id) if resolved_ext_id else False
+            return bool(removed or cleaned)
+
+        raw = token_or_id.strip() if isinstance(token_or_id, str) else ""
+        if not raw or raw.startswith("ext:"):
+            return False
+        if not self._has_extension_resources(raw):
+            return False
+
+        host_auth = self.extensions._is_host_authorized(grant_authority)
+        plugin_ok = False
+        if plugin is not None:
+            if callable(plugin_verifier):
+                try:
+                    plugin_ok = bool(plugin_verifier(raw, plugin))
+                except Exception:
+                    plugin_ok = False
+            if not plugin_ok:
+                plugin_ok = self._plugin_instance_owns_resources(raw, plugin)
+        token_ok = bool(extension_token) and self._token_owns_resources(raw, extension_token)
+        if not (host_auth or plugin_ok or token_ok):
+            if extension_token or plugin is not None or grant_authority is not None:
+                raise PermissionError("extension_credential_mismatch")
+            raise PermissionError("extension_credential_required")
+
+        return self._cleanup_extension_resources(raw)
 
     def set_extension_enabled(
         self,
@@ -7375,6 +7926,7 @@ class CompanionExtensionBus:
         *,
         user_id: str = "",
         role_id: str = "",
+        window_id: str = "",
         scope: str = "private",
         action: str | list[str] | tuple[str, ...] | None = None,
         now: float | None = None,
@@ -7385,6 +7937,7 @@ class CompanionExtensionBus:
         states = self.list_external_states(
             user_id=user_id,
             role_id=role_id,
+            window_id=window_id,
             scope=scope,
             action=action,
             now=now,
@@ -7440,6 +7993,7 @@ class CompanionExtensionBus:
         *,
         scope: str = "private",
         user_id: str = "",
+        window_id: str = "",
         role_id: str = "",
         action: str | list[str] | tuple[str, ...] = "",
         max_chars: int = 160,
@@ -7457,8 +8011,15 @@ class CompanionExtensionBus:
         chunks: list[str] = []
 
         if has_states:
+            context = request_ctx.get("context") if isinstance(request_ctx, Mapping) else None
+            eff_window_id = (
+                window_id
+                or (request_ctx.get("window_id", "") if isinstance(request_ctx, Mapping) else "")
+                or getattr(context, "key", "")
+            )
             states = self.list_external_states(
                 user_id=user_id,
+                window_id=eff_window_id,
                 role_id=role_id,
                 scope=scope,
                 action=list(action_tags) if action_tags else None,
@@ -7509,6 +8070,9 @@ class CompanionExtensionBus:
         self.proactive_signals.close()
         self.capability_panels.close()
         self.service_providers.close()
+        self.contributions.close()
+        self.activity_events.close()
+        self.vision_captions.clear()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
@@ -7524,6 +8088,13 @@ def extension_bus_for(host_context: Any) -> CompanionExtensionBus | None:
     if isinstance(bus, CompanionExtensionBus) and bus.is_live():
         return bus
     return None
+
+
+def bind_extension_vision_cache(controller: Any, application: Any) -> None:
+    """Clear only the cache owned by the controller that loaded this session."""
+    bus = extension_bus_for(controller.context)
+    if bus is not None and bus.owner is controller:
+        application.clear_extension_vision_cache = bus.vision_captions.clear
 
 
 def shared_extension_bus(
@@ -7595,6 +8166,7 @@ __all__ = [
     "CEP_PROTOCOL_VERSION",
     "CEP_V1_PROTOCOL_VERSION",
     "CEP_V2_PROTOCOL_VERSION",
+    "CEP_V25_PROTOCOL_TAG",
     "CapabilityPanelEntry",
     "CapabilityPanelRegistry",
     "CompanionExtensionBus",
@@ -7610,7 +8182,11 @@ __all__ = [
     "EXTENSION_CAPABILITY_AFTERGLOW_RECORD",
     "EXTENSION_CAPABILITY_ALBUM_WRITE",
     "EXTENSION_CAPABILITY_ARTIFACTS_READ",
+    "EXTENSION_CAPABILITY_DECISION_INFER",
     "EXTENSION_CAPABILITY_IMAGE_GENERATE",
+    "EXTENSION_CAPABILITY_MEDIA_IMAGE_GENERATE",
+    "EXTENSION_CAPABILITY_MEDIA_VISION_READ",
+    "EXTENSION_CAPABILITY_MEDIA_VISION_WRITE",
     "EXTENSION_CAPABILITY_SCENE_REPLY",
     "EXTENSION_CAPABILITY_SCENE_DELIVER",
     "EXTENSION_CAPABILITY_ROLE_ACTIVITIES_READ",

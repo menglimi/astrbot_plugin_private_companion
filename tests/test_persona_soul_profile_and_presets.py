@@ -1003,6 +1003,45 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
 
 
 class SoulPresetsAndHardenedWebAPITests(ContactFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_preview_token_tracks_persisted_profile_across_persona_changes_and_cleanup(self):
+        app = await self.enabled()
+        context = self.contact_context()
+        api = SoulWebAPI(SimpleNamespace())
+        store = api._store_for(app)
+        owner = soul_owner_key(context=context)
+        role = context.role_binding.role.subject_id
+        operator = dashboard_operator(app.runtime, "admin", at=self.clock.now())
+
+        async def call(endpoint, **body):
+            with patch("astrbot_host.soul_api.request", _FakeReq(body)):
+                return await endpoint()
+
+        with (
+            patch.object(api, "_authenticate", return_value=operator),
+            patch.object(api, "_resolve_session_and_context_sync", return_value=(None, app, context)),
+            patch("astrbot_host.soul_api._resolve_persona_text", return_value="新的人格"),
+        ):
+            for persona in ("旧的人格", "新的人格"):
+                for endpoint in (api.update_profile, api.refresh_profile):
+                    with self.subTest(persona=persona, endpoint=endpoint.__name__):
+                        stored = PersonaSoulProfile(
+                            role_id=role, source="heuristic", persona_hash=persona_text_hash(persona),
+                            allowance_metaphor="饭卡" if persona == "新的人格" else "零钱",
+                        )
+                        store.save(owner, stored)
+                        before = store.get_with_revision(owner)
+                        preview = await call(api.get_profile)
+                        self.assertEqual(preview["status"], "ok", preview)
+                        self.assertTrue(preview["data"]["needs_refresh"])
+                        self.assertEqual(store.get_with_revision(owner), before)
+                        version = preview["data"]["edit_token"]
+                        body = {"clinginess": 0.73} if endpoint == api.update_profile else {"use_llm": False}
+                        updated = await call(endpoint, edit_token=version, **body)
+                        self.assertEqual(updated["status"], "ok", updated)
+                        self.assertGreater(updated["data"]["revision"], before[1])
+                        stale = await call(endpoint, edit_token=version, **body)
+                        self.assertEqual(stale["message"], "configuration_revision_conflict")
+
     async def test_all_preset_keys_registered_labeled_and_atomic_with_edit_token(self):
         app = await self.enabled()
         invalid = validate_preset_definitions(app.configuration.registry)
@@ -1236,6 +1275,13 @@ class SoulPresetsAndHardenedWebAPITests(ContactFixture, unittest.IsolatedAsyncio
 
             root_ctrl.context = SimpleNamespace(get_using_provider=lambda: _FakeProvider())
             root_ctrl.persona_text_for = lambda _ctx: "你是魔法学院的精灵学徒，嘴硬心软又爱黏人。"
+            for option in ("force", "use_llm"):
+                for invalid in ("false", 1, None):
+                    body = {option: invalid, "edit_token": next_tok}
+                    with patch("astrbot_host.soul_api.request", _FakeReq(body)):
+                        rejected = await scoped_api.refresh_profile()
+                    self.assertEqual(rejected["message"], "soul_profile_refresh_invalid")
+            self.assertEqual(llm_prompts, [])
             with patch("astrbot_host.soul_api.request", _FakeReq({"force": False, "edit_token": next_tok})):
                 ref_llm = await scoped_api.refresh_profile()
             self.assertEqual(ref_llm["status"], "ok")

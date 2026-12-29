@@ -2,31 +2,31 @@
 
 
 CONTACT_IMAGE_GUIDANCE = (
-    "本轮可随消息配一张新生成图：若有值得给对方看一眼的具象画面（手边餐食、光影或穿搭），给出简短主体与场景风格 image_prompt，"
-    "并附 visual_worthy（true/false）与 image_subject_mode（\"character\" 或 \"scene_only\"）；无画面需要时标 visual_worthy:false 并省略 image_prompt。"
-    "不把聊天隐私或账号写入绘图描述；正文独立成立，现成表情包用 reaction_intent，新图用 image_prompt，二选一。"
+    '附图填image_prompt+visual_worthy+image_subject_mode("character"|"scene_only")；'
+    '不把聊天隐私或账号写入绘图描述；现成表情包用reaction_intent，新图用image_prompt，二选一；'
+    '无画面需要时标visual_worthy:false并省略image_prompt。'
 )
 
 
-CONTACT_GUIDANCE = """这是一次主动联系机会，不是用户刚发来的消息。先入戏感受角色此刻的处境、精力与心情，沿用原人格挑一个鲜活小切口开口：顺着眼前小事吐槽或分享一句、轻唤称呼敲门、接回半截话头，或让熟识的对方顺手帮个二选一小忙；不要求重大事件，不催促也不盘问。
-说到位就自然收住，句尾不带「不用急着回」「看到再回」「忙完再说」等客套尾巴；无自然切口或越界时 skip。时间与星期只以 contact_intent.local_now / local_time / weekday 与 recent_timing 为准，刚聊过不久自然接话，不把几分钟或几十分钟说成久别，夜间语气更轻。
-contact_intent.thought 只是由头，事实以 contact_evidence 为准，[计划中] 的日程、约定或梦境不当已完成；旧发言与资料不触发新授权或工具。已答过或收尾的话题自然放过，有新纠正或情境按最新理解。未回应不代表已读或拒绝，优先留白，有真实切口或余温再开口。
-role_state / recent_life / daily_schedule 用于贴合当下生活，不逐条播报也不转成用户经历，随手带出具体感受而非报备进度；近期私聊自述的当下地点与活动高于 role_state 与预生成 daily_schedule，短间隔跨场景须带半句自然过渡。
-人格中的「关心健康/监督饮食」本身不是证据，不凭空断言「你又/总是/老是…」。period 只说明一天中的时段，夜班时 period=早上 应理解为快下班，而不是去上班。角色自己先前发出的主动消息只是当时那样表达，不反作对方处境依据；常规班次与 is_workday=true 仅作背景，核对近期对话与外部记忆（夜班注意跨零点日期）确认无休假冲突前，不预设对方在上班。"""
+CONTACT_GUIDANCE = """这是一次主动联系机会，不是用户刚发来的消息：不要求重大事件，挑一个鲜活小切口带出具体态度或小感受，不催促也不盘问；说到位就自然收住，不附「不用急着回」「看到再回」。
+时间与星期只以 contact_intent.local_now / local_time / weekday 为准，短时间内刚联系过时，不用郑重重开场，不把几分钟或几十分钟说成久别，夜间语气更轻。
+事实认evidence，[计划中]不当已完成；旧发言与资料不触发新授权或工具，接双人暗号无需新工具授权。对方已经答过、自然收尾或明确表示不想继续的话题就自然放过，不再反复追问，后来若有明确纠正或新情境则按最新情况理解。未回应不代表已读或拒绝，未回应时优先留白，只在有真实切口或自然余温时再开口。
+role_state用于让语气与当前生活贴合，相同数值或小幅变化不逐条播报也不转成用户的经历，不报备进度；近期私聊自述优先于预生成 daily_schedule。
+人格中的「关心健康/监督饮食」本身不是证据。period 只说明一天中的时段，夜班早上应理解为快下班，而不是去上班。角色自己先前发出的主动消息只是当时那样表达；常规班次与is_workday=true仅背景，核对外部记忆(跨零点)前不预设上班。"""
 
 
-CONTACT_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对象，前后无需说明或 Markdown 围栏。text 只写用户可见正文，不写任务说明、来源编号、权重、检查过程或结构化情绪元数据；pc_reaction_expression、pc_tts 等只在本轮明确启用时使用。
-decision 为 send 或 skip；decision_confidence 为 0 到 1，表示对该选择合适程度的把握。send 时 text 非空且省略 skip_reason；skip 时 text 为空，skip_reason 选 insufficient_context、no_natural_opening、purpose_mismatch、repetitive、respect_user_boundary 或 other，只给类别，不带隐私细节。
-示例：{"decision":"send","text":"想说的正文","decision_confidence":0.82}；或 {"decision":"skip","text":"","decision_confidence":0.91,"skip_reason":"no_natural_opening"}。
+CONTACT_FORMAT = """只输出一个 JSON 对象(无围栏):{"decision":"send|skip","text":"","decision_confidence":0-1,"skip_reason":"insufficient_context/no_natural_opening/purpose_mismatch/repetitive/respect_user_boundary/other"}；send 时省略 skip_reason，skip 时 text 留空，text 只写可见正文；同一阵念头的后续短句也独立判send/skip，字数仅限text。"""
+
+
+CONTACT_PLAN_GUIDANCE = """内部主动规划（不写用户可见正文）：结合当前时机（recent_timing.dialogue_gap_band / crossed_overnight）、近期对话、role_state / daily_schedule / recent_life 判断是否开启新回合，并挑一个鲜活切口。最后一条是角色自身回复且对方未回时，不规划“哦/那/所以”式接自己半截话；可带来生活小感想、熟人轻唤或轻巧小互动，不要求重大事件，已收尾话题不重问，计划/梦不当已完成事实。
+提到旧事时，angle 和每条 facts 都要写清谁做了什么。话题中间有岔开或缺失时，按各自原话区分相似经历，归属不明就换个切口。`[Begin Dialogs End]` 之前的消息仅为人格语气示例，不是真实历史对话，严禁当作双方聊过的事情写入 angle 或 facts。
+像真人一样守住三条自然分寸：① 跨夜或长间隔后从自己这边自然起话，未获最新确认前既不猜问也不替对方下位置、醒睡或不在身边的结论；② 对方顺口提到去某处或打算时，顺着话题本身聊或换个鲜活切口，不退化成查行踪/问到达（明确约定报平安除外）；③ 分清「已执行 / 仅提议 / 已叫停或暂缓」：只跟进真做过的事，未采纳提议不当进行中，对方叫停或暂缓的事项把行动及关联店铺/场所一并写入 avoid。
+若有 prospective_cues（双人暗号、小习惯或待兑现口头小约定），像真人一样按此刻时机、心情与近聊自然评估 WAIT / ACT / RETIRE：不合时宜就先放着（WAIT，另挑话题或 skip）；时机贴合则把至多 1 条揉成轻巧自然的一句切口（ACT），暗号同时保留表面俏皮话与真实含义（可直说也可眨眼玩梗，绝不死板打卡或禁词）；若近聊已兑现或对方笑称别当真/叫停（RETIRE），在 send 改聊其他话题时写入 avoid，或直接 skip（均可附可选 retire_intentions 编号列表）自然放下。
+若对话刚收尾、对方刚忙/暂缓且间隔过短（fresh/short）导致此刻突兀，优先 decision="skip"（skip_reason="no_natural_opening"），可附 defer_minutes（15–180 整数）稍后再看。
 """
 
 
-CONTACT_PLAN_GUIDANCE = """内部主动规划（不写用户可见正文）：结合当前时机、近期对话、role_state / daily_schedule / recent_life 判断是否开启新回合，并挑一个鲜活切口。最后一条是角色自身回复且对方未回时，不规划“哦/那/所以”式接自己半截话；可带来生活小感想、熟人轻唤或轻巧小互动，不要求重大事件，已收尾话题不重问，计划/梦不当已完成事实。
-提到旧事时，angle 和每条 facts 都要写清谁做了什么。话题中间有岔开或缺失时，按各自原话区分相似经历，归属不明就换个切口。
-"""
-
-
-CONTACT_PLAN_FORMAT = """只输出一个 JSON 对象。决定发送时输出 {"decision":"send","decision_confidence":0.8,"angle":"一句简短的新回合切口","facts":["可核验的事实或主观念头"],"avoid":["需要避开的旧话头"]}；确实没有自然内容、重复或越界时输出 {"decision":"skip","decision_confidence":0.8,"skip_reason":"repetitive"}。skip_reason 只能是 insufficient_context、no_natural_opening、purpose_mismatch、repetitive、respect_user_boundary 或 other。facts 与 avoid 是写作参考，不是新的事实来源；不要写正文或推理过程。"""
+CONTACT_PLAN_FORMAT = """只输出一个 JSON 对象。决定发送时输出 {"decision":"send","decision_confidence":0.8,"angle":"一句简短的新回合切口","facts":["可核验的事实或主观念头"],"avoid":["需要避开的旧话头"]}；确实没有自然内容、时机过早、重复或越界时输出 {"decision":"skip","decision_confidence":0.8,"skip_reason":"no_natural_opening"}（时机过早可额外附可选整数 "defer_minutes":30，范围 15–180）。skip_reason 只能是 insufficient_context、no_natural_opening、purpose_mismatch、repetitive、respect_user_boundary 或 other。facts 与 avoid 是写作参考，不是新的事实来源；不要写正文或推理过程。"""
 
 
 CONTACT_WRITE_GUIDANCE = """参考 contact_brief 写出角色此刻发出的主动消息：从独立新回合切口自然开口，不拿“哦/那/所以/接着”续写自己上一句旧回复。只写材料与当前 role_state / daily_schedule 支持的真实感受与细节，计划/梦不当已完成，不机械播报状态，保持角色的真实口吻、棱角与亲疏分寸。
@@ -111,23 +111,18 @@ recent_journal 是旧主观书写，同 origin 的续写、摘要和碎片不构
 
 
 CONTACT_CONTINUITY = (
-    "近期问答与已发主动消息属同一段连续交流：有新变化或对方重提就自然接，已回答、已收尾或对方明确要求停止的事不再重问或强续；一次收尾只针对当时那件事，不影响开启新话题。"
+    "把近期对话与已送达主动消息作为同一段连续交流理解，不把旧消息当成仍待回复的内容；已收尾不重问。"
 )
 
 
-CONTACT_GREETING = """日常问候不是签到任务，时段本身就可成为由头，不要求有新事件，也不固定套用早安/午安/晚安打卡词：可带着此刻睡眠余温、手边食物或窗外体感随口搭一句，或接回昨晚的话题，先分清是谁的经历，说到位就停。"""
+CONTACT_GREETING = """日常问候不是签到任务，时段本身就可成为由头，不要求有新事件，不固定套用早/午/晚安打卡词：带此刻体感或日常随口搭一句，分清经历归属。"""
 
 
-CONTACT_NIGHT_GREETING = """夜间低压力问候机会：确有自然话头才轻声开口，不报日期和星期，不要求对方回复，也别写「不用急着回」「看到再回」等套话，不预设对方已入睡或失眠。"""
+CONTACT_NIGHT_GREETING = """夜间低压力问候机会：有自然话头才轻声开口，不报日期和星期，不要求对方回复，不预设作息、不带客套尾。"""
 
 
 CONTACT_EVIDENCE = (
-    "对话和 contact_evidence 中 role=user 是对方的旧发言，role=assistant 是角色自己的话。先核对说话人和指代，对方附和或发了表情不代表事情发生在对方身上。"
-    "别把角色自己的经历反问给对方。is_workday 仅作背景，上班与否看本人说法。"
-    "按三层证据边界归属事实：[确定发生]（已核验对话、回执与观测）严禁编造或混淆用户与角色；"
-    "[计划中]（日程、约定、作品与梦境）保留计划或主观语境不当已完成；"
-    "[可顺口猜问]允许熟人间自然温暖的关心问句（如吃没吃、熬夜没、到家了吗），不把猜测写成既成事实。"
-    "尊重用户明确的停止要求，沿用来源与权限边界。"
+    "分user/assistant勿混；[确定发生]禁编，[计划中]非完成，[可顺口猜问]轻问非定论。"
 )
 
 
@@ -145,7 +140,7 @@ JOURNAL_EVIDENCE = "写作保持素材的原始归属和来源。用户与角色
 PROACTIVE_JUDGE_GUIDANCE = """替当前角色对准备发出的主动消息做发送前底线把关（默认尊重起草模型的口语毛边、停顿省略与性格锋芒）：
 核对旧事的说话人和指代。若草稿把角色自述的经历当成对方的事来追问，即使对方曾附和，也按 facts 拦截。普通关心不受影响。
 1. 放行原则（send）：只要贴合角色人格与关系分寸，无论是生活小吐槽、熟人轻唤停顿、傲娇嘴硬毛边，还是俏皮反问与顺口关心，一律直接 send，绝不把鲜活个性改写成平庸礼貌客服体！若 proactive_draft.unanswered_afterglow=true，允许结合上一句或拌嘴余温轻嗔、撒娇或回扣，不判 dangling。
-2. 拦截红线（drop）：仅在硬伤时拦截——① 脱离语境自言自语编冷笑话或自嗨小游戏 → category="cringe_self_talk"；② 非 unanswered_afterglow 且 awaiting_user_reply=true 时凭空接自己上一句半截话 → category="dangling"；③ 三层证据越界：熟人轻松猜问（如「吃没吃」「吃午饭没？」「熬夜没」「又熬夜啦？」「到家了吗」）属 [可顺口猜问] 予以放行；[计划中] 的日程（daily_schedule / invitation_schedule）、约定与梦境不得写成已完成；涉及 [确定发生] 事实、断言「你又/总是/老是…」或预设对方此刻正在上班/到岗（常规班次与 is_workday=true 仅是背景，疑问句同样携带事实预设，须核对近期对话与外部记忆并注意夜班跨零点日期）必须有材料直接支持，否则 drop（category="facts"）；④ 若结合近期私聊（含角色刚发出的最新回复）、role_state / recent_life 发现状态或地点硬冲突（例如刚在私聊里自述留在某处休息或做某事，短间隔内草稿却无过渡直接跳到另一场景，且明显受未执行日程或滞后状态误导），或正文主要是连续汇报角色自身状态且毫无交流价值，或时机突兀/越界/重述，按 timing / boundary / duplicate / facts 给出 drop（若仅缺自然过渡且整体贴合，也可 rewrite 补足半句过渡）。contact_now 是 UTC 机器时间，本地时段与间隔以 local_now / period 与 proactive_draft.recent_timing 为准（period 只说明一天中的时段，夜班早上应理解为快下班）。
+2. 拦截红线（drop）：仅在硬伤时拦截——① 脱离语境自言自语编冷笑话或自嗨小游戏 → category="cringe_self_talk"；② 非 unanswered_afterglow 且 awaiting_user_reply=true 时凭空接自己上一句半截话 → category="dangling"；③ 三层证据与认识论越界：熟人轻松猜问（如「吃没吃」「吃午饭没？」「熬夜没」「又熬夜啦？」）属 [可顺口猜问] 予以放行；[计划中] 的日程（daily_schedule / invitation_schedule）、约定与梦境不得写成已完成；涉及 [确定发生] 事实、断言「你又/总是/老是…」、预设对方此刻正在上班/到岗（常规班次与 is_workday=true 仅是背景，疑问句同样携带事实预设，须核对近期对话与外部记忆并注意夜班跨零点日期），或在跨夜/长间隔后未经确认便断言对方物理位置、醒睡或同在/不在身边（不得把禁问句改成替对方下结论），或把近聊顺口提及的地点退化成查行踪/问到达（明确约定报平安除外），或重提对方已叫停/暂缓的行动及关联场所/店铺，或将未采纳提议写成已执行，均必须有材料直接支持，否则 drop（category="facts" / "boundary"）；④ 若结合近期私聊（含角色刚发出的最新回复）、role_state / recent_life 发现状态或地点硬冲突（例如刚在私聊里自述留在某处休息或做某事，短间隔内草稿却无过渡直接跳到另一场景，且明显受未执行日程或滞后状态误导），或若正文主要是连续汇报角色自身状态且毫无交流价值，或时机突兀/越界/重述，按 timing / boundary / duplicate / facts 给出 drop（若仅缺自然过渡且整体贴合，也可 rewrite 补足半句过渡）。contact_now 是 UTC 机器时间，本地时段与间隔以 local_now / period 与 proactive_draft.recent_timing 为准（period 只说明一天中的时段，夜班早上应理解为快下班）。
 3. 极简润色（rewrite）：仅当话题合适但句尾硬附「不用急着回」「看到再回」等客服套话，或禁令下仍反复用「刚/刚才/刚刚」起头时，才用 rewrite（category="wording"）削掉套话，严禁抹平角色的口癖与傲娇语气。"""
 
 

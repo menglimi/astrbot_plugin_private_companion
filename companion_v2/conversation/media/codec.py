@@ -1,7 +1,20 @@
-"""Restore additive animation manifests without changing old static documents."""
+"""Read image manifests and validate static originals from generated image receipts."""
+
+from hashlib import sha256
+from io import BytesIO
+import warnings
+
+from PIL import Image
+
+from companion_v2.execution.models import TaskError
 
 from .animation import AnimationDescriptor, FrameDescriptor
-from .models import ImageDescriptor
+from .models import MAX_SOURCE_IMAGE_PIXELS, MIME_TYPES, ImageDescriptor
+
+
+# Native original limits, before fitting into a particular delivery channel.
+MAX_ORIGINAL_BYTES = 50 * 1024 * 1024
+MAX_ORIGINAL_PIXELS = MAX_SOURCE_IMAGE_PIXELS
 
 
 def image_descriptor(data):
@@ -9,3 +22,37 @@ def image_descriptor(data):
         return ImageDescriptor(**data)
     frames = tuple(FrameDescriptor(**{**frame, "image": ImageDescriptor(**frame["image"])}) for frame in data["frames"])
     return AnimationDescriptor(**{**data, "frames": frames})
+
+
+def check_static_frame(image):
+    """Reject non-static originals and oversized canvases before pixel decoding."""
+    if (Image.MIME.get(image.format) not in MIME_TYPES
+            or image.width * image.height > MAX_ORIGINAL_PIXELS
+            or getattr(image, "is_animated", False) or getattr(image, "n_frames", 1) != 1):
+        raise ValueError("expected a bounded single-frame image")
+
+
+def verify_static_original(metadata, raw, operation_id, *, max_bytes=MAX_ORIGINAL_BYTES, decode=False):
+    """Check the actual image, even if a reader reports a single-frame receipt."""
+    try:
+        if (not isinstance(metadata, dict) or not operation_id or metadata.get("operation_id") != operation_id
+                or type(raw) is not bytes or not 0 < len(raw) <= max_bytes
+                or any(type(metadata.get(key)) is not int for key in ("width", "height", "frame_count"))
+                or metadata["frame_count"] != 1
+                or type(metadata.get("size_bytes", len(raw))) is not int
+                or metadata.get("size_bytes", len(raw)) != len(raw)
+                or metadata.get("sha256") != sha256(raw).hexdigest()):
+            raise ValueError("invalid receipt")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(raw)) as image:
+                check_static_frame(image)
+                if (image.size != (metadata["width"], metadata["height"])
+                        or Image.MIME[image.format] != metadata.get("media_type")):
+                    raise ValueError("image metadata mismatch")
+                image.verify()
+            if decode:
+                with Image.open(BytesIO(raw)) as image:
+                    image.load()
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+        raise TaskError("image_content_changed", "image does not match its static receipt") from error

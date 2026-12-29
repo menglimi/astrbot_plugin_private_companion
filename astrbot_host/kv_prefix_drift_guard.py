@@ -45,6 +45,458 @@ _SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_KV_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]{1,31})\s*[:=]")
 _ISO_TS_LIKE_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
+# Static begin_dialogs framing injected deterministically by AstrBot Core's
+# ToolLoopAgentRunner.reset() -> isolate_begin_dialogs_messages() between
+# OnLLMRequestEvent and OnAgentBeginEvent whenever persona begin_dialogs exist.
+_BEGIN_DIALOGS_SYSTEM_TAG = "<begin_dialogs_instructions>"
+_BEGIN_DIALOGS_SYSTEM_INSTRUCTION = (
+    "\n<begin_dialogs_instructions>\n"
+    "The initial dialogue turns preceding the `[Begin Dialogs End]` boundary "
+    "are static few-shot examples demonstrating the persona's tone and style only. "
+    "They are NOT part of the live conversation with the current user. "
+    "Never treat events, statements, or context from those examples as facts or "
+    "as something the user actually said. "
+    "Begin the actual conversation strictly after the boundary.\n"
+    "</begin_dialogs_instructions>\n"
+)
+
+
+_HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE = False
+_HOST_ENSURE_BEGIN_DIALOGS_FN: Callable[[str], str] | None = None
+
+
+def _resolve_host_begin_dialogs_helper() -> Callable[[str], str] | None:
+    global _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE, _HOST_ENSURE_BEGIN_DIALOGS_FN
+    if not _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE:
+        try:
+            from astrbot.core.agent.message import ensure_begin_dialogs_system_instruction
+        except Exception:
+            ensure_begin_dialogs_system_instruction = None
+        _HOST_ENSURE_BEGIN_DIALOGS_FN = (
+            ensure_begin_dialogs_system_instruction
+            if callable(ensure_begin_dialogs_system_instruction)
+            else None
+        )
+        _HOST_ENSURE_BEGIN_DIALOGS_LOOKUP_DONE = True
+    return _HOST_ENSURE_BEGIN_DIALOGS_FN
+
+
+def _apply_host_begin_dialogs_instruction(system_prompt: str) -> str:
+    """Return the exact static system prompt after AstrBot's begin_dialogs framing."""
+    helper = _resolve_host_begin_dialogs_helper()
+    if callable(helper):
+        try:
+            rendered = helper(system_prompt)
+            if isinstance(rendered, str):
+                return rendered
+        except Exception:
+            pass
+    if _BEGIN_DIALOGS_SYSTEM_TAG in system_prompt:
+        return system_prompt
+    return f"{system_prompt}{_BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+
+
+def _messages_contain_begin_dialogs(messages: Any) -> bool:
+    """Return True when any context/runner message is marked as a static begin_dialog."""
+    if not isinstance(messages, (list, tuple)):
+        return False
+    for msg in messages:
+        if isinstance(msg, Mapping):
+            if msg.get("_is_begin_dialog"):
+                return True
+        elif getattr(msg, "_is_begin_dialog", False):
+            return True
+    return False
+
+
+# Deterministic host-managed prompt blocks reconciled by AstrBot Core's
+# main_agent/builder.py:_reconcile_prompt_block() between OnLLMRequestEvent
+# and OnAgentBeginEvent whenever plugin hooks mutate req.func_tool.
+_HOST_SUBAGENT_BLOCK_RE = re.compile(
+    r"<subagent_instructions>[\s\S]*?</subagent_instructions>"
+)
+_HOST_DEFERRED_TOOL_BLOCK_RE = re.compile(
+    r"<deferred_tool_instructions>[\s\S]*?</deferred_tool_instructions>"
+)
+_FALLBACK_TOOL_CALL_PROMPT_SKILLS_LIKE_MODE = (
+    "<tool_use_instructions>\n"
+    "You MUST NOT return an empty response, especially after invoking a tool."
+    " Before calling any tool, provide a brief explanatory message to the user stating the purpose of the tool call."
+    " Tool schemas are provided in two stages: first only name and description; "
+    "if you decide to use a tool, the full parameter schema will be provided in "
+    "a follow-up step. Do not guess arguments before you see the schema."
+    " After the tool call is completed, you must briefly summarize the results returned by the tool for the user."
+    " Keep the role-play and style consistent throughout the conversation."
+    "\n</tool_use_instructions>"
+)
+_FALLBACK_TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE = (
+    "<deferred_tool_instructions>\n"
+    "Additional specialized tools are indexed behind `astrbot_tool_search` and "
+    "executed through `astrbot_invoke_tool`.\n"
+    "When a needed capability is not among the directly exposed tools, call "
+    "`astrbot_tool_search(query=...)` (or `names=[...]`) to inspect matching "
+    "tool schemas, then call `astrbot_invoke_tool(name=..., arguments={...})` "
+    "using the returned parameter schema.\n"
+    "</deferred_tool_instructions>"
+)
+_FALLBACK_DEFERRED_META_NAMES = frozenset(
+    {"astrbot_tool_search", "astrbot_invoke_tool"}
+)
+_FALLBACK_DEFERRED_CORE_PINNED_NAMES = frozenset(
+    {
+        "send_message_to_user",
+        "get_group_message_history",
+        "read_tool_output",
+        "inspect_history_image",
+        "astr_kb_search",
+        "web_search",
+        "create_future_task",
+        "list_future_tasks",
+        "delete_future_task",
+    }
+)
+_FALLBACK_DEFERRED_PINNED_LIMIT = 16
+_FALLBACK_DEFERRED_DIRECTORY_MAX_ENTRIES = 24
+_FALLBACK_WEB_SEARCH_CITATION_PROMPT = (
+    "Always cite web search results you rely on. "
+    "Index is a unique identifier for each search result. "
+    "Use the exact citation format <ref>index</ref> (e.g. <ref>abcd.3</ref>) "
+    "after the sentence that uses the information. Do not invent citations."
+)
+_FALLBACK_WEB_SEARCH_CITATION_TOOL_NAMES = frozenset(
+    {
+        "web_search_baidu",
+        "web_search_tavily",
+        "web_search_bocha",
+        "web_search_brave",
+        "web_search_exa",
+        "web_search_anysearch",
+        "web_search_deepseek",
+        "web_search_serpapi",
+        "news_search_serpapi",
+        "image_search_serpapi",
+        "finance_search_serpapi",
+        "scholar_search_serpapi",
+    }
+)
+
+_HOST_BUILDER_LOOKUP_DONE = False
+_HOST_RECONCILE_PROMPT_BLOCK_FN: Callable[[str, str, str], str] | None = None
+_HOST_SKILLS_LIKE_PROMPT: str = _FALLBACK_TOOL_CALL_PROMPT_SKILLS_LIKE_MODE
+_HOST_DEFERRED_SESSION_CLS: Any = None
+_HOST_CITATION_PROMPT: str = _FALLBACK_WEB_SEARCH_CITATION_PROMPT
+_HOST_CITATION_TOOL_NAMES: frozenset[str] = _FALLBACK_WEB_SEARCH_CITATION_TOOL_NAMES
+
+
+def _fallback_reconcile_prompt_block(system_prompt: str, previous: str, desired: str) -> str:
+    """Exact pure-Python equivalent of AstrBot builder._reconcile_prompt_block."""
+    if previous == desired:
+        return system_prompt
+    if not previous:
+        if not desired or desired in system_prompt:
+            return system_prompt
+        return f"{system_prompt}\n{desired}\n"
+    if desired:
+        return (
+            system_prompt.replace(previous, desired, 1)
+            if previous in system_prompt
+            else system_prompt
+        )
+    idx = system_prompt.find(previous)
+    if idx == -1:
+        return system_prompt
+    before = system_prompt[:idx]
+    after = system_prompt[idx + len(previous) :]
+    if before.endswith("\n") and after.startswith("\n"):
+        before_trimmed = before[:-1]
+        after_trimmed = after[1:]
+        if (
+            before_trimmed
+            and not before_trimmed.endswith("\n")
+            and after_trimmed
+            and not after_trimmed.startswith("\n")
+        ):
+            return f"{before_trimmed}\n{after_trimmed}"
+        return before_trimmed + after_trimmed
+    if before.endswith("\n"):
+        before_trimmed = before[:-1]
+        if before_trimmed and not before_trimmed.endswith("\n") and after:
+            return before + after
+        return before_trimmed + after
+    if after.startswith("\n"):
+        if not before:
+            return after.lstrip("\n")
+        return before + after
+    return before + after
+
+
+def _resolve_host_builder_helpers() -> tuple[
+    Callable[[str, str, str], str],
+    str,
+    Any,
+    str,
+    frozenset[str],
+]:
+    global _HOST_BUILDER_LOOKUP_DONE
+    global _HOST_RECONCILE_PROMPT_BLOCK_FN
+    global _HOST_SKILLS_LIKE_PROMPT
+    global _HOST_DEFERRED_SESSION_CLS
+    global _HOST_CITATION_PROMPT
+    global _HOST_CITATION_TOOL_NAMES
+    if not _HOST_BUILDER_LOOKUP_DONE:
+        try:
+            from astrbot.core.astr_agent_runtime.main_agent.builder import (
+                TOOL_CALL_PROMPT_SKILLS_LIKE_MODE,
+                _reconcile_prompt_block,
+            )
+            if callable(_reconcile_prompt_block):
+                _HOST_RECONCILE_PROMPT_BLOCK_FN = _reconcile_prompt_block
+            if isinstance(TOOL_CALL_PROMPT_SKILLS_LIKE_MODE, str) and TOOL_CALL_PROMPT_SKILLS_LIKE_MODE:
+                _HOST_SKILLS_LIKE_PROMPT = TOOL_CALL_PROMPT_SKILLS_LIKE_MODE
+        except Exception:
+            pass
+        try:
+            from astrbot.core.agent.deferred_tools import DeferredToolSession
+            _HOST_DEFERRED_SESSION_CLS = DeferredToolSession
+        except Exception:
+            _HOST_DEFERRED_SESSION_CLS = None
+        try:
+            from astrbot.core.astr_agent_runtime.main_agent.web_search import (
+                WEB_SEARCH_CITATION_PROMPT,
+                WEB_SEARCH_CITATION_TOOL_NAMES,
+            )
+            if isinstance(WEB_SEARCH_CITATION_PROMPT, str) and WEB_SEARCH_CITATION_PROMPT:
+                _HOST_CITATION_PROMPT = WEB_SEARCH_CITATION_PROMPT
+            if isinstance(WEB_SEARCH_CITATION_TOOL_NAMES, (frozenset, set, tuple, list)):
+                _HOST_CITATION_TOOL_NAMES = frozenset(WEB_SEARCH_CITATION_TOOL_NAMES)
+        except Exception:
+            pass
+        _HOST_BUILDER_LOOKUP_DONE = True
+    return (
+        _HOST_RECONCILE_PROMPT_BLOCK_FN or _fallback_reconcile_prompt_block,
+        _HOST_SKILLS_LIKE_PROMPT,
+        _HOST_DEFERRED_SESSION_CLS,
+        _HOST_CITATION_PROMPT,
+        _HOST_CITATION_TOOL_NAMES,
+    )
+
+
+def _iter_active_tools(toolset: Any) -> list[Any]:
+    if toolset is None:
+        return []
+    raw_tools = toolset if isinstance(toolset, (list, tuple)) else (_value(toolset, "tools", None) or ())
+    active: list[Any] = []
+    for tool in raw_tools:
+        is_active = tool.get("active", True) if isinstance(tool, Mapping) else getattr(tool, "active", True)
+        if not is_active:
+            continue
+        name = tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")
+        if isinstance(name, str) and name:
+            active.append(tool)
+    return active
+
+
+def _tool_is_always_load(tool: Any) -> bool:
+    seen: set[int] = set()
+    cur: Any = tool
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, Mapping):
+            if cur.get("always_load"):
+                return True
+            handler = cur.get("handler")
+            next_wrapped = cur.get("_wrapped")
+        else:
+            if getattr(cur, "always_load", False):
+                return True
+            handler = getattr(cur, "handler", None)
+            next_wrapped = getattr(cur, "_wrapped", None)
+        if handler is not None:
+            if getattr(handler, "always_load", False):
+                return True
+            wrapped_func = getattr(handler, "func", None)
+            if wrapped_func is not None and getattr(wrapped_func, "always_load", False):
+                return True
+        cur = next_wrapped
+    return False
+
+
+def _fallback_render_deferred_tool_prompt(active_tools: list[Any]) -> str:
+    """Pure-Python equivalent of DeferredToolSession.from_tool_set(toolset).format_prompt()."""
+    filtered = sorted(
+        (
+            tool
+            for tool in active_tools
+            if (tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", ""))
+            not in _FALLBACK_DEFERRED_META_NAMES
+        ),
+        key=lambda t: t.get("name", "") if isinstance(t, Mapping) else getattr(t, "name", ""),
+    )
+    has_explicit_pin_policy = any(_tool_is_always_load(t) for t in filtered)
+    if len(filtered) <= _FALLBACK_DEFERRED_PINNED_LIMIT and not has_explicit_pin_policy:
+        return _FALLBACK_TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE
+
+    pinned_set: set[str] = set()
+    for tool in filtered:
+        tname = tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")
+        if _tool_is_always_load(tool):
+            pinned_set.add(tname)
+    for tool in filtered:
+        if len(pinned_set) >= _FALLBACK_DEFERRED_PINNED_LIMIT:
+            break
+        tname = tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")
+        if tname in _FALLBACK_DEFERRED_CORE_PINNED_NAMES:
+            pinned_set.add(tname)
+
+    deferred_names = sorted(
+        {
+            (tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")).strip()
+            for tool in filtered
+            if (tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")) not in pinned_set
+        }
+        - {""}
+    )
+    if not deferred_names:
+        return _FALLBACK_TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE
+
+    groups: dict[str, list[str]] = {}
+    entries: list[str] = []
+    for name in deferred_names:
+        if "_" in name and not name.startswith("_"):
+            head = name.split("_", 1)[0]
+            groups.setdefault(head, []).append(name)
+        else:
+            entries.append(name)
+    for group in groups.values():
+        if len(group) == 1:
+            entries.append(group[0])
+            continue
+        split_parts = [item.split("_") for item in group]
+        max_shared = min(len(parts) for parts in split_parts) - 1
+        prefix_parts: list[str] = []
+        for idx in range(max_shared):
+            token = split_parts[0][idx]
+            if all(parts[idx] == token for parts in split_parts[1:]):
+                prefix_parts.append(token)
+            else:
+                break
+        while len(prefix_parts) > 1 and not prefix_parts[-1]:
+            prefix_parts.pop()
+        entries.append(f"{'_'.join(prefix_parts)}_* ({len(group)})")
+    entries.sort()
+    if len(entries) > _FALLBACK_DEFERRED_DIRECTORY_MAX_ENTRIES:
+        remaining = len(entries) - _FALLBACK_DEFERRED_DIRECTORY_MAX_ENTRIES
+        entries = [*entries[:_FALLBACK_DEFERRED_DIRECTORY_MAX_ENTRIES], f"+{remaining} more"]
+
+    directory_line = f"Indexed deferred tools: {', '.join(entries)}\n"
+    closing_tag = "</deferred_tool_instructions>"
+    prefix = _FALLBACK_TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE[: -len(closing_tag)]
+    return f"{prefix}{directory_line}{closing_tag}"
+
+
+def _render_host_deferred_tool_prompt(toolset: Any, active_tools: list[Any]) -> str:
+    if not active_tools:
+        return ""
+    _, _, deferred_cls, _, _ = _resolve_host_builder_helpers()
+    if deferred_cls is not None and toolset is not None:
+        try:
+            rendered = deferred_cls.from_tool_set(toolset).format_prompt()
+            if isinstance(rendered, str):
+                return rendered
+        except Exception:
+            pass
+    return _fallback_render_deferred_tool_prompt(active_tools)
+
+
+def _compute_allowed_agent_begin_system_hashes(
+    system_prompt: str,
+    toolset: Any,
+    event: Any,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return exact SHA-256 allowlists for post-hook host-reconciled ``messages[0]``.
+
+    Mirrors AstrBot Core's deterministic post-``OnLLMRequestEvent`` pipeline:
+    1. ``main_agent/builder.py:_reconcile_prompt_block`` for ``subagent_block``,
+       ``tool_schema_block`` (``deferred_tool_search`` / ``skills_like``), and
+       ``citation_block`` (``WEB_SEARCH_CITATION_PROMPT``).
+    2. ``ToolLoopAgentRunner.reset()`` -> ``isolate_begin_dialogs_messages`` for
+       ``BEGIN_DIALOGS_SYSTEM_INSTRUCTION`` (returned in the second set and only
+       accepted when ``begin_dialogs`` messages are actually present).
+
+    Never retains raw prompt text; callers store only the returned SHA-256 hashes.
+    """
+    reconcile, skills_prompt, _, citation_prompt, citation_tool_names = _resolve_host_builder_helpers()
+    active_tools = _iter_active_tools(toolset)
+    active_names = frozenset(
+        tool.get("name", "") if isinstance(tool, Mapping) else getattr(tool, "name", "")
+        for tool in active_tools
+    )
+
+    # Step 1: subagent_block removal when spawn_agent was filtered out by hooks.
+    subagent_match = _HOST_SUBAGENT_BLOCK_RE.search(system_prompt)
+    if subagent_match is not None and "spawn_agent" not in active_names:
+        after_subagent = reconcile(system_prompt, subagent_match.group(0), "")
+    else:
+        after_subagent = system_prompt
+
+    # Step 2: tool_schema_block reconciliation (deferred_tool_search / skills_like).
+    deferred_match = _HOST_DEFERRED_TOOL_BLOCK_RE.search(after_subagent)
+    if deferred_match is not None:
+        desired_deferred = _render_host_deferred_tool_prompt(toolset, active_tools) if active_names else ""
+        after_tools = [reconcile(after_subagent, deferred_match.group(0), desired_deferred)]
+    elif skills_prompt in after_subagent:
+        desired_skills = skills_prompt if active_names else ""
+        after_tools = [reconcile(after_subagent, skills_prompt, desired_skills)]
+    elif active_names:
+        # When pre-hook req.func_tool had no active tools and a hook added tools,
+        # builder.py appends the configured schema mode's static block (or none in default mode).
+        after_tools = [after_subagent]
+        desired_deferred = _render_host_deferred_tool_prompt(toolset, active_tools)
+        for block in (desired_deferred, skills_prompt):
+            if block:
+                appended = reconcile(after_subagent, "", block)
+                if appended not in after_tools:
+                    after_tools.append(appended)
+    else:
+        after_tools = [after_subagent]
+
+    # Step 3: citation_block reconciliation (webchat + active web search tools only).
+    platform_getter = getattr(event, "get_platform_name", None)
+    platform_name = ""
+    if callable(platform_getter):
+        try:
+            platform_name = str(platform_getter() or "")
+        except Exception:
+            platform_name = ""
+    desired_citation = (
+        citation_prompt
+        if platform_name == "webchat" and not citation_tool_names.isdisjoint(active_names)
+        else ""
+    )
+
+    candidates: list[str] = [system_prompt]
+    for cur in after_tools:
+        if citation_prompt in cur:
+            reconciled = reconcile(cur, citation_prompt, desired_citation)
+        elif desired_citation:
+            reconciled = reconcile(cur, "", desired_citation)
+        else:
+            reconciled = cur
+        if reconciled not in candidates:
+            candidates.append(reconciled)
+
+    allowed_without_bd = frozenset(
+        hashlib.sha256(item.encode("utf-8", errors="replace")).hexdigest()
+        for item in candidates
+    )
+    allowed_with_bd = frozenset(
+        hashlib.sha256(
+            _apply_host_begin_dialogs_instruction(item).encode("utf-8", errors="replace")
+        ).hexdigest()
+        for item in candidates
+    )
+    return allowed_without_bd, allowed_with_bd
+
 # Strictly allowlisted structural section titles produced by Companion V2 / AstrBot.
 # Any non-allowlisted heading (for example user-authored persona headers) is folded
 # into a generic structural label so private prose can never leak into logs.
@@ -936,6 +1388,23 @@ def observe_core_request_kv_prefix_drift(
             state["_kv_prefix_last_system_sha256"] = hashlib.sha256(
                 system_prompt.encode("utf-8", errors="replace")
             ).hexdigest()
+            with_begin_dialogs = _apply_host_begin_dialogs_instruction(system_prompt)
+            if with_begin_dialogs != system_prompt:
+                state["_kv_prefix_last_system_with_begin_dialogs_sha256"] = hashlib.sha256(
+                    with_begin_dialogs.encode("utf-8", errors="replace")
+                ).hexdigest()
+            else:
+                state.pop("_kv_prefix_last_system_with_begin_dialogs_sha256", None)
+            allowed_without_bd, allowed_with_bd = _compute_allowed_agent_begin_system_hashes(
+                system_prompt,
+                toolset,
+                event,
+            )
+            state["_kv_prefix_last_allowed_system_sha256s"] = allowed_without_bd
+            state["_kv_prefix_last_allowed_system_with_begin_dialogs_sha256s"] = allowed_with_bd
+            state["_kv_prefix_last_has_begin_dialogs"] = _messages_contain_begin_dialogs(
+                getattr(req, "contexts", None)
+            )
             state["_kv_prefix_last_window"] = window_key
         return obs
     except Exception:
@@ -1023,6 +1492,19 @@ def verify_agent_begin_system_prefix_invariant(
             text = str(content or "")
         actual = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         if actual != expected:
+            allowed_without_bd = state.get("_kv_prefix_last_allowed_system_sha256s")
+            if isinstance(allowed_without_bd, (frozenset, set, tuple, list)) and actual in allowed_without_bd:
+                return True
+            has_begin_dialogs = bool(state.get("_kv_prefix_last_has_begin_dialogs")) or _messages_contain_begin_dialogs(
+                messages[1:]
+            )
+            if has_begin_dialogs:
+                allowed_with_bd = state.get("_kv_prefix_last_allowed_system_with_begin_dialogs_sha256s")
+                if isinstance(allowed_with_bd, (frozenset, set, tuple, list)) and actual in allowed_with_bd:
+                    return True
+                expected_with_bd = state.get("_kv_prefix_last_system_with_begin_dialogs_sha256")
+                if isinstance(expected_with_bd, str) and expected_with_bd and actual == expected_with_bd:
+                    return True
             window_label = _safe_window_label(str(state.get("_kv_prefix_last_window") or ""))
             logger.warning(
                 "[CompanionV2] on_agent_begin 检测到 messages[0] 系统前缀越权改写 window=%s expected=%s actual=%s",

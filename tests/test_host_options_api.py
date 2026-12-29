@@ -34,6 +34,28 @@ from companion_v2.conversation.pokes import PokePolicy
 
 
 class HostOptionsSchemaTests(unittest.TestCase):
+    def test_runtime_and_editor_limits_match_the_schema(self):
+        from astrbot_host.host_options_api import MODEL_RUNTIME_SPECS
+        from astrbot_host.settings import HostControlError, HostSettings, read_async_subagent_research_settings
+        from companion_v2.execution.background_research import BackgroundResearchConfig
+
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text("utf-8"))
+        ceiling = schema["runtime"]["items"]["budget_cost_microusd"]["max"]
+        self.assertEqual(ceiling, 10**12)
+        settings = HostSettings.parse({"runtime": {"budget_cost_microusd": ceiling}})
+        self.assertEqual(settings.budget.installation.cost_microusd, ceiling)
+        with self.assertRaises(HostControlError):
+            HostSettings.parse({"runtime": {"budget_cost_microusd": ceiling + 1}})
+
+        for name, maximum in (("layered_image_active_max_edge", 1024), ("async_subagent_max_concurrent", 8)):
+            section, key, _, low, high, default = MODEL_RUNTIME_SPECS[name]
+            field = schema[section]["items"][key]
+            self.assertEqual((low, high, default), (field["min"], field["max"], field["default"]))
+            self.assertEqual(high, maximum)
+        config = {"runtime": {"async_subagent_max_concurrent": 8}}
+        self.assertEqual(read_async_subagent_research_settings(config), (True, 8))
+        self.assertEqual(BackgroundResearchConfig(max_concurrent_per_role=9).max_concurrent_per_role, 8)
+
     def test_migrated_host_defaults_have_one_dashboard_entry(self):
         root = Path(__file__).resolve().parents[1]
         schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
@@ -44,6 +66,7 @@ class HostOptionsSchemaTests(unittest.TestCase):
             "enabled", "singsing_enabled", "probability", "private_probability", "group_probability")))
         self.assertIs(voice["singsing_enabled"]["default"], False)
         self.assertTrue(schema["poke"]["invisible"])
+        self.assertEqual(poke["replies"]["default"], list(PokePolicy.parse(None).replies))
         self.assertEqual(poke["back_times"]["default"], 1)
         self.assertFalse(poke["model_reply_enabled"]["default"])
         self.assertEqual(poke["model_reply_probability"]["default"], 0.3)

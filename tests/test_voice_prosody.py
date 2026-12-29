@@ -4,7 +4,7 @@ import unittest
 
 from companion_v2.conversation.voice_prosody import (
     NEUTRAL_SHAPE, ProsodySettings, Shape, choose_shape, coerce_shape,
-    parse_prosody, rhythm_hint, shape_from_policy, tidy_speech_node,
+    direction_emotion, parse_prosody, rhythm_hint, shape_from_policy, tidy_speech_node,
 )
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from astrbot_host.core_reply_voice import voice_turn_note
@@ -229,6 +229,25 @@ class PromptInjectionTests(unittest.TestCase):
         policy = VoiceReplyPolicy(language="zh")
         messages = _build_repair_messages({"prepared": {}}, policy, ["你好"])
         self.assertNotIn("语音口语节奏", messages[0].content)
+
+
+class DirectionEmotionTests(unittest.TestCase):
+    def test_exact_alias_with_tone_prefix_like_qingsheng_anwei(self):
+        self.assertEqual(direction_emotion("轻声安慰"), "gentle")
+        self.assertEqual(direction_emotion("轻声安慰地"), "gentle")
+        self.assertEqual(direction_emotion("带着轻声安慰"), "gentle")
+        self.assertEqual(direction_emotion("轻声安慰的语气"), "gentle")
+        self.assertEqual(direction_emotion("带着轻声安慰的语气"), "gentle")
+        self.assertEqual(direction_emotion("温柔安慰"), "gentle")
+        self.assertEqual(direction_emotion("温柔安慰地"), "gentle")
+        self.assertEqual(direction_emotion("轻声"), "")
+        self.assertEqual(direction_emotion("轻声，开心"), "excited")
+
+    def test_newline_and_non_string_fall_back_without_raising(self):
+        self.assertEqual(direction_emotion("开心\n开心"), "")
+        self.assertEqual(direction_emotion("开心\n"), "excited")
+        self.assertEqual(direction_emotion(""), "")
+        self.assertEqual(direction_emotion(None), "")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

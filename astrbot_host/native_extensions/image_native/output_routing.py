@@ -12,6 +12,8 @@ import math
 import re
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from pathlib import Path
 from urllib.request import getproxies, proxy_bypass
@@ -138,6 +140,10 @@ GATEWAY_COOLDOWN_REASONS = frozenset({"gateway_unavailable", "connect_error"})
 GATEWAY_COOLDOWN_DEFAULT_SECONDS = 60.0
 GATEWAY_COOLDOWN_MIN_SECONDS = 30.0
 GATEWAY_COOLDOWN_MAX_SECONDS = 180.0
+ACCOUNT_COOLDOWN_REASONS = frozenset({"payment_required", "insufficient_balance"})
+ACCOUNT_COOLDOWN_DEFAULT_SECONDS = 600.0
+ACCOUNT_COOLDOWN_MIN_SECONDS = 60.0
+ACCOUNT_COOLDOWN_MAX_SECONDS = 1800.0
 _UPSTREAM_OVERLOAD_MARKERS = (
     "upstream_overloaded",
     "model_overloaded",
@@ -251,13 +257,33 @@ CREDENTIAL_REFUSAL_MARKERS = (
     "invalid credentials", "credentials are invalid",
     "鉴权失败", "认证失败", "密钥无效", "无效的api", "无效api", "无效密钥",
 )
-ACCOUNT_REFUSAL_MARKERS = (
+_UPSTREAM_CHANNEL_BALANCE_MARKERS = (
+    "upstream_balance_insufficient",
+    "upstream provider balance insufficient",
+    "上游供应商余额不足",
+    "上游渠道余额不足",
+    "上游通道余额不足",
+    "上游余额不足",
+)
+BILLING_QUOTA_REFUSAL_MARKERS = (
     "insufficient_quota", "insufficient quota", "quota exceeded", "quota_exceeded",
-    "billing", "payment required", "payment_required", "credit balance",
-    "insufficient balance", "no credit", "account suspended",
+    "quota_exhausted", "quota exhausted",
+    "insufficient_balance", "insufficient balance",
+    "balance_insufficient", "balance insufficient",
+    "upstream_balance_insufficient",
+    "billing_hard_limit", "billing hard limit", "billing limit",
+    "billing_not_active", "billing disabled", "billing error", "billing_error",
+    "payment required", "payment_required",
+    "credit balance", "credit_balance", "credit_exhausted", "credits_exhausted",
+    "insufficient credit", "insufficient credits",
+    "out of credit", "out_of_credit", "no credit", "no_credit",
+    "余额不足", "余额已用尽", "余额为0", "欠费", "额度不足", "额度已用尽", "点数不足",
+)
+ACCOUNT_REFUSAL_MARKERS = BILLING_QUOTA_REFUSAL_MARKERS + (
+    "account suspended",
     "account is not active", "account deactivated",
     "organization must be verified", "verify your organization",
-    "余额不足", "欠费", "账户已被", "账户被停", "未实名", "实名认证",
+    "账户已被", "账户被停", "未实名", "实名认证",
 )
 
 # Rejection kinds carried by ``Rejected``; the router maps them to a terminal
@@ -507,6 +533,55 @@ def _flatten(value: str) -> str:
     return " ".join(str(value).translate(_CONTROL_CHARS).split())
 
 
+def is_upstream_channel_balance_refusal(status: int, detail: str) -> bool:
+    """Return True when HTTP 403 signals per-model upstream relay balance exhaustion."""
+    if status != 403:
+        return False
+    text = str(detail or "").lower()
+    if any(marker in text for marker in CREDENTIAL_REFUSAL_MARKERS):
+        return False
+    return any(marker in text for marker in _UPSTREAM_CHANNEL_BALANCE_MARKERS)
+
+
+def is_billing_quota_refusal(status: int, detail: str) -> bool:
+    """Return True when HTTP 402/403 signals billing/balance/quota exhaustion."""
+    if status == 402:
+        return True
+    if status != 403:
+        return False
+    text = str(detail or "").lower()
+    if any(marker in text for marker in CREDENTIAL_REFUSAL_MARKERS):
+        return False
+    return any(marker in text for marker in BILLING_QUOTA_REFUSAL_MARKERS)
+
+
+def _parse_retry_after_seconds(retry_after: str = "", *, now: datetime | None = None) -> float | None:
+    """Parse RFC 9110 Retry-After (integer delta-seconds or HTTP-date) into seconds."""
+    raw = str(retry_after or "").strip()
+    if not raw:
+        return None
+    if _RETRY_AFTER.fullmatch(raw):
+        return float(int(raw))
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if target is None:
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    reference = now if now is not None else datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    return max(0.0, (target - reference).total_seconds())
+
+
+def _account_cooldown_seconds(retry_after: str = "") -> float:
+    parsed = _parse_retry_after_seconds(retry_after)
+    seconds = ACCOUNT_COOLDOWN_DEFAULT_SECONDS if parsed is None else parsed
+    return max(ACCOUNT_COOLDOWN_MIN_SECONDS, min(seconds, ACCOUNT_COOLDOWN_MAX_SECONDS))
+
+
 def failure_scope(status: int, detail: str) -> str:
     """Return the scope of a definitive refusal from its status and detail.
 
@@ -528,6 +603,8 @@ def failure_scope(status: int, detail: str) -> str:
         return SCOPE_CONTENT
     if any(marker in text for marker in CREDENTIAL_REFUSAL_MARKERS):
         return SCOPE_ACCOUNT
+    if is_upstream_channel_balance_refusal(status, detail):
+        return SCOPE_ENDPOINT
     if any(marker in text for marker in ACCOUNT_REFUSAL_MARKERS):
         return SCOPE_ACCOUNT
     return SCOPE_ENDPOINT
@@ -624,12 +701,19 @@ def _header_value(response, name: str) -> str:
 
 def _retry_after(response) -> str:
     value = _header_value(response, "Retry-After")
-    return value if _RETRY_AFTER.fullmatch(value) else ""
+    if not value:
+        return ""
+    if _RETRY_AFTER.fullmatch(value):
+        return value
+    parsed = _parse_retry_after_seconds(value)
+    if parsed is not None:
+        return str(int(math.ceil(parsed)))
+    return ""
 
 
 def _gateway_cooldown_seconds(retry_after: str = "") -> float:
-    raw = str(retry_after or "").strip()
-    seconds = float(int(raw)) if _RETRY_AFTER.fullmatch(raw) else GATEWAY_COOLDOWN_DEFAULT_SECONDS
+    parsed = _parse_retry_after_seconds(retry_after)
+    seconds = GATEWAY_COOLDOWN_DEFAULT_SECONDS if parsed is None else parsed
     return max(GATEWAY_COOLDOWN_MIN_SECONDS, min(seconds, GATEWAY_COOLDOWN_MAX_SECONDS))
 
 
@@ -675,6 +759,71 @@ def _diagnostic(config, status: int, reason: str, detail: str, retry_after: str 
     return {"endpoint_id": str(config.get("id", "")), "status": status,
             "reason": reason, "detail": detail, "retry_after": retry_after,
             "scope": scope}
+
+
+_SAFE_FAILURE_REASON_MAP = {
+    "timeout": "timeout",
+    "task_timeout": "timeout",
+    "nai_generation_timed_out": "timeout",
+    "gateway_unavailable": "gateway_unavailable",
+    "connect_error": "connect_error",
+    "upload_transport_error": "connect_error",
+    "rate_limited": "rate_limited",
+    "content_policy": "content_policy",
+    "transport_error": "transport_error",
+    "poll_transport_error": "transport_error",
+    "download_transport_error": "transport_error",
+    "server_error": "server_error",
+    "nai_plugin_unavailable": "nai_plugin_unavailable",
+}
+
+
+def _is_timeout_diagnostic(diag: object) -> bool:
+    """Return True when one diagnostic entry records a timeout failure."""
+    if not isinstance(diag, dict):
+        return False
+    reason = str(diag.get("reason") or "").strip().lower()
+    detail = str(diag.get("detail") or "").strip().lower()
+    error_type = str(diag.get("error_type") or "").strip().lower()
+    if reason in {"timeout", "task_timeout", "nai_generation_timed_out"}:
+        return True
+    if reason in {"transport_error", "poll_transport_error", "download_transport_error"}:
+        return "timeout" in detail or "timeout" in error_type
+    return "timeout" in error_type
+
+
+def _is_timeout_failure(exc: BaseException) -> bool:
+    """Return True when *exc* represents an upstream image timeout."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc.__cause__, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, NativeImageError):
+        if exc.code == "nai_generation_timed_out":
+            return True
+        if any(_is_timeout_diagnostic(item) for item in (exc.diagnostics or ())):
+            return True
+    return False
+
+
+def safe_image_failure_reason(diagnostics, *, fallback_code: str = "") -> str:
+    """Return a bounded, secret-free failure reason token derived from diagnostics."""
+    items = [item for item in (diagnostics or ()) if isinstance(item, dict)]
+    if fallback_code == "nai_generation_timed_out" or any(_is_timeout_diagnostic(item) for item in items):
+        return "timeout"
+    for item in reversed(items):
+        scope = str(item.get("scope") or "").strip().lower()
+        if scope == SCOPE_CONTENT:
+            return "content_policy"
+        if scope == SCOPE_RATE:
+            return "rate_limited"
+        if scope == SCOPE_ACCOUNT:
+            return "account_rejected"
+        reason = str(item.get("reason") or "").strip().lower()
+        mapped = _SAFE_FAILURE_REASON_MAP.get(reason)
+        if mapped:
+            return mapped
+    return str(fallback_code or "")
 
 
 def _unconfirmed_image_response(config, *, status, content_type, raw, url, reason,
@@ -1832,6 +1981,8 @@ class OnlineImageBackend:
                 retryable=True,
             )
         scope = failure_scope(status, detail)
+        if is_billing_quota_refusal(status, detail) and status != 402:
+            reason = "insufficient_balance"
         ext_meta = (
             {"submitted": False, "may_be_billed": False, "failure_stage": "response"}
             if extension_request else {}
@@ -1981,6 +2132,7 @@ class OutputRoutingBackend:
         self._comfyui_object_info_caches: dict[str, ObjectInfoCache] = {}
         self._comfyui_ws_results: dict[str, dict] = {}
         self._gateway_cooldowns: dict[str, float] = {}
+        self._account_cooldowns: dict[tuple[str, ...], float] = {}
 
     @staticmethod
     def _endpoint_cooldown_key(route_id: str, backend) -> str:
@@ -2016,10 +2168,52 @@ class OutputRoutingBackend:
         )
         return duration
 
+    def _is_account_cooled_down(self, account: tuple[str, ...], *, now: float | None = None) -> bool:
+        if not account:
+            return False
+        expiry = self._account_cooldowns.get(account)
+        if expiry is None:
+            return False
+        current = time.monotonic() if now is None else now
+        if current >= expiry:
+            self._account_cooldowns.pop(account, None)
+            return False
+        return True
+
+    def _record_account_cooldown(
+        self,
+        endpoint_id: str,
+        retry_after: str = "",
+        *,
+        reason: str = "insufficient_balance",
+        account: tuple[str, ...] | None = None,
+    ) -> float | None:
+        key = str(endpoint_id or "").strip()
+        if not key and not account:
+            return None
+        duration = _account_cooldown_seconds(retry_after)
+        expiry = time.monotonic() + duration
+        if key:
+            self._gateway_cooldowns[key] = expiry
+        if account:
+            self._account_cooldowns[account] = expiry
+        logger.warning(
+            "[CompanionV2][image] endpoint billing/quota cooldown active endpoint_id=%s scope=%s reason=%s seconds=%d",
+            key,
+            SCOPE_ACCOUNT if account else SCOPE_ENDPOINT,
+            reason or "insufficient_balance",
+            int(duration),
+        )
+        return duration
+
     def _clear_gateway_cooldown(self, endpoint_id: str) -> None:
         key = str(endpoint_id or "").strip()
         if key:
             self._gateway_cooldowns.pop(key, None)
+
+    def _clear_account_cooldown(self, account: tuple[str, ...]) -> None:
+        if account:
+            self._account_cooldowns.pop(account, None)
 
     def _comfyui_object_info_cache(self, comfy_config: dict) -> ObjectInfoCache | None:
         if not isinstance(comfy_config, dict):
@@ -2130,13 +2324,15 @@ class OutputRoutingBackend:
         entries = list(self._route_entries(operation, selected_route=selected_route))
         if selected_route is not None:
             return entries, None
-        if self._gateway_cooldowns and len(entries) > 1:
+        if (self._gateway_cooldowns or self._account_cooldowns) and len(entries) > 1:
             now = time.monotonic()
             healthy = []
             demoted = []
             for entry in entries:
                 ep_id = self._endpoint_cooldown_key(entry[0], entry[1])
-                if self._is_gateway_cooled_down(ep_id, now=now):
+                acct = account_fingerprint(entry[1]) if self._account_cooldowns else ()
+                if (self._is_gateway_cooled_down(ep_id, now=now)
+                        or self._is_account_cooled_down(acct, now=now)):
                     demoted.append(entry)
                 else:
                     healthy.append(entry)
@@ -2191,9 +2387,13 @@ class OutputRoutingBackend:
         account_rejected = False
         extension_request = bool(invocation.envelope.get("extension_request"))
         content_policy_fallback = self.config.get("content_policy_fallback") is True
+        timeout_failover = self.config.get("timeout_failover") is True
         blocked_accounts: set[tuple[str, ...]] = set()
         blocked_content_families: set[str] = set()
         attempted_accounts: set[tuple[str, ...]] = set()
+        timed_out_routes: set[str] = set()
+        timed_out_endpoints: set[str] = set()
+        had_timeout_failover = False
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
@@ -2220,6 +2420,9 @@ class OutputRoutingBackend:
             preferred_route=(preferred_route or None),
         )
         for route_id, backend in route_entries:
+            ep_key = self._endpoint_cooldown_key(route_id, backend)
+            if route_id in timed_out_routes or (ep_key and ep_key in timed_out_endpoints):
+                continue
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -2271,6 +2474,7 @@ class OutputRoutingBackend:
             try:
                 result = await backend.execute(effective_invocation, references, dispatch)
                 self._clear_gateway_cooldown(self._endpoint_cooldown_key(route_id, backend))
+                self._clear_account_cooldown(route_account)
                 if isinstance(result, BackendResult):
                     enriched_receipt = dict(result.receipt)
                     enriched_receipt.setdefault("route_id", route_id)
@@ -2312,13 +2516,21 @@ class OutputRoutingBackend:
                     )
                 diagnostics.append(diagnostic)
                 reason = str(diagnostic.get("reason") or getattr(failure, "reason", "") or "")
+                scope = diagnostic.get("scope") or getattr(failure, "scope", "")
                 if reason in GATEWAY_COOLDOWN_REASONS:
                     ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
                     self._record_gateway_cooldown(
                         ep_id,
                         str(diagnostic.get("retry_after") or getattr(failure, "retry_after", "") or ""),
                     )
-                scope = diagnostic.get("scope") or getattr(failure, "scope", "")
+                elif reason in ACCOUNT_COOLDOWN_REASONS:
+                    ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
+                    self._record_account_cooldown(
+                        ep_id,
+                        str(diagnostic.get("retry_after") or getattr(failure, "retry_after", "") or ""),
+                        reason=reason,
+                        account=(route_account if scope == SCOPE_ACCOUNT else None),
+                    )
                 if failure.kind == REJECTED_STOP:
                     if scope == SCOPE_CONTENT:
                         if content_policy_fallback:
@@ -2326,16 +2538,17 @@ class OutputRoutingBackend:
                             rejected = True
                             continue
                         raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
-                                               unconfirmed=False)
+                                               unconfirmed=had_timeout_failover)
                     if scope == SCOPE_ACCOUNT:
                         account_rejected = True
                         blocked_accounts.add(route_account)
                         rejected = True
                         continue
                     raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
-                                           unconfirmed=False)
+                                           unconfirmed=had_timeout_failover)
                 if not failure.switchable:
-                    raise NativeImageError(failure.code, diagnostics=diagnostics, unconfirmed=False)
+                    raise NativeImageError(failure.code, diagnostics=diagnostics,
+                                           unconfirmed=had_timeout_failover)
                 if failure.kind == REJECTED_REQUEST:
                     request_invalid = True
                     continue
@@ -2374,13 +2587,31 @@ class OutputRoutingBackend:
                     rejected = True
                     continue
                 if dispatched:
+                    if _is_timeout_failure(exc):
+                        if ep_key:
+                            self._record_gateway_cooldown(ep_key)
+                        if timeout_failover:
+                            timed_out_routes.add(route_id)
+                            if ep_key:
+                                timed_out_endpoints.add(ep_key)
+                            if isinstance(exc, NativeImageError) and exc.diagnostics:
+                                diagnostics.extend(
+                                    dict(item) for item in exc.diagnostics if isinstance(item, dict)
+                                )
+                            else:
+                                diagnostics.append(_diagnostic(
+                                    _backend_config(backend), 0, "transport_error", type(exc).__name__,
+                                    scope=SCOPE_UNCONFIRMED,
+                                ))
+                            had_timeout_failover = True
+                            continue
                     # A transport failure after the fence is never retried: the
                     # provider may already have executed and billed the request.
                     if diagnostics and isinstance(exc, NativeImageError):
                         raise NativeImageError(
                             exc.code,
                             diagnostics=tuple(diagnostics) + tuple(exc.diagnostics),
-                            unconfirmed=exc.unconfirmed,
+                            unconfirmed=exc.unconfirmed or had_timeout_failover,
                         ) from None
                     raise
                 if isinstance(exc, NativeImageError) and exc.code in ABORTING_CODES:
@@ -2413,6 +2644,9 @@ class OutputRoutingBackend:
                                 failure_stage="prepare", retryable=False)
                 diagnostics.append(diag)
                 rejected = True
+        if had_timeout_failover:
+            raise NativeImageError("backend_result_unconfirmed", diagnostics=diagnostics,
+                                   unconfirmed=True)
         if request_invalid:
             raise NativeImageError("backend_request_invalid", diagnostics=diagnostics,
                                    unconfirmed=False)
@@ -2472,6 +2706,7 @@ class OutputRoutingBackend:
     async def close(self):
         self._closed = True
         self._gateway_cooldowns.clear()
+        self._account_cooldowns.clear()
         unloaders = tuple(self._comfyui_unloaders.values())
         self._comfyui_unloaders.clear()
         for unloader in unloaders:

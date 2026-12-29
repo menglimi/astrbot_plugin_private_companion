@@ -51,16 +51,31 @@ def _dispatch(state, work):
 
 def _extract_sent_text(message) -> str:
     """Extract concise plain text from an outbound message for group ``[我]`` transcript history."""
+    from companion_v2.conversation.group_lurking_buffer import sanitize_bot_lurking_text
+
     if isinstance(message, str):
-        return " ".join(message.split()).strip()[:160]
+        return " ".join(sanitize_bot_lurking_text(message).split()).strip()[:160]
     chain = getattr(message, "chain", None)
     if not isinstance(chain, (list, tuple)):
         return ""
     parts = []
     for item in chain:
+        raw_kind = getattr(item, "type", None)
+        kind = getattr(raw_kind, "value", raw_kind)
+        if kind is not None:
+            if str(kind) not in ("Plain", "text"):
+                continue
+        else:
+            cls_name = type(item).__name__
+            if cls_name in ("Record", "Audio", "Image", "Video", "File", "Face", "Mface", "At", "Reply"):
+                continue
+            if hasattr(item, "file") and not isinstance(item, str) and cls_name != "Plain":
+                continue
         text = getattr(item, "text", None)
         if isinstance(text, str) and text.strip():
-            parts.append(text.strip())
+            cleaned = sanitize_bot_lurking_text(text)
+            if cleaned:
+                parts.append(cleaned)
     return " ".join(" ".join(parts).split()).strip()[:160]
 
 
@@ -369,6 +384,9 @@ def mark_core_reply_inflight(event):
 
 def activate_core_reply_tracking(event):
     """Re-arm the optional observer after the core guard re-arms each result."""
+    from .core_reply import _is_core_reply_result, is_core_reply_delivery_closed
+    if not _is_core_reply_result(event) or is_core_reply_delivery_closed(event):
+        return
     state = event.get_extra(CORE_REPLY_TRACKING_EXTRA)
     if not isinstance(state, dict):
         return

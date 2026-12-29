@@ -1717,6 +1717,8 @@ def render_companion_scene(
     for live_key in ("location_context", "phone_context", "health_context", "desktop_presence", "screen_context"):
         live_val = conv.get(live_key)
         if isinstance(live_val, Mapping):
+            if live_val.get("stale") is True or live_val.get("online") is False:
+                continue
             l_txt = _short_text(
                 live_val.get("summary") or live_val.get("scene") or live_val.get("label") or live_val.get("app_name"),
                 48,

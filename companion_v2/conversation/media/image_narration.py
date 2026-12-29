@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from datetime import timedelta
 from logging import getLogger
+import threading
 
 from companion_v2.conversation.foreground import (
     BackgroundPromptTrigger,
@@ -97,6 +98,8 @@ class PrivateImageNarrationService:
         self.pending = {}
         self.results = {}
         self.cache = OrderedDict()
+        self.window_captions = OrderedDict()
+        self._window_captions_lock = threading.RLock()
         self.failures = OrderedDict()
         self.closed = False
         self.app = None
@@ -240,6 +243,7 @@ class PrivateImageNarrationService:
                      "hit" if cached is not None else "miss" if cache_limit else "disabled")
         if cached is not None:
             self.cache.move_to_end(cache_key)
+            self._record_window_captions(context.key, images, cached, limit=cache_limit)
             return cached
         cooldown = settings.get("private_image_provider_failure_cooldown_seconds", 60)
         failed_at = self.failures.get(cache_key)
@@ -285,6 +289,7 @@ class PrivateImageNarrationService:
                 self.cache.move_to_end(cache_key)
                 while len(self.cache) > cache_limit:
                     self.cache.popitem(last=False)
+                self._record_window_captions(context.key, images, caption, limit=cache_limit)
             return caption
         except (TaskError, ValueError):
             self._mark_failure(cache_key)
@@ -324,9 +329,81 @@ class PrivateImageNarrationService:
             if completion is not None:
                 self.gateway.ledger.discard(completion.call_id)
 
+    def _record_window_captions(self, window_key, images, caption, *, limit=300):
+        """Record strictly window-scoped caption entries for authorized same-window readers."""
+        clean_window = str(window_key or "").strip()
+        clean_caption = str(caption or "").strip()
+        if not clean_window or not clean_caption:
+            return
+        max_entries = max(int(limit or 0) * 2, 256)
+        now_iso = ""
+        tasks = getattr(self, "tasks", None)
+        if tasks is not None and callable(getattr(tasks, "now", None)):
+            try:
+                now_iso = tasks.now().isoformat()
+            except Exception:
+                now_iso = ""
+        image_list = tuple(images or ())
+        single_image_turn = len(image_list) == 1
+        with self._window_captions_lock:
+            for image in image_list:
+                desc = getattr(image, "descriptor", None)
+                sha = (
+                    str(getattr(desc, "content_hash", "") or "").strip().lower()
+                    if single_image_turn
+                    else ""
+                )
+                entry = {
+                    "found": True,
+                    "hit": True,
+                    "caption": clean_caption,
+                    "sha256": sha,
+                    "scope_key": clean_window,
+                    "source_model": KIND,
+                    "cached_at": now_iso,
+                    "caption_status": "ready",
+                }
+                locators = []
+                if single_image_turn and sha:
+                    locators.append(f"sha256:{sha}")
+                for ref in (getattr(image, "parent", None), getattr(image, "source", None)):
+                    ref_id = getattr(ref, "ref", None) or getattr(ref, "source_id", None)
+                    if isinstance(ref_id, str) and ref_id.strip():
+                        locators.append(f"msg:{ref_id.strip()}")
+                for loc in locators:
+                    key = (clean_window, loc)
+                    self.window_captions[key] = entry
+                    self.window_captions.move_to_end(key)
+            while len(self.window_captions) > max_entries:
+                self.window_captions.popitem(last=False)
+
+    def lookup_window_caption(self, window_key, *, sha256="", message_id=""):
+        """Read a cached image narration strictly scoped to ``window_key`` (never crosses windows)."""
+        if self.closed:
+            return None
+        clean_window = str(window_key or "").strip()
+        if not clean_window:
+            return None
+        clean_sha = str(sha256 or "").strip().lower()
+        clean_msg = str(message_id or "").strip()
+        candidates = []
+        if clean_sha:
+            candidates.append((clean_window, f"sha256:{clean_sha}"))
+        elif clean_msg:
+            candidates.append((clean_window, f"msg:{clean_msg}"))
+        with self._window_captions_lock:
+            for key in candidates:
+                hit = self.window_captions.get(key)
+                if hit is not None:
+                    self.window_captions.move_to_end(key)
+                    return dict(hit)
+        return None
+
     async def close(self):
         self.closed = True
         self.cache.clear()
+        with self._window_captions_lock:
+            self.window_captions.clear()
         self.failures.clear()
         if getattr(self, "runner", None) is not None:
             await self.runner.close()

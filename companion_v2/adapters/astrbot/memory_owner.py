@@ -404,6 +404,40 @@ def read_memory_companion_status(context, *, ownership=None, ownership_mode: str
     }
 
 
+def resolve_session_memory_companion_status(
+    astrbot_context,
+    *,
+    session=None,
+    role_context=None,
+) -> dict:
+    """Resolve memory companion status honoring active role ``memory.ownership_mode``."""
+    ownership_mode = "auto"
+    if session is not None and getattr(session, "application", None) is not None:
+        memory_ctx = getattr(getattr(session.application, "memory", None), "context", None)
+        if role_context is None:
+            role_context = getattr(getattr(session, "profile", None), "target", None)
+        if role_context is not None and memory_ctx is not None:
+            reader = getattr(memory_ctx, "_ownership_settings", None)
+            if callable(reader):
+                try:
+                    values = reader(role_context)
+                    if isinstance(values, dict):
+                        raw_mode = str(values.get("memory.ownership_mode") or "auto").strip().casefold()
+                        if raw_mode in ("auto", "self", "external_passthrough"):
+                            ownership_mode = raw_mode
+                except Exception:
+                    ownership_mode = "auto"
+        if ownership_mode != "auto":
+            return read_memory_companion_status(astrbot_context, ownership_mode=ownership_mode)
+        if memory_ctx is not None and callable(getattr(memory_ctx, "ownership", None)):
+            try:
+                ownership = memory_ctx.ownership()
+            except Exception:
+                ownership = None
+            return read_memory_companion_status(astrbot_context, ownership=ownership)
+    return read_memory_companion_status(astrbot_context)
+
+
 def memory_owner_provider(context=None):
     """组装用的窄端口：注入一个函数，核心只认 ``state()``。"""
 
@@ -429,4 +463,5 @@ __all__ = [
     "read_memory_companion_status",
     "read_memory_owner",
     "read_memory_ownership",
+    "resolve_session_memory_companion_status",
 ]

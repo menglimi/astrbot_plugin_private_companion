@@ -39,12 +39,19 @@
     voice_probability: "语音触发概率", voice_cooldown_seconds: "语音冷却（秒）",
     voice_min_speech_chars: "极短纯文字免配音字数阈值",
     voice_max_speech_chars: "单段朗读上限", voice_timeout_seconds: "合成超时（秒）",
+    voice_stream_read_idle_timeout_seconds: "语音流读取空闲超时（秒）",
     voice_trigger_keywords: "语音触发词", voice_extra_prompt: "语音表达偏好",
     voice_asmr_enabled: "启用 ASMR 语音适配", voice_asmr_mode: "ASMR 触发方式",
     voice_asmr_reference_id: "ASMR 专属轻声音色 ID", voice_asmr_dsp_profile: "声学贴耳处理",
     voice_asmr_ear_motion: "双耳声像方位", voice_asmr_qq_stereo_mode: "QQ 端双耳发送方式",
     voice_asmr_room_tone: "静室氛围微底噪",
     voice_qq_voice_normalize: "QQ 语音条规格对齐",
+    voice_prosody_enabled: "启用口语节奏与声学微调", voice_prosody_rhythm: "启用口语节奏提示",
+    voice_prosody_tidy: "整理朗读台词标点", voice_prosody_shape_enabled: "启用声学微调",
+    voice_prosody_emotion_shape: "按情绪微调声学参数", voice_prosody_extension_id: "语音扩展插件 ID",
+    voice_prosody_zh_pitch: "中文音高倍率", voice_prosody_zh_tempo: "中文语速倍率", voice_prosody_zh_eq: "中文均衡",
+    voice_prosody_ja_pitch: "日语音高倍率", voice_prosody_ja_tempo: "日语语速倍率", voice_prosody_ja_eq: "日语均衡",
+    voice_prosody_en_pitch: "英语音高倍率", voice_prosody_en_tempo: "英语语速倍率", voice_prosody_en_eq: "英语均衡",
     enable_private_image_self_recognition: "启用图片转述增强",
     private_image_self_recognition_hint: "图片自我识别线索",
     enable_private_image_vision_cache: "复用重复图片转述", private_image_vision_cache_max_items: "图片转述缓存上限",
@@ -85,10 +92,14 @@
     voice_asmr_ear_motion: {auto: "由角色自动决定", gentle_sway: "轻柔左右耳移动", center_close: "正中贴耳"},
     voice_asmr_qq_stereo_mode: {voice_bubble_mono_safe: "QQ 语音条（自动转单声道防刺耳）", stereo_file: "立体声 MP3 文件（保留真双耳）"},
     voice_asmr_room_tone: {off: "关闭", night_quiet: "静谧夜室微风（-52 dB）"},
+    voice_prosody_zh_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
+    voice_prosody_ja_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
+    voice_prosody_en_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
     image_position: {after_text: "文字后", before_text: "文字前"},
     video_understanding_oversize_action: {compress: "自动压缩后再发送", truncate: "截断至最大时长并压缩", reject: "超出限制时直接拒收"},
   };
   const replyHelps = {
+    voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
     streaming: "开启后会边生成边逐条发气泡；开启整段语音或表情包时文字照常先发，语音和表情包在文字发完后顺手补发，不再整轮干等。",
     streaming_mode: "默认推荐「边生成边发送」：边生成边逐条发气泡，整段语音与文字后表情包会在文字发完后顺手补发；仅语音或文字前发语音/表情包时会自动收齐。",
   };
@@ -124,10 +135,15 @@
       "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
       "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
       "voice_probability", "voice_cooldown_seconds", "voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds",
-      "voice_trigger_keywords", "voice_extra_prompt",
+      "voice_stream_read_idle_timeout_seconds", "voice_trigger_keywords", "voice_extra_prompt",
       "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
       "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
-      "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone", "voice_qq_voice_normalize"]},
+      "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone", "voice_qq_voice_normalize",
+      "voice_prosody_enabled", "voice_prosody_rhythm", "voice_prosody_tidy",
+      "voice_prosody_shape_enabled", "voice_prosody_emotion_shape", "voice_prosody_extension_id",
+      "voice_prosody_zh_pitch", "voice_prosody_zh_tempo", "voice_prosody_zh_eq",
+      "voice_prosody_ja_pitch", "voice_prosody_ja_tempo", "voice_prosody_ja_eq",
+      "voice_prosody_en_pitch", "voice_prosody_en_tempo", "voice_prosody_en_eq"]},
     {title: "图片理解", fields: ["image_understanding_private_enabled", "astrbot_animated_image_understanding_enabled",
       "enable_private_image_self_recognition", "private_image_self_recognition_hint",
       "enable_private_image_vision_cache", "private_image_vision_cache_max_items",
@@ -1126,6 +1142,11 @@
     quiet_hours: ["当前处于免打扰时段", "等待免打扰结束，或核对时区与起止时间。"],
     contact_conditions_blocked: ["当前联系条件未满足", "核对联系总开关、目的开关、暂停和免打扰设置。"],
     idle_period_not_elapsed: ["仍在对话后的静默等待期", "等待静默时长结束；诊断中会显示预计时间。"],
+    cross_platform_chat_active: ["同一人在另一平台刚聊过，跨平台防打扰中", "另一平台活跃静默期结束后会自动恢复；诊断中会显示预计恢复时间。"],
+    cross_platform_contact_in_flight: ["同一人在另一平台已有主动联系正在处理", "等待另一平台处理完成后重新评估。"],
+    linked_group_delegated: ["已交由关联组主账号统筹主动联系", "在「关联用户 → 主动联系渠道」查看或调整渠道策略。"],
+    linked_group_foreground_busy: ["关联账号正在前台对话中", "等待当前对话完成后自动恢复评估。"],
+    linked_group_contact_in_flight: ["关联账号已有主动联系正在处理", "等待当前主动联系完成后自动恢复评估。"],
     calendar_source_pending: ["日历契机仍在准备", "检查日历来源状态，来源完成后调度会继续。"],
     activity_source_pending: ["生活事件仍在准备", "检查角色生活状态和事件来源。"],
     journal_source_pending: ["日记契机仍在准备", "检查角色日记与生活工作区。"],
@@ -1551,13 +1572,32 @@
       const routing = element("fieldset", undefined, "member-link-section"); routing.disabled = links.busy || Boolean(links.pending);
       routing.append(element("legend", "主动联系渠道"));
       const mode = element("select"); mode.setAttribute("aria-label", "主动联系渠道策略");
-      for (const [value, label] of [["off", "不共享渠道（各自联系）"], ["specified", "优先指定账号，不可用时回退"], ["random", "每次随机选择可用账号"]]) {
+      for (const [value, label] of [
+        ["off", "不共享渠道（各自联系）"],
+        ["last_active", "优先最近活跃账号，不可用时回退（推荐）"],
+        ["specified", "优先指定账号，不可用时回退"],
+        ["random", "每次随机选择可用账号"],
+      ]) {
         const option = element("option", label); option.value = value; mode.append(option);
       }
       mode.value = links.proactiveMode; mode.addEventListener("change", () => {links.proactiveMode = mode.value; redraw(state);});
       const modeLabel = element("label", undefined, "member-field member-link-select");
       modeLabel.append(element("span", "渠道策略", "member-field-caption"), mode);
       routing.append(modeLabel);
+      if (links.proactiveMode === "last_active") {
+        const fallback = element("select"); fallback.setAttribute("aria-label", "无近期活跃记录时的兜底账号");
+        const blank = element("option", "自动按账号顺序兜底（可选）"); blank.value = ""; fallback.append(blank);
+        for (const candidate of data.candidates || []) if (links.selected.has(candidateKey(candidate))) {
+          const option = element("option", candidate.label); option.value = candidateKey(candidate); fallback.append(option);
+        }
+        fallback.value = links.preferredKey; fallback.addEventListener("change", () => {links.preferredKey = fallback.value;});
+        const fallbackLabel = element("label", undefined, "member-field member-link-select");
+        fallbackLabel.append(element("span", "无近期记录时的兜底账号（可选）", "member-field-caption"), fallback);
+        routing.append(fallbackLabel);
+        routing.append(element("p",
+          "按最近实际聊天活跃时间自动优先选择渠道（例如刚在 QQ 聊过就优先走 QQ，平时在微信、Telegram 或 Discord 聊就优先走对应渠道），不可用时安全回退；若任一关联账号刚收到新消息会立即中止投递，不会误发到另一平台。",
+          "member-block-note"));
+      }
       if (links.proactiveMode === "specified") {
         const preferred = element("select"); preferred.setAttribute("aria-label", "主动联系优先账号");
         const blank = element("option", "请选择优先账号"); blank.value = ""; preferred.append(blank);
@@ -1594,7 +1634,7 @@
         routing.append(weightFields, element("p",
           "权重为 0–1000 的整数，默认 1，至少一个账号大于 0；0 表示不参与随机选择或回退。比如 3 和 1 约为 75% 和 25%。参考占比假设全部账号可用，实际按可用账号重新计算；不会绕过禁用、免打扰或权限限制。", "member-block-note"));
       }
-      routing.append(element("p", "只影响主动联系。确认未发送才可回退；超时、已受理或结果不明不会跨平台重发。分段消息一旦发送即固定同一账号。发送前全部不可用时沿用原任务的限次重试与截止时间；已进入发送且均确认未发出的，保留原投递失败状态。", "member-block-note"));
+      routing.append(element("p", "即使选择「不共享渠道（各自联系）」，已关联账号之间的跨平台活跃防打扰仍默认生效（可在「主动与联系 → 跨平台活跃防打扰」调整范围与静默时长）。渠道策略只影响主动联系：确认未发送才可回退，超时、已受理或结果不明不会跨平台重发，任一端有新消息时立即中止整组投递；分段消息一旦发送即固定同一账号。", "member-block-note"));
       box.append(routing);
     }
     async function confirmChange(title, message, confirmText) {
@@ -1665,8 +1705,10 @@
             if (links.proactiveMode === "specified" && !preferred) {
               links.error = "请选择一个已关联账号作为主动联系优先账号。"; redraw(state); return;
             }
-            extras.proactive = {mode: links.proactiveMode, preferred: links.proactiveMode === "specified"
-              ? {subject_id: preferred.subject_id, ...preferred.route, native_account_id: preferred.native_account_id} : null};
+            const preferredMember = (links.proactiveMode === "specified" || links.proactiveMode === "last_active") && preferred
+              ? {subject_id: preferred.subject_id, ...preferred.route, native_account_id: preferred.native_account_id}
+              : null;
+            extras.proactive = {mode: links.proactiveMode, preferred: preferredMember};
             if (links.proactiveMode === "random") {
               const selected = (data.candidates || []).filter(item => links.selected.has(candidateKey(item)));
               const weights = selected.map(item => ({member: {subject_id: item.subject_id, ...item.route,

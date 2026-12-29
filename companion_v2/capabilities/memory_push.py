@@ -238,30 +238,20 @@ async def push_memory(port, record: MemoryPushRecord) -> str | None:
 
 
 def push_bot_identity_metadata(scope) -> tuple[str, list[tuple[str, str]]]:
-    """Build non-conflicting owner/bot/v2_derived metadata pairs from a ScopeRef."""
+    """Build non-conflicting owner/bot/v2_derived/platform_instance metadata pairs from a ScopeRef."""
 
-    platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
-    account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
-    v2_derived_bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
-    platform_norm = platform.casefold()
-    concrete_account_id = (
-        account_id
-        if (
-            account_id
-            and account_id.casefold() != platform_norm
-            and not account_id.casefold().startswith("bot-")
-            and account_id.casefold() != "staging-bot"
-        )
-        else ""
-    )
-    effective_bot_id = concrete_account_id or v2_derived_bot_id
+    from companion_v2.capabilities.memory_identity import resolve_canonical_memory_identity
+
+    canonical = resolve_canonical_memory_identity(scope=scope)
     pairs: list[tuple[str, str]] = []
-    if effective_bot_id:
-        pairs.append(("owner_bot_id", effective_bot_id))
-        pairs.append(("bot_id", effective_bot_id))
-    if v2_derived_bot_id:
-        pairs.append(("v2_derived_bot_id", v2_derived_bot_id))
-    return effective_bot_id, pairs
+    if canonical.platform_instance_id:
+        pairs.append(("platform_instance_id", canonical.platform_instance_id))
+    if canonical.owner_bot_id:
+        pairs.append(("owner_bot_id", canonical.owner_bot_id))
+        pairs.append(("bot_id", canonical.bot_id))
+    if canonical.v2_derived_bot_id:
+        pairs.append(("v2_derived_bot_id", canonical.v2_derived_bot_id))
+    return canonical.owner_bot_id, pairs
 
 
 def _context_push_identity(context):

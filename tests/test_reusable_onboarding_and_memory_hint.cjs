@@ -416,7 +416,7 @@ test("appearance page exposes and toggles the memory companion hint restore swit
 });
 
 test("host management shared model card distinguishes immediate hot apply from restart_required", async () => {
-  assert.match(hostSource, /宿主运行中，保存后将即时热生效/);
+  assert.match(hostSource, /保存后将即时热生效/);
   assert.match(hostSource, /陪伴通用模型（全局默认）已保存并即时生效/);
   assert.match(hostSource, /已保存，需重载插件后生效/);
   assert.doesNotMatch(hostSource, /宿主已在运行，保存后将在下次启动或重载时生效/);
@@ -702,4 +702,44 @@ test("memory companion dialog recheck preserves scrollTop and updates in place w
   assert.equal(dialogInnerHtmlWrites, 2, "state transition updates dialog markup once");
   assert.equal(dialogNode.scrollTop, 180, "dialog scrollTop must be restored across state transition");
   assert.match(statusEl.textContent, /成功接通/);
+});
+
+const THIRD_PARTY = {
+  state: "third_party_unmanaged",
+  owner: "self",
+  reason: "owner_module_absent",
+  external_name: "LivingMemory",
+  third_party_plugins: [{ plugin_id: "astrbot_plugin_livingmemory", display_name: "LivingMemory" }],
+  plugin_id: "astrbot_plugin_memory_companion",
+  display_name: "我会牢牢记住你",
+  repo_url: "https://github.com/menglimi/astrbot_plugin_memory_companion",
+  hint_dismissed: false,
+};
+
+test("memory companion hint keeps third_party_unmanaged out of install banners and explains coexistence", () => {
+  const {hint} = hintHarness();
+  const seeded = hint.seed(THIRD_PARTY);
+  assert.equal(seeded.state, "third_party_unmanaged");
+  assert.equal(seeded.external_name, "LivingMemory");
+  assert.equal(seeded.owner, "self");
+
+  // Must not be treated as "missing": no banner / no attention / no card in compact home slot.
+  assert.equal(hint.needsAttention(seeded), false);
+  assert.equal(hint.shouldShowBanner(seeded), false);
+  assert.equal(hint.renderCard(THIRD_PARTY, { compact: true, allowDismiss: true, context: "home" }), "");
+
+  // Show a coexistence warning in setup without recommending a second plugin.
+  const card = hint.renderCard(THIRD_PARTY, { allowDismiss: true, showWhenConnected: true, context: "setup-step-3" });
+  assert.match(card, /mc-hint-card is-warn/);
+  assert.match(card, /data-mc-hint-state="third_party_unmanaged"/);
+  assert.match(card, /LivingMemory/);
+  assert.match(card, /第三方并行未托管/);
+  assert.doesNotMatch(card, /当前仅启用轻量内置记忆/);
+  assert.doesNotMatch(card, /强烈建议安装/);
+  assert.doesNotMatch(card, /data-mc-hint-action="dismiss-permanent"/);
+
+  // A missing state still warns exactly as before.
+  const missing = hint.seed({ state: "missing" });
+  assert.equal(missing.state, "missing");
+  assert.equal(hint.needsAttention(missing), true);
 });

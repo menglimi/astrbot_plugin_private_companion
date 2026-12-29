@@ -26,6 +26,12 @@ from companion_v2.storage.sqlite_tuning import (
     set_active_sqlite_tuning_profile,
     tuning_profile as auto_sqlite_profile,
 )
+from companion_v2.storage.wal_probe import (
+    DEFAULT_JOURNAL_MODE,
+    VALID_JOURNAL_MODES,
+    active_wal_probe_diagnostic,
+    normalize_journal_mode,
+)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -97,7 +103,7 @@ PROFILE_CATALOG: tuple[TuningProfileMeta, ...] = (
         label="高性能流畅",
         badge="极速响应",
         summary="尽量将热数据与索引留在内存与系统缓存中，提升并发能力，追求最低延迟。",
-        recommended_for="16 GB+ 大内存 + 固态硬盘 / 多群高并发",
+        recommended_for="12 GB 以上大内存 + 固态硬盘 / 多群高并发",
         preview_cache="主库 128 MB · 大内存映射",
         preview_concurrency="6–8 查库 · 5 后台 · 4 语音",
         preview_disk="常规写盘 · 30 ms 合并",
@@ -143,6 +149,11 @@ TUNING_GROUPS: tuple[TuningGroupMeta, ...] = (
         title="归档与清理",
         description="控制运行明细的保留天数，配合数据库瘦身保持主库苗条。",
     ),
+    TuningGroupMeta(
+        id="context_media",
+        title="视觉与上下文预算",
+        description="控制群历史深度、看图与保鲜策略、历史多图分级缩放和视觉缓存上限。",
+    ),
 )
 
 
@@ -153,7 +164,7 @@ class TuningFieldSpec:
     key: str
     group: str
     label: str
-    kind: str  # "int" or "enum"
+    kind: str  # "int", "enum", or "bool"
     unit: str = ""
     minimum: int | None = None
     maximum: int | None = None
@@ -274,6 +285,20 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         aliases=("写盘策略", "同步模式", "synchronous", "断电保护"),
     ),
     TuningFieldSpec(
+        key="journal_mode",
+        group="database",
+        label="数据库日志模式",
+        kind="enum",
+        options=(
+            ("AUTO", "自动探测（推荐 · 本地盘用 WAL，网络/容器盘自动降级 DELETE）"),
+            ("WAL", "强制 WAL（高并发读写 · 仅适合本地磁盘）"),
+            ("DELETE", "稳妥 DELETE（专治 NFS/NAS/SMB 网络挂载防损库）"),
+        ),
+        hot_reload=False,
+        effect_hint="自动探测会在启动时实测目录是否支持 WAL 共享内存锁：本地硬盘启用高性能 WAL，Docker/NFS/SMB 等网络盘自动平滑降级 DELETE 防损库。",
+        aliases=("日志模式", "WAL探测", "WAL降级", "journal_mode", "数据库日志模式"),
+    ),
+    TuningFieldSpec(
         key="write_batch_window_ms",
         group="concurrency",
         label="写入合并等待窗口",
@@ -325,6 +350,146 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         effect_hint="超过天数的调用明细在瘦身时归档到冷库（每日统计完整保留）。调小：主库更苗条；调大：保留更久明细便于排查。",
         aliases=("遥测保留", "明细保留", "冷归档天数", "telemetry_ttl_days"),
     ),
+    TuningFieldSpec(
+        key="group_lurking_history_enabled",
+        group="context_media",
+        label="启用自托管群聊潜水历史",
+        kind="bool",
+        hot_reload=True,
+        effect_hint="默认关闭（🌿 经典原味兼容多平台现有习惯）。开启后由陪伴自托管 SQLite 持久化群聊潜水记录，重启不丢并增量注入；兼容 OneBot/Telegram/Discord/webridge/WebChat，无消息 ID 或引用的平台自动优雅降级为纯文本与标准附件。",
+        aliases=("自托管群历史", "群聊潜水历史", "群潜水持久化", "group_lurking_history_enabled"),
+    ),
+    TuningFieldSpec(
+        key="group_lurking_persist_max_messages",
+        group="context_media",
+        label="持久化最大消息数量",
+        kind="int",
+        unit="条",
+        minimum=50,
+        maximum=10000,
+        step=50,
+        hot_reload=True,
+        effect_hint="每个群在本地数据库最多持久化保留多少条历史消息（供重启恢复与旧消息引用回查，范围 50–10000 条）。调大：可追溯更早群聊；调小：更省磁盘。",
+        aliases=("持久化最大消息数量", "群聊持久化条数", "潜水保留条数", "group_lurking_persist_max_messages"),
+    ),
+    TuningFieldSpec(
+        key="group_lurking_inject_max_messages",
+        group="context_media",
+        label="注入上下文最大消息数量",
+        kind="int",
+        unit="条",
+        minimum=16,
+        maximum=2000,
+        step=10,
+        hot_reload=True,
+        effect_hint="仅增量注入自机器人上次发言之后的新群消息上限（范围 16–2000 条；例如来了 5 条只注入 5 条，隔夜 500 条截取最新上限条，无隐藏字数截断）。",
+        aliases=("注入上下文最大消息数量", "群聊注入条数", "潜水注入上限", "group_lurking_inject_max_messages"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_caption_mode",
+        group="context_media",
+        label="群图看图模式",
+        kind="enum",
+        options=(
+            ("eager_background", "后台预看图（推荐 · 静默提前看懂群图与表情包去重）"),
+            ("pre_expiry_lazy", "先保鲜按需看图（0 闲时消耗 · 引用旧图不瞎）"),
+            ("off", "关闭自管看图"),
+        ),
+        hot_reload=True,
+        effect_hint="默认关闭（🌿 经典原味不主动消耗视觉额度）。后台预看图：群友发图后立即后台异步理解并缓存摘要；先保鲜按需看图：仅 0-Token 本地存 WebP 缩略图防链接过期，用到时再看；兼容多平台标准图片附件，无 rkey/OneBot 接口的平台自动平滑降级。",
+        aliases=("群图看图模式", "后台预看图", "先保鲜按需看图", "群聊看图模式", "group_vision_caption_mode"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_timeout_seconds",
+        group="context_media",
+        label="看图超时秒数",
+        kind="int",
+        unit="秒",
+        minimum=30,
+        maximum=300,
+        step=5,
+        hot_reload=True,
+        effect_hint="单张群图调用视觉模型的最大等待秒数（范围 30–300 秒，彻底告别 25 秒硬超时中断）。调大：慢速大模型看图更稳；调小：快速失败释放并发。",
+        aliases=("看图超时", "视觉超时", "group_vision_timeout_seconds"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_max_concurrency",
+        group="context_media",
+        label="后台并发看图上限",
+        kind="int",
+        unit="路",
+        minimum=1,
+        maximum=16,
+        step=1,
+        hot_reload=True,
+        effect_hint="群里连发多图时允许后台同时异步理解几张图片（范围 1–16）。调大：多图刷屏更快看懂；调小：降低并发限流风险。",
+        aliases=("后台看图并发", "看图并发上限", "group_vision_max_concurrency"),
+    ),
+    TuningFieldSpec(
+        key="group_vision_thumb_cache_mb",
+        group="context_media",
+        label="防过期缩略图磁盘上限",
+        kind="int",
+        unit="MB",
+        minimum=32,
+        maximum=4096,
+        step=32,
+        hot_reload=True,
+        effect_hint="本地 WebP（≤640px）防过期保鲜缓存磁盘配额（范围 32–4096 MB，超限按最久未用自动清理，文字摘要保留 30 天）。",
+        aliases=("防过期缩略图上限", "群图缩略图池", "WebP缓存", "group_vision_thumb_cache_mb"),
+    ),
+    TuningFieldSpec(
+        key="visual_byte_cache_mb",
+        group="context_media",
+        label="视觉字节缓存",
+        kind="int",
+        unit="MB",
+        minimum=8,
+        maximum=2048,
+        step=8,
+        hot_reload=True,
+        effect_hint="多图对话分级缩放后的内存编码缓存上限（范围 8–2048 MB，受防爆内存护栏保护）。调大：高配机连发多图零重复编码；调小：更省内存。",
+        aliases=("视觉字节缓存", "图片编码缓存", "视觉内存缓存", "visual_byte_cache_mb"),
+    ),
+    TuningFieldSpec(
+        key="layered_image_active_limit",
+        group="context_media",
+        label="近期高清图保留张数",
+        kind="int",
+        unit="张",
+        minimum=1,
+        maximum=32,
+        step=1,
+        hot_reload=True,
+        effect_hint="历史多图对话中保留高清分辨率（640px–1024px）的最新图片数量（范围 1–32 张）；超出后自动降为 128px 缩略图省视觉 Token。",
+        aliases=("近期高清图张数", "高清图保留张数", "layered_image_active_limit"),
+    ),
+    TuningFieldSpec(
+        key="layered_image_active_max_edge",
+        group="context_media",
+        label="近期高清图最长边",
+        kind="int",
+        unit="px",
+        minimum=256,
+        maximum=1024,
+        step=64,
+        hot_reload=True,
+        effect_hint="近期活跃高清历史图的最大边长像素（范围 256–1024 px，默认 640–1024 px，不放大原本就小的图）。",
+        aliases=("高清图最长边", "活跃图片分辨率", "layered_image_active_max_edge"),
+    ),
+    TuningFieldSpec(
+        key="layered_image_thumbnail_limit",
+        group="context_media",
+        label="远期缩略图保留张数",
+        kind="int",
+        unit="张",
+        minimum=0,
+        maximum=32,
+        step=1,
+        hot_reload=True,
+        effect_hint="超出高清保留额度后继续以 128px 轻量缩略图保留的远期历史图数量（范围 0–32 张）；更早的图片自动转为无损文字摘要且零图片编码开销。",
+        aliases=("远期缩略图张数", "缩略图保留张数", "layered_image_thumbnail_limit"),
+    ),
 )
 
 TUNING_FIELD_BY_KEY: dict[str, TuningFieldSpec] = {spec.key: spec for spec in TUNING_FIELDS}
@@ -338,10 +503,22 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 80,
         "background_slots": 2,
         "tts_max_concurrency": 1,
         "telemetry_ttl_days": 7,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 300,
+        "group_lurking_inject_max_messages": 120,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 60,
+        "group_vision_max_concurrency": 1,
+        "group_vision_thumb_cache_mb": 64,
+        "visual_byte_cache_mb": 16,
+        "layered_image_active_limit": 2,
+        "layered_image_active_max_edge": 640,
+        "layered_image_thumbnail_limit": 2,
     },
     "balanced": {
         "cache_size_mb": 32,
@@ -351,10 +528,22 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 6,
         "journal_size_limit_mb": 32,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 50,
         "background_slots": 3,
         "tts_max_concurrency": 3,
         "telemetry_ttl_days": 14,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 700,
+        "group_lurking_inject_max_messages": 300,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 75,
+        "group_vision_max_concurrency": 3,
+        "group_vision_thumb_cache_mb": 256,
+        "visual_byte_cache_mb": 64,
+        "layered_image_active_limit": 4,
+        "layered_image_active_max_edge": 768,
+        "layered_image_thumbnail_limit": 4,
     },
     "turbo": {
         "cache_size_mb": 128,
@@ -364,10 +553,22 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 12,
         "journal_size_limit_mb": 64,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 30,
         "background_slots": 5,
         "tts_max_concurrency": 4,
         "telemetry_ttl_days": 30,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 2500,
+        "group_lurking_inject_max_messages": 600,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 120,
+        "group_vision_max_concurrency": 6,
+        "group_vision_thumb_cache_mb": 1024,
+        "visual_byte_cache_mb": 256,
+        "layered_image_active_limit": 8,
+        "layered_image_active_max_edge": 1024,
+        "layered_image_thumbnail_limit": 8,
     },
     "compat": {
         "cache_size_mb": 16,
@@ -377,10 +578,22 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "FULL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 100,
         "background_slots": 2,
         "tts_max_concurrency": 2,
         "telemetry_ttl_days": 14,
+        "group_lurking_history_enabled": False,
+        "group_lurking_persist_max_messages": 500,
+        "group_lurking_inject_max_messages": 200,
+        "group_vision_caption_mode": "off",
+        "group_vision_timeout_seconds": 120,
+        "group_vision_max_concurrency": 2,
+        "group_vision_thumb_cache_mb": 128,
+        "visual_byte_cache_mb": 32,
+        "layered_image_active_limit": 2,
+        "layered_image_active_max_edge": 640,
+        "layered_image_thumbnail_limit": 2,
     },
 }
 
@@ -482,6 +695,7 @@ class PerformancePlan:
             "values": dict(self.values),
             "clamped_fields": [item.to_dict() for item in self.clamped_fields],
             "hardware": self.hardware.to_dict(),
+            "wal_diagnostic": active_wal_probe_diagnostic(),
             "profiles": [item.to_dict() for item in PROFILE_CATALOG],
             "groups": [item.to_dict() for item in TUNING_GROUPS],
             "fields": [spec.to_dict() for spec in TUNING_FIELDS],
@@ -527,7 +741,7 @@ def detect_hardware_profile(
         if effective_mem < LOW_MEMORY_THRESHOLD_BYTES:
             recommended = "eco"
             reason = f"识别到可用内存约 {gib:.1f} GB{cgroup_note}、{cpus} 核，推荐「省内存轻量化」以防内存紧张。"
-        elif effective_mem < ULTRA_MEMORY_THRESHOLD_BYTES:
+        elif effective_mem <= ULTRA_MEMORY_THRESHOLD_BYTES:
             recommended = "balanced"
             reason = f"识别到可用内存约 {gib:.1f} GB{cgroup_note}、{cpus} 核，推荐「平衡推荐」兼顾速度与内存占用。"
         else:
@@ -548,14 +762,19 @@ def detect_hardware_profile(
 
 
 def _validate_override_value(spec: TuningFieldSpec, raw: Any) -> Any:
+    if spec.kind == "bool":
+        if type(raw) is not bool:
+            raise ValueError(f"boolean required for {spec.key}")
+        return raw
     if spec.kind == "enum":
         if type(raw) is not str:
             raise ValueError(f"invalid value for {spec.key}")
-        normalized = raw.strip().upper()
-        allowed = {opt for opt, _ in spec.options}
-        if normalized not in allowed:
+        cleaned = raw.strip()
+        by_casefold = {opt.casefold(): opt for opt, _ in spec.options}
+        matched = by_casefold.get(cleaned.casefold())
+        if matched is None:
             raise ValueError(f"unsupported value for {spec.key}")
-        return normalized
+        return matched
     if type(raw) is not int:
         raise ValueError(f"integer required for {spec.key}")
     assert spec.minimum is not None and spec.maximum is not None
@@ -624,10 +843,22 @@ def _baseline_for_profile(
             "reader_pool_size": auto_sql.reader_pool_size,
             "journal_size_limit_mb": max(8, auto_sql.journal_size_limit // _MIB),
             "synchronous": auto_sql.effective_synchronous(),
+            "journal_mode": base_extras["journal_mode"],
             "write_batch_window_ms": base_extras["write_batch_window_ms"],
             "background_slots": base_extras["background_slots"],
             "tts_max_concurrency": base_extras["tts_max_concurrency"],
             "telemetry_ttl_days": base_extras["telemetry_ttl_days"],
+            "group_lurking_history_enabled": base_extras["group_lurking_history_enabled"],
+            "group_lurking_persist_max_messages": base_extras["group_lurking_persist_max_messages"],
+            "group_lurking_inject_max_messages": base_extras["group_lurking_inject_max_messages"],
+            "group_vision_caption_mode": base_extras["group_vision_caption_mode"],
+            "group_vision_timeout_seconds": base_extras["group_vision_timeout_seconds"],
+            "group_vision_max_concurrency": base_extras["group_vision_max_concurrency"],
+            "group_vision_thumb_cache_mb": base_extras["group_vision_thumb_cache_mb"],
+            "visual_byte_cache_mb": base_extras["visual_byte_cache_mb"],
+            "layered_image_active_limit": base_extras["layered_image_active_limit"],
+            "layered_image_active_max_edge": base_extras["layered_image_active_max_edge"],
+            "layered_image_thumbnail_limit": base_extras["layered_image_thumbnail_limit"],
         }
         return resolved, baseline, auto_sql
 
@@ -669,6 +900,11 @@ def _anti_oom_limits(hardware: HardwareProfile) -> dict[str, tuple[int, str]]:
                 sidecar_mmap_cap,
                 f"为防止内存占用过高，按本机约 {gib:.1f} GB 可用内存的 10% 安全限幅至 {sidecar_mmap_cap} MB。",
             )
+        visual_cache_cap = max(8, min(2048, int((mem * 0.05) // _MIB)))
+        limits["visual_byte_cache_mb"] = (
+            visual_cache_cap,
+            f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {visual_cache_cap} MB。",
+        )
     return limits
 
 
@@ -727,6 +963,8 @@ def resolve_performance_plan(
     if sync_mode not in VALID_SYNCHRONOUS_MODES:
         sync_mode = "NORMAL"
 
+    journal_mode = normalize_journal_mode(effective.get("journal_mode"), default=DEFAULT_JOURNAL_MODE)
+
     sqlite_prof = SqliteTuningProfile(
         tier=tier_label,
         reader_pool_size=int(effective["reader_pool_size"]),
@@ -737,6 +975,7 @@ def resolve_performance_plan(
         sidecar_mmap_size=int(effective["sidecar_mmap_size_mb"]) * _MIB,
         journal_size_limit=int(effective["journal_size_limit_mb"]) * _MIB,
         synchronous=sync_mode,
+        journal_mode=journal_mode,
     )
 
     return PerformancePlan(
@@ -811,3 +1050,98 @@ def active_write_batch_window_ms(*, default: int = 50) -> int:
         return default
     value = plan.values.get("write_batch_window_ms")
     return value if isinstance(value, int) and 0 <= value <= 500 else default
+
+
+def active_group_lurking_history_enabled(*, default: bool = False) -> bool:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_history_enabled")
+    return value if type(value) is bool else default
+
+
+def active_group_lurking_persist_max_messages(*, default: int = 700) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_persist_max_messages")
+    return value if type(value) is int and 50 <= value <= 10000 else default
+
+
+def active_group_lurking_inject_max_messages(*, default: int = 300) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_lurking_inject_max_messages")
+    return value if type(value) is int and 16 <= value <= 2000 else default
+
+
+def active_group_vision_caption_mode(*, default: str = "off") -> str:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_caption_mode")
+    return value if isinstance(value, str) and value in ("eager_background", "pre_expiry_lazy", "off") else default
+
+
+def active_group_vision_timeout_seconds(*, default: int = 75) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_timeout_seconds")
+    return value if type(value) is int and 30 <= value <= 300 else default
+
+
+def active_group_vision_max_concurrency(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_max_concurrency")
+    return value if type(value) is int and 1 <= value <= 16 else default
+
+
+def active_group_vision_thumb_cache_mb(*, default: int = 256) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("group_vision_thumb_cache_mb")
+    return value if type(value) is int and 32 <= value <= 4096 else default
+
+
+def active_visual_byte_cache_mb(*, default: int = 64) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("visual_byte_cache_mb")
+    return value if type(value) is int and 8 <= value <= 2048 else default
+
+
+def active_layered_image_active_limit(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_active_limit")
+    return value if type(value) is int and 1 <= value <= 32 else default
+
+
+def active_layered_image_active_max_edge(*, default: int = 640) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_active_max_edge")
+    return value if type(value) is int and 256 <= value <= 1024 else default
+
+
+def active_layered_image_thumbnail_limit(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_thumbnail_limit")
+    return value if type(value) is int and 0 <= value <= 32 else default
+
+
+def active_sqlite_journal_mode(*, default: str = DEFAULT_JOURNAL_MODE) -> str:
+    plan = active_performance_plan()
+    if plan is None:
+        return normalize_journal_mode(default)
+    return normalize_journal_mode(plan.values.get("journal_mode"), default=default)

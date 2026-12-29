@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 
+from companion_v2.conversation.media.codec import verify_static_original
+from companion_v2.conversation.media.models import MAX_SOURCE_IMAGE_EDGE, MAX_SOURCE_IMAGE_PIXELS, fit_static_image_bytes
 from companion_v2.execution.models import (
     Lane,
     ProviderBinding,
@@ -20,9 +23,16 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.qzone.images import PublishImage
+from companion_v2.qzone.images import MAX_IMAGE_BYTES, MIME_FORMATS, PublishImage
 from companion_v2.references.models import ReferenceRole
-from companion_v2.references.prompt_authoring import author_scene_image_prompt, detect_image_prompt_mode
+from companion_v2.references.prompt_authoring import (
+    _classify_route_name,
+    _profile_from_output_configuration,
+    _resolve_preferred_route_token,
+    author_scene_image_prompt,
+    detect_image_prompt_mode,
+    normalize_preferred_route,
+)
 
 
 KIND = "qzone.life_image"
@@ -107,10 +117,80 @@ class QzoneLifeImageGenerator:
         declaration = self.port.role_image_route(context, None)
         return (declaration, None) if declaration is not None else (None, None)
 
-    def available(self, context, at, *, include_character=False):
-        declaration, _ = self._route(context, at, include_character=include_character)
+    @staticmethod
+    def _normalize_route_or_fallback(preferred_route):
+        if preferred_route is None or preferred_route == "":
+            return ""
+        try:
+            return normalize_preferred_route(preferred_route)
+        except ValueError:
+            logger.debug(
+                "[CompanionV2] 生活说说生图路线配置无效，回退全局队列 route=%r",
+                preferred_route,
+            )
+            return ""
+
+    def _inspect_preferred_route_availability(self, *, operation, preferred_route):
+        """Inspect ``preferred_route`` against live output configuration when exposed.
+
+        Returns ``False`` only when the image backend exposes an output configuration
+        showing that neither ``preferred_route`` nor any global fallback route is usable.
+        """
+        api_fn = getattr(self.port, "image_extension_api", None)
+        if not callable(api_fn):
+            return True
+        try:
+            api = api_fn()
+            cfg_fn = getattr(api, "output_configuration", None) if api is not None else None
+            cfg = cfg_fn() if callable(cfg_fn) else None
+        except Exception:
+            return True
+        if not isinstance(cfg, dict):
+            return True
+        settings = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else cfg
+        if isinstance(settings, dict) and settings.get("enabled") is False:
+            return False
+        if preferred_route:
+            nai = cfg.get("nai") if isinstance(cfg.get("nai"), dict) else {}
+            op_routes = settings.get("operation_routes") if isinstance(settings, dict) else None
+            route_op = "generate" if operation == "generate" else "edit"
+            routes = []
+            if isinstance(op_routes, dict):
+                raw_routes = op_routes.get(route_op) or op_routes.get("generate") or ()
+                if isinstance(raw_routes, (list, tuple)):
+                    routes = [r for r in raw_routes if isinstance(r, str)]
+            matched = _resolve_preferred_route_token(preferred_route, routes)
+            target_token = matched or preferred_route
+            preferred_profile = _classify_route_name(
+                target_token,
+                settings=settings if isinstance(settings, dict) else {},
+                nai=nai,
+                operation=operation,
+            )
+            if preferred_profile is None:
+                logger.debug(
+                    "[CompanionV2] 生活说说指定生图路线当前不可用，将回退全局生图队列 preferred_route=%s operation=%s",
+                    preferred_route,
+                    operation,
+                )
+        return _profile_from_output_configuration(
+            cfg,
+            operation=operation,
+            preferred_route=preferred_route or None,
+        ) is not None
+
+    def available(self, context, at, *, include_character=False, preferred_route=""):
+        declaration, identity = self._route(context, at, include_character=include_character)
         if declaration is None:
             return False
+        cleaned_route = self._normalize_route_or_fallback(preferred_route)
+        if cleaned_route:
+            operation = "edit" if identity else "generate"
+            if not self._inspect_preferred_route_availability(
+                operation=operation,
+                preferred_route=cleaned_route,
+            ):
+                return False
         if self.quota is not None:
             try:
                 self.quota.admit_proactive(context, at)
@@ -127,10 +207,11 @@ class QzoneLifeImageGenerator:
             raise TaskError("qzone_life_image_unavailable", "life image request is no longer active")
         return True
 
-    async def generate(self, context, prompt, *, operation_key, include_character=False):
+    async def generate(self, context, prompt, *, operation_key, include_character=False, preferred_route=""):
         cleaned = " ".join(str(prompt or "").split())[:MAX_PROMPT_CHARS]
         if not cleaned:
             return None
+        cleaned_route = self._normalize_route_or_fallback(preferred_route)
         at = self.app.now() if callable(getattr(self.app, "now", None)) else self.app.tasks.now()
         declaration, identity = self._route(context, at, include_character=include_character)
         if declaration is None:
@@ -145,7 +226,7 @@ class QzoneLifeImageGenerator:
         invocation_id = INVOCATION_PREFIX + suffix
         if self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id=?", (task_id,)) is not None:
             return self._results.get(task_id)
-        self._pending[task_id] = (cleaned, identity, bool(include_character))
+        self._pending[task_id] = (cleaned, identity, bool(include_character), cleaned_route)
         try:
             with self.runtime.transaction():
                 require(
@@ -207,11 +288,17 @@ class QzoneLifeImageGenerator:
         spec = run.task.spec
         context = spec.context
         at = self.app.now() if callable(getattr(self.app, "now", None)) else self.app.tasks.now()
-        raw_prompt, identity, include_character = self._pending[spec.task_id]
+        raw_prompt, identity, include_character, preferred_route = self._pending[spec.task_id]
         if self.quota is not None:
             self.quota.admit_proactive(context, at)
         operation = "edit" if identity else "generate"
-        if detect_image_prompt_mode(app=self.app, port=self.port, context=context, operation=operation).is_tag_based:
+        if detect_image_prompt_mode(
+            app=self.app,
+            port=self.port,
+            context=context,
+            operation=operation,
+            preferred_route=preferred_route,
+        ).is_tag_based:
             role_profile, persona = (
                 await self._character_visuals(context, at) if include_character else ({}, "")
             )
@@ -226,23 +313,29 @@ class QzoneLifeImageGenerator:
                 identity=identity,
                 at=at,
                 source="qzone_life_image",
+                preferred_route=preferred_route,
             )
             prompt = authored.prompt
         else:
             prompt = raw_prompt
+        gen_kwargs = {
+            "invocation_id": spec.request_ref,
+            "call_id": CALL_ID,
+            "subject_mode": "character" if include_character else "scene_only",
+        }
+        if preferred_route:
+            gen_kwargs["preferred_route"] = preferred_route
         result = await self.port.generate_role_image(
             run,
             prompt,
             identity,
-            invocation_id=spec.request_ref,
-            call_id=CALL_ID,
+            **gen_kwargs,
         )
-        if result.state != "succeeded" or not result.images:
+        image = await asyncio.to_thread(self._publish_image, spec, result)
+        if image is None:
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
-        captured = result.images[0]
-        image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
         with self.runtime.transaction():
             run.validate()
             run.record_operation(result.operation_id)
@@ -254,6 +347,38 @@ class QzoneLifeImageGenerator:
             operation_id=result.operation_id,
             receipt_ref=result.receipt_ref,
         )
+
+    def _publish_image(self, spec, result):
+        if result.state != "succeeded":
+            return None
+        if result.images:
+            captured = result.images[0]
+            return PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type, generated=True)
+        reader = getattr(self.port, "read_qzone_life_image", None)
+        if (result.effect != "committed" or result.error_code != "host_image_limit"
+                or not result.operation_id or not result.receipt_ref or not callable(reader)):
+            return None
+        try:
+            original = reader(spec, result.operation_id, result.receipt_ref)
+        except TaskError:
+            raise
+        except Exception as error:
+            # The operation was committed. Preserve the receipt if its native reader is unavailable.
+            logger.warning("QZone life image receipt unavailable error_type=%s", type(error).__name__)
+            return None
+        if not isinstance(original, tuple) or len(original) != 2:
+            return None
+        metadata, raw = original
+        try:
+            verify_static_original(metadata, raw, result.operation_id)
+            raw, mime, width, height, content_hash = fit_static_image_bytes(
+                raw, metadata["media_type"], metadata["width"], metadata["height"],
+                max_bytes=MAX_IMAGE_BYTES, max_edge=MAX_SOURCE_IMAGE_EDGE, max_pixels=MAX_SOURCE_IMAGE_PIXELS,
+                allowed_mimes=frozenset(MIME_FORMATS), error_code="qzone_image_invalid",
+            )
+        except TaskError as error:
+            raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致") from error
+        return PublishImage(raw, mime, width, height, content_hash)
 
     @property
     def active_handles(self):

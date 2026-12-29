@@ -878,7 +878,7 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ext_data["engine"], "external_plugin")
         self.assertEqual(
             ext_data["url"],
-            "https://companion.example.test:6322/room/tok99?visitor_token=[SECRET]",
+            "https://companion.example.test:6322/game-proxy/s/room/tok99?visitor_token=[SECRET]",
         )
         self.assertEqual(ext_data["room_url"], ext_data["url"])
         self.assertFalse(ext_data["reused_room"])

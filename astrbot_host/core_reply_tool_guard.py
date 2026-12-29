@@ -85,6 +85,16 @@ def mark_managed_turn(event, *, channel: str, event_ref: str) -> dict:
     return marker
 
 
+def clear_managed_turn(event) -> None:
+    """Clear any composition-owned turn marker after a fail-closed unmanaged downgrade."""
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(MANAGED_TURN_EXTRA, None)
+        except Exception:
+            pass
+
+
 def managed_turn(event) -> dict | None:
     """The composition-owned turn marker, if this event carries one."""
     getter = getattr(event, "get_extra", None)

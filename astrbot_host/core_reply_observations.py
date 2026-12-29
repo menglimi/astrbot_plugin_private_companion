@@ -542,7 +542,10 @@ class CoreReplyObservations:
         agenda.complete_promised_open_loops(context, observed_at=at)
 
     def output(self, prepared, text, *, state="output_observed"):
-        context, at = prepared["context"], self.session.now()
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
+        at = self.session.now()
         trailing_meta = prepared.get("trailing_meta")
         state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
         life_lease = trailing_meta.get("life_lease") if isinstance(trailing_meta, dict) else None
@@ -623,6 +626,16 @@ class CoreReplyObservations:
                             mark_cont(context, at=at, reason="life_lease_released")
                         if context.scope.kind is ScopeKind.PRIVATE:
                             self._complete_promised_callbacks_sync(context, at=at)
+                    elif isinstance(lease_result, dict) and (
+                        lease_result.get("paused") is True or lease_result.get("resumed") is True
+                    ):
+                        mark_cont = getattr(self.session.application.state_maintenance, "mark_continuity_changed", None)
+                        if callable(mark_cont):
+                            mark_cont(
+                                context,
+                                at=at,
+                                reason="life_lease_paused" if lease_result.get("paused") is True else "life_lease_resumed",
+                            )
                     elif (
                         isinstance(lease_result, dict)
                         and isinstance(normalized_lease, dict)
@@ -715,7 +728,10 @@ class CoreReplyObservations:
         return pending
 
     def phase(self, prepared, state):
-        context, at = prepared["context"], self.session.now()
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
+        at = self.session.now()
         if state in ("completed", "failed", "absorbed"):
             steering_handle = prepared.get("steering_handle") if isinstance(prepared, dict) else None
             if steering_handle is not None:
@@ -796,7 +812,9 @@ class CoreReplyObservations:
         """Capture direct native images after admission; generation never awaits it."""
         if self._closed:
             return None
-        context = prepared["context"]
+        context = prepared.get("context") if hasattr(prepared, "get") else None
+        if context is None:
+            return None
         if collection_only:
             semantic = getattr(self.session.application.tools, "semantic", None)
             if semantic is None or not semantic.reaction_collection_allowed(context, prepared["turn_id"]):

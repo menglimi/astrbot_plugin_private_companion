@@ -98,9 +98,18 @@ window.CompanionMemorySettingsSection = (() => {
   function renderHintBanner() {
     if (!hintHost || !window.CompanionMemoryCompanionHint) return;
     const status = window.CompanionMemoryCompanionHint.current();
-    hintHost.innerHTML = status && window.CompanionMemoryCompanionHint.needsAttention(status)
+    const show = Boolean(
+      status && (
+        window.CompanionMemoryCompanionHint.needsAttention(status)
+        || status.state === "third_party_unmanaged"
+      )
+    );
+    hintHost.innerHTML = show
       ? window.CompanionMemoryCompanionHint.renderCard(status, {
-          compact: true, allowDismiss: false, context: "memory-settings",
+          compact: true,
+          allowDismiss: false,
+          showWhenConnected: status.state === "third_party_unmanaged",
+          context: "memory-settings",
         })
       : "";
   }

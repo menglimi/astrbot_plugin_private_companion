@@ -96,6 +96,10 @@ def _extract_access_token(raw_url_or_token: Any) -> str:
             path = urlsplit(raw).path
         except ValueError:
             return ""
+        for prefix in ("/game-proxy/s", "/game-proxy"):
+            if path.startswith(prefix + "/"):
+                path = path[len(prefix):]
+                break
         if path.startswith("/room/"):
             rest = path[len("/room/"):]
             candidate = rest.split("/", 1)[0]
@@ -199,6 +203,47 @@ def _supported_kwargs(callback: Any, values: dict[str, Any]) -> dict[str, Any]:
                          for parameter in parameters.values())
     return {key: value for key, value in values.items()
             if accepts_kwargs or key in parameters}
+
+
+def _is_unexpected_optional_kwarg_error(exc: TypeError, optional_keys: tuple[str, ...]) -> bool:
+    """Return True only when ``exc`` rejects one of ``optional_keys`` as an unexpected keyword arg."""
+    message = str(exc)
+    if "unexpected keyword argument" not in message:
+        return False
+    return any(f"'{key}'" in message or f'"{key}"' in message for key in optional_keys)
+
+
+async def _invoke_with_optional_kwargs(
+    callback: Any,
+    positional_args: tuple[Any, ...],
+    base_opts: dict[str, Any],
+    optional_opts: dict[str, Any],
+) -> Any:
+    """Invoke a provider callback with optional identity kwargs and safe fallback.
+
+    Filters kwargs via ``inspect.signature`` first; if a ``**kwargs`` wrapper
+    forwards to an older inner signature that rejects one of ``optional_opts``
+    with ``TypeError("... got an unexpected keyword argument '<key>'")``,
+    retries cleanly with only ``base_opts``. Arbitrary internal ``TypeError``s
+    always propagate immediately so side-effecting room operations are never
+    retried blindly.
+    """
+    combined = {**base_opts, **optional_opts} if optional_opts else dict(base_opts)
+    kwargs = _supported_kwargs(callback, combined)
+    passed_optional = tuple(key for key in optional_opts if key in kwargs)
+    try:
+        raw = callback(*positional_args, **kwargs)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return raw
+    except TypeError as exc:
+        if not passed_optional or not _is_unexpected_optional_kwarg_error(exc, passed_optional):
+            raise
+        fallback_kwargs = _supported_kwargs(callback, base_opts)
+        raw = callback(*positional_args, **fallback_kwargs)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return raw
 
 
 def _call_mobile_status(callback: Any, user_id: str) -> Any:
@@ -642,6 +687,7 @@ class MobileGameBridge(MobileTogetherBridge):
             publish_activity(
                 host,
                 source="game",
+                extension_id=prior.provider_id,
                 window_id=prior.window_id,
                 role_id=prior.role_id,
                 user_id=prior.user_id,
@@ -656,6 +702,7 @@ class MobileGameBridge(MobileTogetherBridge):
         publish_activity(
             host,
             source="game",
+            extension_id=active.provider_id,
             window_id=active.window_id,
             role_id=active.role_id,
             user_id=active.user_id,
@@ -709,6 +756,7 @@ class MobileGameBridge(MobileTogetherBridge):
         published = publish_activity(
             self._host_context(),
             source="game",
+            extension_id=match.provider_id,
             window_id=match.window_id,
             role_id=match.role_id,
             user_id=match.user_id,
@@ -819,9 +867,10 @@ class MobileGameBridge(MobileTogetherBridge):
                     match.revision,
                     match.game_type,
                     match.game_label,
+                    match.provider_id,
                 )
 
-            window_id, role_id, uid, sid, rid, revision, current_type, current_label = snapshot
+            window_id, role_id, uid, sid, rid, revision, current_type, current_label, owner_pid = snapshot
             if not current_label and current_type and provider is not None:
                 fallback = self._resolve_game_label(current_type, data, provider=provider)
                 if fallback:
@@ -834,6 +883,7 @@ class MobileGameBridge(MobileTogetherBridge):
             published = publish_activity(
                 self._host_context(),
                 source="game",
+                extension_id=owner_pid,
                 window_id=window_id,
                 role_id=role_id,
                 user_id=uid,
@@ -1106,6 +1156,60 @@ class MobileGameBridge(MobileTogetherBridge):
             return None
         return discover_mobile_game_provider(getattr(self.controller, "context", None))
 
+    def _resolve_bound_identity(self, session: Any, context: Any) -> dict[str, str]:
+        """Resolve bound role_id, persona_id, and origin_session_id for external game providers."""
+        identity: dict[str, str] = {}
+        role_binding = getattr(context, "role_binding", None)
+        role_obj = getattr(role_binding, "role", None)
+        role_id = _clean_text(getattr(role_obj, "subject_id", ""), 128)
+        if role_id:
+            identity["role_id"] = role_id
+
+        scope_obj = getattr(context, "scope", None)
+        bot_id = _clean_text(getattr(scope_obj, "bot_id", ""), 128)
+
+        persona_id = _clean_text(getattr(role_binding, "persona_id", ""), 128)
+        if persona_id == "[%None]":
+            persona_id = ""
+        if not persona_id and role_id:
+            settings = getattr(self.controller, "settings", None)
+            if settings is not None:
+                candidates: list[str] = []
+                if hasattr(settings, "all_targets"):
+                    for item in getattr(settings, "personas", ()) or ():
+                        if (not bot_id or getattr(item, "bot_id", "") == bot_id) and getattr(item, "role_id", "") == role_id:
+                            pid = _clean_text(getattr(item, "persona_id", ""), 128)
+                            if pid and pid != "[%None]":
+                                candidates.append(pid)
+                else:
+                    if (not bot_id or getattr(settings, "bot_id", "") == bot_id) and getattr(settings, "role_id", "") == role_id:
+                        pid = _clean_text(getattr(settings, "persona_id", ""), 128)
+                        if pid and pid != "[%None]":
+                            candidates.append(pid)
+                if candidates:
+                    persona_id = sorted(set(candidates))[0]
+        if persona_id:
+            identity["persona_id"] = persona_id
+
+        platform = _clean_text(getattr(scope_obj, "platform", ""), 64)
+        session_id = _clean_text(
+            getattr(scope_obj, "session_id", "") or getattr(scope_obj, "native_scope_id", ""),
+            160,
+        )
+        origin_session_id = ""
+        bridge = getattr(session, "bridge", None)
+        umo_fn = getattr(bridge, "_umo", None) if bridge is not None else None
+        if callable(umo_fn) and platform and session_id:
+            try:
+                origin_session_id = _clean_text(umo_fn(platform, session_id), 256)
+            except Exception:
+                origin_session_id = ""
+        if not origin_session_id and platform and session_id:
+            origin_session_id = _clean_text(f"{platform}:FriendMessage:{session_id}", 256)
+        if origin_session_id:
+            identity["origin_session_id"] = origin_session_id
+        return identity
+
     def available(self) -> bool:
         return self._external_provider() is not None
 
@@ -1204,10 +1308,13 @@ class MobileGameBridge(MobileTogetherBridge):
                 call_opts["side"] = clean_side
             if clean_difficulty:
                 call_opts["difficulty"] = clean_difficulty
-            kwargs = _supported_kwargs(creator, call_opts)
-            raw = creator(user_id, normalized_kind, **kwargs)
-            if inspect.isawaitable(raw):
-                raw = await raw
+            identity_opts = self._resolve_bound_identity(session, context)
+            raw = await _invoke_with_optional_kwargs(
+                creator,
+                (user_id, normalized_kind),
+                call_opts,
+                identity_opts,
+            )
         except TaskError:
             raise
         except PermissionError as exc:
@@ -1286,10 +1393,13 @@ class MobileGameBridge(MobileTogetherBridge):
                 call_opts["side"] = clean_side
             if clean_difficulty:
                 call_opts["difficulty"] = clean_difficulty
-            kwargs = _supported_kwargs(rematcher, call_opts)
-            raw = rematcher(user_id, cleaned_room_id, **kwargs)
-            if inspect.isawaitable(raw):
-                raw = await raw
+            identity_opts = self._resolve_bound_identity(session, context)
+            raw = await _invoke_with_optional_kwargs(
+                rematcher,
+                (user_id, cleaned_room_id),
+                call_opts,
+                identity_opts,
+            )
         except TaskError:
             raise
         except LookupError as exc:

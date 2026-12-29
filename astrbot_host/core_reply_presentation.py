@@ -84,13 +84,27 @@ def _tool_call_name(value, allowed_names):
     if not isinstance(value, dict):
         return ""
     function = value.get("function")
+    has_function_wrapper = value.get("type") == "function" and isinstance(function, dict)
     source = function if isinstance(function, dict) else value
     name = source.get("name") or value.get("tool_name")
     if not isinstance(name, str) or name not in allowed_names:
         return ""
-    parameters = source.get("parameters", source.get("arguments", source.get("args")))
+    arg_keys = ("parameters", "arguments", "args")
+    has_explicit_args = any(key in source for key in arg_keys) or any(key in value for key in arg_keys)
+    if not has_explicit_args and not has_function_wrapper:
+        return ""
+    parameters = None
+    for key in arg_keys:
+        if key in source:
+            parameters = source[key]
+            break
     if parameters is None:
-        parameters = value.get("parameters", value.get("arguments", value.get("args", {})))
+        for key in arg_keys:
+            if key in value:
+                parameters = value[key]
+                break
+    if parameters is None:
+        parameters = {} if has_function_wrapper else None
     if isinstance(parameters, str):
         try:
             parameters = json.loads(parameters)
@@ -100,8 +114,45 @@ def _tool_call_name(value, allowed_names):
 
 
 def strip_plaintext_tool_calls(text, allowed_names):
-    if not isinstance(text, str) or not text or not allowed_names or "{" not in text:
+    if not isinstance(text, str) or not text or not allowed_names:
         return text, ()
+    # Recover and strip leaked <tool_call>, <function_call>, <invoke>, DSML, and raw JSON tool calls
+    # outside Markdown code blocks via pure-domain strict recovery helper first.
+    code_spans = ()
+    if any(marker in text for marker in ("<tool_call", "<function_call", "<invoke", "DSML", "{")):
+        from companion_v2.model_gateway.text_tool_call import (
+            _code_mask_spans,
+            recover_plaintext_tool_calls,
+        )
+
+        code_spans = tuple(_code_mask_spans(text))
+        permissive_schemas = {str(name): {"type": "object"} for name in allowed_names if str(name).strip()}
+        if permissive_schemas:
+            recovery = recover_plaintext_tool_calls(text, permissive_schemas, allow_raw_json=True)
+            if recovery.has_recovered:
+                return recovery.cleaned_text, tuple(call.name for call in recovery.recovered_calls)
+    if "{" not in text:
+        return text, ()
+    def _inside_non_tool_code_span(pos: int, end_pos: int) -> bool:
+        for span_s, span_e in code_spans:
+            if not (span_s <= pos < span_e):
+                continue
+            block = text[span_s:span_e]
+            # Preserve upstream stripping ONLY for leaked standalone ```json / ``` fences
+            # whose entire body is a raw JSON tool-call object for an offered tool;
+            # never touch ```xml / ```python / tutorial code blocks or <tool_call> examples.
+            fence_match = re.fullmatch(
+                r"`{3,}(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*`{3,}",
+                block,
+                flags=re.IGNORECASE,
+            )
+            if fence_match is None:
+                return True
+            if text[pos:end_pos].strip() != fence_match.group(1).strip():
+                return True
+            return False
+        return False
+
     decoder = json.JSONDecoder()
     matches, names, cursor = [], [], 0
     while cursor < len(text):
@@ -113,11 +164,14 @@ def strip_plaintext_tool_calls(text, allowed_names):
         except (ValueError, TypeError):
             cursor = start + 1
             continue
+        end = start + consumed
+        if _inside_non_tool_code_span(start, end):
+            cursor = start + 1
+            continue
         name = _tool_call_name(value, allowed_names)
         if not name:
             cursor = start + 1
             continue
-        end = start + consumed
         matches.append((start, end))
         names.append(name)
         cursor = end

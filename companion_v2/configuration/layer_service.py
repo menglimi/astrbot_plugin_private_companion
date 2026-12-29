@@ -286,13 +286,19 @@ class ConfigurationLayerService:
                     continue
                 kind = str(scope_doc.get("kind") or "")
                 native_id = str(scope_doc.get("native_scope_id") or "")
-                if kind and native_id and native_id != "*":
-                    known_routes.add((kind, native_id))
                 try:
                     route = ConversationRoute.restore(record)
                     resolution = directory.resolve(route.scope, observed_at=now)
                 except Exception:
                     resolution = None
+                if (
+                    resolution is not None
+                    and resolution.is_success
+                    and getattr(resolution.unwrap().selected, "authority", "") == "ephemeral-admin-bypass"
+                ):
+                    continue
+                if kind and native_id and native_id != "*":
+                    known_routes.add((kind, native_id))
                 if resolution is not None and resolution.is_success:
                     resolved_role = resolution.unwrap().binding.role.subject_id
                     if resolved_role:
@@ -316,6 +322,8 @@ class ConfigurationLayerService:
                 if isinstance(record, dict):
                     latest[str(row["binding_id"])] = record
             for record in latest.values():
+                if record.get("authority") == "ephemeral-admin-bypass":
+                    continue
                 if not self._binding_effective_at(record, now):
                     continue
                 selector = record.get("selector")

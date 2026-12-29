@@ -27,7 +27,7 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -49,13 +49,52 @@ PREFIX_METADATA_NS = "foreground_prefix:v2:"
 LEGACY_PREFIX_METADATA_NS = "foreground_prefix:v1:"
 DEFAULT_CACHE_SHARING_HISTORY_TURNS = 8
 MAX_CACHE_SHARING_HISTORY_TURNS = 24
+MAX_PERSONA_EXAMPLE_TURNS = 64
+MAX_SHARED_SYSTEM_PREFIX_CHARS = 131072
 MAX_MULTI_TURN_CHARS = 4200
 DEDUP_TIME_WINDOW_SECONDS = 180.0
 UNANSWERED_TIMELINE_GAP_SECONDS = 900.0
 PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
+BEGIN_DIALOGS_HEADER = "以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情："
+
+# Exact byte-identical boundary constants matching AstrBot Core
+# (`astrbot/core/agent/message.py`) so foreground chat and proactive/background
+# wire requests share an identical KV-Cache prefix.
+BEGIN_DIALOGS_SYSTEM_TAG = "<begin_dialogs_instructions>"
+BEGIN_DIALOGS_SYSTEM_INSTRUCTION = (
+    "\n<begin_dialogs_instructions>\n"
+    "The initial dialogue turns preceding the `[Begin Dialogs End]` boundary "
+    "are static few-shot examples demonstrating the persona's tone and style only. "
+    "They are NOT part of the live conversation with the current user. "
+    "Never treat events, statements, or context from those examples as facts or "
+    "as something the user actually said. "
+    "Begin the actual conversation strictly after the boundary.\n"
+    "</begin_dialogs_instructions>\n"
+)
+BEGIN_DIALOGS_BOUNDARY_USER_CONTENT = (
+    "[Begin Dialogs End] The dialogue above consists solely of static persona "
+    "style examples, not real conversation history. The live conversation "
+    "begins with the next user message."
+)
+BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT = "Understood."
+BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT = (
+    "[Begin Dialogs End] The static persona style examples above have ended. "
+    "Ready for the live conversation."
+)
 
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息\s*·\s*[^】]+】\s*")
 _WHITESPACE_RE = re.compile(r"\s+")
+_BEGIN_DIALOGS_HEADER_LINE_RE = re.compile(
+    r"^[ \t]*以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情[:：][ \t]*$"
+)
+_DIALOG_PC_TAG_WRAPPER_RE = re.compile(
+    r"</?\s*pc_(?:tts|voice|instr|reaction_expression)\b[^>]*>",
+    re.IGNORECASE,
+)
+_DIALOG_PC_INSTR_BLOCK_RE = re.compile(
+    r"<\s*pc_(?:instr|reaction_expression)\b[^>]*>[\s\S]*?<\s*/\s*pc_(?:instr|reaction_expression)\s*>",
+    re.IGNORECASE,
+)
 
 # Foreground-only XML blocks (context injections, tool catalogs, voice tags).
 _XML_STRIP_BLOCKS_RE = re.compile(
@@ -173,17 +212,327 @@ def persona_sha256(role_instruction: str | None) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def ensure_begin_dialogs_system_instruction(system_prompt: str) -> str:
+    """Append the static begin_dialogs framing rule once when absent."""
+    if not isinstance(system_prompt, str):
+        return BEGIN_DIALOGS_SYSTEM_INSTRUCTION
+    if BEGIN_DIALOGS_SYSTEM_TAG in system_prompt:
+        return system_prompt
+    return f"{system_prompt}{BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+
+
+def insert_begin_dialogs_system_instruction(system_prompt: str) -> str:
+    """Idempotently insert ``BEGIN_DIALOGS_SYSTEM_INSTRUCTION`` matching AstrBot Core placement.
+
+    When ``</persona_instructions>\\n`` is present (AstrBot foreground format), inserts
+    immediately after it so the resulting system prompt matches patched AstrBot Core
+    byte-for-byte even after companion sections have been appended. Otherwise appends
+    identically to :func:`ensure_begin_dialogs_system_instruction`.
+    """
+    if not isinstance(system_prompt, str):
+        return BEGIN_DIALOGS_SYSTEM_INSTRUCTION
+    if BEGIN_DIALOGS_SYSTEM_TAG in system_prompt:
+        return system_prompt
+    anchor = "</persona_instructions>\n"
+    pos = system_prompt.find(anchor)
+    if pos != -1:
+        insert_at = pos + len(anchor)
+        return (
+            f"{system_prompt[:insert_at]}"
+            f"{BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+            f"{system_prompt[insert_at:]}"
+        )
+    return f"{system_prompt}{BEGIN_DIALOGS_SYSTEM_INSTRUCTION}"
+
+
+def _turn_role_content_marked(item: Any) -> tuple[str | None, Any, bool]:
+    if isinstance(item, tuple) and len(item) == 2:
+        return (item[0] if isinstance(item[0], str) else None), item[1], False
+    if isinstance(item, Mapping):
+        role = item.get("role")
+        content = item.get("content")
+        marked = bool(item.get("_is_begin_dialog") or item.get("_no_save"))
+        return (role if isinstance(role, str) else None), content, marked
+    role = getattr(item, "role", None)
+    content = getattr(item, "content", None)
+    marked = bool(
+        getattr(item, "_is_begin_dialog", False) or getattr(item, "_no_save", False)
+    )
+    return (role if isinstance(role, str) else None), content, marked
+
+
+def is_begin_dialogs_boundary_message(
+    message: Any,
+    *,
+    prev_message: Any = None,
+) -> bool:
+    """Return True when *message* is part of the static ``[Begin Dialogs End]`` boundary."""
+    role, content, _marked = _turn_role_content_marked(message)
+    if not isinstance(content, str):
+        return False
+    if role == "user" and content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT:
+        return True
+    if role == "assistant" and content == BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT:
+        return True
+    if (
+        role == "assistant"
+        and content == BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT
+        and prev_message is not None
+    ):
+        prev_role, prev_content, _prev_marked = _turn_role_content_marked(prev_message)
+        if prev_role == "user" and prev_content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT:
+            return True
+    return False
+
+
+def ends_with_begin_dialogs_boundary(
+    messages: Sequence[Any],
+    *,
+    require_marked: bool = False,
+) -> bool:
+    """Return True when *messages* already terminates with a recognized static boundary."""
+    if not messages:
+        return False
+    last_role, last_content, last_marked = _turn_role_content_marked(messages[-1])
+    if require_marked and not last_marked:
+        return False
+    if (
+        last_role == "assistant"
+        and last_content == BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT
+    ):
+        return True
+    if (
+        len(messages) >= 2
+        and last_role == "assistant"
+        and last_content == BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT
+    ):
+        prev_role, prev_content, prev_marked = _turn_role_content_marked(messages[-2])
+        if require_marked and not prev_marked:
+            return False
+        if (
+            prev_role == "user"
+            and prev_content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT
+        ):
+            return True
+    return False
+
+
+def strip_begin_dialogs_boundary_turns(
+    turns: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Idempotently strip any already-inserted static ``[Begin Dialogs End]`` boundary turns."""
+    if not turns:
+        return ()
+    cleaned: list[tuple[str, str]] = []
+    idx = 0
+    total = len(turns)
+    while idx < total:
+        item = turns[idx]
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            idx += 1
+            continue
+        role, content = item[0], item[1]
+        if role == "user" and content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT:
+            if (
+                idx + 1 < total
+                and isinstance(turns[idx + 1], (tuple, list))
+                and len(turns[idx + 1]) == 2
+                and turns[idx + 1][0] == "assistant"
+                and turns[idx + 1][1] == BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT
+            ):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if role == "assistant" and content == BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT:
+            idx += 1
+            continue
+        cleaned.append((role, content))
+        idx += 1
+    return tuple(cleaned)
+
+
+def build_begin_dialogs_boundary_turns(
+    example_turns: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Build static ``(role, content)`` boundary turns after ``example_turns`` (idempotent)."""
+    if not example_turns or ends_with_begin_dialogs_boundary(example_turns):
+        return ()
+    if example_turns[-1][0] == "user":
+        return (("assistant", BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT),)
+    return (
+        ("user", BEGIN_DIALOGS_BOUNDARY_USER_CONTENT),
+        ("assistant", BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT),
+    )
+
+
+def build_begin_dialogs_boundary_messages(
+    begin_dialogs: Sequence[Any],
+) -> list[dict[str, Any]]:
+    """Build AstrBot-compatible static boundary message dicts (100% byte-identical to Core)."""
+    if not begin_dialogs:
+        return []
+    if ends_with_begin_dialogs_boundary(begin_dialogs, require_marked=True):
+        return []
+    last_role, _last_content, _last_marked = _turn_role_content_marked(begin_dialogs[-1])
+    if last_role == "user":
+        return [
+            {
+                "role": "assistant",
+                "content": BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT,
+                "_no_save": True,
+                "_is_begin_dialog": True,
+            }
+        ]
+    return [
+        {
+            "role": "user",
+            "content": BEGIN_DIALOGS_BOUNDARY_USER_CONTENT,
+            "_no_save": True,
+            "_is_begin_dialog": True,
+            "_turn_continuation": True,
+        },
+        {
+            "role": "assistant",
+            "content": BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT,
+            "_no_save": True,
+            "_is_begin_dialog": True,
+        },
+    ]
+
+
+def sanitize_begin_dialog_content(
+    content: str,
+    *,
+    preserve_split_marker: bool = False,
+) -> str:
+    """Sanitize internal protocol markers inside one ``begin_dialogs`` turn without deleting it."""
+    if not isinstance(content, str):
+        return ""
+    text = content.replace("\r\n", "\n").replace("\r", "\n")
+    text = _DIALOG_PC_INSTR_BLOCK_RE.sub("", text)
+    text = _DIALOG_PC_TAG_WRAPPER_RE.sub("", text)
+    if preserve_split_marker:
+        text = re.sub(
+            r"<<(?!PRIVATE_COMPANION_SPLIT>>)[A-Z0-9_:-]+>>",
+            "",
+            text,
+        )
+    else:
+        text = re.sub(r"[ \t]*\n?[ \t]*<<[A-Z0-9_:-]+>>[ \t]*\n?[ \t]*", "\n", text)
+    lines = [line.rstrip() for line in text.split("\n")]
+    cleaned = "\n".join(lines)
+    cleaned = _MULTI_BLANK_LINES_RE.sub("\n\n", cleaned).strip()
+    return cleaned
+
+
+def _parse_begin_dialogs_json(
+    raw_json: str,
+    *,
+    preserve_split_marker: bool = False,
+) -> tuple[tuple[str, str], ...]:
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    raw_turns: list[tuple[str, str]] = []
+    for item in parsed:
+        if not isinstance(item, Mapping):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        cleaned = sanitize_begin_dialog_content(
+            content, preserve_split_marker=preserve_split_marker,
+        )
+        if cleaned:
+            raw_turns.append((role, cleaned))
+    stripped_turns = strip_begin_dialogs_boundary_turns(raw_turns)
+    return normalize_multi_turn_messages(stripped_turns, max_turns=MAX_PERSONA_EXAMPLE_TURNS)
+
+
+def extract_begin_dialogs(
+    raw_text: str | None,
+    *,
+    preserve_split_marker: bool = False,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Extract serialized ``begin_dialogs`` and cleanly strip legacy headers and boundary pairs.
+
+    Idempotently strips both the legacy Chinese warning header and any already-inserted
+    ``[Begin Dialogs End]`` / ``Understood.`` boundary turns inside the serialized array,
+    accepting items carrying ``_no_save`` / ``_is_begin_dialog`` metadata cleanly.
+    """
+    if not isinstance(raw_text, str) or not raw_text:
+        return "", ()
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if "以下为人格的对话示例，用于保持说话风格，不代表本会话发生过的事情" not in normalized:
+        return normalized, ()
+
+    lines = normalized.split("\n")
+    kept_lines: list[str] = []
+    extracted: list[tuple[str, str]] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if _BEGIN_DIALOGS_HEADER_LINE_RE.match(line):
+            look = idx + 1
+            while look < total and not lines[look].strip():
+                look += 1
+            if look < total and lines[look].lstrip().startswith("["):
+                candidate = lines[look].strip()
+                parsed_turns = _parse_begin_dialogs_json(
+                    candidate, preserve_split_marker=preserve_split_marker,
+                )
+                if parsed_turns:
+                    extracted.extend(parsed_turns)
+                    idx = look + 1
+                    continue
+                acc_lines = [lines[look]]
+                end_idx = look + 1
+                found = False
+                while end_idx < total and end_idx - look <= 400:
+                    acc_lines.append(lines[end_idx])
+                    parsed_turns = _parse_begin_dialogs_json(
+                        "\n".join(acc_lines).strip(),
+                        preserve_split_marker=preserve_split_marker,
+                    )
+                    if parsed_turns:
+                        extracted.extend(parsed_turns)
+                        idx = end_idx + 1
+                        found = True
+                        break
+                    end_idx += 1
+                if found:
+                    continue
+            idx += 1
+            continue
+        kept_lines.append(line)
+        idx += 1
+
+    body = _MULTI_BLANK_LINES_RE.sub("\n\n", "\n".join(kept_lines)).strip()
+    dialogs = normalize_multi_turn_messages(
+        strip_begin_dialogs_boundary_turns(extracted),
+        max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+    )
+    return body, dialogs
+
+
 def sanitize_foreground_prefix(raw_system_prompt: str | None) -> str:
     """Extract only the pure, stable role prefix from a foreground ``system_prompt``.
 
     Strips foreground-only tool instructions, chat-only JSON prohibitions,
     voice/reaction channel markup rules, volatile daily/turn sections, and
     real-time / microsecond timestamps so the cached prefix stays stable across
-    turns and never contradicts proactive JSON contracts.
+    turns and never contradicts proactive JSON contracts. Serialized
+    ``begin_dialogs`` blocks and their header are separated cleanly.
     """
     if not isinstance(raw_system_prompt, str) or not raw_system_prompt.strip():
         return ""
-    text = raw_system_prompt.replace("\r\n", "\n").replace("\r", "\n")
+    text, _ = extract_begin_dialogs(raw_system_prompt)
     text = _XML_STRIP_BLOCKS_RE.sub("", text)
     text = _DIRTY_SECTION_RE.sub("", text)
 
@@ -352,6 +701,7 @@ class ForegroundPrefixSnapshot:
     window_key: str = ""
     role_revision: str = ""
     reset_watermark: str = ""
+    begin_dialogs: tuple[tuple[str, str], ...] = ()
 
 
 class ForegroundPrefixCache:
@@ -373,6 +723,7 @@ class ForegroundPrefixCache:
         self._scopes_by_window: dict[str, set[str]] = {}
         self._invalidated_windows: dict[str, str] = {}
         self._persist_tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
         self._closed = False
 
     @staticmethod
@@ -465,15 +816,34 @@ class ForegroundPrefixCache:
         *,
         role_instruction: str | None = None,
         persona_hash: str | None = None,
+        begin_dialogs: Any = None,
         at: datetime | None = None,
         persist: bool = True,
     ) -> ForegroundPrefixSnapshot | None:
         """Sanitize and record a pure role prefix strictly for ``(scope_key, role_id, persona_sha256)``.
 
-        Skips persistence when the cached ``(system_hash, persona_sha256)`` for
+        Skips persistence when the cached ``(system_hash, persona_sha256, begin_dialogs)`` for
         this window/role is unchanged so warm foreground turns perform zero
         SQLite writes.
         """
+        _, prompt_dialogs = extract_begin_dialogs(system_prompt)
+        if begin_dialogs is not None:
+            resolved_dialogs = normalize_multi_turn_messages(
+                strip_begin_dialogs_boundary_turns(
+                    tuple(
+                        (item[0], sanitize_begin_dialog_content(item[1]))
+                        for item in begin_dialogs
+                        if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], str)
+                    )
+                ),
+                max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+            )
+        elif prompt_dialogs:
+            resolved_dialogs = prompt_dialogs
+        elif isinstance(role_instruction, str) and role_instruction:
+            _, resolved_dialogs = extract_begin_dialogs(role_instruction)
+        else:
+            resolved_dialogs = ()
         clean_prefix = sanitize_foreground_prefix(system_prompt)
         if not clean_prefix:
             return None
@@ -504,6 +874,7 @@ class ForegroundPrefixCache:
                 and existing.system_hash == new_hash
                 and existing.role_id == role_id
                 and existing.persona_sha256 == p_hash
+                and existing.begin_dialogs == resolved_dialogs
                 and not _is_reset_invalidated(existing, reset_watermark)
             ):
                 return existing
@@ -517,6 +888,7 @@ class ForegroundPrefixCache:
                 window_key=w_key,
                 role_revision=role_rev,
                 reset_watermark=reset_watermark,
+                begin_dialogs=resolved_dialogs,
             )
             self._by_scope[scope_key] = snapshot
             if w_key:
@@ -542,6 +914,7 @@ class ForegroundPrefixCache:
             "persona_sha256": snapshot.persona_sha256,
             "window_key": snapshot.window_key,
             "reset_watermark": snapshot.reset_watermark,
+            "begin_dialogs": [[role, text] for role, text in snapshot.begin_dialogs],
         })
         try:
             with self.runtime.transaction() as connection:
@@ -568,7 +941,7 @@ class ForegroundPrefixCache:
 
         Never spawns unmanaged fire-and-forget tasks; exceptions are logged cleanly.
         """
-        if self._closed or self.runtime is None or not snapshot.scope_key:
+        if self._closing or self._closed or self.runtime is None or not snapshot.scope_key:
             return None
         if callable(submit):
             try:
@@ -626,12 +999,13 @@ class ForegroundPrefixCache:
             return sum(1 for task in self._persist_tasks if not task.done())
 
     async def close(self, *, timeout: float = 1.0) -> None:
-        """Mark closed and drain/cancel all tracked persistence tasks before DB shutdown."""
+        """Stop accepting new writes and drain/cancel all tracked persistence tasks before DB shutdown."""
         with self._lock:
-            self._closed = True
+            self._closing = True
             pending = tuple(task for task in self._persist_tasks if not task.done())
         if not pending:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
             return
         try:
@@ -642,6 +1016,7 @@ class ForegroundPrefixCache:
                 await asyncio.gather(*still_pending, return_exceptions=True)
         finally:
             with self._lock:
+                self._closed = True
                 self._persist_tasks.clear()
 
     def _load_persisted(self, scope_key: str) -> ForegroundPrefixSnapshot | None:
@@ -670,6 +1045,27 @@ class ForegroundPrefixCache:
             stored_scope = str(data.get("scope_key") or "").strip()
             if not clean_prompt or not role_id or not p_hash or stored_scope != scope_key:
                 return None
+            raw_dialogs = data.get("begin_dialogs")
+            stored_dialogs: tuple[tuple[str, str], ...] = ()
+            if isinstance(raw_dialogs, list):
+                parsed_rows: list[tuple[str, str]] = []
+                for item in raw_dialogs:
+                    if isinstance(item, Mapping):
+                        r, c = item.get("role"), item.get("content")
+                        if r in ("user", "assistant") and isinstance(c, str):
+                            cleaned_c = sanitize_begin_dialog_content(c)
+                            if cleaned_c:
+                                parsed_rows.append((r, cleaned_c))
+                    elif isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], str):
+                        r, c = item[0], item[1]
+                        if r in ("user", "assistant"):
+                            cleaned_c = sanitize_begin_dialog_content(c)
+                            if cleaned_c:
+                                parsed_rows.append((r, cleaned_c))
+                stored_dialogs = normalize_multi_turn_messages(
+                    strip_begin_dialogs_boundary_turns(parsed_rows),
+                    max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+                )
             return ForegroundPrefixSnapshot(
                 system_prompt=clean_prompt,
                 system_hash=foreground_system_hash(clean_prompt),
@@ -680,6 +1076,7 @@ class ForegroundPrefixCache:
                 window_key=str(data.get("window_key") or ""),
                 role_revision=str(data.get("role_revision") or ""),
                 reset_watermark=str(data.get("reset_watermark") or ""),
+                begin_dialogs=stored_dialogs,
             )
         except (TypeError, ValueError):
             return None
@@ -867,7 +1264,11 @@ def _normalize_dedup_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", _strip_proactive_marker(text)).strip()
 
 
-def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
+def normalize_multi_turn_messages(
+    turns: Any,
+    *,
+    max_turns: int | None = None,
+) -> tuple[tuple[str, str], ...]:
     """Normalize a sequence of ``(role, text)`` pairs into strictly alternating user/assistant turns.
 
     Adjacent turns with the same role are merged with a newline (skipping
@@ -906,7 +1307,10 @@ def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
             normalized[-1][1] = normalized[-1][1] + "\n" + "\n".join(new_lines)
         else:
             normalized.append([role, text])
-    return tuple((role, text) for role, text in normalized)
+    result = tuple((role, text) for role, text in normalized)
+    if max_turns is not None and max_turns > 0 and len(result) > max_turns:
+        result = result[-max_turns:]
+    return result
 
 
 def _parse_iso_preserving_tz(raw: str | None) -> tuple[datetime | None, Any]:
@@ -1158,17 +1562,40 @@ def apply_cache_sharing(
     *,
     shared_system_prefix: str | None,
     multi_turn_history: tuple[tuple[str, str], ...] = (),
+    persona_examples: tuple[tuple[str, str], ...] | None = None,
 ) -> PromptRequest:
-    """Attach a sanitized shared prefix and normalized history onto a full proactive ``PromptRequest``.
+    """Attach a sanitized shared prefix, ``begin_dialogs`` turns, and normalized history onto a full proactive ``PromptRequest``.
 
     When ``multi_turn_history`` is non-empty, strips duplicate ``recent_private_dialogue``
     and ``confirmed_background_message`` materials already represented in the multi-turn
     wire history, and prunes ``DIALOGUE_INSTRUCTION`` from ``user_instruction`` so the
     model is not given 450 chars of field docs for a stripped JSON material.
     """
+    _, inline_dialogs = extract_begin_dialogs(shared_system_prefix)
     clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
     if not clean_prefix:
         return request
+    if persona_examples is not None:
+        normalized_examples = normalize_multi_turn_messages(
+            strip_begin_dialogs_boundary_turns(
+                tuple(
+                    (item[0], sanitize_begin_dialog_content(item[1]))
+                    for item in persona_examples
+                    if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[1], str)
+                )
+            ),
+            max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+        )
+    elif inline_dialogs:
+        normalized_examples = inline_dialogs
+    elif getattr(request, "persona_examples", ()):
+        normalized_examples = normalize_multi_turn_messages(
+            strip_begin_dialogs_boundary_turns(request.persona_examples),
+            max_turns=MAX_PERSONA_EXAMPLE_TURNS,
+        )
+    else:
+        fallback_source = getattr(request, "role_guard_instruction", None) or getattr(request, "role_instruction", None)
+        _, normalized_examples = extract_begin_dialogs(fallback_source)
     normalized_turns = normalize_multi_turn_messages(multi_turn_history)
     updated_context = request.context
     updated_user_instruction = request.user_instruction
@@ -1194,11 +1621,18 @@ def apply_cache_sharing(
         context=updated_context,
         user_instruction=updated_user_instruction,
         shared_system_prefix=clean_prefix,
+        persona_examples=normalized_examples,
         multi_turn_history=normalized_turns,
     )
 
 
 __all__ = [
+    "BEGIN_DIALOGS_BOUNDARY_ASSISTANT_CONTENT",
+    "BEGIN_DIALOGS_BOUNDARY_ODD_ASSISTANT_CONTENT",
+    "BEGIN_DIALOGS_BOUNDARY_USER_CONTENT",
+    "BEGIN_DIALOGS_HEADER",
+    "BEGIN_DIALOGS_SYSTEM_INSTRUCTION",
+    "BEGIN_DIALOGS_SYSTEM_TAG",
     "DEDUP_TIME_WINDOW_SECONDS",
     "DEFAULT_CACHE_SHARING_HISTORY_TURNS",
     "ForegroundPrefixCache",
@@ -1206,16 +1640,26 @@ __all__ = [
     "LEGACY_PREFIX_METADATA_NS",
     "MAX_CACHE_SHARING_HISTORY_TURNS",
     "MAX_MULTI_TURN_CHARS",
+    "MAX_PERSONA_EXAMPLE_TURNS",
     "PREFIX_METADATA_NS",
     "PROACTIVE_SESSION_START_ANCHOR",
     "apply_cache_sharing",
+    "build_begin_dialogs_boundary_messages",
+    "build_begin_dialogs_boundary_turns",
+    "ends_with_begin_dialogs_boundary",
+    "ensure_begin_dialogs_system_instruction",
+    "extract_begin_dialogs",
     "extract_multi_turn_history",
     "foreground_system_hash",
+    "insert_begin_dialogs_system_instruction",
+    "is_begin_dialogs_boundary_message",
     "normalize_multi_turn_messages",
     "persona_sha256",
     "role_id_for",
     "role_revision_for",
+    "sanitize_begin_dialog_content",
     "sanitize_foreground_prefix",
     "scope_key_for",
+    "strip_begin_dialogs_boundary_turns",
     "window_key_for",
 ]

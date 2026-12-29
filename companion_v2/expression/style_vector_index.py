@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import asyncio
 import base64
 import json
 import math
@@ -50,6 +51,8 @@ DEFAULT_STYLE_MIN_SIMILARITY = 0.52
 DEFAULT_STYLE_TOP_K = 6
 DEFAULT_STYLE_FINAL_LIMIT = 2
 DEFAULT_STYLE_MMR_LAMBDA = 0.72
+DEFAULT_CENTROID_SMOOTHING_WEIGHT = 0.125
+DEFAULT_INTENT_BLEND_WEIGHT = 0.65
 STYLE_PREFER_MULTIPLIER = 1.18
 STYLE_AVOID_MULTIPLIER = 0.55
 MAX_INDEXED_OWNERS = 128
@@ -95,6 +98,8 @@ class _OwnerVectorBucket:
     matrix: Any  # numpy.ndarray[float32] | tuple[tuple[float, ...], ...]
     probe_texts: tuple[str, ...] = ()
     probe_vectors: tuple[tuple[float, ...], ...] = ()
+    cluster_ids: tuple[int, ...] = ()
+    centroids: Any = ()  # numpy.ndarray[float32] | tuple[tuple[float, ...], ...]
 
 
 def _encode_float32_matrix(matrix: Any, rows: int, dim: int) -> str:
@@ -164,6 +169,124 @@ def build_query_text(current_text: str, recent_turns: Sequence[str] = (), *, max
     return joined[-max_chars:] if len(joined) > max_chars else joined
 
 
+def build_intent_aware_query_text(
+    current_text: str,
+    *,
+    expression_intent: Any = None,
+    recent_turns: Sequence[str] = (),
+    max_chars: int = 560,
+) -> str:
+    """Compose an expression-intent-steered semantic query string (zero extra LLM calls)."""
+    intent_text = ""
+    if expression_intent is not None:
+        to_query = getattr(expression_intent, "to_query_text", None)
+        if callable(to_query):
+            intent_text = str(to_query() or "").strip()
+        elif isinstance(expression_intent, Mapping):
+            parts = [
+                f"{k}: {v}"
+                for k, v in expression_intent.items()
+                if k in ("reply_act", "tone", "scene", "focus", "intent_key") and str(v or "").strip()
+            ]
+            intent_text = " | ".join(parts)
+        elif isinstance(expression_intent, str):
+            intent_text = expression_intent.strip()
+    utterance = build_query_text(current_text, recent_turns, max_chars=max(120, max_chars - 160))
+    if not intent_text:
+        return utterance
+    if not utterance:
+        return intent_text[:max_chars]
+    combined = f"{intent_text}\n{utterance}"
+    return combined[:max_chars]
+
+
+def blend_intent_query_vectors(
+    utterance_vector: Sequence[float] | None,
+    intent_vector: Sequence[float] | None,
+    *,
+    intent_weight: float = DEFAULT_INTENT_BLEND_WEIGHT,
+) -> tuple[float, ...] | None:
+    """L2-normalized convex blend of utterance and structured expression_intent vectors."""
+    if utterance_vector is None and intent_vector is None:
+        return None
+    if intent_vector is None:
+        return _coerce_unit_vector(utterance_vector)  # type: ignore[arg-type]
+    if utterance_vector is None:
+        return _coerce_unit_vector(intent_vector)
+    u = _coerce_unit_vector(utterance_vector)
+    i = _coerce_unit_vector(intent_vector)
+    if len(u) != len(i):
+        return i
+    w = min(1.0, max(0.0, float(intent_weight)))
+    blended = [(1.0 - w) * a + w * b for a, b in zip(u, i)]
+    return normalize_unit_vector(blended)
+
+
+def _compute_spherical_centroids(matrix: Any, rows: int, dim: int) -> tuple[tuple[int, ...], Any]:
+    """Deterministic lightweight spherical micro-clustering for centroid smoothing.
+
+    Uses evenly-spaced initial seeds + 3 cosine-assignment refinement iterations
+    in O(N * K * D) (< 1 ms for typical adopted rule pools of <= 512 rules).
+    """
+    if rows <= 0 or dim <= 0:
+        return (), ()
+    k = min(8, max(1, rows // 4)) if rows >= 4 else 1
+
+    if _np is not None and isinstance(matrix, _np.ndarray):
+        mat = _np.asarray(matrix, dtype=_np.float32)
+        if k == 1:
+            mean = mat.mean(axis=0)
+            norm = float(_np.linalg.norm(mean))
+            centroid = (mean / norm) if norm > 1e-8 else mat[0]
+            return tuple([0] * rows), centroid.reshape((1, dim)).astype(_np.float32)
+        seed_indices = [min(rows - 1, (idx * rows) // k) for idx in range(k)]
+        centroids = mat[seed_indices].copy()
+        assignments = _np.zeros(rows, dtype=_np.int32)
+        for _ in range(3):
+            sims = mat @ centroids.T
+            assignments = _np.argmax(sims, axis=1)
+            for c_idx in range(k):
+                members = mat[assignments == c_idx]
+                if len(members) > 0:
+                    mean = members.mean(axis=0)
+                    norm = float(_np.linalg.norm(mean))
+                    if norm > 1e-8:
+                        centroids[c_idx] = mean / norm
+        return tuple(int(c) for c in assignments.tolist()), centroids.astype(_np.float32)
+
+    # Pure-Python fallback
+    vecs = tuple(tuple(float(x) for x in row) for row in matrix)
+    if k == 1:
+        acc = [sum(vec[d] for vec in vecs) / rows for d in range(dim)]
+        try:
+            centroid = normalize_unit_vector(acc)
+        except ValueError:
+            centroid = vecs[0]
+        return tuple([0] * rows), (centroid,)
+    seed_indices = [min(rows - 1, (idx * rows) // k) for idx in range(k)]
+    centroids_list = [vecs[idx] for idx in seed_indices]
+    assign_list = [0] * rows
+    for _ in range(3):
+        for r_idx, vec in enumerate(vecs):
+            best_c = 0
+            best_s = -2.0
+            for c_idx, c_vec in enumerate(centroids_list):
+                s = sum(a * b for a, b in zip(vec, c_vec))
+                if s > best_s:
+                    best_s = s
+                    best_c = c_idx
+            assign_list[r_idx] = best_c
+        for c_idx in range(k):
+            group = [vecs[r_idx] for r_idx, cid in enumerate(assign_list) if cid == c_idx]
+            if group:
+                acc = [sum(v[d] for v in group) / len(group) for d in range(dim)]
+                try:
+                    centroids_list[c_idx] = normalize_unit_vector(acc)
+                except ValueError:
+                    pass
+    return tuple(assign_list), tuple(centroids_list)
+
+
 def rules_version_fingerprint(
     rules: Sequence[StyleRuleDescriptor],
     *,
@@ -220,17 +343,88 @@ class StyleVectorIndex:
         self._drift_streaks: dict[str, int] = {}
         # Maps (owner_key, signal_id) -> (consecutive_failures, quarantined_until_ts)
         self._poison: dict[tuple[str, str], tuple[int, float]] = {}
+        self._warming: set[str] = set()
+        self._global_generation: int = 0
+        self._owner_generations: dict[str, int] = {}
+
+    def generation_for(self, owner_key: str) -> tuple[int, int]:
+        """Return the current ``(global, owner)`` invalidation generation pair."""
+        key = str(owner_key)
+        with self._lock:
+            return (self._global_generation, self._owner_generations.get(key, 0))
+
+    def _is_generation_current(
+        self,
+        owner_key: str,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        key = str(owner_key)
+        if expected_generation is not None:
+            current = (self._global_generation, self._owner_generations.get(key, 0))
+            if current != expected_generation:
+                return False
+        if callable(commit_guard):
+            try:
+                if not commit_guard():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _commit_bucket(
+        self,
+        owner_key: str,
+        bucket: _OwnerVectorBucket,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        key = str(owner_key)
+        with self._lock:
+            if not self._is_generation_current(
+                key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            self._buckets[key] = bucket
+            self._buckets.move_to_end(key)
+            self._drift_streaks.pop(key, None)
+            while len(self._buckets) > self._max_owners:
+                self._buckets.popitem(last=False)
+        return True
+
+    def mark_warming(self, owner_key: str) -> None:
+        """Mark an owner's vector index as currently building in the background."""
+        with self._lock:
+            self._warming.add(str(owner_key))
+
+    def unmark_warming(self, owner_key: str) -> None:
+        """Clear the background-warming marker for an owner."""
+        with self._lock:
+            self._warming.discard(str(owner_key))
+
+    def is_warming(self, owner_key: str) -> bool:
+        """Return True while an owner's vector index is actively warming up."""
+        with self._lock:
+            return str(owner_key) in self._warming
 
     def invalidate(self, owner_key: str | None = None) -> None:
         """Invalidate one owner's cached matrix or clear all owners."""
         with self._lock:
             if owner_key is None:
+                self._global_generation += 1
                 self._buckets.clear()
                 self._drift_streaks.clear()
+                self._warming.clear()
             else:
                 key = str(owner_key)
+                self._owner_generations[key] = self._owner_generations.get(key, 0) + 1
                 self._buckets.pop(key, None)
                 self._drift_streaks.pop(key, None)
+                self._warming.discard(key)
 
     def record_embed_failure(self, owner_key: str, signal_id: str, *, now: float | None = None) -> bool:
         """Record an embedding failure for one rule; returns True once quarantined for 24h."""
@@ -360,6 +554,8 @@ class StyleVectorIndex:
         *,
         expected_fingerprint: str | None = None,
         expected_binding: str | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> bool:
         """Restore one owner's float32 matrix atomically if schema/binding/fingerprint match."""
         if not isinstance(payload, Mapping) or payload.get("schema") != "style-vector-index.v1":
@@ -390,6 +586,7 @@ class StyleVectorIndex:
             except Exception:
                 pass
         probe_count = min(len(raw_probe_texts), len(raw_probe_vecs))
+        cluster_ids, centroids = _compute_spherical_centroids(matrix, len(signal_ids), dim)
         bucket = _OwnerVectorBucket(
             fingerprint=fp,
             binding=binding,
@@ -399,15 +596,15 @@ class StyleVectorIndex:
             matrix=matrix,
             probe_texts=raw_probe_texts[:probe_count],
             probe_vectors=tuple(raw_probe_vecs[:probe_count]),
+            cluster_ids=cluster_ids,
+            centroids=centroids,
         )
-        key = str(owner_key)
-        with self._lock:
-            self._buckets[key] = bucket
-            self._buckets.move_to_end(key)
-            self._drift_streaks.pop(key, None)
-            while len(self._buckets) > self._max_owners:
-                self._buckets.popitem(last=False)
-        return True
+        return self._commit_bucket(
+            owner_key,
+            bucket,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
 
     def save_to_file(self, path: str | Path, owner_key: str) -> bool:
         """Atomically persist one owner's float32 vector index to disk via temp+replace."""
@@ -455,16 +652,37 @@ class StyleVectorIndex:
             expected_binding=expected_binding,
         )
 
-    def save_to_runtime(self, runtime: Any, owner_key: str) -> bool:
+    def save_to_runtime(
+        self,
+        runtime: Any,
+        owner_key: str,
+        *,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
         """Persist one owner's float32 vector index into SQLite ``runtime_metadata``."""
         if runtime is None:
             return False
-        payload = self.serialize_owner(owner_key)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            payload = self.serialize_owner(owner_key)
         if payload is None:
             return False
         meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         with runtime.transaction() as connection:
+            with self._lock:
+                if not self._is_generation_current(
+                    owner_key,
+                    expected_generation=expected_generation,
+                    commit_guard=commit_guard,
+                ):
+                    return False
             connection.execute(
                 """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
@@ -479,12 +697,17 @@ class StyleVectorIndex:
         *,
         expected_fingerprint: str | None = None,
         expected_binding: str | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> bool:
         """Load one owner's persisted float32 vector index from SQLite ``runtime_metadata``."""
         if runtime is None:
             return False
         meta_key = STYLE_VECTOR_PERSIST_PREFIX + digest(str(owner_key))
-        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        try:
+            row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        except Exception:
+            return False
         if row is None:
             return False
         try:
@@ -496,6 +719,8 @@ class StyleVectorIndex:
             payload,
             expected_fingerprint=expected_fingerprint,
             expected_binding=expected_binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
         )
 
     def has_index(self, owner_key: str, *, expected_fingerprint: str | None = None) -> bool:
@@ -519,6 +744,8 @@ class StyleVectorIndex:
         vectors: Sequence[Sequence[float]],
         *,
         binding: str = "",
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
     ) -> str:
         """Atomically store precomputed normalized rule vectors for ``owner_key``."""
         filtered = [rule for rule in rules if rule.signal_id and rule.index_text]
@@ -526,7 +753,18 @@ class StyleVectorIndex:
             raise ValueError("rules and vectors length mismatch")
         fp = rules_version_fingerprint(filtered, binding=binding)
         if not filtered:
-            self.invalidate(owner_key)
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
             return fp
         unit_vecs = [_coerce_unit_vector(vec) for vec in vectors]
         dim = len(unit_vecs[0])
@@ -538,24 +776,94 @@ class StyleVectorIndex:
         else:
             step = max(1, (len(filtered) - 1) // (DRIFT_PROBE_COUNT - 1))
             probe_indices = [min(len(filtered) - 1, idx * step) for idx in range(DRIFT_PROBE_COUNT)]
+        built_matrix = _build_matrix(unit_vecs)
+        cluster_ids, centroids = _compute_spherical_centroids(built_matrix, len(filtered), dim)
         bucket = _OwnerVectorBucket(
             fingerprint=fp,
             binding=str(binding or ""),
             signal_ids=tuple(rule.signal_id for rule in filtered),
             run_ids=tuple(rule.run_id for rule in filtered),
             dimension=dim,
-            matrix=_build_matrix(unit_vecs),
+            matrix=built_matrix,
             probe_texts=tuple(filtered[idx].index_text for idx in probe_indices),
             probe_vectors=tuple(unit_vecs[idx] for idx in probe_indices),
+            cluster_ids=cluster_ids,
+            centroids=centroids,
         )
-        key = str(owner_key)
-        with self._lock:
-            self._buckets[key] = bucket
-            self._buckets.move_to_end(key)
-            self._drift_streaks.pop(key, None)
-            while len(self._buckets) > self._max_owners:
-                self._buckets.popitem(last=False)
+        self._commit_bucket(
+            owner_key,
+            bucket,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
         return fp
+
+    def try_load_cached(
+        self,
+        owner_key: str,
+        rules: Sequence[StyleRuleDescriptor],
+        *,
+        gateway: Any,
+        provider_id: str = "",
+        runtime: Any = None,
+        now: float | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+    ) -> bool:
+        """Check in-memory cache or persisted SQLite index without network embedding calls."""
+        if gateway is None:
+            return False
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+        filtered = [
+            rule for rule in rules
+            if rule.signal_id and rule.index_text
+            and not self.is_poison_quarantined(owner_key, rule.signal_id, now=now)
+        ]
+        if not filtered:
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
+            return False
+        try:
+            binding = str(gateway.port.binding(provider_id, "embedding") or "")
+        except Exception:
+            return False
+        fp = rules_version_fingerprint(filtered, binding=binding)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            bucket = self._buckets.get(str(owner_key))
+            if bucket is not None and bucket.fingerprint == fp:
+                return True
+        if runtime is not None and self.load_from_runtime(
+            runtime,
+            owner_key,
+            expected_fingerprint=fp,
+            expected_binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        ):
+            return True
+        return False
 
     async def ensure_indexed(
         self,
@@ -566,59 +874,161 @@ class StyleVectorIndex:
         provider_id: str = "",
         runtime: Any = None,
         now: float | None = None,
+        expected_generation: tuple[int, int] | None = None,
+        commit_guard: Any = None,
+        check_runtime_cache: bool = True,
     ) -> bool:
         """Build or refresh the owner's normalized vector matrix if rules changed."""
         if gateway is None:
             return False
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
         filtered = [
             rule for rule in rules
             if rule.signal_id and rule.index_text
             and not self.is_poison_quarantined(owner_key, rule.signal_id, now=now)
         ]
         if not filtered:
-            self.invalidate(owner_key)
+            if expected_generation is None and commit_guard is None:
+                self.invalidate(owner_key)
+            else:
+                with self._lock:
+                    if self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        key = str(owner_key)
+                        self._buckets.pop(key, None)
+                        self._drift_streaks.pop(key, None)
             return False
         try:
             binding = str(gateway.port.binding(provider_id, "embedding") or "")
         except Exception:
             return False
         fp = rules_version_fingerprint(filtered, binding=binding)
-        if self.has_index(owner_key, expected_fingerprint=fp):
-            return True
-        if runtime is not None and self.load_from_runtime(
-            runtime, owner_key, expected_fingerprint=fp, expected_binding=binding,
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+            bucket = self._buckets.get(str(owner_key))
+            if bucket is not None and bucket.fingerprint == fp:
+                return True
+        if check_runtime_cache and runtime is not None and await asyncio.to_thread(
+            self.load_from_runtime,
+            runtime,
+            owner_key,
+            expected_fingerprint=fp,
+            expected_binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
         ):
             return True
         indexed_rules: list[StyleRuleDescriptor] = []
         vectors: list[tuple[float, ...]] = []
+        expected_dim: int | None = None
         for start in range(0, len(filtered), EMBED_BATCH_SIZE):
+            with self._lock:
+                if not self._is_generation_current(
+                    owner_key,
+                    expected_generation=expected_generation,
+                    commit_guard=commit_guard,
+                ):
+                    return False
             batch_rules = filtered[start : start + EMBED_BATCH_SIZE]
             batch_texts = [rule.index_text for rule in batch_rules]
             try:
                 _, batch_vectors = await gateway.embed(owner_key, batch_texts, provider_id=provider_id)
+                if len(batch_vectors) != len(batch_rules):
+                    raise ValueError("embedding_batch_length_mismatch")
+                coerced_batch = [_coerce_unit_vector(vec) for vec in batch_vectors]
+                batch_dim = expected_dim if expected_dim is not None else len(coerced_batch[0])
+                if any(len(vec) != batch_dim for vec in coerced_batch):
+                    raise ValueError("embedding_batch_dimension_mismatch")
+                expected_dim = batch_dim
                 indexed_rules.extend(batch_rules)
-                vectors.extend(batch_vectors)
+                vectors.extend(coerced_batch)
                 for rule in batch_rules:
                     self.clear_poison_state(owner_key, rule.signal_id)
             except Exception:
                 # Isolate poison items individually instead of failing the entire owner index.
                 for rule in batch_rules:
+                    with self._lock:
+                        if not self._is_generation_current(
+                            owner_key,
+                            expected_generation=expected_generation,
+                            commit_guard=commit_guard,
+                        ):
+                            return False
                     try:
                         _, single = await gateway.embed(owner_key, [rule.index_text], provider_id=provider_id)
-                        if single:
-                            indexed_rules.append(rule)
-                            vectors.append(single[0])
-                            self.clear_poison_state(owner_key, rule.signal_id)
+                        if single and len(single) == 1:
+                            coerced_one = _coerce_unit_vector(single[0])
+                            if expected_dim is not None and len(coerced_one) != expected_dim:
+                                self.record_embed_failure(owner_key, rule.signal_id, now=now)
+                            else:
+                                expected_dim = len(coerced_one)
+                                indexed_rules.append(rule)
+                                vectors.append(coerced_one)
+                                self.clear_poison_state(owner_key, rule.signal_id)
+                        else:
+                            self.record_embed_failure(owner_key, rule.signal_id, now=now)
                     except Exception:
                         self.record_embed_failure(owner_key, rule.signal_id, now=now)
         if not indexed_rules:
             return False
-        self.put_vectors(owner_key, indexed_rules, vectors, binding=binding)
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
+        self.put_vectors(
+            owner_key,
+            indexed_rules,
+            vectors,
+            binding=binding,
+            expected_generation=expected_generation,
+            commit_guard=commit_guard,
+        )
+        with self._lock:
+            if not self._is_generation_current(
+                owner_key,
+                expected_generation=expected_generation,
+                commit_guard=commit_guard,
+            ):
+                return False
         if runtime is not None:
+            saved = True
             try:
-                self.save_to_runtime(runtime, owner_key)
+                saved = bool(
+                    await asyncio.to_thread(
+                        self.save_to_runtime,
+                        runtime,
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    )
+                )
             except Exception:
-                pass
+                saved = False
+            if not saved:
+                with self._lock:
+                    if not self._is_generation_current(
+                        owner_key,
+                        expected_generation=expected_generation,
+                        commit_guard=commit_guard,
+                    ):
+                        return False
         return True
 
     @staticmethod
@@ -691,8 +1101,9 @@ class StyleVectorIndex:
         min_similarity: float = DEFAULT_STYLE_MIN_SIMILARITY,
         mmr_enabled: bool = True,
         mmr_lambda: float = DEFAULT_STYLE_MMR_LAMBDA,
+        centroid_weight: float = DEFAULT_CENTROID_SMOOTHING_WEIGHT,
     ) -> tuple[StyleVectorMatch, ...]:
-        """Rank rules by ``cosine * rotation_factor * soft_weight`` with incremental MMR diversity."""
+        """Rank rules by centroid-smoothed ``cosine * rotation_factor * soft_weight`` with MMR."""
         if query_vector is None or top_k <= 0:
             return ()
         with self._lock:
@@ -709,16 +1120,32 @@ class StyleVectorIndex:
         threshold = float(min_similarity)
         if not math.isfinite(threshold):
             threshold = DEFAULT_STYLE_MIN_SIMILARITY
+        cw = float(centroid_weight) if math.isfinite(float(centroid_weight)) else DEFAULT_CENTROID_SMOOTHING_WEIGHT
+        cw = min(0.5, max(0.0, cw))
 
         use_np = _np is not None and isinstance(bucket.matrix, _np.ndarray)
         if use_np:
             q_arr = _np.asarray(q_unit, dtype=_np.float32)
             raw_scores = bucket.matrix @ q_arr
             similarities = [float(value) for value in raw_scores.tolist()]
+            centroid_sims: list[float] | None = None
+            if cw > 0.0 and bucket.cluster_ids and isinstance(bucket.centroids, _np.ndarray) and len(bucket.centroids) > 0:
+                c_scores = (bucket.centroids @ q_arr).tolist()
+                centroid_sims = [float(c_scores[cid]) if 0 <= cid < len(c_scores) else 0.0 for cid in bucket.cluster_ids]
         else:
             similarities = [
                 sum(a * b for a, b in zip(row, q_unit))
                 for row in bucket.matrix
+            ]
+            centroid_sims = None
+            if cw > 0.0 and bucket.cluster_ids and bucket.centroids:
+                c_scores = [sum(a * b for a, b in zip(c_vec, q_unit)) for c_vec in bucket.centroids]
+                centroid_sims = [float(c_scores[cid]) if 0 <= cid < len(c_scores) else 0.0 for cid in bucket.cluster_ids]
+
+        if centroid_sims is not None and len(centroid_sims) == len(similarities):
+            similarities = [
+                ((1.0 - cw) * raw_sim + cw * c_sim)
+                for raw_sim, c_sim in zip(similarities, centroid_sims)
             ]
 
         surviving_indices: list[int] = []

@@ -355,6 +355,28 @@ class ExampleWebReaderPlugin:
 
 - **双层授权边界**：涉及私聊数据的 `WindowGrants` 依然严格默认拒绝（Fail-Closed），可通过 `register_extension(..., display_name=...)` 声明展示名；无状态实用服务的 `ServiceGrants`（持久化于 `runtime_metadata` 的 `cep.service.v1:*`）对已安装并激活的插件默认开启，管理员可在「外部插件授权」或能力面板随时一键停用/重新启用并即刻生效。
 
+## 声明式槽位配置、能力自省与热重载生命周期（CEP v2.5）
+
+CEP v2.5 在 100% 保留 CEP v1 / v2 接口的前提下，将纯领域契约沉淀到 `companion_v2/cep/`（零 `astrbot` / `astrbot_host` 依赖），并新增四项增量原语：
+
+1. **能力自省与版本协商**：调用 `api.capabilities_manifest()` 或 `api.negotiate_cep(client_versions=("cep.v2.5", "cep.v2"))` 获取宿主协议版本（`"2.5"`）、已挂载与预留配置槽位（`mounted_slots` / `reserved_slots`）以及运行时方法签名清单。
+2. **跨模块设置贡献（`register_contribution` / `unregister_contribution`）与 `CapabilityPanelRegistry` 的职责划分**：
+   - 既有 **`CapabilityPanelRegistry`（`companion.capability-panel.v1`）** 面向垂直能力页签与单能力运维面板（`understanding.*`、`models.*`、`action.capabilities`、`perception.external`），提供实时状态遥测（`get_status`）、快捷开关与受控运维动作（`actions` / `run_action`）。
+   - 新增 **`CepContributionRegistry`（`register_contribution` / `unregister_contribution`）** 面向跨功能模块的配置插槽（`laya_center`、`smart_upgrade`、`performance_tuning`、`maintenance` 及预留的 `cottage_furniture`），支持 `bool`、`enum`、`select`、`number`、`text`、`tags` 纯 JSON 字段声明与统一敏感键过滤，并在后台聚合真实扩展健康诊断（`ready` / `needs_authorization` / `error` / `incompatible`）。两者共享相同的零幽灵原则与所有权鉴权边界，旧版 `register_capability_panel` 零破坏共存。
+3. **原子热重载清理（`unregister_extension`）**：插件在 `terminate()` 中携带 `extension_token` 或 `plugin=self` 调用 `api.unregister_extension(extension_id, ...)`，可按精确 `owner_extension_id` 一次性原子清理插槽贡献、诊断记录、活动事件订阅、活动租约、主动能力、能力面板、服务提供者、上下文/网关/UI 卡片/移动端动作/媒体解析器与回滚键；绝不按字符串前缀误删其他扩展的资源。
+4. **标准化活动事件总线（`publish_activity_event` / `subscribe_activity_events` / `list_active_activities`）**：在既有 `ExtensionEventBus`（`activity.interaction`）与 `ActivityLeaseRegistry` 之上提供纯领域 `ActivityEventBus` 生命周期视图（`start` / `update` / `end` 与自动过期清理），写入与订阅均受扩展所有权及 `role_activities.read` 窗口授权约束，并在运行中事件循环内安全调度异步订阅者。
+
+### 统一决策、共享视觉缓存与角色生图代理（CEP v2.5 能力代理）
+
+第三方扩展可以通过 `extension_api` 直接复用宿主已配置的决策模型池、共享视觉转述缓存与角色一致生图路由，无需重复配置 API 密钥或读写宿主数据库。全部公开方法均严格遵守 **纯 JSON 兼容 `dict` 契约** 与 **Fail-Closed 授权边界**（AstrBot Star 插件需在「陪伴小屋 → 外部插件授权」获得窗口级 `WindowGrants` 人工授权；非 Star 扩展需具备显式宿主授权范围）：
+
+| 能力标识 (`capability`) | 公开方法（均返回纯 JSON 兼容 `dict`） | 核心输入与返回契约 |
+|---|---|---|
+| `decision.infer` | `await api.decision_infer(extension_id, extension_token, request, ...)` | 复用宿主 Laya / JEV / GD2 决策模型池（含自适应超时、按泳道熔断与 HTTP 413 渐进压缩重试）。`request` 包含 `head_id`、`prompt`/`system_prompt`、可选 `json_schema`、`timeout_seconds`（1–180s）、`lane`、`image_resolution` 与可选 `images`（最多 8 张，**仅允许有界内联 base64 `image/*` 光栅图**，单张 `<= 6 MiB`、总计 `<= 16 MiB`、像素 `<= 16 MP`，严禁传入 `http(s)://`/`file://` URL 或非图片块）。返回 `{schema_version, ok, parsed_json, raw_text, provider_used, latency_ms, degraded, error_code, error_detail, head_id}`。 |
+| `media.vision.read` | `await api.lookup_vision_caption(extension_id, extension_token, request, ...)` | 按 `image_sha256`（或 `sha256`）/ `md5` / `message_id` 查询当前授权窗口内的共享视觉转述缓存与 `vision.caption.lookup` 协同响应（多图合写轮次不污染单图 `sha256` 键）。返回 `{schema_version, hit, caption, tags, asset_id, cached_at, source_model, sha256, md5, dhash64, thumb_path, caption_status, error_code, error_detail}`。 |
+| `media.vision.write` | `await api.publish_vision_caption(extension_id, extension_token, payload, ...)` | 向当前授权窗口写入共享视觉转述并广播 `vision.caption.ready`（仅投递给同窗口且已获 `media.vision.read` 授权的已验证订阅者）。同范围 `overwrite=False` 去重命中时，仅对同时拥有 `media.vision.read` 权限的调用方返回已有 `result`。返回 `{ok, schema_version, deduped, deduplicated, stored, ...}`。 |
+| `image.generate`（兼容别名 `media.image.generate`） | `await api.generate_role_image(extension_id, extension_token, request, ...)`<br>`api.list_image_routes(extension_id, extension_token, ...)` | 统一挂载宿主当前角色的 `base_identity` + `daily_outfit` 参考图与最多 8 张 `extra_references`，支持 `preferred_route`（`"auto"` / `"nai"` / `"official"` / 显式路由 ID）。`generate_role_image` 返回 `{schema_version, ok, image_path, route_used, refs_attached, error_code, artifact_id, status, model, retryable, error_detail}`（调用方随后可凭 `artifacts.read` 调用 `read_extension_artifact` 读取字节）；`list_image_routes` 返回 `{ok, schema_version, routes, default_route}`。 |
+
 ## 版本兼容与发布
 
 - 将 API 版本检查作为启动时能力探测。遇到未知版本时不要猜测字段或回退到内部实现。

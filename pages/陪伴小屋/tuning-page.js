@@ -26,10 +26,17 @@ window.CompanionTuningPage = (() => {
   }
 
   let highlightTimer = null;
+  let cancelDeferredSlotRender = null;
   function clearHighlightTimer() {
     if (highlightTimer) {
       clearTimeout(highlightTimer);
       highlightTimer = null;
+    }
+  }
+  function clearDeferredSlotRender() {
+    if (typeof cancelDeferredSlotRender === "function") {
+      try { cancelDeferredSlotRender(); } catch {}
+      cancelDeferredSlotRender = null;
     }
   }
   function prefersReducedMotion() {
@@ -53,10 +60,14 @@ window.CompanionTuningPage = (() => {
     highlightTimer?.unref?.();
   }
 
-  function live(ticket) { return ticket === version && root?.isConnected; }
+  function live(ticket) { return ticket === version && root && root.isConnected !== false; }
   function stop() {
     version += 1;
     clearHighlightTimer();
+    clearDeferredSlotRender();
+    if (root && typeof window !== "undefined") {
+      window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
+    }
     if (listenerAbort) {
       try { listenerAbort.abort(); } catch {}
       listenerAbort = null;
@@ -103,6 +114,31 @@ window.CompanionTuningPage = (() => {
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     throw Object.assign(new Error("bridge_unavailable"), {code: "bridge_unavailable", detail: ""});
+  }
+
+  async function cepTuningSlotApi(method, route, payload, reqOpts) {
+    const product = typeof window !== "undefined" ? window.CompanionProduct : null;
+    if (product && typeof product.request === "function") {
+      if (typeof product.hosted !== "function" || product.hosted()) {
+        return product.request(method, route, payload, reqOpts);
+      }
+    }
+    bridge = bridge || await getBridge();
+    let timer;
+    try {
+      const call = String(method || "GET").toUpperCase() === "GET"
+        ? (payload && Object.keys(payload).length ? bridge.apiGet(route, payload) : bridge.apiGet(route))
+        : bridge.apiPost(route, payload);
+      return await Promise.race([
+        call,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function call(method, body) {
@@ -236,11 +272,23 @@ window.CompanionTuningPage = (() => {
     ].filter(Boolean).join(" ");
 
     let control = "";
-    if (spec.kind === "enum") {
-      control = `<div class="tuning-enum-group" role="radiogroup" aria-label="${text(spec.label)}">${
-        (spec.options || []).map(opt => {
+    if (spec.kind === "bool") {
+      const checked = Boolean(displayValue);
+      const baseChecked = Boolean(baseline[spec.key]);
+      control = `<div class="tuning-bool-control${checked ? " is-on" : ""}" data-tuning-bool-wrap="${text(spec.key)}">
+        <div class="tuning-bool-status">
+          <span class="tuning-bool-state" data-tuning-bool-state="${text(spec.key)}">${checked ? "已开启" : "已关闭"}</span>
+          <span class="tuning-field-baseline">档位默认：${baseChecked ? "开启" : "关闭"}</span>
+        </div>
+        <button type="button" class="switch tuning-bool-switch" role="switch" aria-checked="${checked}" aria-label="${text(spec.label)}" data-tuning-bool-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}"${state.busy ? " disabled" : ""}></button>
+      </div>`;
+    } else if (spec.kind === "enum") {
+      const options = spec.options || [];
+      const stacked = options.length > 2;
+      control = `<div class="tuning-enum-group${stacked ? " is-stacked" : ""}" role="radiogroup" aria-label="${text(spec.label)}">${
+        options.map(opt => {
           const active = String(displayValue) === String(opt.value);
-          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
+          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
         }).join("")
       }</div>`;
     } else {
@@ -281,6 +329,8 @@ window.CompanionTuningPage = (() => {
 
   function render() {
     if (!root) return;
+    clearDeferredSlotRender();
+    window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
     if (state.loading) {
       root.innerHTML = `<div class="tuning-loading" role="status">正在识别本机硬件与性能策略…</div>`;
       return;
@@ -384,6 +434,13 @@ window.CompanionTuningPage = (() => {
             <span class="tuning-hw-pill">可用内存 <strong>${text(memText)}</strong>${hw.cgroup_limited ? "（容器限额）" : ""}</span>
             <span class="tuning-hw-pill">处理器 <strong>${text(hw.cpu_count ?? "—")} 核</strong></span>
             <span class="tuning-hw-pill">当前查库通道 <strong>${text(data.runtime?.reader_pool_size ?? effective.reader_pool_size ?? "—")}</strong></span>
+            ${(() => {
+              const wal = data.wal_diagnostic || data.runtime?.wal_diagnostic;
+              if (!wal || !wal.effective_mode) return "";
+              const label = wal.badge || (wal.fallback_triggered ? "已自动降级 DELETE" : String(wal.effective_mode));
+              const tip = wal.reason ? ` title="${text(wal.reason)}"` : "";
+              return `<span class="tuning-hw-pill" data-tuning-wal-badge${tip}>存储日志 <strong>${text(label)}</strong></span>`;
+            })()}
           </div>
         </div>
         ${clampBanner}
@@ -429,6 +486,8 @@ window.CompanionTuningPage = (() => {
 
       ${messageHtml}
 
+      <div class="cep-contrib-slot-host" data-cep-contrib-slot="performance_tuning" hidden></div>
+
       <div class="tuning-shortcuts-grid">
         <section class="tuning-shortcut-card" data-tuning-lite-card>
           <div class="tuning-shortcut-head">
@@ -457,6 +516,13 @@ window.CompanionTuningPage = (() => {
         </section>
       </div>
     </div>`;
+
+    const cepTuningHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]');
+    if (cepTuningHost && typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.mountSlot === "function") {
+      void window.CompanionCepSlotRenderer.mountSlot(cepTuningHost, "performance_tuning", {
+        api: cepTuningSlotApi,
+      });
+    }
   }
 
   function applyServerData(result) {
@@ -466,9 +532,27 @@ window.CompanionTuningPage = (() => {
     state.pendingSwitchProfile = null;
   }
 
+  function renderWhenSlotIdle(ticket = version, onAfterRender = null) {
+    if (!live(ticket)) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]') || null;
+    if (slotHost && slotRenderer && typeof slotRenderer.isSlotBusy === "function" && typeof slotRenderer.whenSlotIdle === "function" && slotRenderer.isSlotBusy(slotHost)) {
+      clearDeferredSlotRender();
+      cancelDeferredSlotRender = slotRenderer.whenSlotIdle(slotHost, () => {
+        cancelDeferredSlotRender = null;
+        if (live(ticket)) {
+          renderWhenSlotIdle(ticket, onAfterRender);
+        }
+      });
+      return;
+    }
+    render();
+    if (typeof onAfterRender === "function") onAfterRender();
+  }
+
   async function load(ticket = version) {
     state.loading = true;
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("GET");
       if (!live(ticket)) return;
@@ -488,16 +572,17 @@ window.CompanionTuningPage = (() => {
         ? "请从 AstrBot 管理界面登录后查看性能调优。"
         : "性能调优数据读取失败，请检查管理界面连接后重试。";
     }
-    render();
-    if (!state.error && state.highlightField) {
-      scrollToHighlightedField();
-    }
+    renderWhenSlotIdle(ticket, () => {
+      if (!state.error && state.highlightField) {
+        scrollToHighlightedField();
+      }
+    });
   }
 
   async function save(payload, successMessage, ticket = version) {
     state.busy = true;
     state.message = "";
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("POST", payload);
       if (!live(ticket)) return;
@@ -522,7 +607,7 @@ window.CompanionTuningPage = (() => {
       if (code && !state.message.includes(code)) state.message += `（${code}）`;
     }
     state.busy = false;
-    render();
+    renderWhenSlotIdle(ticket);
   }
 
   function scrollToHighlightedField() {
@@ -575,17 +660,35 @@ window.CompanionTuningPage = (() => {
     let touched = false;
     const validKey = normalizeFieldKey(changedKey);
     if (validKey) {
-      if (sourceType === "range" || (commit && sourceType !== "enum")) {
+      if (sourceType === "range" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const numberEl = root.querySelector(`[data-tuning-number="${validKey}"]`);
         if (numberEl) {
           numberEl.value = String(value);
           touched = true;
         }
       }
-      if (sourceType === "number" || (commit && sourceType !== "enum")) {
+      if (sourceType === "number" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const rangeEl = root.querySelector(`[data-tuning-range="${validKey}"]`);
         if (rangeEl) {
           rangeEl.value = String(value);
+          touched = true;
+        }
+      }
+      if (sourceType === "bool") {
+        const checked = Boolean(value);
+        const switchEl = root.querySelector(`[data-tuning-bool-key="${validKey}"]`);
+        if (switchEl?.setAttribute) {
+          switchEl.setAttribute("aria-checked", String(checked));
+          touched = true;
+        }
+        const wrapEl = root.querySelector(`[data-tuning-bool-wrap="${validKey}"]`);
+        if (wrapEl?.classList?.toggle) {
+          wrapEl.classList.toggle("is-on", checked);
+          touched = true;
+        }
+        const stateEl = root.querySelector(`[data-tuning-bool-state="${validKey}"]`);
+        if (stateEl) {
+          stateEl.textContent = checked ? "已开启" : "已关闭";
           touched = true;
         }
       }
@@ -785,6 +888,18 @@ window.CompanionTuningPage = (() => {
         if (!syncAdvancedPanelOpen()) render();
         return;
       }
+      const boolKey = button.getAttribute?.("data-tuning-bool-key");
+      if (boolKey) {
+        const base = baselineFor(state.draftProfile);
+        const currentVal = Object.prototype.hasOwnProperty.call(state.draftOverrides, boolKey)
+          ? Boolean(state.draftOverrides[boolKey])
+          : Boolean(base[boolKey]);
+        const nextVal = !currentVal;
+        if (Boolean(base[boolKey]) === nextVal) delete state.draftOverrides[boolKey];
+        else state.draftOverrides[boolKey] = nextVal;
+        if (!syncDraftIndicators(boolKey, nextVal, "bool", {commit: true})) render();
+        return;
+      }
       const enumKey = button.getAttribute?.("data-tuning-enum-key");
       if (enumKey) {
         const enumVal = button.getAttribute("data-tuning-enum-val");
@@ -799,7 +914,7 @@ window.CompanionTuningPage = (() => {
         delete state.draftOverrides[resetKey];
         const spec = (state.data?.fields || []).find(item => item.key === resetKey);
         const baseVal = baselineFor(state.draftProfile)[resetKey];
-        const srcType = spec?.kind === "enum" ? "enum" : "number";
+        const srcType = spec?.kind === "enum" ? "enum" : spec?.kind === "bool" ? "bool" : "number";
         if (baseVal === undefined || !syncDraftIndicators(resetKey, baseVal, srcType, {commit: true})) {
           render();
         }
@@ -818,6 +933,7 @@ window.CompanionTuningPage = (() => {
         return;
       }
       if (button.hasAttribute("data-tuning-reload")) {
+        window.CompanionCepSlotRenderer?.invalidateCache?.("performance_tuning");
         load(ticket);
         return;
       }

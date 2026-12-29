@@ -49,11 +49,21 @@ def _format_container_validation_error(error: TaskError, *, max_duration_s: floa
     if error.code == "host_video_external_reference":
         return "视频容器包含外部引用，已拒绝处理。"
     if error.code == "host_video_limit":
-        return f"视频时长超过上限（{int(max_duration_s)} 秒）或容器预算受限。"
+        detail = str(error or "")
+        lowered = detail.lower()
+        if "duration" in lowered or "时长" in detail:
+            return f"视频时长超过上限（{int(max_duration_s)} 秒）。"
+        if "resolution" in lowered or "分辨率" in detail:
+            return "视频分辨率超过支持上限（4096 像素）。"
+        if any(token in lowered for token in ("frame", "pixel", "sample", "table", "decode")):
+            return "视频帧数或像素预算超出处理上限。"
+        if any(token in detail for token in ("体积", "字节", "大小")):
+            return detail
+        return "视频超出处理预算限制。"
     if error.code == "host_video_format_unsupported":
         return "视频容器格式不受支持。"
     if error.code == "host_video_invalid":
-        return "视频容器结构异常或损坏。"
+        return "视频容器结构异常或损坏，无法完成校验。"
     return sanitize_video_error(error)
 
 
@@ -70,6 +80,7 @@ class VideoAnalysisOutcome:
     mime_type: str = "video/mp4"
     compressed: bool = False
     truncated: bool = False
+    error_code: str = ""
 
 
 class VideoFusionService:
@@ -196,11 +207,13 @@ class VideoFusionService:
                 return VideoAnalysisOutcome(
                     status="rejected",
                     error_reason=str(error),
+                    error_code=error.code,
                 )
             return VideoAnalysisOutcome(
                 status="failed",
                 error_reason=str(error),
                 prepared_bytes=raw_bytes,
+                error_code=error.code,
             )
 
         if not routes:
@@ -229,6 +242,7 @@ class VideoFusionService:
                 return VideoAnalysisOutcome(
                     status="rejected",
                     error_reason=_format_container_validation_error(error, max_duration_s=max_duration_s),
+                    error_code=error.code,
                 )
 
         budget = (
@@ -278,6 +292,7 @@ class VideoFusionService:
                     return VideoAnalysisOutcome(
                         status="rejected",
                         error_reason=_format_container_validation_error(error, max_duration_s=max_duration_s),
+                        error_code=error.code,
                     )
                 provider_label = str(getattr(provider, "provider_config", {}).get("id") or model or "route")
                 errors.append(f"{provider_label}: {sanitize_video_error(error)}")

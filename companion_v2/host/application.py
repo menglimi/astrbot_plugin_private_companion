@@ -150,6 +150,8 @@ from companion_v2.system_prompts.configuration import (
     RoleSystemPromptConfigurationOwner, configuration_fields as system_prompt_configuration_fields)
 from companion_v2.relationships.private_access import (PrivateAccessSettings,
     configuration_fields as private_access_configuration_fields)
+from companion_v2.relationships.group_access import (GroupAccessConfigurationOwner, GroupAccessSettings,
+    configuration_fields as group_access_configuration_fields)
 from companion_v2.relationships.private_notice import PrivateAccessGate, PrivateRefusalNotice
 from companion_v2.library.service import ReadingArchiveService
 from companion_v2.role_work.journal.triggers import JournalTriggers
@@ -221,6 +223,7 @@ from companion_v2.host.tick_offload import (
     uses_default_method,
 )
 from companion_v2.proactive.cache_sharing import ForegroundPrefixCache
+from companion_v2.proactive.reactive_continuation import ReactivePrefixStore
 from companion_v2.proactive.configuration import ContactConfigurationOwner, GROUP as CONTACT_GROUP, with_contact_fields
 from companion_v2.proactive.rhythm_configuration import migrate_legacy_intensity
 from companion_v2.proactive.service import ProactiveContacts
@@ -355,6 +358,7 @@ class CompanionApplication:
             *qzone_configuration_fields(),
             *phone_configuration_fields(),
             *private_access_configuration_fields(),
+            *group_access_configuration_fields(),
             *relay_configuration_fields(),
             *system_prompt_configuration_fields(),
             *(field for owner in capability_owners for field in owner.fields),
@@ -380,6 +384,7 @@ class CompanionApplication:
                     ScreenConfigurationOwner(runtime), RecallConfigurationOwner(runtime),
                     WebUnderstandingConfigurationOwner(runtime),
                     RelayConfigurationOwner(runtime),
+                    GroupAccessConfigurationOwner(runtime),
                     LibraryConfigurationOwner(runtime),
                     reference_configuration_owner,
                     WardrobeConfigurationOwner(runtime),
@@ -413,6 +418,8 @@ class CompanionApplication:
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
         self.foreground_prefix_cache = ForegroundPrefixCache(runtime)
         self.proactive.foreground_prefix_cache = self.foreground_prefix_cache
+        self.reactive_prefix_store = ReactivePrefixStore(runtime)
+        self.proactive.reactive_prefix_store = self.reactive_prefix_store
         self.soul_profiles = PersonaSoulProfileStore(runtime)
         self.proactive.soul_profiles = self.soul_profiles
         self.memory_push = memory_push
@@ -488,6 +495,7 @@ class CompanionApplication:
         # 私聊用户权限：默认值来自配置；权限本身仍只看 grant。
         # 拒绝的判定在核心，**发送在宿主层**（那里才有平台客户端，也才覆盖得了陌生号）。
         self.private_access_settings = PrivateAccessSettings(self.configuration)
+        self.group_access_settings = GroupAccessSettings(self.configuration)
         self.private_notice = PrivateRefusalNotice(runtime, self.tasks, settings=self.private_access_settings)
         self.private_access_gate = PrivateAccessGate(self.tasks, self.private_notice)
         self.agenda_background = AgendaBackground(self.agenda, self.tasks, self.outbound, policy=agenda_policy, calendar=self.calendar)
@@ -668,17 +676,26 @@ class CompanionApplication:
         self.diagnostics.register_capability_probe(QZONE_EXTENSION, qzone_capability_probe(self))
         if external is not None:
             external.attach(self.messages)
-            if {"game.tictactoe.move", "game.gomoku.move", "game.pig_dice.roll",
-                    "game.pig_dice.hold", "game.blackjack.create", "game.blackjack.hit",
-                    "game.blackjack.stand", "game.xiangqi.create",
-                    "game.xiangqi.move"} & external.actions:
-                self.memory.attach_game(external, require_running=self.require_running)
         self.tools = LocalRoleTools(self.messages, diagnostics=self.diagnostics, external=external, memory=self.memory,
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,
                                    web_search_factory=search_port_factory,
                                    configuration=self.configuration)
+        from companion_v2.conversation.media.vision_cache import GroupVisionCacheService
+        from companion_v2.storage.tuning_config import (
+            active_group_vision_max_concurrency,
+            active_group_vision_thumb_cache_mb,
+        )
+        _group_part = getattr(self.tools, "group_participation", None)
+        _lurking_buf = getattr(getattr(_group_part, "admission", None), "lurking_buffer", None)
+        self.vision_cache = GroupVisionCacheService(
+            runtime,
+            max_concurrency=active_group_vision_max_concurrency(),
+            thumb_cache_mb=active_group_vision_thumb_cache_mb(),
+            lurking_buffer=_lurking_buf,
+            now_fn=self.now,
+        )
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
@@ -767,6 +784,19 @@ class CompanionApplication:
         if failures is not None:
             cleared["image_narration_failures"] = len(failures)
             failures.clear()
+        window_captions = getattr(narration, "window_captions", None)
+        if window_captions is not None:
+            wc_lock = getattr(narration, "_window_captions_lock", None)
+            if wc_lock is not None:
+                with wc_lock:
+                    cleared["image_narration_window_captions"] = len(window_captions)
+                    window_captions.clear()
+            else:
+                cleared["image_narration_window_captions"] = len(window_captions)
+                window_captions.clear()
+        clear_vision = getattr(self, "clear_extension_vision_cache", None)
+        if callable(clear_vision):
+            cleared["cep_vision_captions"] = clear_vision()
         reports = getattr(getattr(self, "diagnostics", None), "_reports", None)
         if isinstance(reports, dict):
             cleared["diagnostics"] = len(reports)
@@ -991,6 +1021,17 @@ class CompanionApplication:
     def platform_recall(self, notice):
         self.require_running()
         result = require(self.messages.recalls.accept(notice))
+        participation = getattr(self.tools, "group_participation", None)
+        if participation is not None:
+            try:
+                participation.admission.withdraw_observation(notice)
+            except Exception:
+                pass
+        if getattr(self, "vision_cache", None) is not None:
+            try:
+                self.vision_cache.withdraw_message(notice)
+            except Exception:
+                pass
         if self.presence is not None and result.get("cancelled", 0):
             self.presence.stop_native_scope(
                 notice.platform, notice.account_id, notice.kind, notice.native_scope_id)
@@ -1021,16 +1062,27 @@ class CompanionApplication:
                 window,
                 reset_at=str(result.get("reset_at") or ""),
             )
+        if getattr(self, "reactive_prefix_store", None) is not None:
+            self.reactive_prefix_store.invalidate_window(
+                window,
+                reset_at=str(result.get("reset_at") or ""),
+            )
         batches = set(result["batches"])
         for work, worker in tuple(self._workers.values()):
             if work.batch_id in batches:
                 worker.cancel()
         participation = getattr(self.tools, "group_participation", None)
+        reset_at = str(result.get("reset_at") or "")
         if participation is not None:
             if not result["replayed"]:
-                participation.admission.reset_window(window)
+                participation.admission.reset_window(window, reset_at=reset_at)
             for batch_id in batches:
                 participation._frozen_turns.pop(batch_id, None)
+        if not result["replayed"] and getattr(self, "vision_cache", None) is not None:
+            try:
+                self.vision_cache.reset_window(window, reset_at=reset_at)
+            except Exception:
+                pass
         if self.state == "running":
             for batch_id in batches:
                 for task_id in self.flow._batch_tasks(batch_id):
@@ -1707,22 +1759,6 @@ class CompanionApplication:
                 return
             await self._run_in_thread(self.memory.activity.advance_bound, windows)
 
-        def stage_bound_game() -> StagedOffload:
-            if self.memory.game is None:
-                return StagedOffload("skip")
-            windows = tuple(self.state_maintenance.bindings.values())
-            if not self.memory.game.has_due_bindings(windows):
-                return StagedOffload("skip")
-            return StagedOffload("offload", scan=lambda: self.memory.game.advance_bound(windows))
-
-        async def bound_game() -> None:
-            if self.memory.game is None:
-                return
-            windows = tuple(self.state_maintenance.bindings.values())
-            if not self.memory.game.has_due_bindings(windows):
-                return
-            await self._run_in_thread(self.memory.game.advance_bound, windows)
-
         def stage_reflection() -> StagedOffload | None:
             tools = self.messages.tools
             participation = getattr(tools, "group_participation", None) if tools is not None else None
@@ -1839,7 +1875,6 @@ class CompanionApplication:
             TickUnit("state-maintenance", lambda: advance_state_maintenance_async(self.state_maintenance),
                      stage=lambda: stage_state_maintenance(self.state_maintenance)),
             TickUnit("memory-activity", bound_activity, stage=stage_bound_activity),
-            TickUnit("memory-game", bound_game, stage=stage_bound_game),
             TickUnit("calendar-planning", lambda: advance_calendar_planning_async(self.calendar_planning),
                      stage=lambda: stage_calendar_planning(self.calendar_planning)),
             TickUnit("daily-outfit", lambda: advance_daily_outfit_async(self.daily_outfit),
@@ -2223,6 +2258,8 @@ class CompanionApplication:
             await self.image_review_service.close()
             await self.context_image_caption.close()
             await self.image_narration.close()
+            if getattr(self, "vision_cache", None) is not None:
+                await self.vision_cache.close()
             await self.video_narration.close()
             await self.screen_interpretation.close()
             await self.screen_peek.close()
@@ -2242,6 +2279,8 @@ class CompanionApplication:
             await self.contact_schedule.close()
             if getattr(self, "foreground_prefix_cache", None) is not None:
                 await self.foreground_prefix_cache.close()
+            if getattr(self, "reactive_prefix_store", None) is not None:
+                await self.reactive_prefix_store.close()
             if self._image_migration_task is not None and not self._image_migration_task.done():
                 self._image_migration_task.cancel()
                 await asyncio.gather(self._image_migration_task, return_exceptions=True)

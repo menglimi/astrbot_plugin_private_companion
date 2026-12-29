@@ -63,7 +63,7 @@ class PerformanceTuningConfigTests(unittest.TestCase):
 
     def test_all_five_profiles_resolve_cleanly(self):
         self.assertEqual(PROFILE_IDS, ("auto", "eco", "balanced", "turbo", "compat"))
-        self.assertEqual(len(TUNING_FIELDS), 11)
+        self.assertEqual(len(TUNING_FIELDS), 23)
 
         eco = resolve_performance_plan({"profile": "eco"}, total_memory_bytes=4 * GIB, cpu_count=4, is_32bit=False)
         self.assertEqual(eco.resolved_profile, "eco")
@@ -478,7 +478,8 @@ class TuningWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(initial["data"]["profile"], "auto")
         self.assertNotIn("lite_page", initial["data"])
         self.assertEqual(len(initial["data"]["profiles"]), 5)
-        self.assertEqual(len(initial["data"]["fields"]), 11)
+        self.assertEqual(len(initial["data"]["groups"]), 4)
+        self.assertEqual(len(initial["data"]["fields"]), len(TUNING_FIELDS))
 
         # Save compat with sparse override + redundant baseline value stripped automatically.
         saved = await self._post({

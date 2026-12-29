@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import inspect
+import json
 import logging
 from time import perf_counter
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ from companion_v2.conversation.passive_cadence import (
     POSTURES,
     PassiveCadenceSettings,
     build_llm_posture_prompt,
+    build_same_target_antirepeat_cue,
     compose_cadence_cue,
     detect_passive_cadence_streaks,
     parse_llm_posture_response,
@@ -43,6 +45,7 @@ from companion_v2.conversation.passive_cadence import (
 from companion_v2.conversation.reply_settings import GROUP as REPLY_SETTINGS_GROUP
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, digest, require, stamp
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import ModelEnvelope
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
@@ -153,15 +156,34 @@ def _turns_from_request_contexts(req: Any) -> tuple[tuple[str, ...], tuple[str, 
     contexts = getattr(req, "contexts", None)
     if not isinstance(contexts, (list, tuple)):
         return (), (), []
+    from companion_v2.proactive.cache_sharing import is_begin_dialogs_boundary_message
+
     items: list[dict[str, str]] = []
-    for message in contexts[-24:]:
+    start_idx = max(0, len(contexts) - 24)
+    for idx in range(start_idx, len(contexts)):
+        message = contexts[idx]
+        prev_message = contexts[idx - 1] if idx > 0 else None
         if isinstance(message, Mapping):
+            if (
+                message.get("_no_save")
+                or message.get("_is_begin_dialog")
+                or message.get("_turn_continuation")
+            ):
+                continue
             role = message.get("role")
             raw_content = message.get("content")
         else:
+            if (
+                getattr(message, "_no_save", False)
+                or getattr(message, "_is_begin_dialog", False)
+                or getattr(message, "_turn_continuation", False)
+            ):
+                continue
             role = getattr(message, "role", None)
             raw_content = getattr(message, "content", None)
         if role not in ("user", "assistant"):
+            continue
+        if is_begin_dialogs_boundary_message(message, prev_message=prev_message):
             continue
         text = _extract_part_text(raw_content)
         if text.strip():
@@ -499,6 +521,12 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         LLM_POSTURE_SYSTEM_PROMPT,
         context.role_binding,
         output_format="role_expression_review",
+        response_schema_json=json.dumps({
+            "type": "object",
+            "required": ["posture"],
+            "additionalProperties": False,
+            "properties": {"posture": {"type": "string", "enum": sorted(POSTURES)}},
+        }),
     )
     live_fence = build_live_aux_fence(
         runtime=getattr(application, "runtime", None),
@@ -779,6 +807,34 @@ async def prefetch_core_reply_passive_cadence_io(
     }
 
 
+def _apply_same_target_antirepeat_note(
+    event: Any,
+    prepared: Mapping[str, Any],
+    notes: dict[str, Any],
+    event_id: Any,
+) -> None:
+    """Apply Zone C same-target anti-repeat cue without mutating state during read-only prefetch."""
+    pres_map = prepared.get("presentation_settings")
+    outbound_map = prepared.get("outbound_settings")
+    antirepeat_on = bool(
+        (isinstance(pres_map, Mapping) and pres_map.get("same_target_antirepeat_enabled") is True)
+        or (isinstance(outbound_map, Mapping) and outbound_map.get("same_target_antirepeat_enabled") is True)
+    )
+    if antirepeat_on and event_id:
+        from .core_reply_outbound import _group_scroll_key, same_target_reply_tracker
+
+        scope_id_key = _group_scroll_key(event, prepared) or str(getattr(event, "unified_msg_origin", "") or "")
+        prev_for_target = same_target_reply_tracker().lookup(scope_id_key, str(event_id))
+        if prev_for_target:
+            notes["same_target_antirepeat"] = build_same_target_antirepeat_cue(
+                prev_for_target, target_message_id=str(event_id),
+            )
+        else:
+            notes["same_target_antirepeat"] = ""
+    else:
+        notes.pop("same_target_antirepeat", None)
+
+
 async def prepare_core_reply_passive_cadence(
     event: Any,
     req: Any = None,
@@ -819,6 +875,9 @@ async def prepare_core_reply_passive_cadence(
         return cached
 
     if isinstance(prefetched, dict):
+        native_pf = prepared.get("native_input")
+        event_id_pf = prepared.get("event_id") or getattr(native_pf, "event_id", None)
+        _apply_same_target_antirepeat_note(event, prepared, notes, event_id_pf)
         result = prefetched
         cue = result.get("cue")
         notes["passive_cadence"] = str(cue or "")
@@ -836,6 +895,7 @@ async def prepare_core_reply_passive_cadence(
     group_admission = prepared.get("group_admission") or {}
     if prepared.get("channel") == "group" and group_admission.get("reason") == "repeat":
         notes["passive_cadence"] = ""
+        notes.pop("same_target_antirepeat", None)
         result = {
             "status": "skipped", "reason": "group_repeat",
             "triggered": False, "cue": None, "engine": "auto_jev",
@@ -852,6 +912,7 @@ async def prepare_core_reply_passive_cadence(
         at = now() if callable(now) else datetime.now(timezone.utc)
     channel = "group" if prepared.get("channel") == "group" else "private"
     event_id = prepared.get("event_id") or getattr(native, "event_id", None)
+    _apply_same_target_antirepeat_note(event, prepared, notes, event_id)
     current_user_text = _resolve_current_user_text(event, prepared, req)
 
     def _load_sync():

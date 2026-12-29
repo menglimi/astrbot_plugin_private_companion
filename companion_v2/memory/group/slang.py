@@ -10,8 +10,8 @@ import time
 import unicodedata
 
 from companion_v2.execution.models import TaskContext, TaskError, digest
-from companion_v2.foundation.refs import ScopeKind
-from .access import owner_key
+from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from .access import group_owner_key, owner_key
 
 logger = logging.getLogger(__name__)
 
@@ -519,6 +519,125 @@ class GroupSlang:
         return {"items": [], "mode": "exact_term", "embedded": 0, "ranking": "exact_term_first",
                 "eligible": 0, "complete": True, "fallback_reason": reason}
 
+    def _known_group_scopes(self, context) -> list[ScopeRef]:
+        """Discover known group scopes for the same installation/bot/role (wildcard & session lookup)."""
+        runtime = getattr(self.memory, "runtime", None)
+        if runtime is None or context is None:
+            return []
+        scope = context.scope
+        role = context.role_binding.role
+        found: list[ScopeRef] = []
+        seen: set[tuple[str, str, str]] = set()
+        try:
+            from companion_v2.conversation.scope_family import _windows
+
+            filter_sql = """json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                AND json_extract(context_json, '$.role_binding.scope.account_id') = ?
+                AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                AND json_extract(context_json, '$.audience.scope.kind') = 'group'"""
+            params = (scope.installation_id, scope.bot_id, scope.account_id, role.subject_id)
+            for candidate in _windows(runtime, filter_sql, params):
+                c_scope = candidate.scope
+                if c_scope.kind is not ScopeKind.GROUP:
+                    continue
+                k = (c_scope.platform, c_scope.native_scope_id, c_scope.session_id)
+                if k not in seen:
+                    seen.add(k)
+                    found.append(c_scope)
+        except Exception:
+            pass
+        return found
+
+    def shared_peer_group_ids(self, context) -> tuple[str, ...]:
+        """Return peer group native_scope_ids sharing slang via unified SharingGroup."""
+        return tuple(dict.fromkeys(peer_id for _plat, peer_id in self._shared_peer_group_pairs(context)))
+
+    def _shared_peer_group_pairs(self, context) -> tuple[tuple[str, str], ...]:
+        """Return ``(platform, group_native_scope_id)`` peers sharing ``slang``."""
+        runtime = getattr(self.memory, "runtime", None)
+        if runtime is None or context is None or getattr(context.scope, "kind", None) is not ScopeKind.GROUP:
+            return ()
+        try:
+            from companion_v2.conversation.sharing_group import SharingGroupStore
+
+            registry = SharingGroupStore(runtime).load()
+            if not registry.groups:
+                return ()
+            scope = context.scope
+            candidate_scopes = (
+                tuple(
+                    (cs.platform, ScopeKind.GROUP.value, cs.native_scope_id)
+                    for cs in self._known_group_scopes(context)
+                )
+                if registry.has_wildcard_group_sharing(
+                    platform=scope.platform,
+                    scope_kind=ScopeKind.GROUP.value,
+                    scope_id=scope.native_scope_id,
+                    capability="slang",
+                )
+                else ()
+            )
+            descriptors = registry.peer_descriptors(
+                platform=scope.platform,
+                scope_kind=ScopeKind.GROUP.value,
+                scope_id=scope.native_scope_id,
+                capability="slang",
+                candidate_scopes=candidate_scopes,
+            )
+            return tuple(
+                (scope.platform if desc.platform == "*" else desc.platform, desc.scope_id)
+                for desc in descriptors
+                if desc.scope_kind == ScopeKind.GROUP.value
+            )
+        except Exception as error:
+            logger.debug("V2 group slang sharing lookup skipped: %s", type(error).__name__)
+            return ()
+
+    def _shared_peer_owners(self, context) -> tuple[tuple[str, str], ...]:
+        """Resolve ``(semantic_owner, group_owner_key)`` pairs for peer groups sharing slang."""
+        peers = self._shared_peer_group_pairs(context)
+        if not peers:
+            return ()
+        scope = context.scope
+        role = context.role_binding.role
+        known_by_key: dict[tuple[str, str], list[str]] = {}
+        for cs in self._known_group_scopes(context):
+            known_by_key.setdefault((cs.platform, cs.native_scope_id), []).append(cs.session_id)
+        results: list[tuple[str, str]] = []
+        seen_sem: set[str] = set()
+        for peer_plat, peer_gid in peers:
+            session_ids = list(known_by_key.get((peer_plat, peer_gid), ()))
+            for fallback_sid in (scope.session_id if scope.session_id != scope.native_scope_id else "", peer_gid, ""):
+                if fallback_sid not in session_ids:
+                    session_ids.append(fallback_sid)
+            for sid in session_ids:
+                sem_owner = digest([
+                    "semantic-owner.v1",
+                    scope.installation_id,
+                    peer_plat,
+                    scope.bot_id,
+                    scope.account_id,
+                    ScopeKind.GROUP,
+                    peer_gid,
+                    sid,
+                    role,
+                ])
+                if sem_owner in seen_sem:
+                    continue
+                seen_sem.add(sem_owner)
+                grp_owner = group_owner_key(
+                    scope.installation_id,
+                    peer_plat,
+                    scope.bot_id,
+                    scope.account_id,
+                    peer_gid,
+                    sid,
+                    role,
+                )
+                results.append((sem_owner, grp_owner))
+        return tuple(results)
+
     def _cached_recall(self, key, context, owner, now):
         cached = self._recall_cache.get(key)
         if cached is None:
@@ -553,7 +672,9 @@ class GroupSlang:
                 if confidence is None or confidence < 0.65:
                     return False
             if context is not None and owner_key(context) != payload["group_owner"]:
-                return False
+                allowed_peer_group_owners = {grp_owner for _sem, grp_owner in self._shared_peer_owners(context)}
+                if payload["group_owner"] not in allowed_peer_group_owners:
+                    return False
             for ref in payload["evidence"]:
                 self.memory.access._input_for_owner(payload["group_owner"], ref)
             return bool(payload["evidence"])
@@ -568,7 +689,7 @@ class GroupSlang:
                 return False
             raise
 
-    async def search(self, context, query, *, recent_texts=(), limit=5):
+    async def search(self, context, query, *, recent_texts=(), limit=5, read_only=False):
         """Keep literal terms from current group wording ahead of approximate recall."""
         self.service.check(context)
         self.memory.access.check(context, "group.memory.read")
@@ -582,36 +703,45 @@ class GroupSlang:
                       *(("recent_group_member", index, text) for index, text in enumerate(reversed(recent)))]
         candidates = [(kind, index, unicodedata.normalize("NFKC", text).casefold())
                       for kind, index, text in candidates]
-        exact, eligible_terms, after = [], set(), ""
-        while True:
-            page = self.store.list(owner, "slang", after=after)
-            if not page:
-                break
-            after = page[-1]["id"]
-            for item in page:
-                if not self._available(item, context):
-                    continue
-                term = item["payload"].get("term", "")
-                if type(term) is not str or not term.strip():
-                    continue
-                term = unicodedata.normalize("NFKC", term.strip()).casefold()
-                eligible_terms.add(term)
-                pattern = re.escape(term)
-                if term[0].isascii() and term[0].isalnum():
-                    pattern = r"(?<![a-z0-9_])" + pattern
-                if term[-1].isascii() and term[-1].isalnum():
-                    pattern += r"(?![a-z0-9_])"
-                for kind, index, text in candidates:
-                    if re.search(pattern, text):
-                        exact.append((kind != "current_input", index, -len(term), item, kind))
-                        break
-            await asyncio.sleep(0)
+        exact, eligible_terms = [], set()
+        peer_owners = [sem_owner for sem_owner, _grp in self._shared_peer_owners(context) if sem_owner != owner]
+        scan_owners = [(owner, False), *((peer_sem, True) for peer_sem in peer_owners)]
+        seen_exact_terms: set[str] = set()
+        for scan_owner, is_shared_peer in scan_owners:
+            after = ""
+            while True:
+                page = self.store.list(scan_owner, "slang", after=after)
+                if not page:
+                    break
+                after = page[-1]["id"]
+                for item in page:
+                    if not self._available(item, context):
+                        continue
+                    term = item["payload"].get("term", "")
+                    if type(term) is not str or not term.strip():
+                        continue
+                    term = unicodedata.normalize("NFKC", term.strip()).casefold()
+                    eligible_terms.add(term)
+                    if is_shared_peer and term in seen_exact_terms:
+                        continue
+                    pattern = re.escape(term)
+                    if term[0].isascii() and term[0].isalnum():
+                        pattern = r"(?<![a-z0-9_])" + pattern
+                    if term[-1].isascii() and term[-1].isalnum():
+                        pattern += r"(?![a-z0-9_])"
+                    for kind, index, text in candidates:
+                        if re.search(pattern, text):
+                            exact.append((is_shared_peer, kind != "current_input", index, -len(term), item, kind, scan_owner))
+                            seen_exact_terms.add(term)
+                            break
+                await asyncio.sleep(0)
         self.service.check(context)
         self.memory.access.check(context, "group.memory.read")
-        exact.sort(key=lambda match: (*match[:3], match[3]["id"]))
+        exact.sort(key=lambda match: (*match[:4], match[4]["id"]))
         items = [{"id": item["id"], "revision": item["revision"], "payload": item["payload"],
-                  "score": 1.0, "similarity": None, "basis": "exact_term", "clusters": [], "matched_in": kind}
-                 for _, _, _, item, kind in exact if self._available(item, context)][:limit]
+                  "score": 1.0, "similarity": None, "basis": "exact_term", "clusters": [], "matched_in": kind,
+                  **({"_item_owner": item_owner} if item_owner != owner else {})}
+                 for _, _, _, _, item, kind, item_owner in exact if self._available(item, context)][:limit]
         result = {"items": [], "mode": "exact_term", "embedded": 0, "ranking": "exact_term_first",
                   "eligible": len(exact), "complete": True, "fallback_reason": None}
         candidates = self._query_candidate_terms(query)
@@ -630,23 +760,28 @@ class GroupSlang:
                         oldest = min(self._last_recall, key=self._last_recall.get)
                         self._last_recall.pop(oldest, None)
                     self._last_recall[owner] = now
-                    result = await self.service.search.search(owner, "slang", intent, context=context, limit=limit)
+                    result = await self.service.search.search(
+                        owner, "slang", intent, context=context, limit=limit,
+                        persist_vectors=not read_only,
+                    )
                     self._remember_recall(recall_key, result, now)
             self.service.check(context)
             self.memory.access.check(context, "group.memory.read")
             # Exact evidence can change while embedding/reranking awaits I/O.
             retained = []
             for item in items:
+                item_owner = item.get("_item_owner") or owner
                 try:
-                    current = self.store.get(owner, "slang", item["id"])
+                    current = self.store.get(item_owner, "slang", item["id"])
                 except TaskError:
                     continue
                 if current["revision"] == item["revision"] and self._available(current, context):
                     retained.append(item)
             items = retained
-        exact_ids = {item["id"] for item in items}
-        return {**result, "items": (items + [item for item in result["items"] if item["id"] not in exact_ids])[:limit],
-                "ranking": "exact_term_first" if items else result["ranking"], "exact_matches": len(items)}
+        cleaned_items = [{k: v for k, v in item.items() if k != "_item_owner"} for item in items]
+        exact_ids = {item["id"] for item in cleaned_items}
+        return {**result, "items": (cleaned_items + [item for item in result["items"] if item["id"] not in exact_ids])[:limit],
+                "ranking": "exact_term_first" if cleaned_items else result["ranking"], "exact_matches": len(cleaned_items)}
 
     def _invalidate_automaton(self, owner: str) -> None:
         self._automaton_cache.pop(owner, None)
@@ -707,38 +842,43 @@ class GroupSlang:
         if not ordered_texts:
             return []
         owner = self.service.owner(context)
-        automaton = self._get_automaton(owner, ttl_seconds=ttl_seconds)
-        if automaton.size == 0:
+        peer_owners = [sem_owner for sem_owner, _grp in self._shared_peer_owners(context) if sem_owner != owner]
+        scan_owners = [(owner, False), *((peer_sem, True) for peer_sem in peer_owners)]
+        best_by_term: dict[str, tuple[tuple, dict]] = {}
+        for scan_owner, is_shared_peer in scan_owners:
+            automaton = self._get_automaton(scan_owner, ttl_seconds=ttl_seconds)
+            if automaton.size == 0:
+                continue
+            for text_idx, (kind, raw_text) in enumerate(ordered_texts):
+                for norm_term, cached_item in automaton.scan(raw_text[-2000:]):
+                    if norm_term in best_by_term:
+                        continue
+                    item_id = cached_item["id"]
+                    try:
+                        current = self.store.get(scan_owner, "slang", item_id)
+                    except TaskError:
+                        continue
+                    if not self._available(current, context):
+                        continue
+                    payload = current.get("payload") or {}
+                    conf = _confidence_number(payload.get("confidence"))
+                    rank_key = (is_shared_peer, text_idx, -len(norm_term), -(conf if conf is not None else 0.0), item_id)
+                    best_by_term[norm_term] = (
+                        rank_key,
+                        {
+                            "id": current["id"],
+                            "revision": current["revision"],
+                            "term": payload.get("term", ""),
+                            "meaning": payload.get("meaning", ""),
+                            "usage": payload.get("usage", ""),
+                            "confidence": conf,
+                            "source": payload.get("source", ""),
+                            "matched_in": kind,
+                        },
+                    )
+        if not best_by_term:
             return []
-        best_by_id: dict[str, tuple[tuple, dict]] = {}
-        for text_idx, (kind, raw_text) in enumerate(ordered_texts):
-            for norm_term, cached_item in automaton.scan(raw_text[-2000:]):
-                item_id = cached_item["id"]
-                if item_id in best_by_id:
-                    continue
-                try:
-                    current = self.store.get(owner, "slang", item_id)
-                except TaskError:
-                    continue
-                if not self._available(current, context):
-                    continue
-                payload = current.get("payload") or {}
-                conf = _confidence_number(payload.get("confidence"))
-                rank_key = (text_idx, -len(norm_term), -(conf if conf is not None else 0.0), item_id)
-                best_by_id[item_id] = (
-                    rank_key,
-                    {
-                        "id": current["id"],
-                        "revision": current["revision"],
-                        "term": payload.get("term", ""),
-                        "meaning": payload.get("meaning", ""),
-                        "usage": payload.get("usage", ""),
-                        "confidence": conf,
-                        "source": payload.get("source", ""),
-                        "matched_in": kind,
-                    },
-                )
-        ranked = sorted(best_by_id.values(), key=lambda pair: pair[0])
+        ranked = sorted(best_by_term.values(), key=lambda pair: pair[0])
         return [entry for _, entry in ranked[:bounded_limit]]
 
     def learn(self, context, batch_id, *, term, meaning, usage="", input_handle, correction=False):

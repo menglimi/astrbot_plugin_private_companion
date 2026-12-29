@@ -24,9 +24,23 @@ from companion_v2.execution.models import TaskError, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.memory.group.access import owner_key
 from companion_v2.model_gateway.models import ToolSpec
-from .group_interjection import (INTERJECTION, REPEAT_FOLLOW, REPEAT_INTERRUPT, GroupSpeechLedger,
-                                 InterjectionPolicy, addresses_role, best_burst, day_key, interjection_state,
-                                 openings, repeat_state)
+from .group_interjection import (
+    DEFAULT_INTERJECT_STYLE_PRESET,
+    DEFAULT_REPLY_NOW_THRESHOLD,
+    GROUP_INTERJECT_STYLE_PRESET_IDS,
+    INTERJECTION,
+    REPEAT_FOLLOW,
+    REPEAT_INTERRUPT,
+    GroupSpeechLedger,
+    InterjectionPolicy,
+    addresses_role,
+    best_burst,
+    day_key,
+    interjection_state,
+    openings,
+    repeat_state,
+    resolve_interjection_preset,
+)
 from .group_observation import GroupPresenceStore, parse_moment, history_items, observe
 from .group_admission import GroupReplyAdmission, REASONS
 from .group_timing import ADDRESS_MARKERS, RepeatPolicy, clean_group_text
@@ -64,6 +78,9 @@ CONFIG_DEFAULTS = {
     "enable_group_joke_guard": False,
     "enable_group_persona_denoise": True,
     "enable_group_interjection": False,
+    "group_interject_style_preset": DEFAULT_INTERJECT_STYLE_PRESET,
+    "group_interject_dynamic_decay_enabled": False,
+    "group_interject_reply_now_threshold": DEFAULT_REPLY_NOW_THRESHOLD,
     "group_interject_min_interval_minutes": 180,
     "group_interject_max_daily": 2,
     "enable_group_interjection_feedback": True,
@@ -91,6 +108,18 @@ CONFIG_DEFAULTS = {
     "group_repeat_interrupt_cooldown_minutes": 5,
     "group_repeat_window_seconds": 120,
     "group_context_max_age_hours": 12,
+    "group_lurking_history_enabled": False,
+    "group_lurking_persist_max_messages": 700,
+    "group_lurking_inject_max_messages": 300,
+    "group_lurking_dedupe_host_icl": True,
+    "group_vision_caption_mode": "off",
+    "group_vision_provider_id": "",
+    "group_vision_timeout_seconds": 75,
+    "group_vision_max_concurrency": 3,
+    "group_vision_sticker_policy": "dedup_once",
+    "group_vision_thumb_cache_mb": 256,
+    "group_vision_thumb_ttl_days": 7,
+    "group_vision_coexistence_mode": "auto_yield",
     "enable_group_behavior_learning": True,
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
@@ -100,7 +129,8 @@ CONFIG_DEFAULTS = {
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_min_interval_minutes": (0, 1440),
-                 "group_interject_max_daily": (0, 20),
+                 "group_interject_max_daily": (0, 200),
+                 "group_interject_reply_now_threshold": (0.15, 0.95),
                  "group_interject_feedback_window_seconds": (60, 86400),
                  "group_repeat_trigger_threshold": (3, 20),
                  "group_repeat_interrupt_timeout_seconds": (1.0, 30.0),
@@ -108,7 +138,13 @@ CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_repeat_laya_confidence_threshold": (0.30, 0.95),
                  "group_repeat_interrupt_cooldown_minutes": (0, 60),
                  "group_repeat_window_seconds": (10, 600),
-                 "group_context_max_age_hours": (1, 168)}
+                 "group_context_max_age_hours": (1, 168),
+                 "group_lurking_persist_max_messages": (50, 10000),
+                 "group_lurking_inject_max_messages": (16, 2000),
+                 "group_vision_timeout_seconds": (30, 300),
+                 "group_vision_max_concurrency": (1, 16),
+                 "group_vision_thumb_cache_mb": (32, 4096),
+                 "group_vision_thumb_ttl_days": (1, 90)}
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
 CONFIG_INTERRUPT_MODE = "group_repeat_interrupt_mode"
 CONFIG_INTERRUPT_PROVIDER_ID = "group_repeat_interrupt_provider_id"
@@ -125,7 +161,13 @@ CONFIG_DECISION_ENGINE = "group_repeat_decision_engine"
 CONFIG_LAYA_CONFIDENCE_THRESHOLD = "group_repeat_laya_confidence_threshold"
 CONFIG_INTERRUPT_COOLDOWN_MINUTES = "group_repeat_interrupt_cooldown_minutes"
 CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
-CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD)
+CONFIG_VISION_CAPTION_MODE = "group_vision_caption_mode"
+CONFIG_VISION_PROVIDER_ID = "group_vision_provider_id"
+CONFIG_VISION_STICKER_POLICY = "group_vision_sticker_policy"
+CONFIG_VISION_COEXISTENCE_MODE = "group_vision_coexistence_mode"
+CONFIG_INTERJECT_STYLE_PRESET = "group_interject_style_preset"
+CONFIG_INTERJECT_REPLY_NOW_THRESHOLD = "group_interject_reply_now_threshold"
+CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD, CONFIG_INTERJECT_REPLY_NOW_THRESHOLD)
 CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
 CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
 CONFIG_PROBABILITIES = tuple(
@@ -138,6 +180,18 @@ GROUP_REPEAT_INTERRUPT_MEDIA_STRATEGIES = ("image_only", "mixed", "text_then_ima
 GROUP_REPEAT_DECISION_ENGINES = ("probability", "auto_jev", "laya_only")
 GROUP_REPEAT_IMAGE_SOURCES = ("upload", "sticker", "manual")
 SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
+GROUP_VISION_CAPTION_MODES = ("eager_background", "pre_expiry_lazy", "off")
+GROUP_VISION_STICKER_POLICIES = ("dedup_once", "skip", "always")
+GROUP_VISION_COEXISTENCE_MODES = ("auto_yield", "companion_primary")
+_TUNING_LINKED_KEYS = frozenset({
+    "group_lurking_history_enabled",
+    "group_lurking_persist_max_messages",
+    "group_lurking_inject_max_messages",
+    "group_vision_caption_mode",
+    "group_vision_timeout_seconds",
+    "group_vision_max_concurrency",
+    "group_vision_thumb_cache_mb",
+})
 MAX_INTERRUPT_TEXT = 80
 MAX_INTERRUPT_LINES = 20
 MAX_INTERRUPT_TEXT_TOTAL = 1600
@@ -162,7 +216,7 @@ def configuration_fields():
         max_chars = (
             1200 if name == "group_behavior_guidance"
             else MAX_INTERRUPT_TEXT_TOTAL if name == CONFIG_INTERRUPT_TEXT
-            else MAX_INTERRUPT_PROVIDER_ID if name == CONFIG_INTERRUPT_PROVIDER_ID
+            else MAX_INTERRUPT_PROVIDER_ID if name in (CONFIG_INTERRUPT_PROVIDER_ID, CONFIG_VISION_PROVIDER_ID)
             else MAX_INTERRUPT_IMAGES_JSON if name == CONFIG_INTERRUPT_IMAGES
             else None
         )
@@ -442,6 +496,73 @@ def validate_sleep_mute_allow_wake(mode):
     return mode
 
 
+def validate_vision_caption_mode(mode):
+    """Closed enum for companion-owned group image vision mode."""
+    if type(mode) is not str or mode not in GROUP_VISION_CAPTION_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_caption_mode must be one of: eager_background, pre_expiry_lazy, off",
+        )
+    return mode
+
+
+def validate_vision_provider_id(provider_id):
+    """Optional provider ID for group image pre-captioning (empty = active multimodal main model)."""
+    if type(provider_id) is not str or len(provider_id) > MAX_INTERRUPT_PROVIDER_ID or any(
+        ord(char) < 32 or ord(char) == 127 for char in provider_id
+    ):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"group_vision_provider_id must be a single-line string of at most {MAX_INTERRUPT_PROVIDER_ID} chars",
+        )
+    return provider_id
+
+
+def validate_vision_sticker_policy(policy):
+    """Closed enum for sticker caption deduplication policy."""
+    if type(policy) is not str or policy not in GROUP_VISION_STICKER_POLICIES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_sticker_policy must be one of: dedup_once, skip, always",
+        )
+    return policy
+
+
+def validate_vision_coexistence_mode(mode):
+    """Closed enum for coexistence with AstrBot built-in image_caption."""
+    if type(mode) is not str or mode not in GROUP_VISION_COEXISTENCE_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_vision_coexistence_mode must be one of: auto_yield, companion_primary",
+        )
+    return mode
+
+
+def validate_interject_style_preset(preset):
+    """Closed enum for group interjection style preset."""
+    if type(preset) is not str or preset not in GROUP_INTERJECT_STYLE_PRESET_IDS:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_interject_style_preset must be one of: " + ", ".join(GROUP_INTERJECT_STYLE_PRESET_IDS),
+        )
+    return preset
+
+
+def validate_interject_reply_now_threshold(value):
+    low, high = CONFIG_LIMITS[CONFIG_INTERJECT_REPLY_NOW_THRESHOLD]
+    if (
+        type(value) not in (int, float)
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or not low <= float(value) <= high
+    ):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"{CONFIG_INTERJECT_REPLY_NOW_THRESHOLD} must be between {low} and {high}",
+        )
+    return float(value)
+
+
 class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
     """Window-scoped group participation settings.
 
@@ -517,6 +638,24 @@ def _check_interrupt_text(fields):
     allow_wake = fields.get(CONFIG_GROUP + "." + CONFIG_SLEEP_MUTE_ALLOW_WAKE)
     if allow_wake is not None:
         validate_sleep_mute_allow_wake(allow_wake.value)
+    vision_mode = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_CAPTION_MODE)
+    if vision_mode is not None:
+        validate_vision_caption_mode(vision_mode.value)
+    vision_provider = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_PROVIDER_ID)
+    if vision_provider is not None:
+        validate_vision_provider_id(vision_provider.value)
+    sticker_policy = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_STICKER_POLICY)
+    if sticker_policy is not None:
+        validate_vision_sticker_policy(sticker_policy.value)
+    coexistence = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_COEXISTENCE_MODE)
+    if coexistence is not None:
+        validate_vision_coexistence_mode(coexistence.value)
+    interject_preset = fields.get(CONFIG_GROUP + "." + CONFIG_INTERJECT_STYLE_PRESET)
+    if interject_preset is not None:
+        validate_interject_style_preset(interject_preset.value)
+    reply_now_thresh = fields.get(CONFIG_GROUP + "." + CONFIG_INTERJECT_REPLY_NOW_THRESHOLD)
+    if reply_now_thresh is not None:
+        validate_interject_reply_now_threshold(reply_now_thresh.value)
 
 
 def group_participation_settings(runtime, context):
@@ -525,11 +664,28 @@ def group_participation_settings(runtime, context):
     Read through the owner directly, exactly like the memory episode settings:
     the values are bounded reference material for one group turn, and the
     registered definitions are what the configuration surface validates.
+    Untouched default fields seamlessly inherit smart defaults from the active
+    5-tier performance tuning plan while 100% honoring explicit user overrides.
     """
+    from companion_v2.storage.tuning_config import active_performance_plan
+
     target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
                           context.role_binding.role, context.scope)
     snapshot = GroupParticipationConfigurationOwner(runtime).read(target, configuration_fields())
-    settings = {key.removeprefix(CONFIG_GROUP + "."): item.value for key, item in snapshot.fields.items()}
+    plan = active_performance_plan()
+    plan_values = plan.values if plan is not None else None
+    settings = {}
+    for key, item in snapshot.fields.items():
+        short_key = key.removeprefix(CONFIG_GROUP + ".")
+        val = item.value
+        if (
+            not item.explicit
+            and short_key in _TUNING_LINKED_KEYS
+            and isinstance(plan_values, dict)
+            and short_key in plan_values
+        ):
+            val = plan_values[short_key]
+        settings[short_key] = val
     for name in CONFIG_SWITCHES:
         if type(settings[name]) is not bool:
             raise ConfigurationError("group_participation_configuration", "group participation switches must be boolean")
@@ -553,7 +709,25 @@ def group_participation_settings(runtime, context):
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
     validate_sleep_mute_allow_wake(settings[CONFIG_SLEEP_MUTE_ALLOW_WAKE])
+    validate_vision_caption_mode(settings[CONFIG_VISION_CAPTION_MODE])
+    validate_vision_provider_id(settings[CONFIG_VISION_PROVIDER_ID])
+    validate_vision_sticker_policy(settings[CONFIG_VISION_STICKER_POLICY])
+    validate_vision_coexistence_mode(settings[CONFIG_VISION_COEXISTENCE_MODE])
+    validate_interject_style_preset(settings[CONFIG_INTERJECT_STYLE_PRESET])
+    validate_interject_reply_now_threshold(settings[CONFIG_INTERJECT_REPLY_NOW_THRESHOLD])
     return settings
+
+
+def group_participation_explicit_fields(runtime, context) -> frozenset[str]:
+    """Return field names explicitly configured (not falling back to defaults) for this group."""
+    target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
+                          context.role_binding.role, context.scope)
+    snapshot = GroupParticipationConfigurationOwner(runtime).read(target, configuration_fields())
+    return frozenset(
+        key.removeprefix(CONFIG_GROUP + ".")
+        for key, item in snapshot.fields.items()
+        if getattr(item, "source", None) is not None or getattr(item, "explicit", False)
+    )
 
 
 class GroupParticipation:
@@ -745,7 +919,8 @@ class GroupParticipation:
         current = " ".join(texts)
         hints = group_hints(request, context, settings, recent, batches, current_text=current)
         values = group_participation_settings(self.runtime, context)
-        interjection = self._interjection_policy(values, settings)
+        explicit_fields = group_participation_explicit_fields(self.runtime, context)
+        interjection = self._interjection_policy(values, settings, explicit_fields=explicit_fields)
         repeat_policy = self._repeat_policy(values)
         owner = owner_key(context)
         speaker = context.actor.principal.native_account_id
@@ -773,7 +948,9 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None,
+                      reply_ids=(), speaker_name="", speaker_role="", components=None, media_refs=(),
+                      message_id="", persist_records: bool = True):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -781,11 +958,14 @@ class GroupParticipation:
         this fold until ``_record`` after a generation turn, which meant a
         failed reply made the group invisible to the next turn.  This method is
         intentionally model-free and send-free: it only writes the bounded
-        observation records that are enabled for this group window.
+        observation records that are enabled for this group window.  When
+        ``persist_records`` is ``False`` (temporary non-whitelisted group turns),
+        only the in-memory admission buffer is populated.
         """
         if context.scope.kind is not ScopeKind.GROUP:
             return False
-        text = clean_group_text(text)
+        raw_text = str(text or "")
+        cleaned_text = clean_group_text(raw_text)
         if type(speaker_id) is not str or not speaker_id.strip():
             return False
         if not isinstance(received_at, datetime) or received_at.tzinfo is None:
@@ -794,11 +974,31 @@ class GroupParticipation:
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return False
-        self.admission.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
-        if not text:
-            return False  # media-only messages break the burst, without becoming expression evidence
         try:
             settings = group_participation_settings(self.runtime, context)
+        except Exception:
+            settings = dict(CONFIG_DEFAULTS)
+        self.admission.observe(
+            context,
+            text=raw_text if (components or media_refs) else cleaned_text,
+            speaker_id=speaker_id,
+            received_at=received_at,
+            event_id=event_id,
+            reply_ids=reply_ids,
+            speaker_name=speaker_name,
+            speaker_role=speaker_role,
+            components=components,
+            media_refs=media_refs,
+            message_id=message_id,
+            persist_max_messages=settings.get("group_lurking_persist_max_messages", 700),
+            persist_lurking=persist_records and bool(settings.get("group_lurking_history_enabled", False)),
+        )
+        text = cleaned_text
+        if not text:
+            return False  # media-only messages break the burst, without becoming expression evidence
+        if not persist_records:
+            return True
+        try:
             self.behavior.observe(context, text=text, speaker_id=speaker_id, received_at=received_at, event_id=event_id)
             item = history_items(({
                 "type": "group_member_message",
@@ -816,7 +1016,10 @@ class GroupParticipation:
                 for kind, document in records.items():
                     self.records.write(connection, owner_key(context), kind, document)
             return True
-        except Exception:
+        except Exception as error:
+            from companion_v2.storage.runtime import StorageWriterBusyError
+            if isinstance(error, StorageWriterBusyError):
+                raise
             # Observation is an additive reference. A malformed optional setting
             # or a transient metadata write must never reject the authenticated
             # group route or change the reply decision.
@@ -829,14 +1032,100 @@ class GroupParticipation:
         return tuple(dict.fromkeys((*wakeup["group_wakeup_direct_words"], *((name,) if name else ()))))
 
     @staticmethod
-    def _interjection_policy(values, settings):
+    def _interjection_policy(values, settings, *, explicit_fields=None):
+        preset = resolve_interjection_preset(values.get(CONFIG_INTERJECT_STYLE_PRESET))
+        raw_interval = values["group_interject_min_interval_minutes"]
+        raw_max_daily = values["group_interject_max_daily"]
+        raw_dynamic = bool(values.get("group_interject_dynamic_decay_enabled", False))
+        raw_threshold = float(values.get(CONFIG_INTERJECT_REPLY_NOW_THRESHOLD, DEFAULT_REPLY_NOW_THRESHOLD))
+        if preset.id not in ("classic", "custom"):
+            if explicit_fields is not None:
+                effective_interval = (
+                    raw_interval
+                    if "group_interject_min_interval_minutes" in explicit_fields
+                    else preset.base_interval_minutes
+                )
+                effective_daily = (
+                    raw_max_daily
+                    if "group_interject_max_daily" in explicit_fields
+                    else preset.soft_daily_cap
+                )
+                effective_dynamic = (
+                    raw_dynamic
+                    if "group_interject_dynamic_decay_enabled" in explicit_fields
+                    else preset.dynamic_decay_enabled
+                )
+                effective_threshold = (
+                    raw_threshold
+                    if CONFIG_INTERJECT_REPLY_NOW_THRESHOLD in explicit_fields
+                    else preset.reply_now_threshold
+                )
+            else:
+                effective_interval = (
+                    preset.base_interval_minutes
+                    if raw_interval == CONFIG_DEFAULTS["group_interject_min_interval_minutes"]
+                    else raw_interval
+                )
+                effective_daily = (
+                    preset.soft_daily_cap
+                    if raw_max_daily == CONFIG_DEFAULTS["group_interject_max_daily"]
+                    else raw_max_daily
+                )
+                effective_dynamic = preset.dynamic_decay_enabled or raw_dynamic
+                effective_threshold = (
+                    preset.reply_now_threshold
+                    if abs(raw_threshold - DEFAULT_REPLY_NOW_THRESHOLD) < 1e-9
+                    else raw_threshold
+                )
+        else:
+            effective_interval = raw_interval
+            effective_daily = raw_max_daily
+            effective_dynamic = raw_dynamic
+            effective_threshold = raw_threshold
         return InterjectionPolicy(
             enabled=values["enable_group_interjection"],
-            min_interval_seconds=values["group_interject_min_interval_minutes"] * 60,
-            max_daily=values["group_interject_max_daily"],
+            min_interval_seconds=effective_interval * 60,
+            max_daily=effective_daily,
             feedback_enabled=values["enable_group_interjection_feedback"],
             feedback_window_seconds=values["group_interject_feedback_window_seconds"],
-            address_words=GroupParticipation._address_words(settings))
+            address_words=GroupParticipation._address_words(settings),
+            style_preset=preset.id,
+            dynamic_decay_enabled=effective_dynamic,
+            reply_now_threshold=effective_threshold,
+        )
+
+    def interjection_runtime_policy(self, context, *, values, settings, at):
+        """Build the runtime dynamic-decay + speech-ledger snapshot for admission/Laya gating."""
+        try:
+            explicit_fields = group_participation_explicit_fields(self.runtime, context)
+        except Exception:
+            explicit_fields = None
+        policy = self._interjection_policy(values, settings, explicit_fields=explicit_fields)
+        preset = resolve_interjection_preset(policy.style_preset)
+        used_today = 0
+        recent_acts: tuple[str, ...] = ()
+        try:
+            owner = owner_key(context)
+            record = self.speech.load(owner)
+            day = day_key(at, self.messages.timezone_name)
+            used_today = int(record.get("used_today") or 0) if record.get("day") == day else 0
+            raw_recent = list(record.get("recent_acts") or ())
+            if not raw_recent and record.get("last_act_at"):
+                raw_recent = [record["last_act_at"]]
+            recent_acts = tuple(raw_recent)
+        except Exception:
+            pass
+        return {
+            "dynamic_decay_enabled": policy.dynamic_decay_enabled,
+            "style_preset": policy.style_preset,
+            "reply_now_threshold": policy.reply_now_threshold,
+            "min_interval_minutes": round(policy.min_interval_seconds / 60),
+            "max_daily": policy.max_daily,
+            "used_today": used_today,
+            "recent_acts": recent_acts,
+            "recent_threshold_step": preset.recent_threshold_step,
+            "max_multiplier": preset.max_cooldown_multiplier,
+        }
 
     @staticmethod
     def _repeat_policy(values):

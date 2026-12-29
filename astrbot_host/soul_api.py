@@ -226,7 +226,13 @@ def _build_offline_llm_caller(controller: Any, session: Any) -> Any:
 
         prompt = build_soul_extraction_prompt(persona_text)
         response = await asyncio.wait_for(
-            safe_aux_text_chat(provider, prompt=prompt, max_tokens=256),
+            safe_aux_text_chat(
+                provider,
+                prompt=prompt,
+                max_tokens=256,
+                controller=root_controller,
+                runtime=getattr(getattr(session, "application", None), "runtime", None),
+            ),
             timeout=OFFLINE_LLM_TIMEOUT_SECONDS,
         )
         return _extract_provider_text(response)
@@ -571,18 +577,12 @@ class SoulWebAPI:
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 now = application.now()
                 # Strictly pure read-only: ZERO SQLite writes on GET.
-                profile, revision, _store_token, needs_refresh = store.preview_for_persona(
-                    owner_key, persona_text, role_id=effective_role_id, observed_at=now,
-                )
                 profile_enabled, cfg_rev = read_soul_profile_config_state(
                     getattr(application, "configuration", None), context,
                 )
-                edit_token = self._api_edit_token(
-                    owner_key,
-                    profile,
-                    revision,
-                    profile_enabled=profile_enabled,
-                    config_revision=cfg_rev,
+                profile, revision, edit_token, needs_refresh = store.preview_for_persona(
+                    owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                    profile_enabled=profile_enabled, config_revision=cfg_rev,
                 )
                 return self._profile_payload(
                     profile,
@@ -669,16 +669,10 @@ class SoulWebAPI:
                             observed_at=now,
                         ))
                         if reserved.replayed:
-                            cur_profile, cur_rev, _, _ = store.preview_for_persona(
-                                owner_key, persona_text, role_id=effective_role_id, observed_at=now,
-                            )
                             cur_enabled, cur_cfg_rev = read_soul_profile_config_state(configuration, context)
-                            cur_token = self._api_edit_token(
-                                owner_key,
-                                cur_profile,
-                                cur_rev,
-                                profile_enabled=cur_enabled,
-                                config_revision=cur_cfg_rev,
+                            cur_profile, cur_rev, cur_token, _ = store.preview_for_persona(
+                                owner_key, persona_text, role_id=effective_role_id, observed_at=now,
+                                profile_enabled=cur_enabled, config_revision=cur_cfg_rev,
                             )
                             return self._profile_payload(
                                 cur_profile,
@@ -705,7 +699,8 @@ class SoulWebAPI:
                             "soul profile was updated concurrently; refresh and retry",
                         )
 
-                    if updates or not has_enabled_update:
+                    wrote_profile = bool(updates) or not has_enabled_update
+                    if wrote_profile:
                         profile, revision, _ = store.update_manual_checked(
                             owner_key,
                             updates,
@@ -741,7 +736,7 @@ class SoulWebAPI:
 
                     next_token = self._api_edit_token(
                         owner_key,
-                        profile,
+                        profile if wrote_profile else current_profile,
                         revision,
                         profile_enabled=profile_enabled,
                         config_revision=cfg_rev,
@@ -769,8 +764,12 @@ class SoulWebAPI:
             data = _parse_json_body(raw)
             target_id = str(data.get("target_id", "") or "").strip()
             role_id = str(data.get("role_id", "") or "").strip()
-            force = bool(data.get("force", False))
-            use_llm = bool(data.get("use_llm", True))
+            force = data.get("force", False)
+            if type(force) is not bool:
+                raise ValueError("force must be a JSON boolean")
+            use_llm = data.get("use_llm", True)
+            if type(use_llm) is not bool:
+                raise ValueError("use_llm must be a JSON boolean")
             expected_edit_token = _require_edit_token(data.get("edit_token"))
 
             def _prepare():

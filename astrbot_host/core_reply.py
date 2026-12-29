@@ -57,7 +57,7 @@ def is_core_reply_turn_discarded(event: Any) -> bool:
 # rather than representing a transport or authorization fault. Suppressing them
 # cleanly at the send boundary avoids bubbling unhandled TaskError tracebacks
 # into AstrBot's RespondStage.
-SILENT_SEND_DENIAL_CODES = frozenset({"message_withdrawn"}) | GROUP_COURTESY_DENIALS
+SILENT_SEND_DENIAL_CODES = frozenset({"message_withdrawn", "host_group_target_required"}) | GROUP_COURTESY_DENIALS
 _QQ_PACE_PLATFORMS = frozenset({"aiocqhttp", "qq_official", "qq_official_webhook"})
 # Inter-part pause around QQ Record sends (across both single-send splits and
 # separate RespondStage event.send() calls) to avoid 0ms anti-flood rejections.
@@ -246,15 +246,85 @@ def group_chat_activity_seq(target: Any) -> int:
     return _GROUP_ACTIVITY_SEQ.get(key, 0)
 
 
+def _event_self_id(target: Any) -> str:
+    if target is None or isinstance(target, str):
+        return ""
+    getter = getattr(target, "get_self_id", None)
+    if callable(getter):
+        try:
+            value = str(getter() or "").strip()
+            if value:
+                return value
+        except Exception:
+            pass
+    msg_obj = getattr(target, "message_obj", None)
+    return str(getattr(msg_obj, "self_id", "") or "").strip()
+
+
+def _event_account_id_for_self_sent(target: Any) -> str:
+    """Resolve canonical account_id matching ``group_event_route(event).account_id``.
+
+    On OneBot/aiocqhttp this returns ``self_id``; on non-OneBot platforms
+    (``lark``, ``qq_official``, ``wechat_native``, ``douyin``, etc.) this
+    returns ``platform_meta.id`` so self-echo/send recording aligns with
+    quote-reply lookup in ``group_scope_resolver``. Falls back to
+    ``_event_self_id(target)`` for lightweight test stubs lacking full
+    ``platform_meta``.
+    """
+    try:
+        from companion_v2.adapters.astrbot.native import event_account_id
+        acct = str(event_account_id(target) or "").strip()
+        if acct:
+            return acct
+    except Exception:
+        pass
+    return _event_self_id(target)
+
+
+def _bot_self_sent_key(target: Any, account_id: str = "") -> str:
+    if isinstance(target, str):
+        base = target.strip()
+        if not base:
+            return ""
+        acct = str(account_id or "").strip()
+        return f"{base}\x00{acct}" if acct else base
+    # For group events, key on (platform_id, group_id, account_id) rather than
+    # unified_msg_origin so OneBot unique_session=True (which embeds sender_id
+    # into UMO: self_id_group vs admin_id_group) correlates self-echoes cleanly.
+    msg_obj = getattr(target, "message_obj", None)
+    group_id = str(getattr(msg_obj, "group_id", "") or "").strip()
+    if not group_id:
+        getter = getattr(target, "get_group_id", None)
+        if callable(getter):
+            try:
+                group_id = str(getter() or "").strip()
+            except Exception:
+                group_id = ""
+    if group_id:
+        platform_id = str(
+            getattr(getattr(target, "platform_meta", None), "id", "")
+            or getattr(getattr(target, "session", None), "platform_id", "")
+            or ""
+        ).strip()
+        base = f"{platform_id}:GroupMessage:{group_id}" if platform_id else f"group:{group_id}"
+    else:
+        base = _group_activity_key(target)
+    if not base:
+        return ""
+    acct = str(account_id or "").strip() or _event_account_id_for_self_sent(target)
+    return f"{base}\x00{acct}" if acct else base
+
+
 def record_bot_self_sent_message_id(
     target: Any,
     message_id: str,
     *,
     text: str = "",
     now: float | None = None,
+    account_id: str = "",
 ) -> bool:
     """Record a bot self-echo message_id for short-window [Reply] anchor correlation."""
-    key = _group_activity_key(target)
+    key = _bot_self_sent_key(target, account_id=account_id)
     mid = str(message_id or "").strip()
     if not key or not mid:
         return False
@@ -272,15 +342,33 @@ def record_bot_self_sent_message_id(
     return True
 
 
+def is_bot_self_sent_message_id(
+    target: Any,
+    message_id: str,
+    *,
+    account_id: str = "",
+) -> bool:
+    """Return True if ``message_id`` was recently sent by the bot in ``target``."""
+    key = _bot_self_sent_key(target, account_id=account_id)
+    mid = str(message_id or "").strip()
+    if not key or not mid:
+        return False
+    bucket = _BOT_SELF_SENT_MSG_IDS.get(key)
+    if not bucket:
+        return False
+    return any(recorded_mid == mid for _ts, recorded_mid, _preview in bucket)
+
+
 def lookup_recent_bot_self_sent_message_id(
     target: Any,
     *,
     since_monotonic: float = 0.0,
     expected_text: str = "",
     window_seconds: float = VOICE_SELF_ECHO_CORRELATION_WINDOW_SECONDS,
+    account_id: str = "",
 ) -> str:
     """Correlate a bot self-echo message_id sent near ``since_monotonic``."""
-    key = _group_activity_key(target)
+    key = _bot_self_sent_key(target, account_id=account_id)
     if not key:
         return ""
     bucket = _BOT_SELF_SENT_MSG_IDS.get(key)
@@ -1777,6 +1865,7 @@ def prepare_core_reply_event(
     on_recall_abort: Callable[[Any], Any] | None = None,
     has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
+    voice_runtime_resolver: Callable[[], Mapping[str, Any]] | None = None,
     media_submit: Callable | None = None,
     owner: Any = None,
     application: Any = None,
@@ -2070,6 +2159,19 @@ def prepare_core_reply_event(
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None:
+                        logger.warning(
+                            "[CompanionV2] 延迟媒体发送返回模糊回执，不重发当前项并继续后续发送 "
+                            "code=%s has_record=%s event_ref=%s",
+                            ambiguous_code,
+                            current_has_record,
+                            str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                        if is_voice and not delivered_any:
+                            commit_pending_voice_claim(event)
+                        _record_qq_send(had_record=current_has_record)
+                        continue
                     raise
                 if send_result is False:
                     if is_voice and not delivered_any:
@@ -2160,11 +2262,26 @@ def prepare_core_reply_event(
                 if sent_mid:
                     return sent_mid
                 if channel == "group":
+                    acct_id = _event_account_id_for_self_sent(event)
                     echo_mid = lookup_recent_bot_self_sent_message_id(
-                        session_key or event,
+                        event if event is not None else session_key,
                         since_monotonic=float(state.get("_last_text_sent_monotonic") or text_delivered_at),
                         expected_text=str(state.get("_last_sent_text_preview") or ""),
+                        account_id=acct_id,
                     )
+                    if not echo_mid and session_key:
+                        echo_mid = lookup_recent_bot_self_sent_message_id(
+                            session_key,
+                            since_monotonic=float(state.get("_last_text_sent_monotonic") or text_delivered_at),
+                            expected_text=str(state.get("_last_sent_text_preview") or ""),
+                            account_id=acct_id,
+                        )
+                        if not echo_mid and acct_id:
+                            echo_mid = lookup_recent_bot_self_sent_message_id(
+                                session_key,
+                                since_monotonic=float(state.get("_last_text_sent_monotonic") or text_delivered_at),
+                                expected_text=str(state.get("_last_sent_text_preview") or ""),
+                            )
                     if echo_mid:
                         state["_last_sent_text_msg_id"] = echo_mid
                         return echo_mid
@@ -2802,15 +2919,32 @@ def prepare_core_reply_event(
                 if isawaitable(message):
                     message = await message
             try:
-                from .core_reply_outbound import attach_post_reply_sticker_to_message
-                message = attach_post_reply_sticker_to_message(
-                    event,
-                    state["prepared"],
-                    message,
-                    application=state.get("application"),
-                    segment_index=state.get("voice_segment_index", 0),
-                    segment_count=state.get("voice_segment_count", 1),
+                prepared_for_sticker = state["prepared"]
+                allow_post_reply_sticker = not (
+                    isinstance(prepared_for_sticker, Mapping)
+                    and prepared_for_sticker.get("lightweight_presentation_only") is True
                 )
+                if allow_post_reply_sticker:
+                    sticker_decision = (
+                        prepared_for_sticker.get("group_capability_decision")
+                        if isinstance(prepared_for_sticker, Mapping)
+                        else None
+                    )
+                    if sticker_decision is None:
+                        from .group_scope_resolver import get_frozen_group_decision
+                        sticker_decision = get_frozen_group_decision(event)
+                    if sticker_decision is not None and not getattr(sticker_decision, "allow_reactions_and_stickers", True):
+                        allow_post_reply_sticker = False
+                if allow_post_reply_sticker:
+                    from .core_reply_outbound import attach_post_reply_sticker_to_message
+                    message = attach_post_reply_sticker_to_message(
+                        event,
+                        prepared_for_sticker,
+                        message,
+                        application=state.get("application"),
+                        segment_index=state.get("voice_segment_index", 0),
+                        segment_count=state.get("voice_segment_count", 1),
+                    )
             except Exception as error:
                 logger.debug("[CompanionV2] 群聊回复后表情补片降级 error_type=%s", type(error).__name__)
             from .core_reply_media_delivery import is_optional_singing_message, native_reply_messages, native_wire_message
@@ -2914,6 +3048,23 @@ def prepare_core_reply_event(
                     notify_delivery("unknown")
                     observe_generated_image_send(image_delivery, part, "unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None:
+                        # NTQQ/SnowLuma ``result=241`` frequently delivers the
+                        # bubble even though OneBot returns an error ack. Never
+                        # resend the current bubble (anti-dup), and never crash
+                        # RespondStage and kill subsequent bubbles/voice either.
+                        logger.warning(
+                            "[CompanionV2] 平台返回模糊发送回执，不重发当前分段并继续后续收尾 "
+                            "code=%s has_record=%s event_ref=%s",
+                            ambiguous_code,
+                            current_has_record,
+                            str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                        if current_has_record:
+                            commit_pending_voice_claim(event)
+                        _record_qq_send(had_record=current_has_record)
+                        continue
                     raise
                 if send_result is False:
                     release_pending_voice_claim(event)
@@ -2929,10 +3080,11 @@ def prepare_core_reply_event(
                 result = send_result
                 if not current_has_record:
                     sent_mid = captured_mid or _extract_sent_message_id(send_result)
+                    preview_txt = sent_core_text(part).strip()
                     if sent_mid:
                         state["_last_sent_text_msg_id"] = sent_mid
+                        record_bot_self_sent_message_id(event, sent_mid, text=preview_txt)
                     state["_last_text_sent_monotonic"] = time.monotonic()
-                    preview_txt = sent_core_text(part).strip()
                     if preview_txt:
                         state["_last_sent_text_preview"] = preview_txt[:120]
                 _record_qq_send(had_record=current_has_record)
@@ -2945,9 +3097,21 @@ def prepare_core_reply_event(
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                from .core_reply_outbound import format_sent_text_with_sticker_marker
-                sent_with_sticker = format_sent_text_with_sticker_marker(sent_core_text(part), part)
+                from .core_reply_outbound import (
+                    format_sent_text_with_sticker_marker,
+                    record_same_target_reply_confirmed,
+                )
+                sent_plain = sent_core_text(part)
+                sent_with_sticker = format_sent_text_with_sticker_marker(sent_plain, part)
                 notify_sent(sent_with_sticker)
+                if sent_plain.strip():
+                    active_route_ar = state.get("_multitarget_active_route")
+                    ar_anchor = (
+                        str(active_route_ar.get("quote_msg_id") or "")
+                        if isinstance(active_route_ar, Mapping) and active_route_ar.get("valid")
+                        else ""
+                    )
+                    record_same_target_reply_confirmed(event, sent_plain, anchor_id=ar_anchor)
                 if not state.get("_memory_segment_handled_by_seg"):
                     part_text = sent_with_sticker.strip()
                     if part_text:
@@ -3095,8 +3259,9 @@ def prepare_core_reply_event(
                     "[CompanionV2] 前序平台发送结果未知，跳过后续流式输出避免重复发送 event_ref=%s",
                     state.get("prepared", {}).get("event_ref", "unknown"),
                 )
-                notify_delivery("finished")
                 state["_presence_stream_active"] = False
+                state["_turn_delivery_closed"] = True
+                notify_delivery("finished")
                 restore_core_reply_event(event)
                 return None
             from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
@@ -3248,8 +3413,9 @@ def prepare_core_reply_event(
                     await clear_pre_reply_reaction(event)
                 except Exception:
                     pass
-                notify_delivery("finished")
                 state["_presence_stream_active"] = False
+                state["_turn_delivery_closed"] = True
+                notify_delivery("finished")
                 restore_core_reply_event(event)
 
         state["_send_wrapper"] = authorized_send
@@ -3297,6 +3463,7 @@ def prepare_core_reply_event(
         on_recall_abort=on_recall_abort,
         has_surviving_followups=has_surviving_followups,
         prepare_send=prepare_send,
+        voice_runtime_resolver=voice_runtime_resolver,
         media_submit=media_submit,
         owner=owner,
         application=application,
@@ -3314,6 +3481,8 @@ def prepare_core_reply_event(
         _presence_finished=False,
         _presence_agent_running=False,
         _presence_stream_active=False,
+        _presence_no_delivery=False,
+        _turn_delivery_closed=False,
     )
     event.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
     register_active_core_reply(event, prepared)
@@ -3331,6 +3500,9 @@ def prepare_core_reply_event(
         if task is not None:
             def reply_task_done(_task):
                 if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
+                    state["_presence_agent_running"] = False
+                    state["_presence_stream_active"] = False
+                    restore_core_reply_event(event)
                     finish_core_reply_presence(event, force=True)
             state["_presence_owner_task"], state["_presence_task_done"] = task, reply_task_done
             task.add_done_callback(reply_task_done)
@@ -3354,6 +3526,7 @@ def adopt_core_reply_event(
     on_recall_abort: Callable[[Any], Any] | None = None,
     has_surviving_followups: Callable[[Any, str], bool] | None = None,
     prepare_send: PrepareSend | None = None,
+    voice_runtime_resolver: Callable[[], Mapping[str, Any]] | None = None,
     media_submit: Callable | None = None,
     application: Any = None,
     astrbot_context: Any = None,
@@ -3412,6 +3585,11 @@ def adopt_core_reply_event(
             else state.get("has_surviving_followups")
         ),
         prepare_send=prepare_send,
+        voice_runtime_resolver=(
+            voice_runtime_resolver
+            if voice_runtime_resolver is not None
+            else state.get("voice_runtime_resolver")
+        ),
         media_submit=media_submit,
         application=application if application is not None else state.get("application"),
         assert_connection_current=assert_connection_current,
@@ -3424,31 +3602,112 @@ def adopt_core_reply_event(
     if changed_owner and on_reply_end is not None:
         task = asyncio.current_task()
         if task is not None:
+            old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
+            if old_task is not None and old_callback is not None:
+                old_task.remove_done_callback(old_callback)
             def reply_task_done(_task):
                 if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
+                    state["_presence_agent_running"] = False
+                    state["_presence_stream_active"] = False
+                    restore_core_reply_event(event)
                     finish_core_reply_presence(event, force=True)
             state["_presence_owner_task"], state["_presence_task_done"] = task, reply_task_done
             task.add_done_callback(reply_task_done)
     return True
 
 
+def _result_will_not_be_delivered(event: Any, state: Mapping[str, Any]) -> bool:
+    """True when event.get_result() is non-LLM, concretely empty, or already deduped by AstrBot."""
+    if not _is_core_reply_result(event):
+        return True
+    getter = getattr(event, "get_result", None)
+    if not callable(getter):
+        return False
+    result = getter()
+    if result is None:
+        return True
+    chain = getattr(result, "chain", None)
+    if chain is None:
+        return False
+    if not is_core_sendable_message(result):
+        return True
+    get_extra = getattr(event, "get_extra", None)
+    sent = get_extra("_send_message_to_user_current_session_plain_texts", []) if callable(get_extra) else []
+    if isinstance(sent, list) and sent:
+        text = _plain_text(result).strip()
+        if text and text in sent and all(
+            getattr(getattr(part, "type", None), "name", None) in {"Plain", "At", "Reply"}
+            for part in chain
+        ):
+            reaction = state.get("_reaction_reply") if isinstance(state, Mapping) else None
+            has_pending_reaction = bool(
+                isinstance(reaction, Mapping)
+                and reaction.get("enabled")
+                and reaction.get("intent")
+                and not reaction.get("attempted")
+            )
+            if not has_pending_reaction:
+                return True
+    return False
+
+
+def is_core_reply_delivery_closed(event_or_state: Any) -> bool:
+    """True when this turn has already terminated with no pending reply delivery."""
+    if isinstance(event_or_state, Mapping):
+        state = event_or_state
+        event = None
+    else:
+        event = event_or_state
+        getter = getattr(event_or_state, "get_extra", None)
+        state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if not isinstance(state, Mapping):
+        return False
+    if state.get("_turn_delivery_closed"):
+        return True
+    if state.get("_presence_no_delivery"):
+        if event is None or _result_will_not_be_delivered(event, state):
+            return True
+    return False
+
+
 def activate_core_reply_delivery_guard(event: Any) -> None:
     """Guard only AstrBot's final response, after result decorators have run."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-    if isinstance(state, dict) and _is_core_reply_result(event):
+    if not (isinstance(state, dict) and _is_core_reply_result(event)):
+        return
+    if is_core_reply_delivery_closed(event):
+        return
+    state["_presence_no_delivery"] = False
+    try:
+        from .core_reply_external_images import clear_active_external_tools
+        clear_active_external_tools(event)
+    except Exception:
+        pass
+    state["delivery_guard_active"] = True
+    # A native agent can yield several results around tool calls. AstrBot's
+    # after-send hook restores methods after each result, so re-arm here.
+    rewrapped = False
+    if event.send == state["_original_send"]:
+        event.send = state["_send_wrapper"]
+        rewrapped = True
+    if getattr(event, "send_streaming", None) == state.get("_original_send_streaming"):
+        if callable(state.get("_original_send_streaming")):
+            event.send_streaming = state["_streaming_wrapper"]
+            rewrapped = True
+    if rewrapped and state.get("_presence_owner_task") is None:
         try:
-            from .core_reply_external_images import clear_active_external_tools
-            clear_active_external_tools(event)
-        except Exception:
-            pass
-        state["delivery_guard_active"] = True
-        # A native agent can yield several results around tool calls. AstrBot's
-        # after-send hook restores methods after each result, so re-arm here.
-        if event.send == state["_original_send"]:
-            event.send = state["_send_wrapper"]
-        if getattr(event, "send_streaming", None) == state.get("_original_send_streaming"):
-            if callable(state.get("_original_send_streaming")):
-                event.send_streaming = state["_streaming_wrapper"]
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            def reply_task_done(_task):
+                if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
+                    state["_presence_agent_running"] = False
+                    state["_presence_stream_active"] = False
+                    restore_core_reply_event(event)
+                    finish_core_reply_presence(event, force=True)
+            state["_presence_owner_task"], state["_presence_task_done"] = task, reply_task_done
+            task.add_done_callback(reply_task_done)
 
 
 def restore_core_reply_event(event: Any) -> None:
@@ -3473,10 +3732,22 @@ def restore_core_reply_event(event: Any) -> None:
             event.platform_meta = orig_meta
         except Exception:
             pass
-    event.send = state["_original_send"]
+    streaming_boundary = state.pop("_streaming_boundary", None)
+    if isinstance(streaming_boundary, Mapping) and streaming_boundary.get("bridged"):
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter("enable_streaming", streaming_boundary.get("previous_enable_streaming"))
+            except Exception:
+                pass
+    if "_original_send" in state:
+        event.send = state["_original_send"]
     original_streaming = state.get("_original_send_streaming")
     if callable(original_streaming):
         event.send_streaming = original_streaming
+    task, done = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
+    if task is not None and done is not None:
+        task.remove_done_callback(done)
     finish_core_reply_presence(event)
 
 
@@ -3506,9 +3777,6 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
     from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
     cancel_pending_core_voice_segment_prefetch(state)
     cancel_core_reaction_prefetch(state)
-    task, done = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
-    if task is not None and done is not None:
-        task.remove_done_callback(done)
     callback = state.get("on_reply_end")
     if callback is not None:
         try:
@@ -3564,6 +3832,9 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
     if not isinstance(state, dict):
         return
 
+    from .core_reply_wire_projection import ensure_foreground_begin_dialogs_system_prompt
+
+    ensure_foreground_begin_dialogs_system_prompt(req)
     prepared = state.get("prepared")
     system_prompt = getattr(req, "system_prompt", "") or ""
     # AstrBot already constructs the selected persona and its example dialogs.
@@ -3579,6 +3850,9 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
                              if system_prompt.strip() else instruction)
         state["_stable_prompt_instruction"] = instruction
     req.system_prompt = system_prompt
+    from .group_scope_resolver import get_frozen_group_decision
+    decision = get_frozen_group_decision(event)
+    allow_voice = decision is None or decision.allow_voice
     from .core_reply_voice import (
         breeze_format_reminder,
         prepare_core_reply_voice,
@@ -3588,11 +3862,15 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
         voice_prompt_instruction,
         voice_turn_note,
     )
-    voice_instruction = voice_prompt_instruction(
-        static_voice_reply_policy(prepared),
-        static_voice_provider_instruction(prepared),
-        prepared.get("voice_rules_instruction", "") if isinstance(prepared, Mapping) else "",
-        singsing=static_voice_singsing_enabled(prepared))
+    voice_instruction = (
+        voice_prompt_instruction(
+            static_voice_reply_policy(prepared),
+            static_voice_provider_instruction(prepared),
+            prepared.get("voice_rules_instruction", "") if isinstance(prepared, Mapping) else "",
+            singsing=static_voice_singsing_enabled(prepared))
+        if allow_voice
+        else ""
+    )
     previous_voice = state.pop("_voice_prompt_instruction", None)
     if previous_voice and previous_voice in req.system_prompt:
         req.system_prompt = req.system_prompt.replace(previous_voice, "", 1).rstrip()
@@ -3600,11 +3878,12 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
         req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + voice_instruction).lstrip()
         state["_voice_prompt_instruction"] = voice_instruction
     notes = state.setdefault("_turn_notes", {})
-    if isinstance(notes, dict):
+    if isinstance(notes, dict) and allow_voice:
         notes["voice"] = voice_turn_note(prepared, event=event)
         # Breeze model-tag 回合把硬格式 reminder 贴进本轮用户尾注（不进 system prompt，
         # 因此 sys_hash 不变）；非 Breeze / 非语音回合这里一个字都不加。
         reminder = breeze_format_reminder(prepared)
         if reminder:
             notes["voice"] = "\n".join(part for part in (notes["voice"], reminder) if part)
-    prepare_core_reply_voice(event)
+    if allow_voice:
+        prepare_core_reply_voice(event)

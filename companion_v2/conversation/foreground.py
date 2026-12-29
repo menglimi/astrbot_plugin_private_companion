@@ -312,10 +312,17 @@ class PromptRequest:
     # Per-round guidance carried in the user message so the system prompt prefix
     # stays byte-identical across turns and maximizes provider prompt caching.
     user_instruction: str = ""
-    # Optional sanitized pure foreground role prefix + strictly alternating
+    # Optional sanitized pure foreground role prefix + persona examples + strictly alternating
     # multi-turn dialogue for opt-in cache-sharing proactive tasks.
     shared_system_prefix: str | None = None
+    persona_examples: tuple[tuple[str, str], ...] = ()
     multi_turn_history: tuple[tuple[str, str], ...] = ()
+    # Read-only foreground tool schemas & sticky cache key for reactive-prefix
+    # prose continuation (sent strictly with tool_choice="none" for KV-Cache alignment).
+    prefix_tool_definitions: tuple[dict, ...] = ()
+    prefix_cache_key: str = ""
+    prefix_cache_key_explicit: bool = True
+    prefix_cache_provider_id: str = ""
 
     @property
     def host_role_instruction(self) -> str:
@@ -334,8 +341,18 @@ class PromptRequest:
                 raise ReferenceValidationError("shared system prefix must be bounded nonempty text")
             if self.output_format == "conversation":
                 raise ReferenceValidationError("shared system prefix is only supported for background tasks")
+        if (type(self.persona_examples) is not tuple
+                or len(self.persona_examples) > 64
+                or any(
+                    type(turn) is not tuple or len(turn) != 2
+                    or turn[0] not in ("user", "assistant")
+                    or type(turn[1]) is not str or not turn[1].strip() or len(turn[1]) > 16384
+                    for turn in self.persona_examples
+                )):
+            raise ReferenceValidationError("persona_examples must contain bounded user/assistant text turns")
+        max_history_turns = 64 if self.output_format == "proactive_prose" else 32
         if (type(self.multi_turn_history) is not tuple
-                or len(self.multi_turn_history) > 32
+                or len(self.multi_turn_history) > max_history_turns
                 or any(
                     type(turn) is not tuple or len(turn) != 2
                     or turn[0] not in ("user", "assistant")
@@ -343,6 +360,21 @@ class PromptRequest:
                     for turn in self.multi_turn_history
                 )):
             raise ReferenceValidationError("multi_turn_history must contain bounded user/assistant text turns")
+        if (type(self.prefix_tool_definitions) is not tuple
+                or len(self.prefix_tool_definitions) > 128
+                or any(
+                    not isinstance(tool, dict)
+                    or not isinstance(tool.get("name"), str)
+                    or not tool["name"].strip()
+                    for tool in self.prefix_tool_definitions
+                )):
+            raise ReferenceValidationError("prefix_tool_definitions must be bounded tool schemas")
+        if type(self.prefix_cache_key) is not str or len(self.prefix_cache_key) > 128:
+            raise ReferenceValidationError("prefix_cache_key must be bounded text")
+        if type(self.prefix_cache_key_explicit) is not bool:
+            raise ReferenceValidationError("prefix_cache_key_explicit must be a boolean")
+        if type(self.prefix_cache_provider_id) is not str or len(self.prefix_cache_provider_id) > 128:
+            raise ReferenceValidationError("prefix_cache_provider_id must be bounded text")
         if (type(self.user_input_image_sources) is not tuple
                 or any(not isinstance(source, SourceRef) for source in self.user_input_image_sources)
                 or len(set(self.user_input_image_sources)) != len(self.user_input_image_sources)
@@ -410,7 +442,7 @@ class PromptRequest:
         if self.output_format not in (
             "conversation", "poke_reply", "journal", "journal_derivatives",
             "journal_selection", "role_reading", "role_state", "memory_reflection",
-            "content_authoring", "proactive_plan", "proactive_contact",
+            "content_authoring", "proactive_plan", "proactive_contact", "proactive_prose",
             "calendar_planning", "role_growth_progress", "role_self_review",
             "image_review", "screen_interpretation", "role_expression_learning",
             "role_expression_review", "phone_action",
