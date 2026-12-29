@@ -47,24 +47,56 @@ def _record_turn_note(session, text):
 
 
 logger = logging.getLogger(__name__)
+MODEL_REVIEW_MAX_REDRAWS_PER_TURN = 1
 _PURPOSES = {
     "image.generate": "仅在没有底图和参考图、需要从零生成全新图片时使用（包括全新角色、普通场景与无身份锚点的自拍）；修改本轮附图、引用图或刚发出的图片时不要使用此工具",
     "image.edit": "修改已有图片或保持人物/参考一致时优先使用（依据本轮附图、引用图、当前会话最近生成的图、已保存产物或角色参考素材改图；改表情、换装、换背景或微调细节时，针对本轮附图或刚生成的图只需传 prompt 即可自动选图）",
     "image.mask_edit": "使用明确底图和蒙版做局部编辑",
 }
-_DELIVERY = (
-    "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
-    "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
-    "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
-    "收到 ok=true 或 state=succeeded 的生图/改图回执即表示该张图已生成完成，禁止重复调用生图工具再画一遍；"
-    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
-    "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
-    "应直接告知用户本次调用结果未确认且不再等待，并询问是否需要重新发起，不要承诺“还在等那边确认”或私自换编号重做。"
-    "图片错误码 host_image_limit 表示宿主本地图片处理预算超限（字节数、尺寸或张数），"
-    "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
-    "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
-    "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
-)
+def _effective_model_review_redraw_limit(values) -> int:
+    if isinstance(values, Mapping):
+        raw = values.get("max_calls_per_turn")
+        if type(raw) is int and 0 <= raw <= 1:
+            return 0
+    return MODEL_REVIEW_MAX_REDRAWS_PER_TURN
+
+
+def _delivery_instruction_for_model_review(values) -> str:
+    allowed_redraws = _effective_model_review_redraw_limit(values)
+    raw_max = values.get("max_calls_per_turn") if isinstance(values, Mapping) else None
+    if allowed_redraws > 0:
+        review_rule = (
+            "收到 ok=true 或 state=succeeded 的生图/改图回执后，请结合返回的成图核查质量："
+            "画面正常可用时直接用 send_message_to_user 投递，不要无故重画；"
+            "仅当明确发现严重构图或生成故障（如明显多格分镜/拼图裂屏、人物崩坏/多手或肢体严重错位、人物身份彻底错误、黑图或花图）时，"
+            f"允许调整 prompt 或参考图参数后安全重画，且单轮最多重画 {allowed_redraws} 次"
+            "（重画后请直接择优投递或如实说明，不得反复循环重画）；"
+        )
+    elif type(raw_max) is int and raw_max == 0:
+        review_rule = (
+            "当前配置单轮生图上限为 0 次，请勿调用生图工具；"
+        )
+    else:
+        review_rule = (
+            "收到 ok=true 或 state=succeeded 的生图/改图回执后请结合返回的成图核查质量并直接择优投递或如实说明，"
+            "当前配置单轮生图上限为 1 次，不要再次调用生图工具；"
+        )
+    return (
+        "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
+        "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
+        "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
+        + review_rule
+        + "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
+        "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
+        "应直接告知用户本次调用结果未确认且不再等待，并询问是否需要重新发起，不要承诺“还在等那边确认”或私自换编号重做。"
+        "图片错误码 host_image_limit 表示宿主本地图片处理预算超限（字节数、尺寸或张数），"
+        "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
+        "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
+        "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
+    )
+
+
+_DELIVERY = _delivery_instruction_for_model_review(None)
 _DELIVERY_AUTO_SEND = (
     "生图或改图工具成功后，程序会自动把成图安全投递给当前会话（群聊自动过安全审核），"
     "回执中 delivered=true 表示图片已发出，请直接用自然语言配文回应，不要再重复调用生图工具或 send_message_to_user；"
@@ -1264,7 +1296,18 @@ def _build_compact_image_output_index(actions, values, offered, *, reference_lim
     if values.get("image_delivery_mode", "auto_send") == "auto_send":
         parts.append("工具成功后系统自动发图（delivered=true 勿重复发图或调 send_message_to_user）；仅在真正要画/改图时调用。")
     else:
-        parts.append("工具成功后用 send_message_to_user 投递缓存路径；仅在真正要画/改图时调用。")
+        allowed_redraws = _effective_model_review_redraw_limit(values)
+        raw_max = values.get("max_calls_per_turn") if isinstance(values, Mapping) else None
+        if allowed_redraws > 0:
+            parts.append(
+                f"工具成功后核查成图，正常即用 send_message_to_user 投递缓存路径；"
+                f"仅遇严重构图/崩坏废图时可调整参数重画，单轮最多重画 {allowed_redraws} 次；"
+                "仅在真正要画/改图时调用。"
+            )
+        elif type(raw_max) is int and raw_max == 0:
+            parts.append("当前配置单轮生图上限为 0 次，请勿调用生图工具。")
+        else:
+            parts.append("工具成功后核查成图并择优用 send_message_to_user 投递缓存路径（单轮生图上限 1 次）；仅在真正要画/改图时调用。")
     route_guidance = _preferred_route_system_guidance(actions, values)
     if route_guidance:
         parts.append(route_guidance)
@@ -1364,7 +1407,7 @@ def inject_core_image_prompt(session, request, offered, values, *,
     delivery_instruction = (
         _DELIVERY_AUTO_SEND
         if values.get("image_delivery_mode", "auto_send") == "auto_send"
-        else _DELIVERY
+        else _delivery_instruction_for_model_review(values)
     )
     instruction = "\n".join(part for part in (
         prompt_instruction(values),

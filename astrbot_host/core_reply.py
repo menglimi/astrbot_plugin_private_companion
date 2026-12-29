@@ -771,6 +771,8 @@ def enqueue_session_post_delivery(
                 await previous
             except BaseException:
                 pass
+        if is_core_reply_turn_discarded(event) or state.get("send_unknown"):
+            return None
         try:
             return await coro_factory()
         except asyncio.CancelledError:
@@ -1973,7 +1975,7 @@ def prepare_core_reply_event(
             except Exception:
                 pass
 
-        def _record_qq_send(*, had_record: bool) -> None:
+        def _record_qq_send(_result=None, *, had_record: bool = False) -> None:
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
                 state["_qq_last_send_had_record"] = had_record
@@ -3207,7 +3209,7 @@ def prepare_core_reply_event(
                     callback(obs_stage)
                 except Exception:
                     pass
-            if stage in {"denied", "unknown", "failed"}:
+            if stage in {"denied", "unknown", "failed"} and not continuing:
                 finish_core_reply_presence(event, force=True)
 
         def notify_sent(text: str) -> None:
