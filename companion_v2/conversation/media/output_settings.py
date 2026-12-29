@@ -509,11 +509,19 @@ def apply_prompts(arguments, action, values, *, reference_roles=(), fixed_prompt
     delimiter = "\n" if values["prompt_format"] == "natural" else ", "
     result["prompt"] = delimiter.join(block.strip() for block in blocks if block.strip())
     defaults = negative_prompt_default(values, kind)
-    negative = defaults if values["negative_mode"] == "safe_default" else (
-        delimiter.join(block for block in (defaults, resolve_cached_prompt_text(values, "negative_prompt")) if block)
-        if values["negative_mode"] == "merge" else resolve_cached_prompt_text(values, "negative_prompt"))
+    role_negative = resolve_cached_prompt_text(values, "negative_prompt")
+    if values["negative_mode"] == "safe_default":
+        negative_parts = (defaults,)
+    elif values["negative_mode"] == "merge":
+        negative_parts = (defaults, role_negative)
+    else:
+        negative_parts = (role_negative,)
     # User exclusions remain attached even when replacing the system negative text.
-    result["negative_prompt"] = delimiter.join(block for block in (negative, result.get("negative_prompt", "")) if block)
+    result["negative_prompt"] = _merge_negative_prompts(
+        *negative_parts,
+        result.get("negative_prompt", ""),
+        delimiter=delimiter,
+    )
     return result
 
 
@@ -524,7 +532,7 @@ def _merge_csv_tags(*parts: str) -> str:
     for raw in parts:
         if not isinstance(raw, str) or not raw.strip():
             continue
-        for chunk in raw.split(","):
+        for chunk in re.split(r"[,，\n]+", raw):
             token = " ".join(chunk.split()).strip()
             if not token:
                 continue
@@ -533,6 +541,41 @@ def _merge_csv_tags(*parts: str) -> str:
                 seen.add(key)
                 ordered.append(token)
     return ", ".join(ordered)
+
+
+def _merge_negative_prompts(*parts: str, delimiter: str = ", ") -> str:
+    """Merge negative prompt blocks with order-preserving case/whitespace deduplication."""
+    if delimiter == ", ":
+        return _merge_csv_tags(*parts)
+    seen: set[str] = set()
+    merged_blocks: list[str] = []
+    for raw in parts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for line in raw.splitlines():
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            if "," in stripped_line or "，" in stripped_line:
+                line_sep = "，" if ("，" in stripped_line and "," not in stripped_line) else ", "
+                kept_tokens: list[str] = []
+                for chunk in re.split(r"[,，]+", stripped_line):
+                    token = " ".join(chunk.split()).strip()
+                    if not token:
+                        continue
+                    key = token.casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        kept_tokens.append(token)
+                if kept_tokens:
+                    merged_blocks.append(line_sep.join(kept_tokens))
+            else:
+                normalized = " ".join(stripped_line.split()).strip()
+                key = normalized.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    merged_blocks.append(normalized)
+    return delimiter.join(merged_blocks)
 
 
 def resolve_nai_negative_prompt(arguments, action, values) -> tuple[str, str]:
