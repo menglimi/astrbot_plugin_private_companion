@@ -5,6 +5,7 @@ from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
 import json
+from types import SimpleNamespace as NS
 import unittest
 
 from PIL import Image
@@ -16,7 +17,8 @@ from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, MAX_IMAGE_PI
 from companion_v2.execution.models import TaskContext, TaskError, TaskSpec, digest, encode, require
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef
 from companion_v2.qzone.images import MAX_IMAGE_BYTES as QZONE_MAX_IMAGE_BYTES
-from companion_v2.qzone.life_images import INVOCATION_PREFIX, KIND, TASK_PREFIX
+from companion_v2.qzone.life_images import INVOCATION_PREFIX, KIND, TASK_PREFIX, QzoneLifeImageGenerator
+from companion_v2.proactive.generated_images import _fit_proactive_image
 from companion_v2.references.configuration import (
     GROUP as REFERENCE_GROUP, ReferenceConfigurationOwner, configuration_fields as reference_fields,
 )
@@ -115,6 +117,33 @@ class QzoneAlbumOverChatBudgetTests(_AlbumFixture):
             operation_key="album-large-life-ref",
         )
         self.assertEqual(registered["label"], "河边")
+
+    async def test_static_receipt_must_match_the_actual_frames_dimensions_and_hash(self):
+        invocation_id = self.seed_life_task("checked-life")
+        generated = self.app.messages.generated_images
+        generator = QzoneLifeImageGenerator(self.runtime)
+        generator.port = generated
+        result = NS(state="succeeded", effect="committed", images=(), error_code="host_image_limit",
+                    operation_id="op", receipt_ref="receipt")
+        out = BytesIO()
+        Image.new("RGB", (12, 10), "red").save(
+            out, format="PNG", save_all=True, append_images=[Image.new("RGB", (12, 10), "blue")])
+        still = _png_bytes((12, 10))
+        for raw, overrides in ((out.getvalue(), {}), (still, {"width": 13}), (still, {"sha256": "a" * 64}),
+                               (still, {"size_bytes": len(still) + 1}), (still, {"media_type": "image/jpeg"})):
+            with self.subTest(animated=raw != still, changes=overrides):
+                def read(spec, op_id, rcpt, load_content=True):
+                    return ({"operation_id": op_id, "frame_count": 1, "media_type": "image/png",
+                             "width": 12, "height": 10, "size_bytes": len(raw),
+                             "sha256": sha256(raw).hexdigest(), **overrides}, raw if load_content else b"")
+
+                generated.read_qzone_life_image = read
+                with self.assertRaises(TaskError):
+                    generator._publish_image(None, result)
+                with self.assertRaises(TaskError):
+                    _fit_proactive_image(read(None, "op", "receipt"), "op")
+                with self.assertRaises(TaskError):
+                    generated.album_image(self.context, NOW, f"generated-image:{invocation_id}:0")
 
     async def test_life_image_above_pixel_or_edge_budget_is_projected(self):
         sizes = {

@@ -35,6 +35,9 @@ from companion_v2.conversation.media.external_generated_album import (
     record_external_generated_image,
 )
 from companion_v2.conversation.media.models import ImageDescriptor
+from companion_v2.conversation.media.output_settings import (
+    GROUP as OUTPUT_GROUP, ImageOutputConfigurationOwner, configuration_fields as output_fields,
+)
 from companion_v2.execution.models import (
     TaskContext,
     TaskSpec,
@@ -109,6 +112,8 @@ for _attr in [name for name in dir(_CoreReplyImageHarness) if name.startswith("t
 class GroupAndQzoneAlbumAggregationTests(_CoreReplyImageHarness):
     async def test_dashboard_aggregates_group_and_qzone_while_chat_turn_stays_isolated(self):
         # 1. Generate a private native image using the existing harness.
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".inspect_generated_image": True})
         event, request = self.prepare("album-priv-1")
         priv_res = self.result(
             await self.call(event, request, "image.generate", {"prompt": "私聊花园"}, "gen-priv"),

@@ -1,9 +1,11 @@
 """Live native writes, actual reply context and platform identity separation."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
@@ -99,12 +101,36 @@ class LiveNativeMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(event.content, prompt)
         store = self.live._live_state_store
         stale = store._serialize_compact()
-        await self.live._stop_twitch_live(log=False)
+        store.owner._data_lock = asyncio.Lock()
+        writes = []
+        original_write = store._write_serialized
+
+        def observe_write(snapshot):
+            writes.append((threading.get_ident(), store.owner._data_lock.locked()))
+            original_write(snapshot)
+
+        with patch.object(store, "_write_serialized", side_effect=observe_write):
+            await self.live._stop_twitch_live(log=False)
+        self.assertTrue(writes)
+        for thread_id, locked in writes:
+            self.assertNotEqual(thread_id, threading.get_ident())
+            self.assertFalse(locked)
         store._write_serialized(stale)
         state = LiveStateStore(self.live).data["live_stream_companion"]["platforms"]["twitch"]
         self.assertEqual(state["memory_items"][0]["text"], event.content)
         self.assertEqual(state["summaries"][0]["platform"], "twitch")
         self.assertIn("Twitch", state["summaries"][0]["summary"])
+
+    async def test_stop_summary_survives_write_failure_without_duplicate_on_retry(self):
+        await self.live._on_bili_live_event(self.event("还有一条"))
+        store = self.live._live_state_store
+        with patch.object(store, "_write_serialized", side_effect=OSError("busy")):
+            await self.live._write_private_companion_live_summary()
+        self.assertTrue(store._dirty)
+        await self.live._write_private_companion_live_summary()
+        await store.flush_async()
+        summaries = LiveStateStore(self.live).data["live_stream_companion"]["summaries"]
+        self.assertEqual(len(summaries), 1)
 
     def test_viewer_cleanup_checks_each_platform_and_preserves_undated_records(self):
         store = self.live._live_state_store

@@ -11,6 +11,7 @@ import warnings
 
 from PIL import Image, UnidentifiedImageError
 
+from companion_v2.conversation.media.codec import check_static_frame
 from companion_v2.conversation.media.external_generated_album import EXTERNAL_IMAGE_PREFIX
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.refs import RoleOwnerRef
@@ -41,7 +42,7 @@ class PublishImage:
     source_id: str = ""
 
     @classmethod
-    def read(cls, content, *, mime_type="", source_id=""):
+    def read(cls, content, *, mime_type="", source_id="", generated=False):
         if not isinstance(content, bytes) or not content or len(content) > MAX_IMAGE_BYTES:
             raise TaskError("qzone_image_invalid", "图片为空或超过 12 MiB")
         try:
@@ -52,10 +53,12 @@ class PublishImage:
                     width, height = picture.size
                     if actual not in MIME_FORMATS or (mime_type and actual != mime_type):
                         raise ValueError("image format mismatch")
+                    if generated:
+                        check_static_frame(picture)
                     picture.verify()
                 with Image.open(BytesIO(content)) as picture:
                     picture.load()
-        except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError,
+        except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError,
                 Image.DecompressionBombWarning):
             raise TaskError("qzone_image_invalid", "图片损坏或格式不支持，请选择 PNG、JPEG、WebP 或 GIF") from None
         return cls(content, actual, width, height, sha256(content).hexdigest(), source_id)

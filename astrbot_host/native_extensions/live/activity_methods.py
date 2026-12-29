@@ -1,5 +1,7 @@
 """V2 live activity services."""
 from __future__ import annotations
+from contextlib import nullcontext
+
 from .common import *
 
 
@@ -1182,19 +1184,17 @@ class LiveActivityMethods:
             return
         self._private_companion_writeback_seen.add(event_key)
         try:
-            lock = getattr(plugin, '_data_lock', None)
-            if lock is not None:
-                async with lock:
-                    changed = self._write_private_companion_live_event_locked(plugin, event, event_key)
-                    if changed:
-                        self._save_private_companion(plugin)
-            else:
+            async with getattr(plugin, '_data_lock', None) or nullcontext():
                 changed = self._write_private_companion_live_event_locked(plugin, event, event_key)
-                if changed:
-                    self._save_private_companion(plugin)
         except Exception as e:
             self._private_companion_writeback_seen.discard(event_key)
             logger.debug(f'[Live] 写入 V2 直播状态事件失败: {e}')
+            return
+        if changed:
+            try:
+                await self._live_state_store.save_async()
+            except OSError as e:
+                logger.warning(f'[Live] 保存 V2 直播状态失败，已安排重试: {e}')
 
     def _write_private_companion_live_event_locked(self, plugin: Any, event: LiveDanmakuEvent, event_key: str) -> bool:
         changed = False
@@ -1595,30 +1595,23 @@ class LiveActivityMethods:
         flag_name = '_twitch_summary_written_for_session' if platform == 'twitch' else '_bili_summary_written_for_session'
         if getattr(self, flag_name, False):
             return
-        setattr(self, flag_name, True)
         plugin = self._get_v2_live_state_owner()
         if plugin is None:
-            setattr(self, flag_name, False)
             return
-        changed = False
         try:
-            lock = getattr(plugin, '_data_lock', None)
-            if lock is not None:
-                async with lock:
-                    changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                    if changed:
-                        self._save_private_companion(plugin, persist_immediately=True)
-            else:
+            async with getattr(plugin, '_data_lock', None) or nullcontext():
+                if getattr(self, flag_name, False):
+                    return
                 changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                if changed:
-                    self._save_private_companion(plugin, persist_immediately=True)
+                if not changed:
+                    return
+                # Commit exactly once in memory before yielding to the disk worker.
+                setattr(self, flag_name, True)
+                session_events.clear()
+                setattr(self, '_twitch_session_started_at' if platform == 'twitch' else '_bili_session_started_at', 0.0)
+            await self._live_state_store.save_async(force=True)
         except Exception as e:
-            logger.debug(f'[B站直播] 写入 V2 直播小结失败: {e}')
-            setattr(self, flag_name, False)
-            return
-        if changed:
-            session_events.clear()
-            setattr(self, '_twitch_session_started_at' if platform == 'twitch' else '_bili_session_started_at', 0.0)
+            logger.warning(f'[Live] 写入 V2 直播小结失败: {e}')
 
     def _write_private_companion_live_summary_locked(self, plugin: Any, events: list[LiveDanmakuEvent], *, platform: str = 'bili') -> bool:
         data = getattr(plugin, 'data', None)
@@ -1681,17 +1674,6 @@ class LiveActivityMethods:
     def _private_companion_today_key(self, suffix: str='') -> str:
         today = time.strftime('%Y-%m-%d', time.localtime())
         return f'{suffix}-{today}' if suffix else today
-
-    def _save_private_companion(self, plugin: Any, *, persist_immediately: bool = False) -> None:
-        store = getattr(self, '_live_state_store', None)
-        saver = getattr(store, 'save', None)
-        if persist_immediately and callable(saver):
-            saver(force=True)
-            return
-        if not callable(saver):
-            saver = getattr(plugin, '_save_data_sync', None)
-        if callable(saver):
-            saver()
 
     def _inject_vts_command_fallback_instruction(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """避免 VTS 命令未路由时，模型编造跨平台操作指引。"""

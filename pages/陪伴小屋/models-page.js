@@ -277,6 +277,13 @@ window.CompanionModelsPage = (() => {
     const hint = imageOpenAiBareUrlHint(item);
     slot.textContent = hint;
     slot.hidden = !hint;
+    const format = root.querySelector('[data-img-format-help="' + cssEscape(base) + '"]');
+    if (format) format.textContent = imageResponseFormatHelp(item);
+    const legacy = root.querySelector('[data-img-legacy-note="' + cssEscape(base) + '"]');
+    if (legacy) {
+      legacy.textContent = imageLegacyQualityNote(item);
+      legacy.hidden = !legacy.textContent;
+    }
     return true;
   }
   function syncImageRouteMetaLive(i, ref, item) {
@@ -6953,7 +6960,7 @@ window.CompanionModelsPage = (() => {
       : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
   }
   const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
-    ? '<small class="model-img-legacy-note">已按官方接口规则调整旧版参数。保存后将采用当前显示的设置。</small>'
+    ? "已按官方接口规则调整旧版参数。保存后将采用当前显示的设置。"
     : "";
   function imageEffectivePlatform(endpoint) {
     if (endpoint?.platform !== "auto") return endpoint?.platform;
@@ -7436,13 +7443,17 @@ window.CompanionModelsPage = (() => {
     }
     return out;
   }
+  function imageLocalConnection(draft = {}) {
+    const connection = {};
+    if (typeof draft.base_url === "string" && draft.base_url.trim()) connection.base_url = draft.base_url.trim();
+    if (draft.clear_api_key) connection.clear_api_key = true;
+    else if (typeof draft.api_key === "string" && draft.api_key.trim()) connection.api_key = draft.api_key.trim();
+    return connection;
+  }
   async function imageLocalProbe(s, backend) {
     const i = s.image;
     if (!["comfyui", "sd_webui"].includes(backend) || i.localProbing?.[backend]) return;
-    const draft = i.configDraft?.[backend] || {};
-    const body = {backend};
-    if (typeof draft.base_url === "string" && draft.base_url.trim()) body.base_url = draft.base_url.trim();
-    if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+    const body = {backend, ...imageLocalConnection(i.configDraft?.[backend])};
     if (backend === "comfyui") {
       const wf = imageLocalDraftWorkflows(i);
       if (Object.keys(wf).length) body.workflows = wf;
@@ -7472,10 +7483,7 @@ window.CompanionModelsPage = (() => {
   async function imageLocalFreeVram(s, backend) {
     const i = s.image;
     if (!["comfyui", "sd_webui"].includes(backend) || i.localFreeing?.[backend]) return;
-    const draft = i.configDraft?.[backend] || {};
-    const body = {backend};
-    if (typeof draft.base_url === "string" && draft.base_url.trim()) body.base_url = draft.base_url.trim();
-    if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+    const body = {backend, ...imageLocalConnection(i.configDraft?.[backend])};
     const ticket = version;
     i.localFreeing = {...(i.localFreeing || {}), [backend]: true};
     render();
@@ -7562,11 +7570,8 @@ window.CompanionModelsPage = (() => {
         i.comfyImports[operation] = {ok: false, error: "请先拖入 .json 文件或在下方粘贴 ComfyUI API 格式工作流 JSON。"};
         return;
       }
-      const draft = i.configDraft.comfyui || {};
-      const baseUrl = String(draft.base_url || "").trim();
-      const body = {workflow: source, operation, probe_nodes: Boolean(baseUrl)};
-      if (baseUrl) body.base_url = baseUrl;
-      if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+      const connection = imageLocalConnection(i.configDraft.comfyui);
+      const body = {workflow: source, operation, probe_nodes: Boolean(connection.base_url), ...connection};
       const result = await api("POST", path + "/image/comfyui/import-workflow", body, 20000);
       if (!canApply()) return;
       if (result?.ok && result.route) {
@@ -8009,7 +8014,7 @@ window.CompanionModelsPage = (() => {
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
         : "0 = 仅文生图；GPT Image 最多 16 张，按服务商实际上限填写";
       const formatChoices = [["", "按服务端默认（推荐）"], ["b64_json", "b64_json（内联 Base64 图片）"]];
-      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${formatChoices.map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
+      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small><small class="model-img-legacy-note" data-img-legacy-note="${base}"${imageLegacyQualityNote(item) ? "" : " hidden"}>${esc(imageLegacyQualityNote(item))}</small></label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${formatChoices.map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small data-img-format-help="${esc(base)}">${esc(imageResponseFormatHelp(item))}</small></label>`;
       const modelFields = `${imageConfigField("模型 ID", `${base}.model`, item.model, "text", 'maxlength="240" placeholder="服务商提供的模型 ID"', "")}${imageConfigField("尺寸标签", `${base}.size_label`, item.size_label || `${item.width}x${item.height}`, "text", 'maxlength="64" placeholder="如 1024x1024、1k、2k、auto"', sizeLabelHelp)}${imageConfigField("宽度", `${base}.width`, item.width, "number", 'min="64" max="8192" step="64"', "像素")}${imageConfigField("高度", `${base}.height`, item.height, "number", 'min="64" max="8192" step="64"', "像素")}${qualityField}${imageConfigField("最多参考图", `${base}.max_reference_images`, item.max_reference_images, "number", 'min="0" max="16" step="1"', referenceHelp)}<label class="model-img-field model-img-inline"><span>启用模型</span><input type="checkbox" data-img-config-field="${base}.enabled"${item.enabled ? " checked" : ""}${disabled ? " disabled" : ""}></label>`;
       const tone = IMAGE_ROUTE_TONES[index % IMAGE_ROUTE_TONES.length];
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));
@@ -8154,7 +8159,7 @@ window.CompanionModelsPage = (() => {
       i.draft[t.dataset.imgToggle] = t.checked; render(); return;
     }
     if (t.matches("[data-img-config-field]") && i.configDraft && !i.configSaving) {
-      if (t.tagName === "SELECT" && event.type !== "change") return;
+      if ((t.tagName === "SELECT" || t.type === "checkbox") && event.type !== "change") return;
       const keys = t.dataset.imgConfigField.split("."); let target = i.configDraft;
       for (const key of keys.slice(0, -1)) { target[key] ??= {}; target = target[key]; }
       const key = keys.at(-1), value = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? "" : Number(t.value)) : t.value;
@@ -8162,10 +8167,14 @@ window.CompanionModelsPage = (() => {
       i.configBad = false; i.configNotice = "";
       const fieldPath = t.dataset.imgConfigField;
       if (key === "clear_api_key" && value) {
-        target.api_key = "";
+        delete target.api_key;
         secretRevealedSet(s).delete(`img.${keys.slice(0, -1).join(".")}.api_key`);
       }
-      if (key === "api_key" && value) target.clear_api_key = false;
+      if (key === "clear_api_key" && !value) delete target.clear_api_key;
+      if (key === "api_key") {
+        if (value) delete target.clear_api_key;
+        else delete target.api_key;
+      }
       if (key === "clear_download_proxy" && value) target.download_proxy = "";
       if (key === "download_proxy" && value) target.clear_download_proxy = false;
       if (key === "api_key" || key === "download_proxy") {
@@ -8182,9 +8191,10 @@ window.CompanionModelsPage = (() => {
         return;
       }
       if (keys[0] === "endpoints" && key === "base_url") {
-        syncImageUrlHintLive(keys.slice(0, -1).join("."), target);
+        const updated = syncImageUrlHintLive(keys.slice(0, -1).join("."), target);
         if (target?.id) syncImageRouteMetaLive(i, `online:${target.id}`, target);
         imageConfigSaveState(i);
+        if (event.type === "change" && !updated) renderAfterChange();
         return;
       }
       if (event.type === "change") { imageConfigSaveState(i); renderAfterChange(); } else imageConfigSaveState(i);
@@ -8196,7 +8206,11 @@ window.CompanionModelsPage = (() => {
       i.configBad = false; i.configNotice = "";
       if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) { imageConfigSaveState(i); renderAfterChange(); }
       else imageConfigSaveState(i);
+      return;
     }
+    // Selects and file inputs also fire input before change. Rebuilding the
+    // form on input detaches the control before its committed value arrives.
+    if (event.type !== "change") return;
     if (t.matches("[data-img-sd-checkpoint]") && i.configDraft && !i.configSaving) {
       const op = t.dataset.imgSdCheckpoint;
       i.configDraft.sd_webui ||= {};
@@ -8212,7 +8226,7 @@ window.CompanionModelsPage = (() => {
         else delete params.override_settings;
       }
       i.configBad = false; i.configNotice = "";
-      if (event.type === "change") render(); else imageConfigSaveState(i);
+      render();
       return;
     }
     if (t.matches("[data-img-comfy-mode]") && i.configDraft && !i.configSaving) {
@@ -8428,9 +8442,12 @@ window.CompanionModelsPage = (() => {
       const max = i.config.limits?.max_endpoints || 24;
       if (i.configDraft.endpoints.length >= max) return;
       const id = `image-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      i.configDraft.endpoints.push({id, name: "", enabled: false,
-        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false,
+      i.configDraft.endpoints.push({id, name: "", enabled: true,
+        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false, api_key_hint: "",
         timeout_seconds: 180, quality: "", response_format: ""});
+      i.configDraft.enabled = true;
+      i.configBad = false;
+      i.configNotice = "已新增在线生图模型并开启生图后端总开关。填写 API 地址、模型 ID 和密钥后保存生效。";
       i.expandedImageRoutes ||= {};
       i.expandedImageRoutes["online:" + id] = true;
       i.configDraft.operation_routes[imageCurrentOperation(i)].push(`online:${id}`); render(); return;

@@ -47,16 +47,14 @@ AUTH_MARKERS = ("code=-3000", "请先登录", "未登录", "login", "cookie", "p
                 "g_tk", "gtk", "http 401", "http 403")
 AUTH_HTTP_STATUSES = frozenset({401, 403})
 AUTH_FAILURE_CODES = frozenset({"-3000", "-3001", "-4009"})
-_REDACT_PAIR_RE = re.compile(
-    r"(?i)\b(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"
-    r"|clientkey|superkey|csrf_token|cookies?)\s*=\s*[^\s;,\"']+"
+_REDACT_FIELDS = (
+    r"p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"
+    r"|clientkey|superkey|csrf_token|cookies?"
 )
+_REDACT_FIELD_RE = re.compile(_REDACT_FIELDS, re.I)
+_REDACT_PAIR_RE = re.compile(rf"(?i)\b({_REDACT_FIELDS})\s*=\s*[^\s;,\"']+")
 _REDACT_JSON_RE = re.compile(
-    r'(?i)(["\'])(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key'
-    r'|clientkey|superkey|csrf_token|cookies?)\1\s*:\s*(["\'])[^"\']*\3'
-)
-_REDACT_JSON_NUM_RE = re.compile(
-    r'(?i)(["\'])(g_tk|gtk|bkn|csrf_token)\1\s*:\s*[0-9]+'
+    rf"""(?i)(["'])({_REDACT_FIELDS})\1\s*:\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[0-9]+)"""
 )
 MAX_FEED_TEXT = 400
 MAX_COMMENT_CHARS = 120
@@ -261,14 +259,62 @@ def is_auth_failure_code(code) -> bool:
     return str(code).strip() in AUTH_FAILURE_CODES
 
 
+def _bounded_diagnostic_json(value, limit):
+    """Shorten the diagnostic fields, never slice a serialized JSON token."""
+    def encode(item):
+        return json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+
+    full = encode(value)
+    if len(full) <= limit:
+        return full
+    if limit < 2:
+        return ""
+    if isinstance(value, list):
+        return "[]"
+    brief = {}
+    for key in ("code", "ret", "_raw_code", "message", "msg", "error", "reason"):
+        if key not in value:
+            continue
+        field = value[key]
+        candidate = encode({**brief, key: field})
+        if isinstance(field, str) and len(candidate) > limit:
+            room = limit - len(encode({**brief, key: "…"}))
+            if room < 0:
+                continue
+            field = field[:room] + "…"
+            candidate = encode({**brief, key: field})
+        if len(candidate) <= limit:
+            brief[key] = field
+    return encode(brief)
+
+
 def redact_secret_text(text, *, limit=160) -> str:
     """Return one bounded single-line string with cookie/key/g_tk tokens redacted."""
-    from companion_v2.sources.privacy import redact_secret_text as _redact_credentials
-    cleaned = _redact_credentials(str(text or ""))
-    cleaned = _REDACT_PAIR_RE.sub(r"\1=***", cleaned)
-    cleaned = _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
-    cleaned = _REDACT_JSON_NUM_RE.sub(r'\1\2\1: "***"', cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()[:limit]
+    from companion_v2.sources.privacy import SECRET_FIELD_SUFFIX, redact_secret_text as redact
+
+    def clean_string(value):
+        cleaned = _REDACT_PAIR_RE.sub(r"\1=***", redact(value))
+        return _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
+
+    def clean_json(value):
+        if isinstance(value, dict):
+            return {
+                clean_string(key): "***" if _REDACT_FIELD_RE.fullmatch(key.strip()) or SECRET_FIELD_SUFFIX.search(key.strip())
+                else clean_json(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [clean_json(item) for item in value]
+        return clean_string(value) if isinstance(value, str) else value
+
+    raw = str(text or "").strip()
+    if raw.startswith(("{", "[")):
+        try:
+            # Redact decoded values so quotes, escapes and Bearer strings cannot consume JSON syntax.
+            return _bounded_diagnostic_json(clean_json(json.loads(raw)), limit)
+        except (ValueError, RecursionError):
+            pass
+    return clean_string(raw)[:limit]
 
 
 def looks_like_auth_failure(*messages):

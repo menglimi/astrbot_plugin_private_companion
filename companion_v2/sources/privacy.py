@@ -43,8 +43,13 @@ _URL = re.compile(r"((?:https?|ftp|socks5h?|socks4a?|postgres(?:ql)?|mysql|redis
 _URL_QUERY_SECRET = re.compile(
     r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|refresh[_-]?token|secret|auth|signature|sig)=)([^&\s\"'<>]+)"
 )
+_SECRET_NAMES = (
+    r"password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|"
+    r"client[_-]?secret|private[_-]?key|token|密码|口令|验证码|令牌|密钥|秘钥"
+)
+SECRET_FIELD_SUFFIX = re.compile(r"(?:" + _SECRET_NAMES + r")$", re.I)
 _ASSIGN = re.compile(
-    r"""(?P<prefix>["']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key|token|密码|口令|验证码|令牌|密钥|秘钥)["']?\s*(?:[:：=]|是|为)\s*)"""
+    rf"""(?P<prefix>["']?(?:{_SECRET_NAMES})["']?\s*(?:[:：=]|是|为)\s*)"""
     r"""(?P<value>"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[^\s,;，。；&"'{}\[\]\r\n]+)""", re.I)
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _CREDENTIAL_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/!@#$%^&*=-]{4,}$")
@@ -124,14 +129,14 @@ def _looks_like_high_entropy_token_value(raw):
     )
 
 
-def _format_redacted_assignment(match):
+def _format_redacted_assignment(match, placeholder=REDACTED):
     raw = match["value"]
     if raw[:1] in ('"', "'") and raw[-1:] == raw[:1]:
-        replacement = raw[0] + REDACTED + raw[-1]
+        replacement = raw[0] + placeholder + raw[-1]
     elif match["prefix"].startswith('"') and ":" in match["prefix"]:
-        replacement = '"' + REDACTED + '"'
+        replacement = '"' + placeholder + '"'
     else:
-        replacement = REDACTED
+        replacement = placeholder
     return match["prefix"] + replacement
 
 
@@ -187,7 +192,7 @@ def redact_secret_text(value, *, api_key: str = "", placeholder: str = "<hidden>
     def _redact_assign(match):
         if match["value"].strip().lower() == "bearer":
             return match.group(0)
-        return match["prefix"] + placeholder
+        return _format_redacted_assignment(match, placeholder)
 
     cleaned = _ASSIGN.sub(_redact_assign, cleaned)
     if redact_urls:

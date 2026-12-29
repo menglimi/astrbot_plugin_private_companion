@@ -126,7 +126,9 @@ class ImageExtensionAPI:
         override_key = str(override.get("api_key") or "").strip()
         # Security invariant: never forward a previously saved API key to a
         # different unsaved draft URL.
-        if override_key:
+        if override.get("clear_api_key") is True:
+            effective_key = ""
+        elif override_key:
             effective_key = override_key
         elif not override_url or override_url == saved_url:
             effective_key = str(saved.get("api_key") or "").strip()

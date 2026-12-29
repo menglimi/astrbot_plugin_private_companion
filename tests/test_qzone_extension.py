@@ -89,6 +89,26 @@ class FakeSettings:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_diagnostic_json_keeps_structure_and_hides_escaped_values(self):
+        detail = {"qzonetoken": 'first"tail', "code": -3000, "nested": [
+            {"api_key": "sample-key", "g_tk": 12345, "token": "other-value"},
+            {"p_skey": 'prefix123"suffix123', "note": "登录失败", "message": "Bearer demo-value"},
+        ]}
+        safe = P.redact_secret_text(json.dumps(detail, ensure_ascii=False), limit=512)
+        parsed = json.loads(safe)
+        self.assertEqual(parsed["code"], -3000)
+        self.assertEqual(parsed["nested"][1]["note"], "登录失败")
+        for value in ("first", "tail", "sample-key", "12345", "other-value", "prefix123", "suffix123", "demo-value"):
+            self.assertNotIn(value, safe)
+
+    def test_long_json_diagnostic_keeps_the_error_code_and_valid_syntax(self):
+        payload = {"qzonetoken": "demo-key", "code": -3000, "message": "登录失败" * 100}
+        safe = P.redact_secret_text(json.dumps(payload))
+        self.assertLessEqual(len(safe), 160)
+        self.assertNotIn("demo-key", safe)
+        self.assertEqual(json.loads(safe)["code"], -3000)
+        self.assertTrue(json.loads(safe)["message"].startswith("登录失败"))
+
     def test_diagnostics_redact_before_truncation(self):
         value = "sk-" + "demo-" + "a" * 150
         safe = P.redact_secret_text(f"api_key={value}", limit=24)

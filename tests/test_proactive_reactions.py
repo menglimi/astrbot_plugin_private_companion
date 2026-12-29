@@ -13,16 +13,40 @@ from unittest.mock import Mock, patch
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.content.cover_assets import fit_cover_bytes
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, MIME_TYPES
 from companion_v2.delivery.media import ImageDeliveryEnvelope, image_manifest, manifest_hash
 from companion_v2.delivery.service import DeliveryRequest
-from companion_v2.execution.models import digest
+from companion_v2.execution.models import TaskError, digest
 from companion_v2.model_gateway.models import Amount, BudgetPolicy
 from tests.native_image_support import NativeImageFixture
 from tests.proactive_support import ContactFixture
 from tests.test_conversation_images import image_bytes
 from tests.test_role_tool_loop import answered
 from tests.test_semantic_integration import SemanticPort, animation, picture
+
+
+class GeneratedImageFitTests(unittest.TestCase):
+    def test_wide_image_fits_destination_by_area_and_preserves_alpha(self):
+        source = BytesIO()
+        Image.new("RGBA", (3200, 800), (40, 80, 120, 128)).save(source, "PNG", compress_level=0)
+        raw = source.getvalue()
+        self.assertGreater(len(raw), MAX_IMAGE_BYTES)
+        fitted, _, width, height = fit_cover_bytes(
+            raw, "image/png", 3200, 800, max_bytes=MAX_IMAGE_BYTES, max_edge=8192, max_pixels=2000 * 500)
+        self.assertEqual((width, height), (2000, 500))
+        with Image.open(BytesIO(fitted)) as image:
+            self.assertEqual(image.getpixel((0, 0))[-1], 128)
+        cover = fit_cover_bytes(raw, "image/png", 3200, 800, max_bytes=MAX_IMAGE_BYTES)
+        self.assertEqual(cover[2:], (1280, 320))
+
+    def test_rejects_excessive_canvas_before_loading_pixels(self):
+        source = BytesIO()
+        Image.new("RGB", (40, 40)).save(source, "PNG")
+        with patch("companion_v2.conversation.media.codec.MAX_ORIGINAL_PIXELS", 1500), \
+                patch.object(Image.Image, "load", side_effect=AssertionError("premature decode")):
+            with self.assertRaises(TaskError):
+                fit_cover_bytes(source.getvalue(), "image/png", 40, 40, max_bytes=100, max_edge=20)
 
 
 class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.IsolatedAsyncioTestCase):
@@ -276,6 +300,8 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
         image = envelope.images[0]
         content = base64.b64decode(image.data_base64, validate=True)
         self.assertLessEqual(len(content), MAX_IMAGE_BYTES)
+        with Image.open(BytesIO(content)) as delivered:
+            self.assertEqual(delivered.size, (1400, 1300))
         self.assertIn(image.descriptor.mime_type, MIME_TYPES)
         self.assertEqual(len(content), image.descriptor.byte_count)
         self.assertEqual(hashlib.sha256(content).hexdigest(), image.descriptor.content_hash)

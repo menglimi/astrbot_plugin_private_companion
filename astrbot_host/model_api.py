@@ -403,6 +403,21 @@ def _document(raw, keys, *, limit=32000):
     return data
 
 
+def _local_image_overrides(data):
+    overrides = {}
+    for key in ("base_url", "api_key"):
+        if key in data:
+            if type(data[key]) is not str or len(data[key]) > 2048:
+                raise ValueError("invalid connection override")
+            overrides[key] = data[key]
+    clear = data.get("clear_api_key", False)
+    if type(clear) is not bool or (clear and overrides.get("api_key", "").strip()):
+        raise ValueError("invalid local key override")
+    if clear:
+        overrides["clear_api_key"] = True
+    return overrides
+
+
 def _document_optional(raw, required, optional=(), *, limit=32000):
     """Decode a strict object while allowing explicitly versioned optional keys."""
     if len(raw) > limit:
@@ -4333,18 +4348,13 @@ class ModelWebAPI:
             data = _document_optional(
                 await request.body(),
                 {"backend"},
-                ("base_url", "api_key", "workflows"),
+                ("base_url", "api_key", "clear_api_key", "workflows"),
                 limit=524288,
             )
             backend = data.get("backend")
             if backend not in {"comfyui", "sd_webui"}:
                 raise ValueError("invalid local backend")
-            overrides = {}
-            for key in ("base_url", "api_key"):
-                if key in data:
-                    if type(data[key]) is not str or len(data[key]) > 2048:
-                        raise ValueError("invalid connection override")
-                    overrides[key] = data[key]
+            overrides = _local_image_overrides(data)
             if "workflows" in data:
                 if type(data["workflows"]) is not dict:
                     raise ValueError("invalid workflows override")
@@ -4369,7 +4379,7 @@ class ModelWebAPI:
             data = _document_optional(
                 await request.body(),
                 {"workflow"},
-                ("operation", "probe_nodes", "base_url", "api_key"),
+                ("operation", "probe_nodes", "base_url", "api_key", "clear_api_key"),
                 limit=1048576,
             )
             operation = data.get("operation", "generate")
@@ -4378,12 +4388,7 @@ class ModelWebAPI:
             probe_nodes = data.get("probe_nodes", False)
             if type(probe_nodes) is not bool:
                 raise ValueError("invalid probe_nodes flag")
-            overrides = {}
-            for key in ("base_url", "api_key"):
-                if key in data:
-                    if type(data[key]) is not str or len(data[key]) > 2048:
-                        raise ValueError("invalid connection override")
-                    overrides[key] = data[key]
+            overrides = _local_image_overrides(data)
             async with self.controller._control_lock:
                 self._authorized()
                 api = self._image_extension_api()
@@ -4425,18 +4430,13 @@ class ModelWebAPI:
             data = _document_optional(
                 await request.body(),
                 {"backend"},
-                ("base_url", "api_key"),
+                ("base_url", "api_key", "clear_api_key"),
                 limit=8192,
             )
             backend = data.get("backend")
             if backend not in {"comfyui", "sd_webui"}:
                 raise ValueError("invalid local backend")
-            overrides = {}
-            for key in ("base_url", "api_key"):
-                if key in data:
-                    if type(data[key]) is not str or len(data[key]) > 2048:
-                        raise ValueError("invalid connection override")
-                    overrides[key] = data[key]
+            overrides = _local_image_overrides(data)
             async with self.controller._control_lock:
                 self._authorized()
                 api = self._image_extension_api()

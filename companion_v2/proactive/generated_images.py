@@ -5,6 +5,7 @@ import base64
 import hashlib
 
 from companion_v2.conversation.content.cover_assets import fit_cover_bytes
+from companion_v2.conversation.media.codec import verify_static_original
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, PromptImage
 from companion_v2.conversation.media.output_settings import effective_settings
 from companion_v2.conversation.messages import source_from_document
@@ -32,9 +33,10 @@ CALL_ID = "proactive-image"
 def _fit_proactive_image(original, operation_id):
     """Verify the bound receipt and fit the original into a chat image, off the event loop."""
     metadata, raw = original
-    if (metadata["operation_id"] != operation_id or metadata["frame_count"] != 1
-            or metadata["sha256"] != hashlib.sha256(raw).hexdigest()):
-        raise TaskError("proactive_image_original_changed", "proactive image does not match its static receipt")
+    try:
+        verify_static_original(metadata, raw, operation_id)
+    except TaskError as error:
+        raise TaskError("proactive_image_original_changed", "proactive image does not match its static receipt") from error
     try:
         raw, mime, width, height = fit_cover_bytes(
             raw, metadata["media_type"], metadata["width"], metadata["height"],

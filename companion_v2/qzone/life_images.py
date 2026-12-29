@@ -6,6 +6,7 @@ import asyncio
 from datetime import timedelta
 import logging
 
+from companion_v2.conversation.media.codec import verify_static_original
 from companion_v2.execution.models import (
     Lane,
     ProviderBinding,
@@ -21,7 +22,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.qzone.images import PublishImage
+from companion_v2.qzone.images import MAX_IMAGE_BYTES, PublishImage
 from companion_v2.references.models import ReferenceRole
 from companion_v2.references.prompt_authoring import author_scene_image_prompt, detect_image_prompt_mode
 
@@ -260,7 +261,7 @@ class QzoneLifeImageGenerator:
             return None
         if result.images:
             captured = result.images[0]
-            return PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
+            return PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type, generated=True)
         reader = getattr(self.port, "read_qzone_life_image", None)
         if (result.effect != "committed" or result.error_code != "host_image_limit"
                 or not result.operation_id or not result.receipt_ref or not callable(reader)):
@@ -269,11 +270,11 @@ class QzoneLifeImageGenerator:
         if original is None:
             return None
         metadata, raw = original
-        image = PublishImage.read(raw, mime_type=metadata["media_type"])
-        if (metadata["operation_id"] != result.operation_id or metadata["frame_count"] != 1
-                or metadata["sha256"] != image.content_hash):
-            raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致")
-        return image
+        try:
+            verify_static_original(metadata, raw, result.operation_id, max_bytes=MAX_IMAGE_BYTES, decode=True)
+        except TaskError as error:
+            raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致") from error
+        return PublishImage(raw, metadata["media_type"], metadata["width"], metadata["height"], metadata["sha256"])
 
     @property
     def active_handles(self):

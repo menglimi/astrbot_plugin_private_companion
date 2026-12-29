@@ -364,7 +364,9 @@ class PrivacyBoundaryEnforcerTests(unittest.TestCase):
             self.assertIn("empty_text", dec.reasons)
 
     def test_public_text_guard_blocks_internal_terms_and_intimate_aliases(self):
-        internal = self.enforcer.public_text_guard("刚刚在私聊里听老大说今天要改系统提示")
+        internal = self.enforcer.public_text_guard(
+            "刚刚在私聊里听老大说今天要改系统提示", intimate_aliases=("老大",)
+        )
         self.assertFalse(internal.allowed)
         self.assertIn("internal_term_leak", internal.reasons)
         self.assertNotIn("私聊", internal.sanitized_text)
