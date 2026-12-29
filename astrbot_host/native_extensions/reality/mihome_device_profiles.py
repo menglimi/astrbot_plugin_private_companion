@@ -17,6 +17,8 @@ CATEGORY_WATER_HEATER = "热水器类别"
 CATEGORY_ROUTER = "路由器类别"
 CATEGORY_SPEAKER = "音箱类别"
 CATEGORY_SWITCH = "开关类别"
+CATEGORY_LIGHT = "灯"
+CATEGORY_DIFFUSER = "香薰机类别"
 CATEGORY_DOOR_SENSOR = "门磁传感器类别"
 CATEGORY_GAS_SENSOR = "燃气传感器类别"
 
@@ -34,6 +36,8 @@ VALID_CATEGORIES = {
     CATEGORY_ROUTER,
     CATEGORY_SPEAKER,
     CATEGORY_SWITCH,
+    CATEGORY_LIGHT,
+    CATEGORY_DIFFUSER,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
 }
@@ -861,7 +865,88 @@ CATEGORY_PROFILES = {
 # ==========================================
 # 🎯 型号精确模板库
 # ==========================================
+_POWER_SWITCH = {
+    "category": CATEGORY_SWITCH,
+    "detail_writable": ["on"],
+    "value_map": {"开": True, "关": False},
+}
+
+_LEMESH_LIGHT = {
+    "category": CATEGORY_LIGHT,
+    "prop_map": {"色温": "color_temperature", "夜灯": "night_light_switch"},
+    "detail_writable": ["on", "brightness", "color_temperature", "mode", "night_light_switch"],
+    "value_map": {"开": True, "关": False},
+    "property_value_map": {
+        "mode": {"日光": 4, "月光": 5, "温馨": 7, "影院": 8, "阅读": 9, "电脑": 10,
+                 "会客": 11, "娱乐": 12, "唤醒": 13, "黄昏": 14, "助眠": 15,
+                 "情景1": 16, "情景2": 17, "情景3": 18, "情景4": 19,
+                 "护眼": 20, "呼吸": 21, "节拍": 22, "节律": 23},
+    },
+    "value_display_map": {"mode": {0: "自定义"}},
+    "numeric_ranges": {"brightness": (1, 100, 1, "%"), "color_temperature": (2700, 6500, 1, "K")},
+    "help_examples": {"亮度": ["60"], "色温": ["4000"], "夜灯": ["开", "关"]},
+}
+
 MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "ouxim.switch.sw1a02": _POWER_SWITCH,
+    "ouxim.switch.sw4a02": _POWER_SWITCH,
+    "xiaomi.controller.86v1": _POWER_SWITCH,
+    "lemesh.light.wy0c24": _LEMESH_LIGHT,
+    "lemesh.light.wy0d02": _LEMESH_LIGHT,
+    "iot.acpartner.x2": {
+        "category": CATEGORY_AC,
+        "prop_map": {"上下扫风": "vertical_swing", "扫风": "vertical_swing"},
+        "detail_writable": ["on", "target_temperature", "mode", "fan_level", "vertical_swing"],
+        "property_value_map": {
+            "mode": {"制冷": 0, "制热": 1, "自动": 2, "送风": 3, "除湿": 4},
+            "fan_level": {"自动": 0, "低风": 1, "中风": 2, "高风": 3},
+        },
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"target_temperature": (16, 30, 1, "°C")},
+        "help_examples": {"温度": ["26"], "扫风": ["开", "关"]},
+    },
+    "xiaomi.airc.h69h00": {
+        "category": CATEGORY_AC,
+        "prop_map": {"上下扫风": "vertical_swing", "扫风": "vertical_swing"},
+        "detail_writable": ["on", "target_temperature", "mode", "fan_level", "vertical_swing"],
+        "detail_readable": ["temperature"],
+        "property_value_map": {
+            "mode": {"制冷": 2, "除湿": 3, "送风": 4, "制热": 5},
+            "fan_level": {"自动": 0, "一档": 1, "二档": 2, "三档": 3, "四档": 4,
+                          "五档": 5, "六档": 6, "七档": 7, "最大": 8},
+        },
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"target_temperature": (16, 31, 0.5, "°C")},
+        "help_examples": {"温度": ["26", "25.5"], "扫风": ["开", "关"]},
+    },
+    "xiaomi.diffuser.xw002": {
+        "category": CATEGORY_DIFFUSER,
+        "prop_map": {"出香时长": "fragrance_out_time", "出香间隔": "diffuser_fragrance_out_time",
+                     "氛围灯": "ambient_light_on", "氛围灯亮度": "brightness"},
+        "detail_writable": ["on", "fragrance_out_time", "diffuser_fragrance_out_time", "ambient_light_on", "brightness"],
+        "detail_readable": ["battery_level"],
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"fragrance_out_time": (2, 6, 1, "秒"),
+                           "diffuser_fragrance_out_time": (10, 20, 5, "分钟"), "brightness": (1, 100, 1, "%")},
+        "help_examples": {"出香时长": ["3"], "出香间隔": ["15"], "氛围灯": ["开", "关"], "氛围灯亮度": ["50"]},
+    },
+    "bwj.diffuser.s19": {
+        "category": CATEGORY_DIFFUSER,
+        "power_supported": False,
+    },
+    "xiaomi.wifispeaker.l15a": {
+        "category": CATEGORY_SPEAKER,
+        # MIoT 服务 6 是闹钟，属性 on 不代表音箱电源。
+        "power_supported": False,
+        "prop_map": {"音量": "volume", "静音": "mute", "睡眠模式": "sleep_mode"},
+        "detail_writable": ["volume", "mute", "sleep_mode"],
+        "detail_readable": ["playing_state"],
+        "display_map": {"playing_state": "播放状态"},
+        "value_display_map": {"playing_state": {0: "已停止", 1: "播放中", 2: "已暂停"}},
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"volume": (0, 100, 1, "%")},
+        "help_examples": {"音量": ["30"], "静音": ["开", "关"], "睡眠模式": ["开", "关"]},
+    },
     "careli.fryer.maf07c": {
         "category": CATEGORY_AIR_FRYER,
         "hidden_props": [],
@@ -2141,6 +2226,10 @@ def get_model_profile(model: str) -> Dict[str, Any]:
 
 def has_model_profile(model: str) -> bool:
     return bool(get_model_profile(model))
+
+
+def supports_power(model: str) -> bool:
+    return get_model_profile(model).get("power_supported", True)
 
 
 def get_model_hidden_props(model: str) -> List[str]:

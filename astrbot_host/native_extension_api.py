@@ -234,6 +234,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
             else:
                 allowed = {'mihome_start_login', 'mihome_login_status', 'mihome_sync_devices',
                     'mihome_logout', 'mihome_save_mappings', 'mihome_device_status', 'mihome_control_power',
+                    'mihome_device_profile', 'mihome_device_action', 'mihome_refresh_states',
                     'mihome_home_care_status', 'mihome_home_care_save', 'mihome_home_care_run',
                     'mihome_care_status', 'mihome_care_save', 'mihome_care_feedback',
                     'mihome_care_think',

@@ -32,9 +32,11 @@ from .mihome_device_profiles import (
     CATEGORY_AIR_FRYER,
     CATEGORY_BODY_SCALE,
     CATEGORY_COOKER,
+    CATEGORY_DIFFUSER,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_FAN,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_LIGHT,
     CATEGORY_NONE,
     CATEGORY_PURIFIER,
     CATEGORY_ROUTER,
@@ -55,10 +57,12 @@ from .mihome_device_profiles import (
     get_device_prop_map,
     get_device_property_value_map,
     get_device_val_map,
+    get_device_value_display_map,
     get_reverse_action_map,
     get_reverse_prop_map,
     resolve_effective_category,
     resolve_profile,
+    supports_power,
 )
 from .mihome_client import MiHomeAuthError, MiHomeClientError
 
@@ -93,6 +97,8 @@ CATEGORY_OPTIONS = (
     CATEGORY_ROUTER,
     CATEGORY_SPEAKER,
     CATEGORY_SWITCH,
+    CATEGORY_LIGHT,
+    CATEGORY_DIFFUSER,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
 )
@@ -343,6 +349,7 @@ class MiHomeWebAPI:
     def __init__(self, plugin: Any):
         self.plugin = plugin
         self._operation_lock = asyncio.Lock()
+        self._power_refresh_lock = asyncio.Lock()
         self._login_start_lock = asyncio.Lock()
         self._login_task: asyncio.Task | None = None
         self._login_qr_url = ""
@@ -409,14 +416,39 @@ class MiHomeWebAPI:
                 await self._finish_account_runtime_reset(login_task)
                 return bool(removed)
 
+    def _power_rows(self, rows: list[dict], settings: dict) -> list[dict]:
+        if not self._config.get("enabled", True) or not settings["enable_readonly_tool"]:
+            return []
+        allowed = set(settings["control_tool"]["allowed_devices"])
+        return [row for row in rows if not row.get("missing_from_cloud")
+                and row.get("model") and supports_power(row["model"]) and allowed.intersection(row["aliases"])]
+
+    async def extension_refresh_states(self) -> dict[str, int]:
+        """在打开的米家管理面板中，只读刷新已授权的开关。"""
+        if self._power_refresh_lock.locked() or self._operation_lock.locked():
+            return {"updated": 0}
+        async with self._power_refresh_lock:
+            if not self._data_manager.auth_exists():
+                return {"updated": 0}
+            rows = self._power_rows(self._cached_device_rows(), self._tool_settings())
+            targets = [row for row in rows if row["online"] is not False]
+            return {"updated": await self._client.refresh_power_states(targets) if targets else 0}
+
     def extension_snapshot(self) -> dict[str, Any]:
         """Return the small, credential-free surface used by companion plugins."""
         state = self._data_manager.load_state()
-        rows = self._cached_device_rows()
+        rows = self._cached_device_rows(state)
+        settings = self._tool_settings()
+        logged_in = bool(self._data_manager.auth_exists())
+        if logged_in:
+            for row in self._power_rows(rows, settings):
+                reading = self._client.power_snapshot(row["did"])
+                if reading is not None:
+                    row["power_state"] = reading
         device_map, category_map, mapping_errors = self._mapping_snapshot()
         return {
             "auth": {
-                "logged_in": bool(self._data_manager.auth_exists()),
+                "logged_in": logged_in,
                 "login_in_progress": bool(
                     self._login_task is not None and not self._login_task.done()
                 ),
@@ -430,8 +462,9 @@ class MiHomeWebAPI:
                 for alias, did in sorted(device_map.items())
             ],
             "categories": list(CATEGORY_OPTIONS),
-            "tool_settings": self._tool_settings(),
+            "tool_settings": settings,
             "mapping_errors": mapping_errors,
+            "mapping_revision": self._config_revision(_MAPPING_REVISION_KEYS),
             "snapshot_at": self._device_snapshot_at,
         }
 
@@ -513,7 +546,6 @@ class MiHomeWebAPI:
                     index += 1
                 device_map[alias] = did
                 used.add(alias)
-                mapped.add(did)
                 changed = True
             configured = category_map.get(alias, CATEGORY_NONE)
             effective = resolve_effective_category(model=model, category=configured)
@@ -522,7 +554,7 @@ class MiHomeWebAPI:
                 changed = True
             is_ir = did.startswith("ir.") or model.lower().startswith("miir.")
             writable = get_device_detail_writable_keys(model=model, category=effective)
-            if not is_ir and "on" in writable and alias not in allowed:
+            if did not in mapped and not is_ir and "on" in writable and alias not in allowed:
                 allowed.append(alias)
                 changed = True
         if not changed:
@@ -579,6 +611,8 @@ class MiHomeWebAPI:
     async def extension_control_power(self, alias: str, is_on: bool, *, native: bool = False,
                                       actor: Any = None) -> dict[str, Any]:
         did = self.extension_control_preflight(alias, native=native, actor=actor)
+        if not supports_power(self._device_profile_context(alias)["model"]):
+            raise WebAPIError("该型号没有可直接控制的电源开关，请使用设备调节项。", 400)
         confirmed = await self.plugin.client.control_power(did, bool(is_on), alias)
         return {"alias": alias, "is_on": bool(is_on), "confirmed": bool(confirmed)}
 
@@ -596,7 +630,7 @@ class MiHomeWebAPI:
         revision = hashlib.sha256(
             f"{alias}\x1f{did}".encode("utf-8")).hexdigest()[:16]
         return {"alias": alias, "category": category_map.get(alias, CATEGORY_NONE),
-                "cached_online": row.get("isOnline"), "binding_revision": revision}
+                "cached_online": row.get("online"), "binding_revision": revision}
 
     def _device_profile_context(self, alias: str) -> dict[str, Any]:
         """Resolve one exact alias to the model/category its profile comes from."""
@@ -639,37 +673,53 @@ class MiHomeWebAPI:
         display = get_device_display_map(model=model, category=category)
         examples = get_device_help_examples(model=model, category=category)
         hints = get_device_help_hints(model=model, category=category)
+        profile = resolve_profile(model, category)
+        ranges = profile.get("numeric_ranges", {})
+        value_labels = get_device_value_display_map(model, category)
         writable = []
         for key in writable_keys:
             name = reverse_props.get(key, display.get(key, key))
-            options = [str(item) for item in examples.get(name, [])]
+            choices = get_device_property_value_map(model, category, key)
+            options = [str(item) for item in choices or examples.get(name, [])]
             hint = str(hints.get(name, ""))
-            numeric = key in ("brightness", "color_temperature", "target_temperature") or (
-                bool(options) and all(re.fullmatch(r"\d+", item) for item in options))
+            numeric = key in ranges or key in ("brightness", "color_temperature", "target_temperature")
+            if options and key not in ranges:
+                numeric = all(re.fullmatch(r"\d+", item) for item in options)
             bounds = re.search(r"(\d+)\s*[~-]\s*(\d+)", hint)
-            low, high = None, None
-            if key in ("brightness", "color_temperature"):
+            low, high, step, unit = None, None, 1, ""
+            if key in ranges:
+                low, high, step, unit = ranges[key]
+            elif numeric and key in ("brightness", "color_temperature"):
                 low, high = 1, 100
             elif bounds:
                 low, high = int(bounds.group(1)), int(bounds.group(2))
+            labels = {str(value): label for value, label in value_labels.get(key, {}).items()}
+            if not numeric:
+                for option in options:
+                    raw = self._device_value(model=model, category=category, key=key, value=option)
+                    labels[str(raw).lower() if isinstance(raw, bool) else str(raw)] = option
             writable.append({
                 "key": key, "name": name, "examples": options, "hint": hint,
                 "kind": "number" if numeric else "select" if options else "text",
-                "options": [] if numeric else options,
-                "minimum": low, "maximum": high,
+                "options": [] if numeric else options, "value_labels": labels,
+                "minimum": low, "maximum": high, "step": step, "unit": unit,
             })
         actions = [{"key": key, "name": reverse_actions.get(key, key)} for key in action_keys]
         supported = bool(context["has_model_profile"] and not context["is_ir"] and (writable or actions))
         reason = ""
         if context["is_ir"]:
             reason = "红外设备不开放直接控制，请改用米家场景。"
+        elif not writable and not actions and not supports_power(model):
+            reason = "该型号未提供可直接调节的属性，请使用米家场景。"
         elif not context["has_model_profile"]:
             reason = "未命中受信任的型号画像；可直接开关电源，其他属性请改用米家场景。"
         elif not writable and not actions:
             reason = "当前型号画像没有可写属性或动作。"
-        return {**context, "direct_control_supported": supported,
+        return {**context, "direct_control_supported": supported, "power_supported": supports_power(model),
                 "writable_properties": writable,
-                "readable_properties": [{"key": key, "name": display.get(key, key)} for key in readable_keys],
+                "readable_properties": [{"key": key, "name": display.get(key, key),
+                                         "value_labels": {str(v): name for v, name in value_labels.get(key, {}).items()}}
+                                        for key in readable_keys],
                 "actions": actions, "unsupported_reason": reason}
 
     HOME_CARE_ACTIONS = ("power_off", "power_on", "temperature")
@@ -747,7 +797,7 @@ class MiHomeWebAPI:
                 continue
             row = next((item for item in self._cached_device_rows() if item.get("did") == did), {})
             devices.append({"alias": alias, "category": category_map.get(alias, CATEGORY_NONE),
-                            "online": row.get("isOnline"), "name": row.get("name") or alias})
+                            "online": row.get("online"), "name": row.get("name") or alias})
         return {**home_care, "available": bool(self._config.get("enabled", True)),
                 "control_enabled": control["enable"] is True,
                 "devices": devices, "mapping_errors": errors}
@@ -1084,6 +1134,8 @@ class MiHomeWebAPI:
             return value_map[text]
         if re.fullmatch(r"-?\d+", text):
             return int(text)
+        if key in resolve_profile(model, category).get("numeric_ranges", {}) and re.fullmatch(r"-?\d+\.\d+", text):
+            return float(text)
         return text
 
     def extension_device_actions(self, alias: str) -> dict[str, Any]:
@@ -1091,7 +1143,7 @@ class MiHomeWebAPI:
         directory = self.extension_device_directory()
         profile = self.extension_device_profile(alias)
         writable = {item["key"] for item in profile["writable_properties"]}
-        actions = ["power"]
+        actions = ["power"] if profile["power_supported"] else []
         for verb, prop in (("set_mode", "mode"), ("set_brightness", "brightness"),
                            ("set_color_temperature", "color_temperature")):
             if prop in writable:
@@ -1126,20 +1178,19 @@ class MiHomeWebAPI:
                 raise WebAPIError("电源动作需要布尔取值。", 400)
             return await self.extension_control_power(alias, value, native=native, actor=actor)
         prop = _DEVICE_WRITABLE_PROPERTIES[action]
-        allowed = self.extension_device_actions(alias)["actions"]
-        if action not in allowed:
+        profile = self.extension_device_profile(alias)
+        field = next((item for item in profile["writable_properties"] if item["key"] == prop), None)
+        if not field:
             raise WebAPIError("该设备档案未声明此属性可写。", 403)
         if prop in ("brightness", "color_temperature"):
             if not isinstance(value, int) or isinstance(value, bool):
                 raise WebAPIError("该属性需要整数取值。", 400)
-            number = int(value)
-            if not 1 <= number <= 100:
-                raise WebAPIError("该属性取值需要在 1~100 之间。", 400)
-            value = number
+            if field["kind"] == "number" and not field["minimum"] <= value <= field["maximum"]:
+                raise WebAPIError(f'该属性取值需要在 {field["minimum"]}~{field["maximum"]} 之间。', 400)
         elif prop == "mode":
             if not isinstance(value, str) or not value.strip() or len(value) > 60:
                 raise WebAPIError("该属性需要字符串取值。", 400)
-            value = value.strip()
+            value = self._device_value(model=profile["model"], category=profile["category"], key=prop, value=value)
         did = self.extension_control_preflight(alias, native=native, actor=actor)
         self._ensure_operation_available()
         async with self._operation_lock:
@@ -1209,6 +1260,8 @@ class MiHomeWebAPI:
                     category=category_map.get(alias, CATEGORY_NONE),
                 ),
                 "cached_online": row.get("online") if type(row.get("online")) is bool else None,
+                "power_supported": supports_power(row.get("model", "")),
+                "room_name": row.get("room_name", ""),
                 "control_allowlisted": bool(control["enable"] and alias in control["allowed_devices"]),
                 "control_requires_admin": bool(control["admin_only"]),
             })
@@ -1236,6 +1289,8 @@ class MiHomeWebAPI:
             *get_device_detail_readable_keys(model=model, category=category),
         ]))[:32]
         if not keys:
+            if not supports_power(model):
+                return {"alias": alias, "available": False, "reason": "no_readable_properties", "properties": {}}
             keys = ["on"]
         async with self._operation_lock:
             result = await self._client.get_device_props(did, keys)
@@ -1244,33 +1299,57 @@ class MiHomeWebAPI:
         readable = result.get("readable")
         if not isinstance(readable, dict):
             readable = {}
-        properties = {
-            key: _redact_text(readable[key], limit=120).replace("\n", " ").replace("\r", " ")
-            for key in keys if key in readable and isinstance(readable[key], (str, int, float, bool))
-        }
-        return {"alias": alias, "available": bool(properties),
+        properties = {}
+        for key in keys:
+            value = readable.get(key, readable.get(key.replace("-", "_")))
+            if isinstance(value, str):
+                properties[key] = _redact_text(value, limit=120).replace("\n", " ").replace("\r", " ")
+            elif isinstance(value, (bool, int, float)):
+                properties[key] = value
+        labels = get_device_value_display_map(model, category)
+        for key, choices in resolve_profile(model, category).get("property_value_map", {}).items():
+            labels.setdefault(key, {}).update({value: name for name, value in choices.items()})
+        displayed = {key: labels[key][value] for key, value in properties.items()
+                     if key in labels and value in labels[key]}
+        return {"alias": alias, "available": bool(properties), "display_properties": displayed,
                 "reason": "" if properties else "no_readable_properties", "properties": properties}
 
-    async def extension_save_mappings(self, mappings: Any) -> dict[str, Any]:
-        """Persist the small alias-to-DID surface used by companion pages."""
+    async def extension_save_mappings(self, mappings: Any, *, revision: str | None = None) -> dict[str, Any]:
+        """Save aliases and explicit permission edits together, with one configuration write."""
         if not isinstance(mappings, list):
             raise WebAPIError("设备映射必须是数组。")
         new_device_map, new_category_map = self._parse_mapping_rows({"mappings": mappings})
-        known_devices = {row["did"] for row in self._cached_device_rows() if not row.get("missing_from_cloud")}
-        old_device_map, old_category_map, _ = self._mapping_snapshot()
-        unknown_dids = sorted(set(new_device_map.values()) - known_devices - set(old_device_map.values()))
-        if known_devices and unknown_dids:
-            raise WebAPIError("设备 DID 不在最近同步清单中。")
-        current_control = self._tool_settings()["control_tool"]
-        removed = set(old_device_map) - set(new_device_map)
+        edits = {item.get("alias"): item["allowed"] for item in mappings if "allowed" in item}
+        if any(alias not in new_device_map or type(value) is not bool for alias, value in edits.items()):
+            raise WebAPIError("设备控制权限必须对应有效的别名和开关值。")
         async with self._operation_lock:
+            if revision is not None or edits:
+                self._ensure_revision(self._expected_revision({"revision": revision}), _MAPPING_REVISION_KEYS)
+            known_devices = {row["did"] for row in self._cached_device_rows() if not row.get("missing_from_cloud")}
+            old_device_map, _, _ = self._mapping_snapshot()
+            unknown_dids = set(new_device_map.values()) - known_devices - set(old_device_map.values())
+            if (known_devices and unknown_dids) or any(
+                allowed and new_device_map[alias] not in known_devices for alias, allowed in edits.items()
+            ):
+                raise WebAPIError("设备 DID 不在最近同步清单中。")
+            control = self._tool_settings()["control_tool"]
+            retained = [alias for alias in control["allowed_devices"]
+                        if alias in old_device_map and old_device_map[alias] == new_device_map.get(alias)
+                        and edits.get(alias, True)]
+            retained.extend(alias for alias, allowed in edits.items() if allowed and alias not in retained)
+            previous = {key: self._config[key] for key in _MAPPING_REVISION_KEYS if key in self._config}
             self._config["device_map"] = json.dumps(new_device_map, ensure_ascii=False, indent=2)
             self._config["device_category_map"] = json.dumps(new_category_map, ensure_ascii=False, indent=2)
-            self._config["control_tool"] = {
-                **current_control,
-                "allowed_devices": [alias for alias in current_control["allowed_devices"] if alias not in removed],
-            }
-            await self._persist_config()
+            self._config["control_tool"] = {**control, "allowed_devices": retained}
+            try:
+                await self._persist_config()
+            except (Exception, asyncio.CancelledError):
+                for key in _MAPPING_REVISION_KEYS:
+                    if key in previous:
+                        self._config[key] = previous[key]
+                    else:
+                        self._config.pop(key, None)
+                raise
         return self.extension_snapshot()
 
     # ------------------------------------------------------------------
@@ -1527,6 +1606,9 @@ class MiHomeWebAPI:
             state = self._data_manager.load_state()
         cached_names = state.get("did_to_name", {})
         cached_models = state.get("did_to_model", {})
+        cached_rooms = state.get("did_to_room", {})
+        if not isinstance(cached_rooms, dict):
+            cached_rooms = {}
         if not isinstance(cached_names, dict):
             cached_names = {}
         if not isinstance(cached_models, dict):
@@ -1573,6 +1655,10 @@ class MiHomeWebAPI:
                     "did": did,
                     "name": name,
                     "model": model,
+                    "room_name": str(item.get("room_name") or cached_rooms.get(did) or "").strip(),
+                    "power_supported": supports_power(model),
+                    "adjustable": (any(key != "on" for key in get_device_detail_writable_keys(model=model))
+                                   if has_model_profile(model) else None),
                     "online": online,
                     "shared": shared,
                     "configured": bool(aliases),
@@ -1634,6 +1720,7 @@ class MiHomeWebAPI:
                     "did": item.get("did"),
                     "name": item.get("name"),
                     "model": item.get("model"),
+                    "room_name": item.get("room_name", ""),
                     "isOnline": item.get("isOnline"),
                     "isShared": item.get(
                         "isShared",

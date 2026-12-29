@@ -191,6 +191,39 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused["data"]["code"], refused["message"])
         self.assertFalse(service._reality_touch_camera_consented(service._user("200")))
 
+    async def test_mihome_management_saves_permissions_and_names_as_one_revision(self):
+        from astrbot_host.native_extensions.reality.mihome_web_api import WebAPIError
+
+        service = await self.enable("reality")
+        api = service.mihome_web_api
+        api._device_snapshot = [{"did": did, "name": name, "model": "ouxim.switch.sw1a02"}
+                                for did, name in [("100", "床头灯"), ("200", "吊灯")]]
+        config = service.mihome_config
+        config["device_map"] = json.dumps({"灯": "100", "床头灯": "100", "吊灯": "200"})
+        config["control_tool"] = {"enable": False, "admin_only": True, "allowed_devices": ["灯", "床头灯"]}
+        initial = (await self.call())["data"]["extensions"]["reality"]["management"]["mihome"]
+        rows = [{"alias": "灯", "did": "100", "allowed": False},
+                {"alias": "床头灯", "did": "100"}, {"alias": "客厅灯", "did": "200", "allowed": True}]
+        action = {"extension_id": "reality", "action": "mihome_save_mappings",
+                  "payload": {"mappings": rows, "mapping_revision": initial["mapping_revision"]}}
+        result = await self.call(PREFIX + "/action", body=action)
+        self.assertEqual(result["status"], "ok", result)
+        saved = json.loads(service.config.path.read_text(encoding="utf-8"))["mihome"]
+        self.assertEqual(json.loads(saved["device_map"]), {"灯": "100", "床头灯": "100", "客厅灯": "200"})
+        self.assertEqual(saved["control_tool"], {"enable": False, "admin_only": True,
+                                                 "allowed_devices": ["床头灯", "客厅灯"]})
+        revision = result["data"]["management"]["mihome"]["mapping_revision"]
+        self.assertNotEqual(revision, initial["mapping_revision"])
+        rows[0]["allowed"] = True
+        self.assertEqual((await self.call(PREFIX + "/action", body=action))["status"], "error")
+        self.assertEqual(config, saved)
+        with patch.object(api, "_persist_config", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                await api.extension_save_mappings(rows, revision=revision)
+        self.assertEqual(config, saved)
+        with self.assertRaises(WebAPIError):
+            await api.extension_save_mappings(rows)
+
     async def test_mihome_device_status_and_power_actions_reach_the_page_provider(self):
         service = await self.enable("reality")
         calls = []
@@ -199,8 +232,9 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             async def extension_start_login(self): return {}
             async def extension_login_status(self, qr_revision=""): return {}
             async def extension_sync_devices(self): return {}
+            async def extension_refresh_states(self): return {"updated": 2}
             async def extension_logout(self): return {}
-            async def extension_save_mappings(self, mappings): return {}
+            async def extension_save_mappings(self, mappings, *, revision=None): return {}
             async def terminate(self): return None
 
             async def extension_read_device_status(self, alias):
@@ -211,11 +245,21 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
                 calls.append(("power", alias, is_on, native))
                 return {"alias": alias, "is_on": is_on, "confirmed": True}
 
+            def extension_device_profile(self, alias):
+                return {"alias": alias, "writable_properties": [{"key": "brightness"}]}
+
+            async def extension_device_action(self, alias, key, value):
+                calls.append(("set", alias, key, value))
+                return {"alias": alias, "property": key, "value": value, "confirmed": True}
+
             def extension_snapshot(self):
                 return {"available": True, "auth": {"logged_in": True}, "login": {"status": "success"},
                         "devices": [], "tool_settings": {}, "mappings": [], "snapshot_at": ""}
 
         service.mihome_web_api = FakeMiHome()
+        refreshed = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_refresh_states", "payload": {}})
+        self.assertEqual(refreshed["data"]["result"], {"updated": 2})
         status = await self.call(PREFIX + "/action", body={"extension_id": "reality",
             "action": "mihome_device_status", "payload": {"alias": "desk-lamp"}})
         self.assertEqual(status["status"], "ok", status)
@@ -224,7 +268,20 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
             "action": "mihome_control_power", "payload": {"alias": "desk-lamp", "is_on": True}})
         self.assertEqual(power["status"], "ok", power)
         self.assertTrue(power["data"]["result"]["confirmed"])
-        self.assertEqual(calls, [("status", "desk-lamp"), ("power", "desk-lamp", True, False)])
+        profile = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_device_profile", "payload": {"alias": "desk-lamp"}})
+        self.assertEqual(profile["data"]["result"]["writable_properties"], [{"key": "brightness"}])
+        adjust = {"extension_id": "reality", "action": "mihome_device_action",
+                  "payload": {"alias": "desk-lamp", "property": "brightness", "value": "30"}}
+        applied = await self.call(PREFIX + "/action", body=adjust)
+        self.assertTrue(applied["data"]["result"]["confirmed"])
+        adjust["payload"]["property"] = "toggle"
+        self.assertEqual((await self.call(PREFIX + "/action", body=adjust))["status"], "error")
+        malformed = await self.call(PREFIX + "/action", body={"extension_id": "reality",
+            "action": "mihome_control_power", "payload": {"alias": "desk-lamp", "is_on": "false"}})
+        self.assertEqual(malformed["status"], "error")
+        self.assertEqual(calls, [("status", "desk-lamp"), ("power", "desk-lamp", True, False),
+                                 ("set", "desk-lamp", "brightness", "30")])
 
     async def test_missing_mihome_is_unavailable_and_camera_consent_still_succeeds(self):
         service = await self.enable("reality")

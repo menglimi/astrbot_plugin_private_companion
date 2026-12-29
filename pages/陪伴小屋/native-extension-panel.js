@@ -571,6 +571,18 @@ window.CompanionNativeExtensionPanel = (() => {
       if (this.draft.enabled === false) notes.push("现实触及总开关已关闭，可在「设备与终端」中启用。");
       if (mobile && !gateway) notes.push("手机网关已关闭。可先保存规则，再到「手机端连接与配对」启用网关。");
       if (this.device === "health") notes.push("任一来源开启即可接收手机健康数据。两项同时开启时，取较长的有效期。");
+      if (this.device === "mihome") {
+        const disabled = this.draft.enabled === false || this.draft.mihome?.enabled === false;
+        return `<div class="native-extension-panel device-policy-panel is-mihome">
+          <details class="mihome-settings" ${disabled || this.dirty ? "open" : ""}>
+            <summary><i data-lucide="settings-2" aria-hidden="true"></i>权限设置<span data-native-runtime></span><i data-lucide="chevron-down" aria-hidden="true"></i></summary>
+            ${notes.map(note => `<p class="device-policy-note">${note}</p>`).join("")}
+            <div class="device-policy-layout"><form data-native-form>${sections}${this.saveBar()}</form></div>
+            <div class="device-policy-toolbar">${links}</div>
+          </details>
+          <div data-native-management></div>
+        </div>`;
+      }
       return `<div class="native-extension-panel device-policy-panel is-${this.device}">
         <header class="device-policy-toolbar"><strong>全局设置</strong><span data-native-runtime></span><div>${links}</div></header>
         ${notes.map(note => `<p class="device-policy-note">${note}</p>`).join("")}
@@ -1156,7 +1168,9 @@ window.CompanionNativeExtensionPanel = (() => {
       this.record = record;
       if (changed) {
         this.draft = merge(clone(record.settings), edits); this.actionBusy = false;
-        this.render(); this.notice("管理操作已完成，未保存的设置修改已保留。");
+        this.render();
+        if (this.device === "mihome") this.management?.notice("设备设置已保存。");
+        else this.notice("管理操作已完成，未保存的设置修改已保留。");
       } else { this.refreshCameraPicker(); this.updateStatus(); this.updateDirty(); }
     }
     useHotkey(hotkey) {

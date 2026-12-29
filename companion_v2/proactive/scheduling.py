@@ -144,9 +144,9 @@ class ContactSchedule:
         self.reminiscence_events = (ReminiscenceContactEvents(contacts, relationships)
                                     if relationships is not None else None)
         self.date_events = DateContactEvents(contacts, messages)
-        self.greeting_events = GreetingContactEvents(contacts, role_state, health_source)
         self.health_source = health_source
         self.health_events = HealthContactEvents(contacts, health_source, health_settings)
+        self.greeting_events = GreetingContactEvents(contacts, role_state, health_source_for=self.health_events.source_for)
         self.meal_events = MealContactEvents(contacts)
         self.weather_events = WeatherContactEvents(contacts, role_state, weather_port) if role_state is not None else None
         self.weather_change_events = WeatherChangeContactEvents(
@@ -423,7 +423,7 @@ class ContactSchedule:
         if not self._has_extension_proactive_providers():
             return []
         at = now if now is not None else self.tasks.now()
-        sleep = from_health_source(self.health_source, at)
+        sleep = await asyncio.to_thread(self._user_sleep, context, at) if self.health_source is not None else None
         if sleep is not None and sleep.quiet_until > at:
             return []
         if context is not None:
@@ -1012,7 +1012,7 @@ class ContactSchedule:
                 )
             if preferences.paused_by_agreement:
                 raise TaskError("proactive_paused", "private contact agreement paused automatic contact")
-            sleep = from_health_source(self.health_source, at)
+            sleep = self._user_sleep(context, at)
             if (sleep is not None and sleep.quiet_until > at) or self._sleep_hold(context, origin, at) is not None:
                 raise TaskError("contact_role_sleeping", "the role is currently sleeping")
         else:
@@ -1187,7 +1187,7 @@ class ContactSchedule:
         instruction, _ = self.bound_role(context, at)
         if preferences.kill_switch_reason():
             return None
-        sleep = from_health_source(self.health_source, at)
+        sleep = self._user_sleep(context, at)
         if sleep is not None and sleep.quiet_until > at:
             return None
         if linked_group is not None:
@@ -1265,7 +1265,7 @@ class ContactSchedule:
         if preferences.master_disabled():
             self._note_window(context, row, at, "settings", "skipped", "contact_settings_disabled")
             return None
-        sleep = from_health_source(self.health_source, at)
+        sleep = self._user_sleep(context, at)
         if sleep is not None and sleep.quiet_until > at:
             self._note_window(context, row, at, "sleep", "skipped", "sleep_wake_grace",
                               next_at=sleep.morning_opened_at)
@@ -3602,8 +3602,11 @@ class ContactSchedule:
     def bind_health_source(self, source):
         self.health_source = source
         self.health_events.update_source(source)
-        if getattr(self, "greeting_events", None) is not None:
-            self.greeting_events.health_source = source
+
+    def _user_sleep(self, context, at):
+        if self.health_source is None:
+            return None
+        return from_health_source(self.health_events.source_for(context, at), at)
 
     def _close_sources(self):
         if self.events is not None:

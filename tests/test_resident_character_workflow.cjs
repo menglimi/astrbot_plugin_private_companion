@@ -14,7 +14,7 @@ const OPTIONAL_MODULES = fs.readFileSync(path.join(PAGE, "optional-modules.js"),
 const INDEX = fs.readFileSync(path.join(PAGE, "index.html"), "utf8");
 const APP = fs.readFileSync(path.join(PAGE, "app.js"), "utf8");
 
-function residentHarness(actions) {
+function residentHarness() {
   let residentRoot;
   const vector = () => ({ set(x = 0, y = 0, z = 0) { Object.assign(this, {x, y, z}); } });
   class Group {
@@ -39,16 +39,8 @@ function residentHarness(actions) {
         damp(value, target, rate, dt) { return target + (value - target) * Math.exp(-rate * dt); },
       },
     },
-    createResidentRig() {
+    createYsmRig() {
       return {meshes: [], pose(_dt, pose) { poses.push(pose); return false; }, dispose() {}};
-    },
-    createPaperRig() {
-      return {
-        meshes: [],
-        canGreet(sitting = false) { return Boolean(actions[sitting ? "wave_seated" : "wave"]); },
-        pose(_dt, pose) { poses.push(pose); return false; },
-        dispose() {},
-      };
     },
     isRoomPointFree: () => true,
     nearestRoomPoint: point => point,
@@ -61,27 +53,17 @@ function residentHarness(actions) {
   const resident = context.createResident(scene, () => ({desk: null}));
   resident.setContext({
     appearance: {height: 1},
-    presentation: {mode: "paper", id: "sample", module: {actions}},
+    presentation: {mode: "ysm", id: "sample", module: {}},
   });
   residentRoot = scene.children[0];
   return {resident, residentRoot, poses};
 }
 
-test("the cottage opens the role hub before entering generation", () => {
-  assert.ok(ROOM_SOURCE.includes("function showRoleHub(room)"));
-  const roleHubStart = ROOM_SOURCE.indexOf("function showRoleHub(room)");
-  const studioStart = ROOM_SOURCE.indexOf("async function openStudio", roleHubStart);
-  assert.ok(ROOM_SOURCE.slice(roleHubStart, studioStart).includes("voxelController?.setActive?.(false)"));
-  assert.ok(ROOM_SOURCE.includes("暂未选择模板"));
-  assert.ok(ROOM_SOURCE.includes("当前模板"));
-  assert.ok(ROOM_SOURCE.includes("模板管理"));
-  assert.doesNotMatch(ROOM_SOURCE, /已有角色/);
-  assert.ok(ROOM_SOURCE.includes("新建角色形象"));
-  assert.ok(ROOM_SOURCE.includes("添加服装形象"));
-  assert.ok(ROOM_SOURCE.includes("buildStudioDocument(generationType)"));
-  assert.ok(ROOM_SOURCE.includes('focusId:"role-animation-studio"'));
-  assert.ok(OPTIONAL_MODULES.includes('id: "role-animation-studio"'));
-  assert.ok(APP.includes("CompanionRoomAnimation?.open"));
+test("the room and its resident open the built-in YSM workspace directly", () => {
+  assert.ok(ROOM_SOURCE.includes("CompanionYsmStudio.open("));
+  assert.doesNotMatch(ROOM_SOURCE + OPTIONAL_MODULES, /role-animation-studio|buildStudioDocument|showRoleHub/);
+  assert.match(INDEX, /src="room-ysm\.js\?v=[0-9a-f]{12}"/);
+  assert.ok(INDEX.includes('data-room-animation title="YSM 角色与试住"'));
   assert.ok(APP.includes("onResidentSelect:()=>window.CompanionRoomAnimation?.open?.()"));
   assert.ok(JSON.parse(fs.readFileSync(path.join(PAGE, "css-sources.json"), "utf8")).includes("room-animation.css"));
   assert.match(INDEX, /src="room-animation\.js\?v=[0-9a-f]{12}"/);
@@ -91,8 +73,8 @@ test("the cottage opens the role hub before entering generation", () => {
   assert.ok(VOXEL_SCENE.includes("resident.putDown(camera.position)"));
 });
 
-test("a paper resident can be lifted and safely put down", () => {
-  const {resident, residentRoot} = residentHarness({wave: true, wave_seated: true});
+test("a YSM resident can be lifted and safely put down", () => {
+  const {resident, residentRoot} = residentHarness();
   assert.equal(resident.canPickUp(), true);
   assert.equal(resident.pickUp(), true);
   resident.tick(.2);
@@ -106,50 +88,16 @@ test("a paper resident can be lifted and safely put down", () => {
   assert.ok(residentRoot.position.y < .1);
 });
 
-test("paper residents only auto-interact with an available greeting action", () => {
-  const withoutWave = residentHarness({idle: {}, wave_seated: {}});
-  withoutWave.resident.pickUp();
-  withoutWave.resident.putDown();
-  for (let i = 0; i < 18; i++) withoutWave.resident.tick(.05);
-  assert.ok(withoutWave.poses.every(pose => pose.attention === 0));
-
-  const withWave = residentHarness({idle: {}, wave: {}, wave_seated: {}});
-  withWave.resident.pickUp();
-  withWave.resident.putDown();
-  for (let i = 0; i < 15; i++) withWave.resident.tick(.05);
-  assert.ok(withWave.poses.some(pose => pose.attention > 0));
-});
-
-test("uninstalled studio checks only the Dashboard cache and leaves the hub open", async () => {
-  const calls = [];
-  const context = {
-    window: {addEventListener() {}},
-    product: {async request(method, path, body) { calls.push([method, path, body.id]); return {}; }},
-  };
-  vm.runInNewContext(OPTIONAL_MODULES, context);
-  assert.equal(await context.window.CompanionOptionalModules.buildStudioDocument("outfit"), null);
-  assert.deepEqual(calls, [["GET", "page/optional-modules/content", "role-animation-studio"]]);
-});
-
-test("studio retries the module API after reload and keeps identity errors distinct", async () => {
-  const urls = [];
-  let code = "route_not_found";
-  const context = {
-    window: {addEventListener() {}},
-    document: {baseURI: "https://example.test/page/index.html"},
-    URL, AbortSignal,
-    fetch: async url => { urls.push(url.pathname); return {ok: false}; },
-    product: {async request() {
-      if (code) throw Object.assign(Error("请登录管理界面"), {code});
-      return {};
-    }},
-  };
-  vm.runInNewContext(OPTIONAL_MODULES, context);
-  const build = context.window.CompanionOptionalModules.buildStudioDocument;
-  await assert.rejects(build("outfit"), /重载/);
-  code = "dashboard_identity_required";
-  await assert.rejects(build("outfit"), /请登录管理界面/);
-  code = "";
-  assert.equal(await build("outfit"), null);
-  assert.deepEqual(urls, ["/page/assets/animation-studio/studio.html"]);
+test("YSM greets after being put down and clears the rig when hidden", () => {
+  const {resident, poses} = residentHarness();
+  resident.pickUp();
+  resident.putDown();
+  for (let i = 0; i < 15; i++) resident.tick(.05);
+  assert.ok(poses.some(pose => pose.attention > 0));
+  resident.setContext(null);
+  assert.equal(resident.canPickUp(), false);
+  assert.equal(resident.getState().visible, false);
+  assert.equal(resident.getState().presentation, null);
+  resident.setContext({appearance: {height: 1}, presentation: {mode: "paper", module: {}}});
+  assert.equal(resident.getState().visible, false);
 });

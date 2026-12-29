@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ from .vendor.hw_store import HealthStore
 DEFAULT_CLIENT_ID = "106533743"
 DEFAULT_VERSION = "HealthKitRunningGroupPortal_6.26.4.200"
 DEFAULT_TIMEZONE = "+0800"
+SUMMARY_MAX_AGE = 3600
 DEFAULT_CONFIG = {
     "cookie_json": "",
     "cookie_CASTGC": "",
@@ -59,6 +61,10 @@ def _int_cfg(value, default: int, lo: int | None = None, hi: int | None = None) 
     if hi is not None:
         result = min(hi, result)
     return result
+
+
+class HealthDataEmpty(HuaweiHealthError):
+    """The cloud returned successfully, but there are no readings to project."""
 
 
 class HealthConfig(dict):
@@ -100,7 +106,8 @@ class HuaweiHealthService:
         self.login_manager = HuaweiLoginManager(self)
         self._lock = asyncio.Lock()
         self._cache_inflight: dict[str, asyncio.Task] = {}
-        self._cache_generation: dict[str, int] = {}
+        self._cache_generation = 0
+        self._retry_after = 0.0
         try:
             saved = json.loads(self.latest_path.read_text(encoding="utf-8"))
             self._latest = saved if isinstance(saved, dict) else None
@@ -149,11 +156,6 @@ class HuaweiHealthService:
             except Exception as error:
                 self.logger.warning("[HuaweiHealth] 配置 cookie 导入失败 error_type=%s",
                                     type(error).__name__)
-
-    def _err(self, exc: Exception) -> str:
-        if isinstance(exc, HuaweiHealthError):
-            return str(exc)
-        return "取数失败：%s" % type(exc).__name__
 
     async def _password_token(self) -> str:
         manager = self.login_manager
@@ -205,7 +207,7 @@ class HuaweiHealthService:
                 try:
                     token = await self._password_token()
                 except HuaweiAuthError:
-                    if not os.path.exists(self.cookie_file):
+                    if self.login_manager.is_busy() or not os.path.exists(self.cookie_file):
                         raise
                     token = await asyncio.to_thread(auth.fetch_token)
             else:
@@ -241,21 +243,28 @@ class HuaweiHealthService:
             ttl = 0
         task = self._cache_inflight.get(key)
         if task is None or task.done():
-            generation = self._cache_generation.get(key, 0)
-
             async def produce():
                 used_token = ""
                 async def run(force_auth: bool, stale_token: str = ""):
                     nonlocal used_token
                     client = await self._client(force=force_auth, stale_token=stale_token)
                     used_token = client.token
-                    return await asyncio.to_thread(producer, client)
+                    generation = self._cache_generation
+                    try:
+                        result = await asyncio.to_thread(producer, client)
+                    except AuthExpired:
+                        if (self.store.get("token") or {}).get("token") == used_token:
+                            self.store.delete("token")
+                        raise
+                    if generation != self._cache_generation:
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                    return result
                 try:
                     try:
                         result = await run(False)
                     except AuthExpired:
                         result = await run(True, stale_token=used_token)
-                    if self._cache_generation.get(key, 0) == generation and ttl > 0:
+                    if ttl > 0:
                         self.store.set(key, result, ttl=ttl)
                     return result
                 finally:
@@ -268,9 +277,10 @@ class HuaweiHealthService:
 
     def clear_health_cache(self) -> None:
         """Synchronous cache reset for the login worker thread; keeps the token row."""
+        self._cache_generation += 1
+        self._retry_after = 0.0
         self._latest = None
-        for key in list(self._cache_generation):
-            self._cache_generation[key] = self._cache_generation.get(key, 0) + 1
+        self.latest_path.unlink(missing_ok=True)
         try:
             self.store.clear_except("token")
         except Exception:
@@ -280,17 +290,8 @@ class HuaweiHealthService:
         for task in list(self._cache_inflight.values()):
             task.cancel()
         self._cache_inflight.clear()
-        for key in list(self._cache_generation):
-            self._cache_generation[key] = self._cache_generation.get(key, 0) + 1
-        try:
-            self.store.clear_except("token")
-        except Exception:
-            pass
-        try:
-            self.store.delete("token")
-        except Exception:
-            pass
-        self._latest = None
+        self.store.delete("token")
+        self.clear_health_cache()
 
     async def import_cookie(self, text: str = "", fields: dict | None = None) -> int:
         count = await asyncio.to_thread(self.auth.import_cookie_sources, text or "", fields or {})
@@ -308,11 +309,13 @@ class HuaweiHealthService:
             raise ValueError("账号和密码都不能为空")
         result = await asyncio.to_thread(self.credentials.save, account, password)
         self.login_manager.set_login_mode("password")
+        await self.invalidate_auth_cache()
         return result
 
     async def clear_credentials(self) -> bool:
         result = await asyncio.to_thread(self.credentials.clear)
         self.login_manager.set_login_mode("cookie")
+        await self.invalidate_auth_cache()
         return int(result or 0) > 0
 
     async def start_login(self, *, auto_trust: bool = True, prefer_auto: bool = False,
@@ -343,26 +346,22 @@ class HuaweiHealthService:
             parts.append("%s %s" % (stats["count"], count_label))
         return " / ".join(parts) if parts else "无数据"
 
-    def _metric_text(self, parsed: dict, unit: str, days: int, name: str) -> str:
-        overall = parsed.get("overall") or {}
-        daily = parsed.get("daily") or []
-        if not overall and not daily:
-            return "最近 %d 天没有 %s 数据。" % (days, name)
+    def _metric_text(self, parsed: dict, unit: str) -> str:
         lines = []
-        for field, stats in overall.items():
-            lines.append("%s：%s" % (field, self._stat_line(stats, "天")))
+        for stats in (parsed.get("overall") or {}).values():
+            if isinstance(stats, dict) and any(stats.get(k) is not None for k in ("avg", "min", "max")):
+                lines.append(f"{self._stat_line(stats, '天')}（{unit}）")
+        daily = self._daily_points(parsed)
         if daily:
-            lines.append("按天：" + "；".join(
-                "%s %s" % (item.get("day"), item.get("avg", item.get("max", "-")))
-                for item in daily[-7:] if isinstance(item, dict)))
+            lines.append("按天：" + "；".join(f"{day} {value:g} {unit}" for day, value in daily[-7:]))
         return "\n".join(lines)
 
-    def _stress_text(self, stats: dict, days: int) -> str:
+    def _stress_text(self, stats: dict) -> str:
         overall = (stats or {}).get("overall") if isinstance(stats, dict) else None
         daily = (stats or {}).get("daily") if isinstance(stats, dict) else None
         values = overall.get("stressScore") if isinstance(overall, dict) else None
-        if not isinstance(values, dict):
-            return "最近 %d 天没有压力记录。" % days
+        if not isinstance(values, dict) or not values:
+            return ""
         line = "均%s / 最低%s / 最高%s（%s 次采样）" % (
             values.get("avg", "-"), values.get("min", "-"), values.get("max", "-"),
             values.get("count", "-"))
@@ -372,7 +371,7 @@ class HuaweiHealthService:
                 for item in daily[-7:] if isinstance(item, dict))
         return line
 
-    def _performance_text(self, data: dict, days: int = 7) -> str:
+    def _performance_text(self, data: dict) -> str:
         if not isinstance(data, dict) or not data:
             return ""
         bits = []
@@ -422,9 +421,9 @@ class HuaweiHealthService:
                     lines.append("累计跑步：%s" % format_distance_m(float(item["value"])))
         return "；".join(dict.fromkeys(lines))
 
-    def _sleep_text(self, records: list, days: int) -> str:
+    def _sleep_text(self, records: list) -> str:
         if not records:
-            return "最近 %d 天没有睡眠记录。" % days
+            return ""
         lines = []
         for record in records[-7:]:
             values = {}
@@ -453,7 +452,7 @@ class HuaweiHealthService:
                 if value is not None:
                     bits.append("%s %s%s" % (label, value, unit))
             lines.append("%s %s" % (day, "，".join(bits) or "有记录"))
-        return "最近 30 天睡眠（最近 7 条）：\n" + "\n".join(lines)
+        return "\n".join(lines)
 
     @staticmethod
     def _activity_metrics(summary: dict) -> dict:
@@ -482,9 +481,9 @@ class HuaweiHealthService:
                 result["steps"] = values.get("steps")
         return result
 
-    def _activities_text(self, activities: list, days: int, limit: int = 5) -> str:
+    def _activities_text(self, activities: list, limit: int = 5) -> str:
         if not activities:
-            return "最近 %d 天没有运动记录。" % days
+            return ""
         lines = []
         for item in activities[:limit]:
             when = item.get("startTime") or item.get("endTime") or ""
@@ -497,7 +496,8 @@ class HuaweiHealthService:
             start, end = item.get("startTime"), item.get("endTime")
             if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end > start:
                 metrics.setdefault("duration", (end - start) / 1000)
-            distance, duration = metrics.get("distance"), metrics.get("duration")
+            distance = metrics.get("distance", item.get("distance"))
+            duration = metrics.get("duration")
             calories, heart = metrics.get("calories"), metrics.get("heart_rate")
             details = []
             if distance:
@@ -506,11 +506,13 @@ class HuaweiHealthService:
                 details.append(format_duration_s(duration))
             if calories:
                 details.append("%s 千卡" % round(float(calories)))
+            if metrics.get("steps") is not None:
+                details.append("%s 步" % metrics["steps"])
             if heart:
                 details.append("心率 %s" % heart)
             lines.append("%s 运动类型%s %s" % (
                 when, item.get("activityType", "-"), " · ".join(details) or "无摘要"))
-        return "最近运动：\n" + "\n".join(lines)
+        return "\n".join(lines)
 
     @staticmethod
     def _epoch_iso(value, *, nanoseconds=False):
@@ -522,27 +524,30 @@ class HuaweiHealthService:
             return ""
 
     @staticmethod
-    def _daily_values(parsed):
-        values = []
+    def _daily_points(parsed):
+        """Huawei groups statistics under a field name, e.g. restBpm or avgHrv."""
+        points = []
         for item in (parsed or {}).get("daily") or []:
             if not isinstance(item, dict):
                 continue
-            for field, stats in item.items():
-                if field == "day" or not isinstance(stats, dict):
+            for stats in (item, *item.values()):
+                if not isinstance(stats, dict):
                     continue
-                value = stats.get("avg", stats.get("max"))
+                value = stats.get("avg")
+                if value is None:
+                    value = stats.get("max")
                 try:
                     value = float(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
-                if value == value:
-                    values.append(value)
+                if math.isfinite(value):
+                    points.append((item.get("day") or "", value))
                     break
-        return values
+        return points
 
     def _trend_event(self, resting_hr, hrv, now):
-        hr_values = self._daily_values(resting_hr)
-        hrv_values = self._daily_values(hrv)
+        hr_values = [value for _, value in self._daily_points(resting_hr)]
+        hrv_values = [value for _, value in self._daily_points(hrv)]
         if len(hr_values) < 4 or len(hrv_values) < 4:
             return None
         recent_hr = sum(hr_values[-3:]) / 3
@@ -564,9 +569,12 @@ class HuaweiHealthService:
                       "hrv_change_percent": round(hrv_change, 1)},
         }
 
-    def _weekly_event(self, sleep_records, activities, now):
-        sleep_count = len(sleep_records) if isinstance(sleep_records, list) else 0
-        activity_count = len(activities) if isinstance(activities, list) else 0
+    def _weekly_event(self, events, now):
+        week_start = now - datetime.timedelta(days=7)
+        completed = [event for event in events
+                     if week_start <= datetime.datetime.fromisoformat(event["occurred_at"]) <= now]
+        sleep_count = sum(event["kind"] == "sleep_completed" for event in completed)
+        activity_count = sum(event["kind"] == "workout_completed" for event in completed)
         if sleep_count < 2 and activity_count < 1:
             return None
         event_id = "weekly-" + now.strftime("%G-W%V")
@@ -614,17 +622,22 @@ class HuaweiHealthService:
             if not isinstance(item, dict):
                 continue
             started = self._epoch_iso(item.get("startTime"))
-            ended = self._epoch_iso(item.get("endTime")) or started
+            ended = self._epoch_iso(item.get("endTime"))
             if not ended:
                 continue
             activity_type = str(item.get("activityType") or "运动")
-            distance = item.get("distance")
+            summary = item.get("activitySummary")
+            metrics = self._activity_metrics(summary) if isinstance(summary, dict) else {}
+            distance = item.get("distance", metrics.get("distance"))
             duration = item.get("duration")
             facts = {"activity_type": activity_type}
             if isinstance(distance, (int, float)):
                 facts["distance_km"] = round(float(distance) / 1000, 2)
             if isinstance(duration, (int, float)):
                 facts["duration_minutes"] = round(float(duration) / 60000, 1)
+            elif started and ended > started:
+                elapsed = datetime.datetime.fromisoformat(ended) - datetime.datetime.fromisoformat(started)
+                facts["duration_minutes"] = round(elapsed.total_seconds() / 60, 1)
             event_id = "workout-" + hashlib.sha256(
                 f"{started}:{ended}:{activity_type}:{distance}".encode()).hexdigest()[:20]
             summary = "最近完成了一次运动，可以像熟人一样顺口问一句或分享自己的感受，不要求主动提起。"
@@ -639,74 +652,83 @@ class HuaweiHealthService:
         trend = self._trend_event(resting_hr, hrv, now)
         if trend is not None:
             events.append(trend)
-        weekly = self._weekly_event(sleep_records, activities, now)
+        weekly = self._weekly_event(events, now)
         if weekly is not None:
             events.append(weekly)
         return events
 
     async def fetch_today(self, *, force: bool = False) -> tuple[str, list[dict]]:
-        parts, sleep_records, activities = [], [], []
-        resting_hr = hrv_stats = None
-        try:
-            resting_hr = await self._cached("hr:7", lambda c: c.resting_heart_rate(7), force=force)
-            parts.append("【静息心率】\n" + self._metric_text(resting_hr, "bpm", 7, "静息心率"))
-        except Exception as error:
-            parts.append("【静息心率】" + self._err(error))
-        try:
-            sleep_records = await self._cached("sleep:30", lambda c: c.sleep_records(30), force=force)
-            parts.append(self._sleep_text(sleep_records, 30))
-        except Exception as error:
-            parts.append("【睡眠】" + self._err(error))
-        try:
-            activities = await self._cached("act:30:5", lambda c: c.activities(30, 5), force=force)
-            parts.append(self._activities_text(activities, 30))
-        except Exception as error:
-            parts.append("【运动】" + self._err(error))
-        try:
-            hrv_stats = await self._cached("hrv:7", lambda c: c.hrv_stats(7), force=force)
-            parts.append("【睡眠 HRV】\n" + self._metric_text(hrv_stats, "", 7, "HRV"))
-        except Exception as error:
-            parts.append("【睡眠 HRV】" + self._err(error))
-        try:
-            stress = await self._cached("stress:7", lambda c: c.stress_stats(7), force=force)
-            parts.append("【压力】\n" + self._stress_text(stress, 7))
-        except Exception as error:
-            parts.append("【压力】" + self._err(error))
-        try:
-            performance = await self._cached("perf:latest", lambda c: c.athletic_performance(), force=force)
-            text = self._performance_text(performance)
+        parts = []
+        failed = []
+        generation = None
+
+        async def read(key, label, producer, format_result):
+            nonlocal generation
+            try:
+                data = await self._cached(key, producer, force=force)
+                # A password renewal can rotate the cache on the first request.
+                # Never mix subsequent readings across two logins.
+                if generation is None:
+                    generation = self._cache_generation
+                elif generation != self._cache_generation:
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                text = format_result(data) if data else ""
+            except (HuaweiAuthError, AuthExpired):
+                raise
+            except Exception as error:
+                failed.append(label)
+                self.logger.warning("[HuaweiHealth] 指标读取失败 metric=%s error_type=%s",
+                                    label, type(error).__name__)
+                return None
             if text:
-                parts.append("【运动能力】\n" + text)
-        except Exception as error:
-            parts.append("【运动能力】" + self._err(error))
-        try:
-            bests = await self._cached("pb:running", lambda c: c.personal_bests("running"), force=force)
-            text = self._personal_bests_text(bests)
-            if text:
-                parts.append("【个人纪录】\n" + text)
-        except Exception as error:
-            parts.append("【个人纪录】" + self._err(error))
+                parts.append(f"【{label}】\n{text}")
+                return data
+            return None
+
+        resting_hr = await read("hr:7", "静息心率", lambda c: c.resting_heart_rate(7),
+                                lambda data: self._metric_text(data, "bpm"))
+        sleep_records = await read("sleep:30", "睡眠", lambda c: c.sleep_records(30), self._sleep_text)
+        activities = await read("act:30:5", "运动", lambda c: c.activities(30, 5), self._activities_text)
+        hrv_stats = await read("hrv:7", "睡眠 HRV", lambda c: c.hrv_stats(7),
+                               lambda data: self._metric_text(data, "ms"))
+        await read("stress:7", "压力", lambda c: c.stress_stats(7), self._stress_text)
+        await read("perf:latest", "运动能力", lambda c: c.athletic_performance(), self._performance_text)
+        await read("pb:running", "个人纪录", lambda c: c.personal_bests("running"), self._personal_bests_text)
+        if not parts:
+            if failed:
+                raise HuaweiHealthError("华为健康取数失败")
+            raise HealthDataEmpty("华为运动健康暂无可用记录")
         return "\n\n".join(parts)[:5000], self._health_events(
             sleep_records, activities, resting_hr, hrv_stats)
 
     async def refresh_summary(self, *, force: bool = True) -> dict:
-        text, events = await self.fetch_today(force=force)
-        observed_at = datetime.datetime.now(datetime.timezone.utc)
-        self._latest = {
+        try:
+            text, events = await self.fetch_today(force=force)
+        except Exception:
+            # A failed background pull must not relaunch OAuth on every chat turn.
+            self._retry_after = time.monotonic() + _int_cfg(self.config.get("data_ttl"), 600, 60, 3600)
+            raise
+        self._retry_after = 0.0
+        latest = {
             "basis": "huawei_health_cloud",
             "privacy": "private_only",
             "source": "huawei_health_web",
-            "observed_at": observed_at.isoformat(),
+            "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "summary": text,
             "events": events,
         }
+        temporary = self.latest_path.with_suffix(".tmp")
         try:
-            self.latest_path.write_text(
-                json.dumps(self._latest, ensure_ascii=False, indent=2) + "\n",
+            temporary.write_text(
+                json.dumps(latest, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8", newline="\n")
-        except OSError:
-            pass
-        return dict(self._latest)
+            temporary.replace(self.latest_path)
+        except OSError as error:
+            self.logger.warning("[HuaweiHealth] 摘要写入失败 error_type=%s", type(error).__name__)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self._latest = latest
+        return dict(latest)
 
     def bind_scope(self, subject_id: str, role_id: str) -> None:
         self.config["bound_subject_id"] = str(subject_id or "")
@@ -728,22 +750,37 @@ class HuaweiHealthService:
         return bool(subject_id and role_id and bound_subject == subject_id and bound_role == role_id)
 
     def is_bound(self) -> bool:
-        if os.path.exists(self.cookie_file) or bool((self.store.get("token") or {}).get("token")):
+        if os.path.exists(self.cookie_file):
             return True
         try:
-            return self.credentials.status().get("state") == "ok"
+            token = self.store.get("token") or {}
+            return bool(token.get("token") and token.get("expire_at", 0) > time.time()
+                        or self.credentials.status().get("state") == "ok")
         except Exception:
             return False
 
-    def schedule_refresh(self) -> None:
-        if self._closed or (self._refresh_task is not None and not self._refresh_task.done()):
-            return
+    async def reply_context(self) -> dict | None:
+        """Use a quick cold refresh in this turn, leaving slow OAuth in the background."""
+        cached = self.cached_context()
+        if cached is not None:
+            if cached["age_seconds"] >= _int_cfg(self.config.get("data_ttl"), 600, 60, SUMMARY_MAX_AGE):
+                self.schedule_refresh()
+            return cached
+        task = self.schedule_refresh()
+        if task is not None:
+            await asyncio.wait({task}, timeout=2.0)
+        return self.cached_context()
+
+    def schedule_refresh(self) -> asyncio.Task | None:
+        if self._closed or time.monotonic() < self._retry_after or self.login_manager.is_busy():
+            return None
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return self._refresh_task
         try:
-            task = asyncio.create_task(
-                self.refresh_summary(force=True), name="companion-v2:huawei-health-refresh")
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._refresh_task = None
-            return
+            return None
+        task = loop.create_task(self.refresh_summary(force=True), name="companion-v2:huawei-health-refresh")
         self._refresh_task = task
 
         def _done(finished: asyncio.Task) -> None:
@@ -762,6 +799,7 @@ class HuaweiHealthService:
                     pass
 
         task.add_done_callback(_done)
+        return task
 
     def _stop_login_sync(self) -> None:
         manager = getattr(self, "login_manager", None)
@@ -820,16 +858,16 @@ class HuaweiHealthService:
         if _SERVICES.get(self.data_dir) is self:
             _SERVICES.pop(self.data_dir, None)
 
-    def cached_context(self, *, max_age_seconds: int = 3600) -> dict | None:
+    def cached_context(self, *, max_age_seconds: int = SUMMARY_MAX_AGE) -> dict | None:
         latest = self._latest
-        if not latest:
+        if not latest or not isinstance(latest.get("summary"), str) or not latest["summary"].strip():
             return None
         try:
             observed = datetime.datetime.fromisoformat(latest["observed_at"])
             age = (datetime.datetime.now(datetime.timezone.utc) - observed).total_seconds()
         except (KeyError, TypeError, ValueError):
             return None
-        if age > max(60, min(86400, max_age_seconds)):
+        if age < -600 or age > max(60, min(86400, max_age_seconds)):
             return None
         return {**{key: value for key, value in latest.items() if key != "events"},
                 "age_seconds": round(max(0, age))}
@@ -850,9 +888,9 @@ class HuaweiHealthService:
                 continue
             try:
                 occurred = datetime.datetime.fromisoformat(event["occurred_at"])
+                age = (now - occurred).total_seconds()
             except (KeyError, TypeError, ValueError):
                 continue
-            age = (now - occurred).total_seconds()
             if 0 <= age <= max(300, min(7 * 86400, max_age_seconds)):
                 result.append({**event, "age_seconds": round(age)})
         return result
@@ -896,15 +934,18 @@ class HuaweiHealthService:
             browser = self._browser()
         except Exception as error:
             browser = {"path": "", "found": False, "error": type(error).__name__}
+        valid = bool(token.get("token") and left > 0)
+        bound = bool(cookie["count"] or valid or credentials.get("state") == "ok")
         return {
-            "bound": bool(cookie["count"] or token.get("token") or credentials.get("state") == "ok"),
+            "bound": bound,
             "cookie": cookie,
-            "token": {"cached": bool(token.get("token")), "left": max(0, left),
+            "token": {"cached": bool(token.get("token")), "valid": valid, "left": max(0, left),
                       "obtained_at": token.get("obtained_at") or ""},
             "credentials": credentials,
             "login": login,
             "browser": browser,
-            "latest": self._latest,
+            "latest": self._latest if bound else None,
+            "summary_available": bound and self.cached_context() is not None,
             "data_dir": self.data_dir,
         }
 

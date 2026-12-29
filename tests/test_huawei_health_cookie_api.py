@@ -17,6 +17,17 @@ class FakeService:
 
 
 class HuaweiCookieImportResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_login_verification_accepts_the_dashboard_window_fields(self):
+        api = HuaweiHealthWebAPI(controller=object())
+        service = AsyncMock()
+        api._service = AsyncMock(return_value=service)
+        for action, field, value in (("submit_sms", "code", "123456"), ("submit_trust", "choice", "later")):
+            api._json_body = AsyncMock(return_value={"target_id": "private", "role_id": "role", field: value})
+            getattr(service, action).return_value = {"state": "SUBMITTING"}
+            response = await getattr(api, action)()
+            self.assertEqual(response["status"], "ok")
+            getattr(service, action).assert_awaited_once_with(value)
+
     async def test_missing_cookie_reason_is_not_collapsed_into_a_generic_failure(self):
         api = HuaweiHealthWebAPI(controller=object())
 

@@ -20,6 +20,7 @@ HEALTH_SNAPSHOT_SCHEMA_VERSION = 1
 MAX_DAYS_PER_REQUEST = 30
 MAX_WORKOUTS_PER_DAY = 20
 RETENTION_DAYS = 90
+DAILY_MAX_AGE_SECONDS = 36 * 3600
 
 SUPPORTED_HEALTH_SOURCES: tuple[str, ...] = (
     "healthkit",
@@ -308,11 +309,15 @@ def _format_sleep_minutes(minutes: int) -> str:
     return f"{rem}分钟"
 
 
+def daily_health_fresh(captured_at: float, now: float, max_age_seconds: int = DAILY_MAX_AGE_SECONDS) -> bool:
+    return captured_at > 0 and -600 <= now - captured_at <= max(300, max_age_seconds)
+
+
 def project_daily_health_context(
     records: list[Mapping[str, Any]],
     *,
     observed_at: datetime,
-    max_age_seconds: int = 36 * 3600,
+    max_age_seconds: int = DAILY_MAX_AGE_SECONDS,
 ) -> dict[str, Any] | None:
     """Project recent daily health rows (multi-source) into bounded conversation.health.v1."""
     if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
@@ -326,10 +331,7 @@ def project_daily_health_context(
         if not isinstance(row, Mapping):
             continue
         cap = _finite_number(row.get("captured_at"))
-        if cap is None or cap <= 0:
-            continue
-        age = now_epoch - cap
-        if age < -10 * 60 or age > max(300, max_age_seconds):
+        if cap is None or not daily_health_fresh(cap, now_epoch, max_age_seconds):
             continue
         payload = row.get("payload")
         if not isinstance(payload, Mapping):
@@ -444,6 +446,7 @@ __all__ = [
     "MAX_WORKOUTS_PER_DAY",
     "RETENTION_DAYS",
     "SUPPORTED_HEALTH_SOURCES",
+    "daily_health_fresh",
     "project_daily_health_context",
     "validate_health_snapshot_request",
 ]

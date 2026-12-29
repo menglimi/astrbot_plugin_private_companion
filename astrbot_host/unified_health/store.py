@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from companion_v2.conversation.unified_health import RETENTION_DAYS
+from companion_v2.conversation.unified_health import RETENTION_DAYS, daily_health_fresh
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS health_daily (
@@ -144,6 +144,7 @@ class UnifiedHealthStore:
         """Read installation-wide source counts without creating a database."""
         empty = {
             "available": False,
+            "fresh": False,
             "sources": [],
             "total_days": 0,
             "latest_date": "",
@@ -186,6 +187,7 @@ class UnifiedHealthStore:
         latest = sources[0]
         return {
             "available": True,
+            "fresh": daily_health_fresh(latest["captured_at"], datetime.now(timezone.utc).timestamp()),
             "sources": sources,
             "total_days": rows[0]["total_days"],
             "latest_date": latest["latest_date"],

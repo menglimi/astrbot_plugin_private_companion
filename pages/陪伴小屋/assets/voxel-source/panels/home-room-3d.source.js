@@ -1,5 +1,6 @@
 import * as THREE from "../vendor/three.module.min.js";
 import { OrbitControls } from "../vendor/OrbitControls.js";
+import { previewYsm } from "./home-room-ysm-rig.source.js";
 import { createRoomResident } from "./home-room-resident-3d.source.js";
 import { createCourtyard } from "./home-room-courtyard.source.js";
 import { streetLevel } from "./home-room-city.source.js";
@@ -3245,7 +3246,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       getLayout, setEditing, selectFurniture, updateFurniture, setFurnitureStored, updateHouseStyle, undoEdit, toggleDoor, setFurnitureCatalog, setRoomTraces,
       setResident(value) {
         resident.setContext(value);
-        // Both the voxel and paper rigs are indoors, in front of the garden fog.
+        // Residents are indoors, in front of the garden fog.
         for (const mesh of resident.meshes) mesh.material.fog = false;
         resident.tick(0, { paused: editing, reduced: reducedMotion });
         renderDirty = true; renderer.shadowMap.needsUpdate = true; draw();
@@ -3312,7 +3313,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       },
     };
   }
-  return { mount(container, options = {}) {
+  return { previewYsm, mount(container, options = {}) {
     if (controllers.has(container)) return controllers.get(container);
     const controller = createController(container, options); controllers.set(container, controller); return controller;
   } };

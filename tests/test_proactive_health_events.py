@@ -7,6 +7,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
 from companion_v2.proactive.health_events import HealthContactEvents
+from companion_v2.proactive.greetings import GreetingContactEvents
 
 
 def context():
@@ -117,6 +118,14 @@ class ProactiveHealthEventTests(unittest.TestCase):
         self.assertIsNone(disabled.select(self.context, _Preferences(), self.at))
         expired = self._producer("workout_completed", 180)
         self.assertIsNone(expired.select(self.context, _Preferences(), self.at))
+
+    def test_morning_hint_requires_current_window_permission(self):
+        producer = self._producer()
+        greeting = GreetingContactEvents(self.contacts, health_source_for=producer.source_for)
+        self.assertTrue(greeting._user_sleep_hint(self.context, self.at))
+        producer.settings_provider = lambda *_: {"health_enabled": True, "health_proactive_enabled": False}
+        self.assertEqual(greeting._user_sleep_hint(self.context, self.at), "")
+        self.assertIsNone(producer.source_for(None, self.at))
 
 
 if __name__ == "__main__":
