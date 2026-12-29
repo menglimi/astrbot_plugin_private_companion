@@ -1331,6 +1331,12 @@ async def run_post_gen_freshness_gate_for_event(
             await cancel_core_voice_segment_prefetch(active_core)
         except Exception:
             pass
+        rich_task = active_core.get("_rich_send_plan_task")
+        if rich_task is not None and callable(getattr(rich_task, "done", None)) and not rich_task.done():
+            try:
+                rich_task.cancel()
+            except Exception:
+                pass
         logger.info(
             "[CompanionV2] 群聊发前时效新鲜度复核丢弃过时草稿 reason=%s new_msgs=%d elapsed=%.1fs",
             decision.reason,
@@ -1354,6 +1360,9 @@ async def _send_part(event, state, part, args=(), kwargs=None):
         if not await run_post_gen_freshness_gate_for_event(event, draft_text, core=core, state=state):
             state["stopped"] = True
             return None
+        if core.get("_rich_send_plan_task") is not None and core.get("_rich_send_plan") is None:
+            from .core_reply_outbound import await_core_reply_rich_send_plan
+            await await_core_reply_rich_send_plan(event, core=core)
     try:
         from .core_reply import _message_has_media
         async with _part_pacing(event, core, state, part):

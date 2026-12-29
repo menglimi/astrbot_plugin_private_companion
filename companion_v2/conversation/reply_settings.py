@@ -144,6 +144,9 @@ INFLIGHT_BURST_DEFAULTS = {
 INFLIGHT_BURST_LIMITS = {
     "inflight_same_sender_burst_window_seconds": (0, 60),
 }
+RICH_SEND_DEFAULTS = {
+    "rich_send_orchestrator_enabled": False,
+}
 
 # Role-level (with optional window override) private-chat tool manifest.
 # ``full`` preserves existing behavior; ``lean`` keeps core companion tools
@@ -366,6 +369,14 @@ def inflight_burst_settings(values):
     win = settings["inflight_same_sender_burst_window_seconds"]
     if type(win) is not int or not low <= win <= high:
         raise ConfigurationError("reply_configuration_invalid", "invalid inflight_same_sender_burst_window_seconds")
+    return settings
+
+
+def rich_send_settings(values):
+    """Validate optional default-OFF hot-prefix parallel rich-send orchestrator switch."""
+    settings = {key: values.get(key, default) for key, default in RICH_SEND_DEFAULTS.items()}
+    if type(settings["rich_send_orchestrator_enabled"]) is not bool:
+        raise ConfigurationError("reply_configuration_invalid", "invalid rich_send_orchestrator_enabled")
     return settings
 
 
@@ -625,6 +636,7 @@ def validate(values):
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
     group_rhythm = set(GROUP_RHYTHM_DEFAULTS)
     inflight_burst = set(INFLIGHT_BURST_DEFAULTS)
+    rich_send = set(RICH_SEND_DEFAULTS)
     passive_cadence = set(PASSIVE_CADENCE_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
@@ -632,7 +644,7 @@ def validate(values):
     if (not legacy_required <= provided
             or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
             - wakeup - safety - silence - prompt_diet - thinking_monologue - presentation - outbound - forward - captions - image_narration
-            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - inflight_burst - passive_cadence
+            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - inflight_burst - rich_send - passive_cadence
             or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
@@ -685,6 +697,7 @@ def validate(values):
         group_wakeup_settings(values)
         group_rhythm_settings(values)
         inflight_burst_settings(values)
+        rich_send_settings(values)
         group_safety_settings(values)
         silence_settings(values)
         prompt_diet_settings(values)
@@ -753,6 +766,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(GROUP_TOOL_DEFAULTS)
     defaults.update(GROUP_RHYTHM_DEFAULTS)
     defaults.update(INFLIGHT_BURST_DEFAULTS)
+    defaults.update(RICH_SEND_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
     defaults.update(PASSIVE_CADENCE_DEFAULTS)
     defaults.update(PROMPT_DIET_DEFAULTS)
@@ -773,7 +787,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
     limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1),
-                   "group_talk_value": (0, 1)})
+                   "group_talk_value": (0, 1), "style_micro_facet_probability": (0, 1)})
     limits["context_image_caption_max_items"] = (0, 8)
     limits.update(UNDERSTANDING_LIMITS)
     limits.update({"private_image_vision_cache_max_items": (0, 2000),
@@ -784,7 +798,8 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
         ValueKind.WEIGHT if name == "part_gap_log_base" or name in PROSODY_LIMITS else
         ValueKind.PROBABILITY if name in ("voice_probability", "voice_primary_mention_probability",
-                                          "group_wakeup_interest_probability", "group_talk_value") else
+                                          "group_wakeup_interest_probability", "group_talk_value",
+                                          "style_micro_facet_probability") else
         {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY, str: ValueKind.TEXT}[type(value)], value,
         layers=CONFIGURATION_LAYERS, owner_id=OWNER,
         **(dict(zip(("minimum", "maximum"), limits[name])) if name in limits else {}),

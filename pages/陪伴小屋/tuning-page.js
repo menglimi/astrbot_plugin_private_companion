@@ -434,6 +434,13 @@ window.CompanionTuningPage = (() => {
             <span class="tuning-hw-pill">可用内存 <strong>${text(memText)}</strong>${hw.cgroup_limited ? "（容器限额）" : ""}</span>
             <span class="tuning-hw-pill">处理器 <strong>${text(hw.cpu_count ?? "—")} 核</strong></span>
             <span class="tuning-hw-pill">当前查库通道 <strong>${text(data.runtime?.reader_pool_size ?? effective.reader_pool_size ?? "—")}</strong></span>
+            ${(() => {
+              const wal = data.wal_diagnostic || data.runtime?.wal_diagnostic;
+              if (!wal || !wal.effective_mode) return "";
+              const label = wal.badge || (wal.fallback_triggered ? "已自动降级 DELETE" : String(wal.effective_mode));
+              const tip = wal.reason ? ` title="${text(wal.reason)}"` : "";
+              return `<span class="tuning-hw-pill" data-tuning-wal-badge${tip}>存储日志 <strong>${text(label)}</strong></span>`;
+            })()}
           </div>
         </div>
         ${clampBanner}

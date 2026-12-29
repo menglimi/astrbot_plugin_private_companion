@@ -201,7 +201,7 @@ window.CompanionLayaControlCenter = (() => {
     return "";
   }
 
-  const DEFAULT_INTENT_HEAD_COUNT = 21;
+  const DEFAULT_INTENT_HEAD_COUNT = 22;
 
   const BOOL_OPTIONS = Object.freeze([
     { value: true, label: "开启", title: "启用该项 Laya 语义判断" },
@@ -1766,7 +1766,7 @@ window.CompanionLayaControlCenter = (() => {
     { id: "image_explicit_protect", label: "显式生图 / 改图与求图防沉默", head: "media_request" },
     { id: "group_image_reference", label: "群聊 @ 追问近期图片指代", head: "group_image_reference" },
     { id: "group_social_fold", label: "群氛围、玩笑边界与关系网折叠", head: "group_mood · turn_posture · turn_tone" },
-    { id: "reply_intent_style", label: "表达意图与语气风格预判（风格向量召回）", head: "reply_intent · reply_style" },
+    { id: "reply_intent_style", label: "表达意图与语气风格预判（质心平滑向量召回）", head: "reply_intent · reply_style · expression_intent" },
     { id: "group_reply_now_naturalness", label: "群聊此刻插话自然度与动态衰减冷却", head: "reply_now · action" },
     { id: "affect_dynamics", label: "关系情感动力学互动信号", head: "affect_interaction_cue" },
     { id: "memory_cep_bus", label: "外部记忆召回桥与 CEP 语义总线", head: "memory_recall_need" },

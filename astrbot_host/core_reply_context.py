@@ -2123,6 +2123,25 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     if style_laya_selected_ids is not None
                     else extract_style_laya_selected_ids(laya_decision)
                 )
+                from companion_v2.decision.turn_intent_bundle import derive_expression_intent
+
+                expr_intent = derive_expression_intent(
+                    laya_decision,
+                    reply_intent=(style_decision or {}).get("reply_intent") if isinstance(style_decision, Mapping) else None,
+                    reply_style=(style_decision or {}).get("reply_style") if isinstance(style_decision, Mapping) else None,
+                    scope_kind="group" if is_group_scope else "private",
+                )
+                intent_vec = None
+                if (
+                    expr_intent is not None
+                    and semantic_owner is not None
+                    and callable(getattr(semantic_owner, "peek_style_query_vector", None))
+                ):
+                    intent_query = expr_intent.to_query_text()
+                    if intent_query:
+                        intent_vec = semantic_owner.peek_style_query_vector(
+                            context, intent_query, owner_key=owner_key
+                        )
                 narrowed, selected_ids = select_semantic_style_contributions(
                     pool,
                     owner_key=owner_key,
@@ -2135,6 +2154,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     style_decision=style_decision,
                     laya_selected_ids=resolved_style_laya_ids,
                     mmr_enabled=bool(mmr_on),
+                    expression_intent=expr_intent,
+                    intent_query_vector=intent_vec,
                 )
                 if selected_ids:
                     expression_signal_ids.extend(selected_ids)

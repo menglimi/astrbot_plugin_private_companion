@@ -2962,6 +2962,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             return
     from companion_v2.conversation.group_lurking_buffer import LURKING_ZONE_C_HEADER
     from companion_v2.conversation.group_context import GROUP_EAVESDROP_NON_RECIPIENT_HEADER
+    from companion_v2.conversation.humanized_expression import ZONE_C_MICRO_FACET_HEADER
 
     previous_prefixes = (
         _CONTEXT_PREFIX,
@@ -2970,6 +2971,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         LURKING_ZONE_C_HEADER,
         "[被引用旧图（原图已过期",
         GROUP_EAVESDROP_NON_RECIPIENT_HEADER,
+        ZONE_C_MICRO_FACET_HEADER,
     )
     parts[:] = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
 
@@ -3493,6 +3495,31 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         )
         if eavesdrop_line:
             perception_parts["group_eavesdrop_non_recipient"] = eavesdrop_line
+    # Zone C lightweight probabilistic style micro-facet (0 KV-Cache prefix drift).
+    if pres_settings.get("style_micro_facet_enabled") is True:
+        from companion_v2.conversation.humanized_expression import select_zone_c_style_micro_facet
+
+        turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        posture_val = (
+            getattr(turn_bundle, "turn_posture", None)
+            or (turn_bundle.get("turn_posture") if isinstance(turn_bundle, Mapping) else None)
+            or "casual"
+        )
+        facet_seed = str(
+            prepared.get("turn_id")
+            or prepared.get("event_id")
+            or getattr(original, "event_id", "")
+            or "turn"
+        )
+        facet_line = select_zone_c_style_micro_facet(
+            enabled=True,
+            seed_key=facet_seed,
+            probability=float(pres_settings.get("style_micro_facet_probability", 0.15)),
+            custom_facets=pres_settings.get("style_micro_facets", ""),
+            turn_posture=str(posture_val),
+        )
+        if facet_line:
+            perception_parts["style_micro_facet"] = facet_line
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():

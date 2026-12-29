@@ -34,6 +34,7 @@ from .schemas import (
     ACTIVE_EXTENSION_DSH_CHOICES,
     ACTIVE_EXTENSION_GAME_CHOICES,
     AFFECT_INTERACTION_CUE_CHOICES,
+    EXPRESSION_INTENT_CHOICES,
     GROUP_MOOD_CHOICES,
     HOST_TOOL_HINT_CHOICES,
     MEDIA_REQUEST_CHOICES,
@@ -64,6 +65,7 @@ CONDITIONAL_HEADS = (
     "active_extension_control",
     "reply_intent",
     "reply_style",
+    "expression_intent",
     "temporal_recall_scope",
     "group_image_reference",
     "harassment_triage",
@@ -96,6 +98,7 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "active_extension_control": frozenset(ACTIVE_EXTENSION_CONTROL_CHOICES),
     "reply_intent": REPLY_INTENTS,
     "reply_style": REPLY_STYLES,
+    "expression_intent": frozenset(EXPRESSION_INTENT_CHOICES),
     "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
     "group_image_reference": frozenset({"recent_image", "none"}),
     "harassment_triage": frozenset(HARASSMENT_TRIAGE_CHOICES),
@@ -262,6 +265,136 @@ _GROUP_IMAGE_REFERENCE_QUESTION = {
         "none": "找机器人聊其他内容、要求新图、指向机器人或其他人的图，或所指不清楚。",
     },
 }
+
+_EXPRESSION_INTENT_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断本轮最适合用来召回角色表达习惯的回复动作与语气倾向（不是重复用户原话主题，而是角色打算怎么接话）。"
+    ),
+    "criteria": {
+        "neutral": "普通平和接话，无特别鲜明的吐槽、安抚或逗趣动作。",
+        "tease_banter": "轻松调侃、顺杆接梗、打趣或带笑意互损。",
+        "dry_snark": "冷面毒舌、傲娇短评、嫌弃式反吐槽或淡淡补刀。",
+        "warm_comfort": "温柔接住情绪、护短安抚、体贴关照或放软语气陪伴。",
+        "curious_ask": "带着兴致顺手反问、八卦追问或自然抛回话题。",
+        "brief_ack": "极短轻快应声、敷衍哼一声或随口带过。",
+        "earnest_explain": "认真讲清原因、条理拆解、正经回应或细致回答。",
+        "playful_dodge": "嘴硬傲娇闪躲、转移话头、假装不在意或轻巧搪塞。",
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionIntentProfile:
+    """Structured expression retrieval intent synthesized from Laya TurnIntentBundle (0 extra LLM calls)."""
+
+    intent_key: str = "neutral"
+    reply_act: str = "natural_reply"
+    tone: str = "neutral"
+    scene: str = "private"
+    focus: str = ""
+    prefer: tuple[str, ...] = ()
+    avoid: tuple[str, ...] = ()
+
+    def to_query_text(self) -> str:
+        parts = [f"act: {self.reply_act}", f"tone: {self.tone}", f"scene: {self.scene}"]
+        if self.focus:
+            parts.append(f"focus: {self.focus}")
+        if self.prefer:
+            parts.append("prefer: " + ", ".join(self.prefer))
+        if self.avoid:
+            parts.append("avoid: " + ", ".join(self.avoid))
+        return " | ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intent_key": self.intent_key,
+            "reply_act": self.reply_act,
+            "tone": self.tone,
+            "scene": self.scene,
+            "focus": self.focus,
+            "prefer": list(self.prefer),
+            "avoid": list(self.avoid),
+        }
+
+
+_EXPRESSION_INTENT_PROFILES: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
+    "tease_banter": ("调侃接梗", "playful", ("playful", "diction"), ("serious",)),
+    "dry_snark": ("冷面吐槽", "dry_tsundere", ("directness", "diction"), ("comfort",)),
+    "warm_comfort": ("温和安抚", "warm", ("comfort", "acknowledge"), ("dry_snark",)),
+    "curious_ask": ("自然追问", "curious", ("ask", "sentence_rhythm"), ()),
+    "brief_ack": ("简短应声", "brief", ("brief", "acknowledge"), ("detailed",)),
+    "earnest_explain": ("认真解答", "serious", ("explain", "answer", "detailed"), ("playful",)),
+    "playful_dodge": ("嘴硬闪躲", "tsundere_playful", ("directness", "playful"), ("detailed",)),
+    "neutral": ("日常自然接话", "neutral", (), ()),
+}
+
+
+def derive_expression_intent(
+    bundle: "TurnIntentBundle | Mapping[str, Any] | None" = None,
+    *,
+    expression_intent: str | None = None,
+    reply_intent: str | None = None,
+    reply_style: str | None = None,
+    turn_posture: str | None = None,
+    turn_tone: str | None = None,
+    group_mood: str | None = None,
+    scope_kind: str = "private",
+) -> ExpressionIntentProfile:
+    """Synthesize structured ``ExpressionIntentProfile`` directly from Laya JSON outputs (0 extra calls)."""
+    coerced = coerce_turn_intent_bundle(bundle) if bundle is not None else None
+    eff_intent = str(
+        expression_intent
+        or (coerced.expression_intent if coerced is not None and coerced.has_head("expression_intent") else "")
+        or ""
+    ).strip().lower()
+    eff_reply_intent = str(
+        reply_intent or (coerced.reply_intent if coerced is not None else "") or ""
+    ).strip().lower()
+    eff_reply_style = str(
+        reply_style or (coerced.reply_style if coerced is not None else "") or ""
+    ).strip().lower()
+    eff_posture = str(
+        turn_posture or (coerced.turn_posture if coerced is not None else "") or "casual"
+    ).strip().lower()
+    eff_tone = str(
+        turn_tone or (coerced.turn_tone if coerced is not None else "") or "neutral"
+    ).strip().lower()
+    eff_mood = str(
+        group_mood or (coerced.group_mood if coerced is not None else "") or ""
+    ).strip().lower()
+    eff_scope = str(
+        (coerced.scope_kind if coerced is not None else scope_kind) or scope_kind or "private"
+    ).strip().lower()
+
+    if eff_intent not in _EXPRESSION_INTENT_PROFILES:
+        if eff_posture == "distressed" or eff_reply_intent == "comfort" or eff_tone in {"upset", "stressed"}:
+            eff_intent = "warm_comfort"
+        elif eff_posture == "playful" or eff_reply_style == "playful" or eff_mood == "playful_tease":
+            eff_intent = "tease_banter"
+        elif eff_reply_intent in {"explain", "summarize"} or eff_reply_style == "detailed" or eff_posture == "serious":
+            eff_intent = "earnest_explain"
+        elif eff_reply_intent == "ask":
+            eff_intent = "curious_ask"
+        elif eff_reply_style == "brief" or eff_reply_intent == "acknowledge":
+            eff_intent = "brief_ack"
+        elif eff_tone == "distant":
+            eff_intent = "dry_snark"
+        else:
+            eff_intent = "neutral"
+
+    reply_act, base_tone, prefer, avoid = _EXPRESSION_INTENT_PROFILES[eff_intent]
+    merged_prefer = tuple(dict.fromkeys((*prefer, *(x for x in (eff_reply_intent, eff_reply_style) if x))))
+    focus = eff_mood or eff_posture
+    return ExpressionIntentProfile(
+        intent_key=eff_intent,
+        reply_act=reply_act,
+        tone=eff_tone if eff_tone and eff_tone != "neutral" else base_tone,
+        scene="group_chat" if eff_scope == "group" else "private_chat",
+        focus=focus,
+        prefer=merged_prefer,
+        avoid=avoid,
+    )
 
 
 _HOST_TOOL_HINT_CRITERIA: dict[str, str] = {
@@ -445,6 +578,7 @@ class TurnIntentBundle:
     active_extension_control: str | None = None
     reply_intent: str | None = None
     reply_style: str | None = None
+    expression_intent: str | None = None
     temporal_recall_scope: str | None = None
     source: str = "fallback"
     scope_kind: str = "private"
@@ -658,6 +792,7 @@ def compose_turn_intent_questions(
     if narrow_style_rules_present:
         questions["reply_intent"] = deepcopy(DECISION_QUESTIONS["reply_intent"])
         questions["reply_style"] = deepcopy(DECISION_QUESTIONS["reply_style"])
+        questions["expression_intent"] = deepcopy(_EXPRESSION_INTENT_QUESTION)
 
     if include_temporal_recall_scope:
         questions["temporal_recall_scope"] = deepcopy(_TEMPORAL_RECALL_SCOPE_QUESTION)
@@ -689,7 +824,7 @@ def fit_turn_questions(questions: dict, limit: int | None, *, recent_sticker: bo
         "host_tool_hint", "memory_recall_need", "turn_posture", "turn_tone",
         "voice_lang", "tool_need", "memory_query_focus", "temporal_recall_scope",
         *(("sticker_pref_signal",) if recent_sticker else ()),
-        "reply_intent", "reply_form", "reply_style", "affect_interaction_cue", "segment_mode",
+        "reply_intent", "reply_form", "reply_style", "expression_intent", "affect_interaction_cue", "segment_mode",
         "harassment_triage", "qq_reaction_emoji", "sticker_appropriate", "group_repeat_worthy",
     )
     ordered = dict.fromkeys((*priority, *questions))
@@ -967,6 +1102,7 @@ def parse_turn_intent_bundle(
         active_extension_control=parsed.get("active_extension_control"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
+        expression_intent=parsed.get("expression_intent"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
         group_image_reference=parsed.get("group_image_reference"),
         harassment_triage=parsed.get("harassment_triage"),
@@ -1051,6 +1187,7 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         active_extension_control=parsed.get("active_extension_control"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
+        expression_intent=parsed.get("expression_intent"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
         group_image_reference=parsed.get("group_image_reference"),
         harassment_triage=parsed.get("harassment_triage"),

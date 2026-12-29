@@ -26,6 +26,12 @@ from companion_v2.storage.sqlite_tuning import (
     set_active_sqlite_tuning_profile,
     tuning_profile as auto_sqlite_profile,
 )
+from companion_v2.storage.wal_probe import (
+    DEFAULT_JOURNAL_MODE,
+    VALID_JOURNAL_MODES,
+    active_wal_probe_diagnostic,
+    normalize_journal_mode,
+)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -146,7 +152,7 @@ TUNING_GROUPS: tuple[TuningGroupMeta, ...] = (
     TuningGroupMeta(
         id="context_media",
         title="视觉与上下文预算",
-        description="控制陪伴自托管群聊潜水历史深度、群图看图模式与超时、防过期缩略图池及视觉字节缓存。",
+        description="控制群历史深度、看图与保鲜策略、历史多图分级缩放和视觉缓存上限。",
     ),
 )
 
@@ -277,6 +283,20 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         hot_reload=True,
         effect_hint="常规（NORMAL）：日常够安全且写入快；最稳（FULL）：每笔都立刻落盘，突发断电也不丢数据，但机械硬盘会稍慢。",
         aliases=("写盘策略", "同步模式", "synchronous", "断电保护"),
+    ),
+    TuningFieldSpec(
+        key="journal_mode",
+        group="database",
+        label="数据库日志模式",
+        kind="enum",
+        options=(
+            ("AUTO", "自动探测（推荐 · 本地盘用 WAL，网络/容器盘自动降级 DELETE）"),
+            ("WAL", "强制 WAL（高并发读写 · 仅适合本地磁盘）"),
+            ("DELETE", "稳妥 DELETE（专治 NFS/NAS/SMB 网络挂载防损库）"),
+        ),
+        hot_reload=False,
+        effect_hint="自动探测会在启动时实测目录是否支持 WAL 共享内存锁：本地硬盘启用高性能 WAL，Docker/NFS/SMB 等网络盘自动平滑降级 DELETE 防损库。",
+        aliases=("日志模式", "WAL探测", "WAL降级", "journal_mode", "数据库日志模式"),
     ),
     TuningFieldSpec(
         key="write_batch_window_ms",
@@ -431,6 +451,45 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         effect_hint="多图对话分级缩放后的内存编码缓存上限（范围 8–2048 MB，受防爆内存护栏保护）。调大：高配机连发多图零重复编码；调小：更省内存。",
         aliases=("视觉字节缓存", "图片编码缓存", "视觉内存缓存", "visual_byte_cache_mb"),
     ),
+    TuningFieldSpec(
+        key="layered_image_active_limit",
+        group="context_media",
+        label="近期高清图保留张数",
+        kind="int",
+        unit="张",
+        minimum=1,
+        maximum=32,
+        step=1,
+        hot_reload=True,
+        effect_hint="历史多图对话中保留高清分辨率（640px–1024px）的最新图片数量（范围 1–32 张）；超出后自动降为 128px 缩略图省视觉 Token。",
+        aliases=("近期高清图张数", "高清图保留张数", "layered_image_active_limit"),
+    ),
+    TuningFieldSpec(
+        key="layered_image_active_max_edge",
+        group="context_media",
+        label="近期高清图最长边",
+        kind="int",
+        unit="px",
+        minimum=256,
+        maximum=1024,
+        step=64,
+        hot_reload=True,
+        effect_hint="近期活跃高清历史图的最大边长像素（范围 256–1024 px，默认 640–1024 px，不放大原本就小的图）。",
+        aliases=("高清图最长边", "活跃图片分辨率", "layered_image_active_max_edge"),
+    ),
+    TuningFieldSpec(
+        key="layered_image_thumbnail_limit",
+        group="context_media",
+        label="远期缩略图保留张数",
+        kind="int",
+        unit="张",
+        minimum=0,
+        maximum=32,
+        step=1,
+        hot_reload=True,
+        effect_hint="超出高清保留额度后继续以 128px 轻量缩略图保留的远期历史图数量（范围 0–32 张）；更早的图片自动转为无损文字摘要且零图片编码开销。",
+        aliases=("远期缩略图张数", "缩略图保留张数", "layered_image_thumbnail_limit"),
+    ),
 )
 
 TUNING_FIELD_BY_KEY: dict[str, TuningFieldSpec] = {spec.key: spec for spec in TUNING_FIELDS}
@@ -444,6 +503,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 80,
         "background_slots": 2,
         "tts_max_concurrency": 1,
@@ -456,6 +516,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_vision_max_concurrency": 1,
         "group_vision_thumb_cache_mb": 64,
         "visual_byte_cache_mb": 16,
+        "layered_image_active_limit": 2,
+        "layered_image_active_max_edge": 640,
+        "layered_image_thumbnail_limit": 2,
     },
     "balanced": {
         "cache_size_mb": 32,
@@ -465,6 +528,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 6,
         "journal_size_limit_mb": 32,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 50,
         "background_slots": 3,
         "tts_max_concurrency": 3,
@@ -477,6 +541,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_vision_max_concurrency": 3,
         "group_vision_thumb_cache_mb": 256,
         "visual_byte_cache_mb": 64,
+        "layered_image_active_limit": 4,
+        "layered_image_active_max_edge": 768,
+        "layered_image_thumbnail_limit": 4,
     },
     "turbo": {
         "cache_size_mb": 128,
@@ -486,6 +553,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 12,
         "journal_size_limit_mb": 64,
         "synchronous": "NORMAL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 30,
         "background_slots": 5,
         "tts_max_concurrency": 4,
@@ -498,6 +566,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_vision_max_concurrency": 6,
         "group_vision_thumb_cache_mb": 1024,
         "visual_byte_cache_mb": 256,
+        "layered_image_active_limit": 8,
+        "layered_image_active_max_edge": 1024,
+        "layered_image_thumbnail_limit": 8,
     },
     "compat": {
         "cache_size_mb": 16,
@@ -507,6 +578,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "FULL",
+        "journal_mode": "AUTO",
         "write_batch_window_ms": 100,
         "background_slots": 2,
         "tts_max_concurrency": 2,
@@ -519,6 +591,9 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "group_vision_max_concurrency": 2,
         "group_vision_thumb_cache_mb": 128,
         "visual_byte_cache_mb": 32,
+        "layered_image_active_limit": 2,
+        "layered_image_active_max_edge": 640,
+        "layered_image_thumbnail_limit": 2,
     },
 }
 
@@ -620,6 +695,7 @@ class PerformancePlan:
             "values": dict(self.values),
             "clamped_fields": [item.to_dict() for item in self.clamped_fields],
             "hardware": self.hardware.to_dict(),
+            "wal_diagnostic": active_wal_probe_diagnostic(),
             "profiles": [item.to_dict() for item in PROFILE_CATALOG],
             "groups": [item.to_dict() for item in TUNING_GROUPS],
             "fields": [spec.to_dict() for spec in TUNING_FIELDS],
@@ -767,6 +843,7 @@ def _baseline_for_profile(
             "reader_pool_size": auto_sql.reader_pool_size,
             "journal_size_limit_mb": max(8, auto_sql.journal_size_limit // _MIB),
             "synchronous": auto_sql.effective_synchronous(),
+            "journal_mode": base_extras["journal_mode"],
             "write_batch_window_ms": base_extras["write_batch_window_ms"],
             "background_slots": base_extras["background_slots"],
             "tts_max_concurrency": base_extras["tts_max_concurrency"],
@@ -779,6 +856,9 @@ def _baseline_for_profile(
             "group_vision_max_concurrency": base_extras["group_vision_max_concurrency"],
             "group_vision_thumb_cache_mb": base_extras["group_vision_thumb_cache_mb"],
             "visual_byte_cache_mb": base_extras["visual_byte_cache_mb"],
+            "layered_image_active_limit": base_extras["layered_image_active_limit"],
+            "layered_image_active_max_edge": base_extras["layered_image_active_max_edge"],
+            "layered_image_thumbnail_limit": base_extras["layered_image_thumbnail_limit"],
         }
         return resolved, baseline, auto_sql
 
@@ -809,11 +889,6 @@ def _anti_oom_limits(hardware: HardwareProfile) -> dict[str, tuple[int, str]]:
             sidecar_cache_cap,
             f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {sidecar_cache_cap} MB。",
         )
-        visual_cache_cap = max(8, min(2048, int((mem * 0.05) // _MIB)))
-        limits["visual_byte_cache_mb"] = (
-            visual_cache_cap,
-            f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {visual_cache_cap} MB。",
-        )
         if not hardware.is_32bit:
             mmap_cap = max(0, min(2048, int((mem * 0.25) // _MIB)))
             sidecar_mmap_cap = max(0, min(512, int((mem * 0.10) // _MIB)))
@@ -825,6 +900,11 @@ def _anti_oom_limits(hardware: HardwareProfile) -> dict[str, tuple[int, str]]:
                 sidecar_mmap_cap,
                 f"为防止内存占用过高，按本机约 {gib:.1f} GB 可用内存的 10% 安全限幅至 {sidecar_mmap_cap} MB。",
             )
+        visual_cache_cap = max(8, min(2048, int((mem * 0.05) // _MIB)))
+        limits["visual_byte_cache_mb"] = (
+            visual_cache_cap,
+            f"为防止内存不足，按本机约 {gib:.1f} GB 可用内存的 5% 安全限幅至 {visual_cache_cap} MB。",
+        )
     return limits
 
 
@@ -883,6 +963,8 @@ def resolve_performance_plan(
     if sync_mode not in VALID_SYNCHRONOUS_MODES:
         sync_mode = "NORMAL"
 
+    journal_mode = normalize_journal_mode(effective.get("journal_mode"), default=DEFAULT_JOURNAL_MODE)
+
     sqlite_prof = SqliteTuningProfile(
         tier=tier_label,
         reader_pool_size=int(effective["reader_pool_size"]),
@@ -893,6 +975,7 @@ def resolve_performance_plan(
         sidecar_mmap_size=int(effective["sidecar_mmap_size_mb"]) * _MIB,
         journal_size_limit=int(effective["journal_size_limit_mb"]) * _MIB,
         synchronous=sync_mode,
+        journal_mode=journal_mode,
     )
 
     return PerformancePlan(
@@ -1031,3 +1114,34 @@ def active_visual_byte_cache_mb(*, default: int = 64) -> int:
         return default
     value = plan.values.get("visual_byte_cache_mb")
     return value if type(value) is int and 8 <= value <= 2048 else default
+
+
+def active_layered_image_active_limit(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_active_limit")
+    return value if type(value) is int and 1 <= value <= 32 else default
+
+
+def active_layered_image_active_max_edge(*, default: int = 640) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_active_max_edge")
+    return value if type(value) is int and 256 <= value <= 1024 else default
+
+
+def active_layered_image_thumbnail_limit(*, default: int = 3) -> int:
+    plan = active_performance_plan()
+    if plan is None:
+        return default
+    value = plan.values.get("layered_image_thumbnail_limit")
+    return value if type(value) is int and 0 <= value <= 32 else default
+
+
+def active_sqlite_journal_mode(*, default: str = DEFAULT_JOURNAL_MODE) -> str:
+    plan = active_performance_plan()
+    if plan is None:
+        return normalize_journal_mode(default)
+    return normalize_journal_mode(plan.values.get("journal_mode"), default=default)

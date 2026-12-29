@@ -4931,6 +4931,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             if (application is not None and not skip_group_obs and isinstance(prepared, dict)
                     and not is_soft_barge_in_aborted(event) and not is_steering_aborted(event)):
                 try:
+                    from .astrbot_host.core_reply_outbound import start_core_reply_rich_send_orchestrator
+                    start_core_reply_rich_send_orchestrator(event, req, application=application)
+                except Exception as error:
+                    logger.debug("[CompanionV2] 并行富媒体编排器启动跳过 error_type=%s", type(error).__name__)
+                try:
                     raw_fg_system = getattr(req, "system_prompt", None)
                     fg_system = raw_fg_system if isinstance(raw_fg_system, str) and raw_fg_system.strip() else ""
                     stable_inst = prepared.get("stable_prompt_instruction")
