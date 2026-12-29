@@ -2462,8 +2462,19 @@ class SetupWebAPI:
                 platform_name = str(getattr(platform.meta(), "name", "") or "")
             except Exception:
                 platform_name = ""
-        is_webchat = platform_name == "webchat" or getattr(target, "platform_id", "") == "webchat"
+        from companion_v2.adapters.astrbot.native import supported_platform_name
+        norm_platform_name = platform_name.strip().casefold()
+        is_webchat = (
+            norm_platform_name == "webchat"
+            or str(getattr(target, "platform_id", "") or "").strip().casefold() == "webchat"
+        )
         adapter_missing_client = platform is not None and not has_client_getter
+        if platform is not None and platform_name and not supported_platform_name(platform_name):
+            return {
+                "sub_reason": "platform_unsupported",
+                "adapter_missing_client": adapter_missing_client,
+                "hint": f"当前平台适配器「{platform_name}」的平台名格式未受支持，请检查该适配器的平台配置或改用标准私聊适配器/内置 WebChat。",
+            }
         if error.code in ("host_account_offline", "host_platform_unavailable") or not connected:
             sub_reason = "account_offline"
             if is_webchat:
@@ -2597,6 +2608,11 @@ class SetupWebAPI:
                         return session, self._synthetic_system_context(session, binding, target), "", target
                     _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
                     raise TaskError(error.code, str(error), details=diagnosis) from error
+                if error.code == "host_platform_changed":
+                    diagnosis = self._diagnose_context_unavailable(target, error)
+                    if diagnosis.get("sub_reason") == "platform_unsupported":
+                        _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
+                        raise TaskError(error.code, str(error), details=diagnosis) from error
                 raise
             current = await asyncio.to_thread(self._binding)
             if (not current.get("bound") or current.get("pending")

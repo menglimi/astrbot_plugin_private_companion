@@ -1651,16 +1651,73 @@ window.CompanionProduct = (() => {
   function scopeVisible() {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
-  const USER_SUBJECT_PREFIX = /^(?:onebot|qq-official|lark|weixin|wechat-native|telegram|discord|douyin|webchat)-user:/i;
+  const USER_SUBJECT_PREFIX = /^[a-z0-9][a-z0-9._-]*-user:/i;
+  const INTERNAL_ID_PREFIX = /^(?:role[-_:]|staging[-_:]|dashboard:|internal[-_:])/i;
   const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
-  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const PLATFORM_LABELS = {
+    qq: "QQ · OneBot",
+    default: "QQ · OneBot",
+    aiocqhttp: "QQ · OneBot",
+    onebot: "QQ · OneBot",
+    qq_official: "QQ 官方机器人",
+    qq_official_webhook: "QQ 官方机器人（Webhook）",
+    lark: "飞书机器人",
+    telegram: "Telegram",
+    douyin: "抖音",
+    discord: "Discord",
+    slack: "Slack",
+    kook: "KOOK",
+    dingtalk: "钉钉",
+    line: "LINE",
+    satori: "Satori",
+    mattermost: "Mattermost",
+    misskey: "Misskey",
+    webchat: "WebChat",
+    wecom: "企业微信",
+    wecom_ai_bot: "企业微信 AI 机器人",
+    weixin_oc: "微信开放平台",
+    weixin_official_account: "微信公众号",
+    wechat_native: "微信（原生）",
+    webridge: "微信 (webridge)",
+    weixin_personal_bshd: "微信（个人号）",
+  };
+  const maskReadableId = value => {
+    const text = String(value || "").trim();
+    if (!text || USER_SUBJECT_PREFIX.test(text) || INTERNAL_ID_PREFIX.test(text)
+        || /^[a-f0-9]{24,}$/i.test(text)) return "";
+    if (/^\d+$/.test(text) || text.length <= 12) return text;
+    const prefixMatch = text.match(/^([A-Za-z][A-Za-z0-9]{1,10}[_-])/);
+    if (prefixMatch && text.length - prefixMatch[1].length > 5) {
+      return `${prefixMatch[1]}…${text.slice(-4)}`;
+    }
+    return `${text.slice(0, 4)}…${text.slice(-4)}`;
+  };
+  const UNSUPPORTED_PLATFORM_PLACEHOLDER = /^(?:unknown|none|null|undefined|invalid|unsupported|n\/a)$/i;
+  const platformLabel = item => {
+    const rawName = String(item?.platform_name || "").trim();
+    const rawId = String(item?.platform_id || "").trim();
+    const direct = PLATFORM_LABELS[rawName] || PLATFORM_LABELS[rawName.toLowerCase()]
+      || PLATFORM_LABELS[rawId] || PLATFORM_LABELS[rawId.toLowerCase()];
+    if (direct) return direct;
+    const lowerId = rawId.toLowerCase();
+    if (lowerId.startsWith("webridge")) return "微信 (webridge)";
+    if (lowerId.startsWith("wechat_native")) return "微信（原生）";
+    if (lowerId.startsWith("weixin_oc")) return "微信开放平台";
+    if (rawName && !UNSUPPORTED_PLATFORM_PLACEHOLDER.test(rawName)
+        && !INTERNAL_ID_PREFIX.test(rawName) && !USER_SUBJECT_PREFIX.test(rawName)
+        && !/^[a-f0-9]{24,}$/i.test(rawName)) {
+      return rawName;
+    }
+    return "当前平台";
+  };
   const readablePeerId = (item, value) => {
     const numeric = nativeId(value);
     if (numeric) return numeric;
     const text = String(value || "").trim();
-    if (!text || USER_SUBJECT_PREFIX.test(text) || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text)
+    if (!text || USER_SUBJECT_PREFIX.test(text) || INTERNAL_ID_PREFIX.test(text)
         || /^[a-f0-9]{24,}$/i.test(text)) return "";
-    return platformLabel(item) === "WebChat" ? text : "";
+    if (platformLabel(item) === "WebChat") return text;
+    return maskReadableId(text);
   };
   function targetLabel(item) {
     const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
@@ -1678,7 +1735,13 @@ window.CompanionProduct = (() => {
   const accountLabel = item => {
     const platform = platformLabel(item);
     const rawId = String(item?.account_id || "").trim();
-    const id = (platform === "Telegram" || platform === "WebChat") ? rawId : nativeId(rawId);
+    const id = platform === "WebChat" || platform === "Telegram"
+      ? rawId
+      : platform.startsWith("QQ ·")
+        ? nativeId(rawId)
+        : platform !== "当前平台"
+          ? (nativeId(rawId) || maskReadableId(rawId))
+          : nativeId(rawId);
     if (item?.account_name) return item.account_name + (id && !(platform === "WebChat" && id.toLowerCase() === "webchat") ? `（${id}）` : "");
     if (!id) return "当前账号";
     if (platform === "WebChat") return id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
@@ -1688,7 +1751,7 @@ window.CompanionProduct = (() => {
   };
   function readableLabel(value, fallback) {
     const text = typeof value === "string" ? value.trim() : "";
-    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text) || USER_SUBJECT_PREFIX.test(text)
+    return !text || INTERNAL_ID_PREFIX.test(text) || USER_SUBJECT_PREFIX.test(text)
       || /^[a-f0-9]{24,}$/i.test(text) ? fallback : text;
   }
   function roleLabel(item = role(), index = null) {
@@ -1708,7 +1771,7 @@ window.CompanionProduct = (() => {
     const current = target();
     const participantId = current?.participant_id;
     if (participantId && USER_SUBJECT_PREFIX.test(id) && id.slice(id.indexOf(":") + 1) === String(participantId)) {
-      return current.display_name || (platformLabel(current) === "WebChat" ? readablePeerId(current, participantId) : "") || "当前聊天对象";
+      return current.display_name || readablePeerId(current, participantId) || "当前聊天对象";
     }
     return id.startsWith("dashboard:") ? "其他管理员" : USER_SUBJECT_PREFIX.test(id) ? "授权用户" : "其他操作者";
   }

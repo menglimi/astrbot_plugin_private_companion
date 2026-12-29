@@ -117,17 +117,24 @@ async def send_discord_core_reply(event, state, message):
     return True
 
 
+_FACE_NATIVE_PLATFORMS = frozenset((
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "discord",
+))
+
+
 async def native_wire_message(event, message):
     """The SDK's Image conversion drops sub_type; keep it for owned QQ stickers."""
     getter = getattr(event, "get_platform_name", None)
-    if callable(getter) and getter() in ("wechat_native", "telegram", "douyin", "webchat"):
-        telegram = getter() == "telegram"
-        chain = getattr(message, "chain", ())
-        if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):
-            return _derive(message, [Plain(text=f"[QQ表情 {part.id}]") if isinstance(part, Face)
-                                     else telegram_voice(part) if telegram else part for part in chain])
+    platform_name = getter() if callable(getter) else None
+    if not isinstance(platform_name, str) or not platform_name:
         return message
-    if not callable(getter) or getter() != "aiocqhttp":
+    if platform_name != "aiocqhttp":
+        if platform_name not in _FACE_NATIVE_PLATFORMS:
+            telegram = platform_name == "telegram"
+            chain = getattr(message, "chain", None) or ()
+            if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):
+                return _derive(message, [Plain(text=f"[QQ表情 {part.id}]") if isinstance(part, Face)
+                                         else telegram_voice(part) if telegram else part for part in chain])
         return message
     chain = getattr(message, "chain", None)
     if not isinstance(chain, (list, tuple)):
