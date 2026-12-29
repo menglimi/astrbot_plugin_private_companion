@@ -19,7 +19,13 @@ window.CompanionRoomAnimation=(()=>{
       try {
         return await product.request(value?"POST":"GET",endpoint,body,{bypassCache:true,timeoutMs:90000});
       } catch (error) {
-        if (error.code==="room_animation_conflict") throw Error("另一窗口已更新，请重新打开角色工作台");
+        if (error.code==="room_animation_conflict") {
+          if (key==="resident") {
+            room.actor=await documentFor(room,"resident");
+            render(room);
+          }
+          throw Error("另一窗口已更新，请重新打开角色工作台");
+        }
         throw Error("角色动画存储暂时无法访问，请重新打开工作台");
       }
     }
@@ -30,10 +36,17 @@ window.CompanionRoomAnimation=(()=>{
     }
     return local.get(id) || {value:null,version:""};
   }
+  function paperActor(value) {
+    return value?.ysm ? value.paper : value;
+  }
+  function activeActor(value) {
+    return value?.ysm && !value.enabled ? value.paper : value;
+  }
   function render(room) {
     if (room!==session) return;
-    const actor=room.actor?.value;
-    const visible=!!actor?.enabled && actor.module?.atlas?.startsWith("data:image/png;base64,");
+    const actor=activeActor(room.actor?.value);
+    const module=actor?.ysm || actor?.module;
+    const visible=!!actor?.enabled && module?.atlas?.startsWith("data:image/png;base64,");
     document.querySelectorAll(".stage-overlay [data-room-animation]").forEach(button=>{
       button.setAttribute("aria-pressed",String(!!visible));
     });
@@ -46,12 +59,13 @@ window.CompanionRoomAnimation=(()=>{
     desk=atDesk;
     voxelController.setResident(visible?{
       appearance:{height:1},
-      presentation:{mode:"paper",id:actor.id,module:actor.module},
+      presentation:{mode:actor.ysm?"ysm":"paper",id:actor.id,module},
       work:desk?{title:"日记",ref:{id:"desk"}}:null
     }:null);
   }
   function close({resumeRoom=true}={}) {
     if (!editor) return;
+    editor.dispose?.();
     editor.port?.close();
     editor.dialog.close();
     editor.dialog.remove();
@@ -94,12 +108,14 @@ window.CompanionRoomAnimation=(()=>{
         return;
       }
       case "document": {
-        const doc=await documentFor(room,msg.key,msg.value,msg.version);
-        if (msg.key==="resident") {
-          room.actor=msg.value?{value:msg.value,version:doc.version}:doc;
-          render(room);
-        }
-        return doc;
+        if (msg.key!=="resident") return documentFor(room,msg.key,msg.value,msg.version);
+        // The 2D template editor owns the paper selection only.
+        const previous=room.actor?.value;
+        const value=msg.value && previous?.ysm ? {...previous,enabled:false,paper:msg.value} : msg.value;
+        const doc=await documentFor(room,msg.key,value,msg.version);
+        room.actor=value?{value,version:doc.version}:doc;
+        render(room);
+        return value?doc:{...doc,value:paperActor(doc.value)};
       }
       case "references": {
         if (!path) return [];
@@ -146,7 +162,49 @@ window.CompanionRoomAnimation=(()=>{
     };
     event.source.postMessage("cottage-animation","*",[port2]);
   });
-  function roleActionCard({title,description,label,kind,primary=false}) {
+  function openYsm(room) {
+    const hub=editor;
+    if (hub?.kind!=="hub" || hub.busy || room!==session) return;
+    if (!window.CompanionYsmStudio) {
+      hub.feedback.textContent="请刷新小屋以加载 YSM 工作台。";
+      return;
+    }
+    const current=()=>editor===hub && room===session && currentScope()===room.scope;
+    const actor=room.actor?.value;
+    const version=room.actor?.version;
+    hub.kind="ysm";
+    hub.dialog.setAttribute("aria-label","YSM 角色入屋");
+    hub.dispose=window.CompanionYsmStudio.open(hub.dialog,{
+      current, close, room, lite:litePerformanceMode,
+      back() {
+        close({resumeRoom:false});
+        showRoleHub(room);
+      },
+      process:msg=>process(room,msg),
+      async build(body) {
+        if (!current()) throw Error("小屋角色已切换");
+        if (room.temporary) throw Error("请先登录管理面板并选择小屋角色。");
+        const result=await product.request("POST",endpoint+"/ysm",{...body,scope:room.scope},
+          {bypassCache:true,timeoutMs:90000});
+        if (!current()) return;
+        if (body.action==="handoff") {
+          await window.AstrBotPluginPage.download(endpoint+"/export",{ticket:result.ticket},"YSM-agent-task.zip");
+        }
+        return result;
+      },
+      async save(model) {
+        if (!current() || room.temporary) throw Error("请重新选择小屋角色。");
+        const value=model ? {id:model.id,name:model.name,enabled:true,ysm:model.module,paper:paperActor(actor) || null}
+          : {...actor,enabled:false};
+        const saved=await documentFor(room,"resident",value,version);
+        room.actor={value,version:saved.version};
+        render(room);
+        if (current()) close();
+      }
+    });
+    hub.dialog.scrollTop=0;
+  }
+  function roleActionCard({title,description,label,kind,primary=false,action}) {
     const card=document.createElement("section");
     card.className="role-action-card"+(primary?" is-primary":"");
     const heading=document.createElement("h3");
@@ -157,7 +215,7 @@ window.CompanionRoomAnimation=(()=>{
     button.type="button";
     button.className=primary?"role-action-button is-primary":"role-action-button";
     button.textContent=label;
-    button.addEventListener("click",()=>openStudio(kind,button));
+    button.addEventListener("click",()=>action ? action(button) : openStudio(kind,button));
     card.append(heading,detail,button);
     return card;
   }
@@ -207,8 +265,8 @@ window.CompanionRoomAnimation=(()=>{
   }
   function showRoleHub(room) {
     if (editor || room!==session) return;
-    const actor=room.actor?.value || null;
-    const module=actor?.module;
+    const actor=activeActor(room.actor?.value) || null;
+    const module=actor?.ysm || actor?.module;
     const hasTemplate=typeof module?.atlas==="string" && module.atlas.startsWith("data:image/png;base64,");
     const dialog=document.createElement("dialog");
     dialog.className="cottage-animation cottage-role-picker";
@@ -234,13 +292,14 @@ window.CompanionRoomAnimation=(()=>{
     status.className="role-hub-status"+(hasTemplate?" has-character":" is-empty");
     const stateLabel=document.createElement("p");
     stateLabel.className="role-hub-kicker";
-    stateLabel.textContent=hasTemplate?"当前模板":"角色模板";
+    stateLabel.textContent=actor?.ysm?"当前 YSM 角色":hasTemplate?"当前模板":"角色模板";
     const title=document.createElement("h1");
     title.textContent=hasTemplate?(actor.name || "已选模板"):"暂未选择模板";
     const description=document.createElement("p");
     description.textContent=hasTemplate
       ? (actor.enabled?"小屋正在使用这个模板。":"模板已保存，可随时在小屋中使用。")
       : "选择生成方式，再挑选参考图、生图模型和动作模板。";
+    if (actor?.ysm) description.textContent="小屋正在使用这个 3D 角色，可在 YSM 工作台切回原角色。";
     status.append(stateLabel,title,description);
 
     const sectionTitle=document.createElement("div");
@@ -252,7 +311,14 @@ window.CompanionRoomAnimation=(()=>{
     sectionTitle.append(manageTitle,manageCopy);
 
     const actions=document.createElement("div");
-    actions.className="role-hub-actions";
+    actions.className="role-hub-actions role-hub-generation";
+    actions.append(roleActionCard({
+      title:"YSM 角色入屋",
+      description:"从三视图准备建模任务，或导入 YSM 模型包，在小屋试动作。",
+      label:"打开 YSM 工作台",
+      primary:true,
+      action:()=>openYsm(room),
+    }));
     actions.append(roleActionCard({
       title:"角色模板库",
       description:"选择小屋使用的模板，调整形象和动作。",

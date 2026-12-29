@@ -1,5 +1,6 @@
 import * as THREE from "../vendor/three.module.min.js";
 import { createResidentRig } from "./home-room-resident-rig.source.js";
+import { createYsmRig } from "./home-room-ysm-rig.source.js";
 import { createPaperRig } from "./home-room-paper-rig.source.js";
 import { isRoomPointFree, nearestRoomPoint, roomRoute, roomSegmentFree } from "./home-room-navigation.mjs";
 
@@ -16,7 +17,10 @@ export function createRoomResident(scene, getWorld, changed) {
     const previousHeight = height;
     rig?.dispose(); height = value.height || 1; radius = .25 * height;
     root.scale.setScalar(height);
-    rig = context?.presentation?.mode === "paper" ? createPaperRig(root, context.presentation.module) : createResidentRig(root, value);
+    const actor = context.presentation;
+    if (actor?.mode === "ysm") rig = createYsmRig(root, actor.module);
+    else if (actor?.mode === "paper") rig = createPaperRig(root, actor.module);
+    else rig = createResidentRig(root, value);
     if (height !== previousHeight) worldKey = "";
   }
   function status() {
@@ -57,8 +61,14 @@ export function createRoomResident(scene, getWorld, changed) {
   function setContext(value) {
     const previous = context, key = value ? JSON.stringify(value.appearance) : "";
     context = value;
+    if (!value && previous?.presentation?.mode === "ysm") {
+      rig?.dispose();
+      rig = null;
+      presentationKey = "";
+    }
     if (!value) { held = false; heldLift = 0; landingTime = 0; interactionDelay = 0; root.rotation.z = 0; root.visible = false; route = []; phase = "idle"; goal = "idle"; worldKey = ""; salute = 0; speed = 0; viewer = null; seating = 0; notify(); return; }
-    const nextPresentation = value.presentation?.mode === "paper" ? value.presentation.id : "voxel";
+    const nextPresentation = value.presentation?.mode === "ysm"
+      ? "ysm:" + value.presentation.id : value.presentation?.mode === "paper" ? value.presentation.id : "voxel";
     if (key !== appearanceKey || nextPresentation !== presentationKey) { appearanceKey = key; presentationKey = nextPresentation; rebuild(value.appearance); }
     goal = value.work ? "desk" : "idle";
     const changedIntent = goal !== (previous?.work ? "desk" : "idle") || JSON.stringify(previous?.work?.ref) !== JSON.stringify(value.work?.ref);
