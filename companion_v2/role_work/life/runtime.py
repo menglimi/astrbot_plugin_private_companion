@@ -936,6 +936,26 @@ class RoleLifeRuntime:
             adjusted += 1
         return adjusted
 
+    def _start_due_nap(self, now):
+        if not self.settings["sleep_enabled"]:
+            return False
+        zone = ZoneInfo(self.settings["sleep_timezone"])
+        local_now = now.astimezone(zone)
+        local_minutes = local_now.hour * 60 + local_now.minute
+        if not in_nap_window(local_minutes):
+            return False
+        clock = self.app.role_state.body_clock
+        if not nap_ready(clock.profile(self.context, now=now), local_minutes=local_minutes):
+            return False
+        today = local_now.date()
+        if any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(zone).date() == today
+               for item in clock.episodes(self.context)):
+            return False
+        if clock.chat_active_for_nap(self.context, now=now):
+            return False
+        self.start_sleep("daily-nap-" + today.isoformat(), 25, label=default_sleep_title("nap"), sleep_kind="nap")
+        return True
+
     def _start_due_night_sleep(self, now):
         schedule_day, due = self._next_sleep_day, self._next_sleep
         if due is None or due > now or not self.app.life_runtime.owns_sleep_schedule(self):
@@ -1366,18 +1386,8 @@ class RoleLifeRuntime:
             busy = self._workers or bool(active_records) or pending_sleep
             if not busy and self._start_due_night_sleep(now):
                 return
-            if self.settings["sleep_enabled"] and not busy:
-                local_now = now.astimezone(ZoneInfo(self.settings["sleep_timezone"]))
-                local_minutes = local_now.hour * 60 + local_now.minute
-                if in_nap_window(local_minutes):
-                    profile = self.app.role_state.body_clock.profile(self.context, now=now)
-                    if nap_ready(profile, local_minutes=local_minutes):
-                        today = local_now.date().isoformat()
-                        if not any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(
-                                ZoneInfo(self.settings["sleep_timezone"])).date().isoformat() == today
-                                for item in self.app.role_state.body_clock.episodes(self.context)):
-                            self.start_sleep("daily-nap-" + today, 25, label=default_sleep_title("nap"), sleep_kind="nap")
-                            return
+            if not busy and self._start_due_nap(now):
+                return
             if not busy and not self.in_bedtime_quiet_window(now):
                 self.advance_calendar_work(None, now)
         except (TaskError, ValueError, KeyError) as error:

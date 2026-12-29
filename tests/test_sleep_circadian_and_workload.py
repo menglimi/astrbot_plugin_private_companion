@@ -472,6 +472,56 @@ class RuntimeQuietGuardrailAndWorkloadIntegrationTests(LifeFixture, unittest.Iso
         self.assertEqual(active_sleep[0].sleep.kind, "night")
         await self.settle()
 
+    async def test_auto_nap_waits_for_private_conversation_in_both_tick_paths(self):
+        from companion_v2.conversation.native_observations import NativeConversationObservations
+        from companion_v2.conversation.native_turns import NativeConversationTurns
+
+        await self.setup_life()
+        now = datetime(2026, 12, 7, 15, 29, 31, tzinfo=SHANGHAI).astimezone(timezone.utc)
+        self.clock.advance(now - self.clock.now())
+        await self.configure(sleep_enabled=True, sleep_time="00:30", sleep_timezone="Asia/Shanghai",
+                             sleep_variation_minutes=0, sleep_window_minutes=120, sleep_minutes=480)
+        routine = self.manager.life
+        clock = self.app.role_state.body_clock
+        ctx = self.task_context
+        NativeConversationObservations(self.app.messages)
+        NativeConversationTurns(self.runtime)
+        old = stamp(now - timedelta(minutes=20))
+        sent = stamp(now - timedelta(seconds=43))
+        with self.runtime.transaction() as conn:
+            for i in range(12):
+                conn.execute(
+                    """INSERT INTO conversation_native_observations
+                    (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
+                     kind, delivery_state, context_json, source_json, content_hash, observed_at)
+                    VALUES (?, ?, 'm', 'c', ?, ?, 'input', 'input_observed', ?, '{}', 'h', ?)""",
+                    (f'in-{i}', ctx.key, f't-{i}', f'e-{i}', encode(ctx), old))
+            conn.execute(
+                """INSERT INTO conversation_native_observations
+                (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
+                 kind, delivery_state, context_json, source_json, content_hash, observed_at)
+                VALUES ('last-part', ?, 'm', 'c', 't-11', 'sent', 'assistant', 'send_returned', ?, '{}', 'h', ?)""",
+                (ctx.key, encode(ctx), old))
+        self.assertEqual(clock.workload(ctx, now=now), 1)
+        self.assertTrue(clock.chat_active_for_nap(ctx, now=now - timedelta(minutes=19)))
+        self.assertFalse(clock.chat_active_for_nap(ctx, now=now))
+        with self.runtime.transaction() as conn:
+            conn.execute("INSERT INTO conversation_native_sends VALUES ('last-part', 't-11', ?)", (sent,))
+        ready = {"has_sleep_history": True, "awake_minutes": 383, "sleep_pressure": 38,
+                 "workload_score": 100, "sleep_debt_minutes": 0}
+        with patch.object(clock, "profile", return_value=ready):
+            routine.advance()
+            await advance_life_runtime_async(self.app.life_runtime)
+            self.assertEqual(clock.active(ctx, "sleep"), ())
+            self.clock.advance(timedelta(minutes=10))
+            with patch("companion_v2.conversation.native_turns.foreground_busy", return_value=True) as busy:
+                self.assertFalse(routine._start_due_nap(self.clock.now()))
+                busy.assert_called_once_with(self.runtime, ctx, at=self.clock.now(), role_wide=True)
+            self.assertFalse(routine._start_due_nap(now + timedelta(minutes=31)))
+            await advance_life_runtime_async(self.app.life_runtime)
+            self.assertEqual([a.sleep.kind for a in clock.active(ctx, "sleep")], ["nap"])
+            self.assertFalse(routine._start_due_nap(self.clock.now()))
+
     async def test_runtime_nap_does_not_delay_tonight_and_interrupt_resume_is_bounded(self):
         await self.setup_life()
         await self._enable_calendar()

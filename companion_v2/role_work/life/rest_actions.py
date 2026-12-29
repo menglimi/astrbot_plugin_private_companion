@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+import logging
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
@@ -28,6 +29,8 @@ from companion_v2.foundation.refs import SourceRef, VersionRef, normalize_utc
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.repositories import SourceRepository
 
+
+logger = logging.getLogger(__name__)
 
 REST_SLEEP_ACTION_DEFER = "defer_15m"
 REST_SLEEP_ACTION_HOLD = "hold_until_wake"
@@ -357,6 +360,8 @@ def private_sleep_hold_decision(
         )
         rest_gate.save(runtime, context, updated)
         recorded_backlog = bool(life_settings.enable_rest_backlog_reply)
+        logger.info("V2 rest backlog action=%s pending=%d",
+                    "held" if recorded_backlog else "disabled", len(updated.get("backlog", ())))
     elif outcome.kind == "wake_now":
         from .coordinator import coordinate_active_reply_wakeup
 

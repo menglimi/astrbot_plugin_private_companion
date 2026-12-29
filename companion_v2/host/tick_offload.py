@@ -16,7 +16,6 @@ import json
 from logging import getLogger
 from threading import Event
 from time import monotonic
-from zoneinfo import ZoneInfo
 
 from companion_v2.host.tick_budget import StagedOffload
 
@@ -70,7 +69,6 @@ from companion_v2.role_work.life.calendar_work import (
 )
 from companion_v2.role_work.life.configuration import GROUP as LIFE_GROUP, target_for as life_target_for
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
-from companion_v2.role_work.life.physiology import in_nap_window, nap_ready
 from companion_v2.role_work.life.runtime import RoleLifeRuntime
 from companion_v2.role_work.models import RoleActivityState as LifeState
 from companion_v2.role_work.reader import READ_KIND
@@ -815,22 +813,8 @@ def _scan_life_routine_sync(
         )
         if not busy and routine._start_due_night_sleep(now):
             return "ok", to_launch, handled_dreams, False
-        if routine.settings["sleep_enabled"] and not busy:
-            local_now = now.astimezone(ZoneInfo(routine.settings["sleep_timezone"]))
-            local_minutes = local_now.hour * 60 + local_now.minute
-            if in_nap_window(local_minutes):
-                profile = routine.app.role_state.body_clock.profile(routine.context, now=now)
-                if nap_ready(profile, local_minutes=local_minutes):
-                    today = local_now.date().isoformat()
-                    if not any(
-                        item.sleep
-                        and item.sleep.kind == "nap"
-                        and item.started_at.astimezone(ZoneInfo(routine.settings["sleep_timezone"])).date().isoformat()
-                        == today
-                        for item in routine.app.role_state.body_clock.episodes(routine.context)
-                    ):
-                        routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
-                        return "ok", to_launch, handled_dreams, False
+        if not busy and routine._start_due_nap(now):
+            return "ok", to_launch, handled_dreams, False
         if not busy and not routine.in_bedtime_quiet_window(now):
             _scan_calendar_work(routine, None, now, writing_active, to_launch)
         return "ok", to_launch, handled_dreams, False
