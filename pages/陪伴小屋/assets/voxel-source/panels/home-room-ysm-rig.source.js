@@ -192,6 +192,13 @@ export function previewYsm(canvas, module, onLoad) {
   frame = requestAnimationFrame(tick);
   return {
     setAction(value) { action = value; },
+    setView(name) {
+      const views = {front: [0, .97, 5], side: [5, .97, 0], back: [0, .97, -5], reset: [1.8, 1.5, 5]};
+      camera.position.set(...views[name]);
+      camera.zoom = 1;
+      camera.updateProjectionMatrix();
+      controls.update();
+    },
     dispose() {
       cancelAnimationFrame(frame);
       resize.disconnect();

@@ -33,10 +33,11 @@ def _vec(value):
     return value
 
 
-def _geometry(doc):
-    if len(doc["minecraft:geometry"]) != 1:
-        raise PackError("请导出单个 Bedrock 1.12.0 主模型。")
-    geometry = doc["minecraft:geometry"][0]
+def validate_geometry(geometry):
+    for key in ("texture_width", "texture_height"):
+        size = geometry["description"][key]
+        if type(size) not in (int, float) or not 0 < size <= 4096:
+            raise PackError("模型声明的贴图尺寸无效。")
     bones = geometry["bones"]
     if type(bones) is not list or not 1 <= len(bones) <= 512:
         raise PackError("请将模型控制在 512 根骨骼以内。")
@@ -67,6 +68,13 @@ def _geometry(doc):
                 raise PackError("体块尺寸无效。")
             if not isinstance(cube.get("uv"), dict) or not set(cube["uv"]).intersection(FACES):
                 raise PackError("请使用 YSM 引擎的逐面 UV 导出。")
+            for face in cube["uv"].values():
+                for field in ("uv", "uv_size"):
+                    pair = face[field]
+                    if type(pair) is not list or len(pair) != 2 or not all(type(n) is int for n in pair):
+                        raise PackError("贴图 UV 需要两个整数坐标。")
+    if "Waist" not in parents:
+        raise PackError("请使用包含 Waist 的 YSM 标准骨骼。")
     if not count:
         raise PackError("主模型没有体块。")
     for name in parents:
@@ -82,6 +90,8 @@ def _geometry(doc):
 def _read_archive(archive, directory):
     names = archive.namelist()
     roots = [name for name in names if name.split("/")[-1] == "ysm.json" and not name.startswith("__MACOSX/")]
+    if not roots and any(name.split("/")[-1] == "TASK.md" for name in names):
+        raise PackError("这是建模任务包。请先交给 Agent 建模，完成后选择 delivery/resident.zip。")
     if len(roots) != 1:
         raise PackError("请上传仅包含一份 ysm.json 的 YSM 模型 ZIP。")
     prefix = roots[0][:-len("ysm.json")]
@@ -117,7 +127,10 @@ def _read_archive(archive, directory):
         files[category][part] = filename
         (directory / filename).write_bytes(content)
         if category == "model" and part == "main":
-            geometry = _geometry(json.loads(content.decode("utf-8")))
+            models = json.loads(content.decode("utf-8"))["minecraft:geometry"]
+            if len(models) != 1:
+                raise PackError("请导出单个 Bedrock 1.12.0 主模型。")
+            geometry = validate_geometry(models[0])
     manifest["files"] = {"player": files}
     (directory / "ysm.json").write_text(json.dumps(manifest, allow_nan=False), encoding="utf-8")
     # The upstream validator checks UV bounds and required animation names.
@@ -126,7 +139,7 @@ def _read_archive(archive, directory):
     errors = validate_pack(directory, quiet=True)
     if errors:
         raise PackError("YSM 校验失败，请将模型交给 Agent 修正。首项错误为 " + errors[0][:160])
-    return {"format": "cottage.ysm.v1", "geometry": geometry,
+    return {"format": "cottage.ysm.v1", "name": manifest["metadata"]["name"].strip()[:60], "geometry": geometry,
             "atlas": "data:image/png;base64," + base64.b64encode(raw).decode("ascii")}
 
 

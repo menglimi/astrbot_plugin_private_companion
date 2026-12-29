@@ -258,7 +258,8 @@ def _package(model, directory):
     def encoded(path):
         return base64.b64encode(path.read_bytes()).decode("ascii")
 
-    return {"module": {"format": "cottage.ysm.v1", "geometry": model.build_geo_dict()["minecraft:geometry"][0],
+    return {"module": {"format": "cottage.ysm.v1", "name": manifest["metadata"]["name"],
+                       "geometry": model.build_geo_dict()["minecraft:geometry"][0],
                        "atlas": "data:image/png;base64," + encoded(texture)},
             "zip": encoded(archive), "bbmodel": encoded(project)}
 

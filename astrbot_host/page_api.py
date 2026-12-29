@@ -651,22 +651,50 @@ class PageWebAPI:
     @staticmethod
     def _animation_document(path):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            document = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {"version": "", "value": None}
+        if (not isinstance(document, dict) or not isinstance(document.get("version"), str)
+                or not isinstance(document.get("value"), dict)):
+            raise ValueError("invalid animation document")
+        return document
+
+    @staticmethod
+    def _ysm_resident(value):
+        # Legacy atlases stay on disk, out of the 3D room's startup payload.
+        if not isinstance(value, dict) or not isinstance(value.get("ysm"), dict):
+            return None
+        module = value["ysm"]
+        atlas = module.get("atlas")
+        if (module.get("format") != "cottage.ysm.v1" or not isinstance(atlas, str)
+                or not atlas.startswith("data:image/png;base64,")
+                or not isinstance(value.get("name"), str) or not value["name"].strip()
+                or not isinstance(value.get("id"), str) or not value["id"]
+                or not isinstance(value.get("enabled"), bool)):
+            return None
+        from .room_ysm_import import validate_geometry
+
+        try:
+            validate_geometry(module.get("geometry"))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return {k: value[k] for k in ("id", "name", "enabled", "ysm")}
 
     async def room_animation(self):
         from .web_api import outcome_response
 
         try:
-            username = self._display_preferences_identity(query_fields=("scope", "key"))
-            path = self._animation_path(username, request.query.get("scope"), request.query.get("key"))
+            username = self._display_preferences_identity(query_fields=("scope", "key", "view"))
+            key = request.query.get("key")
+            path = self._animation_path(username, request.query.get("scope"), key)
             document = await asyncio.to_thread(self._animation_document, path)
+            if key == "resident" and request.query.get("view") == "ysm":
+                document["value"] = await asyncio.to_thread(self._ysm_resident, document["value"])
             return json_response(outcome_response(Outcome.success(document)), headers={"Cache-Control": "no-store"})
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (OSError, ValueError, OverflowError, RecursionError):
-            return outcome_response(Outcome.failed("room_animation_unavailable", "无法读取角色动画"))
+            return outcome_response(Outcome.failed("room_animation_unavailable", "无法读取小屋角色"))
 
     async def save_room_animation(self):
         from .web_api import outcome_response
@@ -683,21 +711,33 @@ class PageWebAPI:
             version = uuid4().hex
 
             def save():
-                if self._animation_document(path)["version"] != body.get("version"):
+                current = self._animation_document(path)
+                if current["version"] != body.get("version"):
                     return False
-                payload = json.dumps({"version": version, "value": body["value"]}, ensure_ascii=False,
+                value = body["value"]
+                if body.get("key") == "resident" and body.get("view") == "ysm":
+                    value = self._ysm_resident(value)
+                    if value is None:
+                        raise ValueError("invalid YSM resident")
+                    previous = current["value"] or {}
+                    legacy = previous.get("paper") if previous.get("ysm") else previous
+                    if legacy:
+                        value["paper"] = legacy
+                payload = json.dumps({"version": version, "value": value}, ensure_ascii=False,
                                      allow_nan=False, separators=(",", ":")).encode("utf-8")
+                if len(payload) > 96 * 1024 * 1024:
+                    raise ValueError("combined resident document too large")
                 self._write_room_layout(path, payload)
                 return True
 
             async with self._animation_lock:
                 if not await asyncio.to_thread(save):
-                    return outcome_response(Outcome.failed("room_animation_conflict", "其他页面刚更新了动画，请重新打开工作台"))
+                    return outcome_response(Outcome.failed("room_animation_conflict", "其他页面刚更新了角色，请重新打开工作台"))
             return outcome_response(Outcome.success({"version": version}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (OSError, ValueError, OverflowError, RecursionError):
-            return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查草稿大小和数据目录"))
+            return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查模型大小和数据目录"))
 
     def _stage_animation_bytes(self, username, content):
         ticket = uuid4().hex
@@ -776,7 +816,7 @@ class PageWebAPI:
             username = self._display_preferences_identity(query_fields=("ticket",))
             content = self._animation_exports.pop((username, request.query.get("ticket")), None)
             if content is None:
-                raise TaskError("room_animation_export_expired", "请重新导出动画")
+                raise TaskError("room_animation_export_expired", "下载已过期，请重新导出")
             return stream_response(iter([content]), content_type="application/octet-stream",
                                    headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"})
         except TaskError as error:

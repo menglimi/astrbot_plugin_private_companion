@@ -228,8 +228,8 @@ window.CompanionAppearancePage = (() => {
           aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></button>
       </div>
       <div class="ap-switch-row">
-        <span><b>小屋角色动画</b><small>角色功能尚处于探索阶段，目前效果不佳。</small></span>
-        <button type="button" class="button small" data-room-animation>角色工作台</button>
+        <span><b>YSM 小屋角色</b><small>查看当前模型、试动作，或从三视图制作新角色。</small></span>
+        <button type="button" class="button small" data-room-animation>打开 YSM</button>
       </div>
       <div class="ap-switch-row">
         <span><b>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</b><small>仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。</small></span>
@@ -237,8 +237,8 @@ window.CompanionAppearancePage = (() => {
           aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></button>
       </div>
       <div class="ap-switch-row">
-        <span><b>可选模块</b><small>下载、更新或移除角色动画工作台和 MiSans 字体。</small></span>
-        <button type="button" class="button small" data-ap-modules>管理模块</button>
+        <span><b>小屋字体</b><small>下载、更新或移除 MiSans 字体。</small></span>
+        <button type="button" class="button small" data-ap-modules>管理字体</button>
       </div>
       <div class="ap-switch-row static">
         <span><b>尊重系统减少动态效果</b><small>与动效设置取更严格的一项。</small></span>
