@@ -3198,6 +3198,7 @@ def inject_core_turn_notes(event, req):
             "reactions",
             "image",
             "passive_cadence",
+            "same_target_antirepeat",
             "group_burst_context",
             "group_joke_boundary",
             "group_multitarget",

@@ -604,3 +604,88 @@ def parse_llm_posture_response(raw: object) -> str | None:
                 if normalized in POSTURES:
                     return normalized
     return None
+
+
+# ---------------------------------------------------------------------------
+# Same-target secondary follow-up anti-repeat guard (Zone C, 0 KV-Cache drift)
+# ---------------------------------------------------------------------------
+
+SAME_TARGET_ANTIREPEAT_HEADER = "【同条消息二次补充提醒】"
+DEFAULT_SAME_TARGET_TTL_SECONDS = 300.0
+DEFAULT_SAME_TARGET_MAX_EXCERPT_CHARS = 120
+
+
+def build_same_target_antirepeat_cue(
+    previous_reply_text: str,
+    *,
+    target_message_id: str = "",
+    max_chars: int = DEFAULT_SAME_TARGET_MAX_EXCERPT_CHARS,
+) -> str:
+    """Build a bounded <=120-char Zone C reminder preventing duplicate replies to the same message."""
+    cleaned = " ".join(visible_text(str(previous_reply_text or "")).split()).strip()
+    if not cleaned:
+        return ""
+    cap = max(24, min(200, int(max_chars or DEFAULT_SAME_TARGET_MAX_EXCERPT_CHARS)))
+    excerpt = cleaned[:cap] + ("…" if len(cleaned) > cap else "")
+    return (
+        f"{SAME_TARGET_ANTIREPEAT_HEADER}你刚才已经针对同一条消息回复过：「{excerpt}」。"
+        "本轮属于补充或续说，严禁复读上面已经说过的内容或原句，只补新信息、漏掉的细节或自然追句。"
+    )
+
+
+class SameTargetReplyTracker:
+    """Bounded in-memory LRU tracking the bot's last reply per ``(scope_key, target_message_id)``."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 512,
+        ttl_seconds: float = DEFAULT_SAME_TARGET_TTL_SECONDS,
+    ) -> None:
+        from collections import OrderedDict
+        import threading
+
+        self._max_entries = max(16, int(max_entries))
+        self._ttl_seconds = max(10.0, float(ttl_seconds))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+
+    def record(self, scope_key: str, target_message_id: str, reply_text: str, *, now_ts: float | None = None) -> None:
+        import time
+
+        s_key = str(scope_key or "").strip()
+        t_id = str(target_message_id or "").strip()
+        cleaned = " ".join(visible_text(str(reply_text or "")).split()).strip()
+        if not (s_key and t_id and cleaned):
+            return
+        ts = float(now_ts) if now_ts is not None else time.monotonic()
+        key = (s_key, t_id)
+        with self._lock:
+            self._entries[key] = (cleaned[:240], ts)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def lookup(self, scope_key: str, target_message_id: str, *, now_ts: float | None = None) -> str:
+        import time
+
+        s_key = str(scope_key or "").strip()
+        t_id = str(target_message_id or "").strip()
+        if not (s_key and t_id):
+            return ""
+        ts = float(now_ts) if now_ts is not None else time.monotonic()
+        key = (s_key, t_id)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return ""
+            text, recorded_at = entry
+            if (ts - recorded_at) > self._ttl_seconds:
+                self._entries.pop(key, None)
+                return ""
+            self._entries.move_to_end(key)
+            return text
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()

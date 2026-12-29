@@ -269,7 +269,7 @@ class RepeatFollowTests(GroupRhythmFixture):
         for name, bounds in CONFIG_LIMITS.items():
             self.assertEqual(declared[name], bounds)
         for name, bad in (("group_repeat_trigger_threshold", 2), ("group_repeat_window_seconds", 5),
-                          ("group_interject_max_daily", 21), ("group_repeat_follow_probability", 1.5),
+                          ("group_interject_max_daily", 201), ("group_repeat_follow_probability", 1.5),
                           ("group_interject_feedback_window_seconds", 30)):
             with self.subTest(name=name), self.assertRaises(Exception):
                 fields[CONFIG_GROUP + "." + name].validate(bad)

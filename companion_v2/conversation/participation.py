@@ -24,9 +24,23 @@ from companion_v2.execution.models import TaskError, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.memory.group.access import owner_key
 from companion_v2.model_gateway.models import ToolSpec
-from .group_interjection import (INTERJECTION, REPEAT_FOLLOW, REPEAT_INTERRUPT, GroupSpeechLedger,
-                                 InterjectionPolicy, addresses_role, best_burst, day_key, interjection_state,
-                                 openings, repeat_state)
+from .group_interjection import (
+    DEFAULT_INTERJECT_STYLE_PRESET,
+    DEFAULT_REPLY_NOW_THRESHOLD,
+    GROUP_INTERJECT_STYLE_PRESET_IDS,
+    INTERJECTION,
+    REPEAT_FOLLOW,
+    REPEAT_INTERRUPT,
+    GroupSpeechLedger,
+    InterjectionPolicy,
+    addresses_role,
+    best_burst,
+    day_key,
+    interjection_state,
+    openings,
+    repeat_state,
+    resolve_interjection_preset,
+)
 from .group_observation import GroupPresenceStore, parse_moment, history_items, observe
 from .group_admission import GroupReplyAdmission, REASONS
 from .group_timing import ADDRESS_MARKERS, RepeatPolicy, clean_group_text
@@ -64,6 +78,9 @@ CONFIG_DEFAULTS = {
     "enable_group_joke_guard": False,
     "enable_group_persona_denoise": True,
     "enable_group_interjection": False,
+    "group_interject_style_preset": DEFAULT_INTERJECT_STYLE_PRESET,
+    "group_interject_dynamic_decay_enabled": False,
+    "group_interject_reply_now_threshold": DEFAULT_REPLY_NOW_THRESHOLD,
     "group_interject_min_interval_minutes": 180,
     "group_interject_max_daily": 2,
     "enable_group_interjection_feedback": True,
@@ -112,7 +129,8 @@ CONFIG_DEFAULTS = {
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_min_interval_minutes": (0, 1440),
-                 "group_interject_max_daily": (0, 20),
+                 "group_interject_max_daily": (0, 200),
+                 "group_interject_reply_now_threshold": (0.15, 0.95),
                  "group_interject_feedback_window_seconds": (60, 86400),
                  "group_repeat_trigger_threshold": (3, 20),
                  "group_repeat_interrupt_timeout_seconds": (1.0, 30.0),
@@ -147,7 +165,9 @@ CONFIG_VISION_CAPTION_MODE = "group_vision_caption_mode"
 CONFIG_VISION_PROVIDER_ID = "group_vision_provider_id"
 CONFIG_VISION_STICKER_POLICY = "group_vision_sticker_policy"
 CONFIG_VISION_COEXISTENCE_MODE = "group_vision_coexistence_mode"
-CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD)
+CONFIG_INTERJECT_STYLE_PRESET = "group_interject_style_preset"
+CONFIG_INTERJECT_REPLY_NOW_THRESHOLD = "group_interject_reply_now_threshold"
+CONFIG_WEIGHTS = (CONFIG_INTERRUPT_TIMEOUT, CONFIG_LAYA_CONFIDENCE_THRESHOLD, CONFIG_INTERJECT_REPLY_NOW_THRESHOLD)
 CONFIG_SWITCHES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is bool)
 CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is int)
 CONFIG_PROBABILITIES = tuple(
@@ -518,6 +538,31 @@ def validate_vision_coexistence_mode(mode):
     return mode
 
 
+def validate_interject_style_preset(preset):
+    """Closed enum for group interjection style preset."""
+    if type(preset) is not str or preset not in GROUP_INTERJECT_STYLE_PRESET_IDS:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "group_interject_style_preset must be one of: " + ", ".join(GROUP_INTERJECT_STYLE_PRESET_IDS),
+        )
+    return preset
+
+
+def validate_interject_reply_now_threshold(value):
+    low, high = CONFIG_LIMITS[CONFIG_INTERJECT_REPLY_NOW_THRESHOLD]
+    if (
+        type(value) not in (int, float)
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or not low <= float(value) <= high
+    ):
+        raise ConfigurationError(
+            "group_participation_configuration",
+            f"{CONFIG_INTERJECT_REPLY_NOW_THRESHOLD} must be between {low} and {high}",
+        )
+    return float(value)
+
+
 class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
     """Window-scoped group participation settings.
 
@@ -605,6 +650,12 @@ def _check_interrupt_text(fields):
     coexistence = fields.get(CONFIG_GROUP + "." + CONFIG_VISION_COEXISTENCE_MODE)
     if coexistence is not None:
         validate_vision_coexistence_mode(coexistence.value)
+    interject_preset = fields.get(CONFIG_GROUP + "." + CONFIG_INTERJECT_STYLE_PRESET)
+    if interject_preset is not None:
+        validate_interject_style_preset(interject_preset.value)
+    reply_now_thresh = fields.get(CONFIG_GROUP + "." + CONFIG_INTERJECT_REPLY_NOW_THRESHOLD)
+    if reply_now_thresh is not None:
+        validate_interject_reply_now_threshold(reply_now_thresh.value)
 
 
 def group_participation_settings(runtime, context):
@@ -662,7 +713,21 @@ def group_participation_settings(runtime, context):
     validate_vision_provider_id(settings[CONFIG_VISION_PROVIDER_ID])
     validate_vision_sticker_policy(settings[CONFIG_VISION_STICKER_POLICY])
     validate_vision_coexistence_mode(settings[CONFIG_VISION_COEXISTENCE_MODE])
+    validate_interject_style_preset(settings[CONFIG_INTERJECT_STYLE_PRESET])
+    validate_interject_reply_now_threshold(settings[CONFIG_INTERJECT_REPLY_NOW_THRESHOLD])
     return settings
+
+
+def group_participation_explicit_fields(runtime, context) -> frozenset[str]:
+    """Return field names explicitly configured (not falling back to defaults) for this group."""
+    target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
+                          context.role_binding.role, context.scope)
+    snapshot = GroupParticipationConfigurationOwner(runtime).read(target, configuration_fields())
+    return frozenset(
+        key.removeprefix(CONFIG_GROUP + ".")
+        for key, item in snapshot.fields.items()
+        if getattr(item, "source", None) is not None or getattr(item, "explicit", False)
+    )
 
 
 class GroupParticipation:
@@ -854,7 +919,8 @@ class GroupParticipation:
         current = " ".join(texts)
         hints = group_hints(request, context, settings, recent, batches, current_text=current)
         values = group_participation_settings(self.runtime, context)
-        interjection = self._interjection_policy(values, settings)
+        explicit_fields = group_participation_explicit_fields(self.runtime, context)
+        interjection = self._interjection_policy(values, settings, explicit_fields=explicit_fields)
         repeat_policy = self._repeat_policy(values)
         owner = owner_key(context)
         speaker = context.actor.principal.native_account_id
@@ -966,14 +1032,100 @@ class GroupParticipation:
         return tuple(dict.fromkeys((*wakeup["group_wakeup_direct_words"], *((name,) if name else ()))))
 
     @staticmethod
-    def _interjection_policy(values, settings):
+    def _interjection_policy(values, settings, *, explicit_fields=None):
+        preset = resolve_interjection_preset(values.get(CONFIG_INTERJECT_STYLE_PRESET))
+        raw_interval = values["group_interject_min_interval_minutes"]
+        raw_max_daily = values["group_interject_max_daily"]
+        raw_dynamic = bool(values.get("group_interject_dynamic_decay_enabled", False))
+        raw_threshold = float(values.get(CONFIG_INTERJECT_REPLY_NOW_THRESHOLD, DEFAULT_REPLY_NOW_THRESHOLD))
+        if preset.id not in ("classic", "custom"):
+            if explicit_fields is not None:
+                effective_interval = (
+                    raw_interval
+                    if "group_interject_min_interval_minutes" in explicit_fields
+                    else preset.base_interval_minutes
+                )
+                effective_daily = (
+                    raw_max_daily
+                    if "group_interject_max_daily" in explicit_fields
+                    else preset.soft_daily_cap
+                )
+                effective_dynamic = (
+                    raw_dynamic
+                    if "group_interject_dynamic_decay_enabled" in explicit_fields
+                    else preset.dynamic_decay_enabled
+                )
+                effective_threshold = (
+                    raw_threshold
+                    if CONFIG_INTERJECT_REPLY_NOW_THRESHOLD in explicit_fields
+                    else preset.reply_now_threshold
+                )
+            else:
+                effective_interval = (
+                    preset.base_interval_minutes
+                    if raw_interval == CONFIG_DEFAULTS["group_interject_min_interval_minutes"]
+                    else raw_interval
+                )
+                effective_daily = (
+                    preset.soft_daily_cap
+                    if raw_max_daily == CONFIG_DEFAULTS["group_interject_max_daily"]
+                    else raw_max_daily
+                )
+                effective_dynamic = preset.dynamic_decay_enabled or raw_dynamic
+                effective_threshold = (
+                    preset.reply_now_threshold
+                    if abs(raw_threshold - DEFAULT_REPLY_NOW_THRESHOLD) < 1e-9
+                    else raw_threshold
+                )
+        else:
+            effective_interval = raw_interval
+            effective_daily = raw_max_daily
+            effective_dynamic = raw_dynamic
+            effective_threshold = raw_threshold
         return InterjectionPolicy(
             enabled=values["enable_group_interjection"],
-            min_interval_seconds=values["group_interject_min_interval_minutes"] * 60,
-            max_daily=values["group_interject_max_daily"],
+            min_interval_seconds=effective_interval * 60,
+            max_daily=effective_daily,
             feedback_enabled=values["enable_group_interjection_feedback"],
             feedback_window_seconds=values["group_interject_feedback_window_seconds"],
-            address_words=GroupParticipation._address_words(settings))
+            address_words=GroupParticipation._address_words(settings),
+            style_preset=preset.id,
+            dynamic_decay_enabled=effective_dynamic,
+            reply_now_threshold=effective_threshold,
+        )
+
+    def interjection_runtime_policy(self, context, *, values, settings, at):
+        """Build the runtime dynamic-decay + speech-ledger snapshot for admission/Laya gating."""
+        try:
+            explicit_fields = group_participation_explicit_fields(self.runtime, context)
+        except Exception:
+            explicit_fields = None
+        policy = self._interjection_policy(values, settings, explicit_fields=explicit_fields)
+        preset = resolve_interjection_preset(policy.style_preset)
+        used_today = 0
+        recent_acts: tuple[str, ...] = ()
+        try:
+            owner = owner_key(context)
+            record = self.speech.load(owner)
+            day = day_key(at, self.messages.timezone_name)
+            used_today = int(record.get("used_today") or 0) if record.get("day") == day else 0
+            raw_recent = list(record.get("recent_acts") or ())
+            if not raw_recent and record.get("last_act_at"):
+                raw_recent = [record["last_act_at"]]
+            recent_acts = tuple(raw_recent)
+        except Exception:
+            pass
+        return {
+            "dynamic_decay_enabled": policy.dynamic_decay_enabled,
+            "style_preset": policy.style_preset,
+            "reply_now_threshold": policy.reply_now_threshold,
+            "min_interval_minutes": round(policy.min_interval_seconds / 60),
+            "max_daily": policy.max_daily,
+            "used_today": used_today,
+            "recent_acts": recent_acts,
+            "recent_threshold_step": preset.recent_threshold_step,
+            "max_multiplier": preset.max_cooldown_multiplier,
+        }
 
     @staticmethod
     def _repeat_policy(values):

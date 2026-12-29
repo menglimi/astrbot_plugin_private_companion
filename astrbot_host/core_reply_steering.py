@@ -51,6 +51,9 @@ _CORE_REPLY_TRACKING_EXTRA = CORE_REPLY_TRACKING_EXTRA
 DEFAULT_PRE_FIRST_TOKEN_STEERING_ENABLED = True
 DEFAULT_MAX_INTERRUPTS = 1
 GROUP_DEEP_THINKING_PROTECT_SECONDS = 2.0
+DEFAULT_INFLIGHT_BURST_MERGE_ENABLED = False
+SAME_SENDER_BURST_MERGE_WINDOW_SECONDS = 10.0
+MAX_INFLIGHT_BURST_MERGES = 3
 POST_GEN_FRESHNESS_MIN_NEW_MESSAGES = 2
 POST_GEN_FRESHNESS_MIN_ELAPSED_SECONDS = 15.0
 POST_GEN_FRESHNESS_STILL_FITS_THRESHOLD = 0.45
@@ -121,6 +124,7 @@ class SteeringSupplement:
     received_at: float = 0.0
     event: Any = None
     mentioned_other_ids: tuple[str, ...] = ()
+    attachments: tuple[Any, ...] = ()
 
 
 class SteeringInterruptedError(Exception):
@@ -758,6 +762,11 @@ class SteeringTurnHandle:
     phase: SteeringPhase = SteeringPhase.WAITING_FIRST_TOKEN
     supplements: list[SteeringSupplement] = field(default_factory=list)
     deferred_supplements: list[SteeringSupplement] = field(default_factory=list)
+    merged_attachments: list[Any] = field(default_factory=list)
+    merged_attachment_sources: list[Any] = field(default_factory=list)
+    last_sender_input_at: float = 0.0
+    burst_merge_count: int = 0
+    max_burst_merges: int = MAX_INFLIGHT_BURST_MERGES
     abort_signal: SteeringAbortSignal = field(default_factory=SteeringAbortSignal)
     owner_task: asyncio.Task[Any] | None = None
     runtime: Any = None
@@ -1116,6 +1125,98 @@ def finish_steering_turn(
     return True
 
 
+_STEERING_MEDIA_PART_TYPES = frozenset({"Image", "Record", "Video", "File"})
+
+
+def _attachment_identity_key(part: Any) -> tuple[str, ...]:
+    ptype = str(getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) or type(part).__name__)
+    values = [ptype]
+    for attr in ("file_", "file", "path", "url", "name"):
+        raw = getattr(part, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            values.append(f"{attr}:{raw.strip()}")
+    if len(values) == 1:
+        values.append(f"id:{id(part)}")
+    return tuple(values)
+
+
+def extract_steering_attachments(event: Any) -> tuple[Any, ...]:
+    """Extract media components (Image/Record/Video/File) from an inbound event."""
+    if event is None:
+        return ()
+    message_obj = getattr(event, "message_obj", None)
+    raw_parts = getattr(message_obj, "message", None)
+    if not isinstance(raw_parts, (list, tuple)):
+        return ()
+    collected: list[Any] = []
+    for part in raw_parts:
+        ptype = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if ptype in _STEERING_MEDIA_PART_TYPES or type(part).__name__ in _STEERING_MEDIA_PART_TYPES:
+            collected.append(part)
+    return tuple(collected)
+
+
+def apply_steered_merged_attachments_to_event(
+    event: Any,
+    attachments: Sequence[Any],
+    *,
+    source_events: Sequence[Any] = (),
+) -> tuple[Any, ...]:
+    """Merge steering attachments onto *event* and transfer temp local file ownership safely.
+
+    Also drains any ``_steering_merged_attachments`` queued on *event* or *source_events*
+    so no merged attachment is dropped or left stale after rerun handoff.
+    """
+    if event is None:
+        return ()
+    combined: list[Any] = []
+    seen_combined: set[tuple[str, ...]] = set()
+
+    def _add_candidate(item: Any) -> None:
+        if item is None:
+            return
+        k = _attachment_identity_key(item)
+        if k not in seen_combined:
+            seen_combined.add(k)
+            combined.append(item)
+
+    for att in attachments or ():
+        _add_candidate(att)
+    for src in (*(source_events or ()), event):
+        src_core = _event_core_dict(src)
+        if isinstance(src_core, dict) and "_steering_merged_attachments" in src_core:
+            queued = src_core.pop("_steering_merged_attachments", None)
+            if isinstance(queued, (list, tuple)):
+                for att in queued:
+                    _add_candidate(att)
+    if not combined:
+        return ()
+    if source_events:
+        from .private_debounce import PrivateDebounce
+
+        for src in source_events:
+            if src is not None and src is not event:
+                try:
+                    PrivateDebounce._transfer_attachment_files(combined, src, event)
+                except Exception:
+                    pass
+    message_obj = getattr(event, "message_obj", None)
+    raw_parts = getattr(message_obj, "message", None) if message_obj is not None else None
+    added: list[Any] = []
+    if isinstance(raw_parts, list):
+        existing_ids = {id(p) for p in raw_parts}
+        existing_keys = {_attachment_identity_key(p) for p in raw_parts}
+        for att in combined:
+            key = _attachment_identity_key(att)
+            if id(att) in existing_ids or key in existing_keys:
+                continue
+            raw_parts.append(att)
+            existing_ids.add(id(att))
+            existing_keys.add(key)
+            added.append(att)
+    return tuple(added)
+
+
 def apply_steered_merged_text_to_event(event: Any, merged_text: str) -> bool:
     """Update *event*'s plain text with merged steering input while preserving media/mentions."""
     lines = [_strip_redundant_self_mentions(line) for line in str(merged_text or "").splitlines()]
@@ -1341,6 +1442,11 @@ class PreFirstTokenSteeringCoordinator:
         interrupt_count: int = 0,
         carried_supplements: Sequence[SteeringSupplement] = (),
         carried_deferred: Sequence[SteeringSupplement] = (),
+        carried_attachments: Sequence[Any] = (),
+        carried_attachment_sources: Sequence[Any] = (),
+        initial_attachments: Sequence[Any] = (),
+        burst_merge_count: int = 0,
+        last_sender_input_at: float | None = None,
         tool_executor: Any = None,
         owner_task: asyncio.Task[Any] | None = None,
     ) -> SteeringTurnHandle:
@@ -1350,6 +1456,20 @@ class PreFirstTokenSteeringCoordinator:
         resolved_enabled = self.is_enabled() if enabled is None else bool(enabled)
         cap = self._max_interrupts if max_interrupts is None else max(0, int(max_interrupts))
         resolved_anchor = str(primary_quote_anchor_id or event_id or "").strip()
+        now_ts = self._clock()
+        merged_atts: list[Any] = list(carried_attachments)
+        merged_sources: list[Any] = [src for src in carried_attachment_sources if src is not None]
+        if initial_attachments:
+            seen_keys = {_attachment_identity_key(a) for a in merged_atts}
+            for att in initial_attachments:
+                if att is None:
+                    continue
+                att_key = _attachment_identity_key(att)
+                if att_key not in seen_keys:
+                    merged_atts.append(att)
+                    seen_keys.add(att_key)
+            if event is not None and not any(src is event for src in merged_sources):
+                merged_sources.append(event)
         handle = SteeringTurnHandle(
             session_key=key,
             turn_id=str(turn_id or ""),
@@ -1375,11 +1495,15 @@ class PreFirstTokenSteeringCoordinator:
             interrupt_count=max(0, int(interrupt_count or 0)),
             supplements=list(carried_supplements),
             deferred_supplements=list(carried_deferred),
+            merged_attachments=merged_atts,
+            merged_attachment_sources=merged_sources,
+            last_sender_input_at=now_ts if last_sender_input_at is None else float(last_sender_input_at),
+            burst_merge_count=max(0, int(burst_merge_count or 0)),
             abort_signal=SteeringAbortSignal(clock=self._clock),
             owner_task=owner_task if owner_task is not None else self._current_task(),
             runtime=self._runtime,
             tool_executor=tool_executor,
-            created_at=self._clock(),
+            created_at=now_ts,
             _coordinator_ref=weakref.ref(self),
         )
         with self._lock:
@@ -1403,6 +1527,14 @@ class PreFirstTokenSteeringCoordinator:
         with previous_handle._lock:
             carried_supplements = tuple(previous_handle.supplements)
             carried_deferred = tuple(previous_handle.deferred_supplements)
+            carried_attachments = tuple(previous_handle.merged_attachments)
+            carried_attachment_sources = tuple(previous_handle.merged_attachment_sources)
+            if previous_handle.event is not None and not any(
+                src is previous_handle.event for src in carried_attachment_sources
+            ):
+                carried_attachment_sources = (*carried_attachment_sources, previous_handle.event)
+            burst_merge_count = previous_handle.burst_merge_count
+            last_sender_input_at = previous_handle.last_sender_input_at or previous_handle.created_at
             interrupt_count = previous_handle.interrupt_count
             initial_mentioned = bool(previous_handle.initial_mentioned)
             primary_quote_anchor_id = previous_handle.primary_quote_anchor_id or previous_handle.event_id
@@ -1440,6 +1572,10 @@ class PreFirstTokenSteeringCoordinator:
             interrupt_count=interrupt_count,
             carried_supplements=carried_supplements,
             carried_deferred=carried_deferred,
+            carried_attachments=carried_attachments,
+            carried_attachment_sources=carried_attachment_sources,
+            burst_merge_count=burst_merge_count,
+            last_sender_input_at=last_sender_input_at,
             tool_executor=tool_executor if tool_executor is not None else previous_handle.tool_executor,
             owner_task=owner_task,
         )
@@ -1529,6 +1665,9 @@ class PreFirstTokenSteeringCoordinator:
         is_recall: bool = False,
         strong_interrupt: bool = False,
         group_thinking_protect_seconds: float = GROUP_DEEP_THINKING_PROTECT_SECONDS,
+        same_sender_burst_merge_enabled: bool = DEFAULT_INFLIGHT_BURST_MERGE_ENABLED,
+        same_sender_burst_window_seconds: float = SAME_SENDER_BURST_MERGE_WINDOW_SECONDS,
+        incoming_attachments: Sequence[Any] = (),
     ) -> SteeringDecision:
         """Evaluate all guardrails and atomically interrupt an eligible pre-first-token turn."""
         handle = self.active_turn(session_key)
@@ -1540,14 +1679,17 @@ class PreFirstTokenSteeringCoordinator:
             )
 
         incoming_text = str(text or "").strip()
+        norm_attachments = tuple(incoming_attachments or ())
+        now_ts = self._clock()
         supplement = SteeringSupplement(
             text=incoming_text,
             sender_id=str(sender_id or "").strip(),
             event_id=str(event_id or "").strip(),
             explicit_mention_bot=bool(explicit_mention_bot),
-            received_at=self._clock(),
+            received_at=now_ts,
             event=event,
             mentioned_other_ids=_normalize_id_tuple(mentioned_other_ids),
+            attachments=norm_attachments,
         )
 
         if event is not None and handle.event is event:
@@ -1583,7 +1725,25 @@ class PreFirstTokenSteeringCoordinator:
                 supplement=supplement,
             )
 
-        if not incoming_text:
+        sender_matched = handle.matches_sender(
+            supplement.sender_id,
+            explicit_mention_bot=supplement.explicit_mention_bot,
+        )
+        burst_window = max(0.0, float(same_sender_burst_window_seconds or 0.0))
+        burst_anchor = float(
+            getattr(handle, "last_sender_input_at", 0.0)
+            or getattr(handle, "created_at", 0.0)
+            or 0.0
+        )
+        elapsed_since_last_sender = max(0.0, now_ts - burst_anchor)
+        same_sender_burst_eligible = bool(
+            same_sender_burst_merge_enabled
+            and burst_window > 0.0
+            and sender_matched
+            and elapsed_since_last_sender <= burst_window
+        )
+
+        if not incoming_text and not (same_sender_burst_eligible and norm_attachments):
             return SteeringDecision(
                 interrupted=False,
                 block_reason=SteeringBlockReason.EMPTY_SUPPLEMENT,
@@ -1594,7 +1754,7 @@ class PreFirstTokenSteeringCoordinator:
                 merged_text=handle.merged_text,
             )
 
-        if not handle.matches_sender(supplement.sender_id, explicit_mention_bot=supplement.explicit_mention_bot):
+        if not sender_matched:
             return SteeringDecision(
                 interrupted=False,
                 block_reason=SteeringBlockReason.UNRELATED_SENDER,
@@ -1608,14 +1768,14 @@ class PreFirstTokenSteeringCoordinator:
 
         # Group deep-thinking protection: once a group turn has already spent
         # >= 2.0s in-flight (e.g. Gemini HIGH thinking), do NOT abort on casual
-        # chatter; only cancel on recall or explicit strong interrupt/mention,
-        # letting the current thinking finish and coalescing follow-ups next turn.
-        elapsed_in_flight = max(0.0, self._clock() - float(getattr(handle, "created_at", 0.0) or 0.0))
+        # chatter; only cancel on recall, explicit strong interrupt/mention, or
+        # an enabled same-sender in-flight burst window (default 10s).
+        elapsed_in_flight = max(0.0, now_ts - float(getattr(handle, "created_at", 0.0) or 0.0))
         if (
             handle.channel == "group"
             and group_thinking_protect_seconds > 0
             and elapsed_in_flight >= float(group_thinking_protect_seconds)
-            and not (is_recall or strong_interrupt or supplement.explicit_mention_bot)
+            and not (is_recall or strong_interrupt or supplement.explicit_mention_bot or same_sender_burst_eligible)
         ):
             with handle._lock:
                 handle.deferred_supplements.append(supplement)
@@ -1738,8 +1898,14 @@ class PreFirstTokenSteeringCoordinator:
                     tool_round_actions=recorded_tools,
                 )
 
-            # Guardrail 3: Single-turn interrupt cap (max_interrupts = 1) -> NEVER livelock.
-            if handle.interrupt_count >= handle.max_interrupts:
+            # Guardrail 3: Single-turn interrupt cap (max_interrupts = 1, or up to
+            # max_burst_merges within an enabled same-sender burst window) -> NEVER livelock.
+            effective_cap = (
+                max(handle.max_interrupts, int(getattr(handle, "max_burst_merges", MAX_INFLIGHT_BURST_MERGES) or 1))
+                if same_sender_burst_eligible
+                else handle.max_interrupts
+            )
+            if handle.interrupt_count >= effective_cap:
                 handle.deferred_supplements.append(supplement)
                 return SteeringDecision(
                     interrupted=False,
@@ -1747,7 +1913,7 @@ class PreFirstTokenSteeringCoordinator:
                     defer_to_next_turn=True,
                     turn_id=handle.turn_id,
                     interrupt_count=handle.interrupt_count,
-                    max_interrupts=handle.max_interrupts,
+                    max_interrupts=effective_cap,
                     merged_text=handle.merged_text,
                     supplement=supplement,
                 )
@@ -1760,7 +1926,7 @@ class PreFirstTokenSteeringCoordinator:
                     defer_to_next_turn=True,
                     turn_id=handle.turn_id,
                     interrupt_count=handle.interrupt_count,
-                    max_interrupts=handle.max_interrupts,
+                    max_interrupts=effective_cap,
                     merged_text=handle.merged_text,
                     supplement=supplement,
                 )
@@ -1769,9 +1935,34 @@ class PreFirstTokenSteeringCoordinator:
             handle.phase = SteeringPhase.INTERRUPTED
             handle.interrupt_count += 1
             handle.supplements.append(supplement)
+            if same_sender_burst_eligible:
+                handle.burst_merge_count += 1
+                handle.last_sender_input_at = supplement.received_at
+                if norm_attachments:
+                    seen_keys = {_attachment_identity_key(a) for a in handle.merged_attachments}
+                    for att in norm_attachments:
+                        att_key = _attachment_identity_key(att)
+                        if att_key not in seen_keys:
+                            handle.merged_attachments.append(att)
+                            seen_keys.add(att_key)
+                    if supplement.event is not None and not any(
+                        src is supplement.event for src in handle.merged_attachment_sources
+                    ):
+                        handle.merged_attachment_sources.append(supplement.event)
+            elif norm_attachments:
+                seen_keys = {_attachment_identity_key(a) for a in handle.merged_attachments}
+                for att in norm_attachments:
+                    att_key = _attachment_identity_key(att)
+                    if att_key not in seen_keys:
+                        handle.merged_attachments.append(att)
+                        seen_keys.add(att_key)
+                if supplement.event is not None and not any(
+                    src is supplement.event for src in handle.merged_attachment_sources
+                ):
+                    handle.merged_attachment_sources.append(supplement.event)
             merged_text = handle.merged_text
             interrupt_count = handle.interrupt_count
-            max_interrupts = handle.max_interrupts
+            max_interrupts = effective_cap
             aborted_event = handle.event
             if (
                 handle.owner_task is not None
@@ -1793,8 +1984,18 @@ class PreFirstTokenSteeringCoordinator:
         if isinstance(core, dict):
             core["_steering_aborted"] = True
             core["_steering_merged_text"] = merged_text
+            if norm_attachments:
+                existing_att = list(core.get("_steering_merged_attachments") or ())
+                existing_att.extend(norm_attachments)
+                core["_steering_merged_attachments"] = existing_att
 
         handle.abort_signal.interrupt("supplement_arrived", supplement=supplement)
+        if isinstance(core, dict):
+            try:
+                from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
+                cancel_pending_core_voice_segment_prefetch(core)
+            except Exception:
+                pass
         if cancel_runner and aborted_event is not None:
             _cancel_runner_best_effort(aborted_event)
         if owner_task_to_cancel is not None:
@@ -1973,7 +2174,7 @@ async def evaluate_post_gen_freshness_gate(
 
     resolved_limits = context_limits
     if resolved_limits is None:
-        owner = getattr(laya_evaluator, "__self__", None)
+        owner = getattr(laya_evaluator, "_laya_service", None) or getattr(laya_evaluator, "__self__", None)
         if owner is not None and (
             getattr(owner, "context_limits", None) is not None
             or getattr(owner, "store", None) is not None
@@ -2010,6 +2211,10 @@ async def evaluate_post_gen_freshness_gate(
                 prob = float(ans["noul"])
             elif isinstance(ans.get("probability"), (int, float)) and not isinstance(ans.get("probability"), bool):
                 prob = float(ans["probability"])
+            elif isinstance(ans.get("probabilities"), Mapping):
+                fit_p = ans["probabilities"].get("fit")
+                if isinstance(fit_p, (int, float)) and not isinstance(fit_p, bool):
+                    prob = float(fit_p)
         elif isinstance(ans, bool):
             choice = "fit" if ans else "stale"
         elif isinstance(ans, str):
@@ -2067,11 +2272,13 @@ __all__ = [
     "SteeringPhase",
     "SteeringSupplement",
     "SteeringTurnHandle",
+    "apply_steered_merged_attachments_to_event",
     "apply_steered_merged_text_to_event",
     "apply_steering_intent_floor",
     "attach_steering_handle",
     "claim_steering_first_bubble",
     "evaluate_post_gen_freshness_gate",
+    "extract_steering_attachments",
     "finish_steering_turn",
     "format_steering_event_text",
     "get_steering_handle",

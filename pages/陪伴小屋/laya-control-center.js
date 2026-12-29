@@ -46,6 +46,14 @@ window.CompanionLayaControlCenter = (() => {
     { value: 0.6, label: "热心活跃 (0.60)", title: "热心活跃参与群聊" },
   ]);
 
+  const GROUP_INTERJECT_STYLE_OPTIONS = Object.freeze([
+    { value: "classic", label: "经典静态", title: "沿用固定最短间隔与硬上限（旧默认）" },
+    { value: "tsundere_restrained", label: "傲娇克制", title: "傲娇高冷克制档：约 10 次/天软上限 · 18 分钟基准冷却 · 动态衰减 + reply_now 自然度门槛" },
+    { value: "natural_peer", label: "自然群友", title: "约 18 次/天软上限 · 8 分钟基准冷却 · 动态衰减" },
+    { value: "lively_peer", label: "活跃接梗", title: "约 32 次/天软上限 · 3 分钟基准冷却 · 动态衰减" },
+    { value: "custom", label: "自定义", title: "完全遵循群聊参与里的自由参数" },
+  ]);
+
   const PICKER_OPTIONS = PICKER_OPTIONS_LEGACY;
 
   const VOICE_ASMR_MODE_LABELS = Object.freeze({
@@ -371,6 +379,8 @@ window.CompanionLayaControlCenter = (() => {
     clarify: "确认对象",
     wait: "继续等待",
     silent: "保持旁听",
+    reply_now: "自然合适（此刻接话）",
+    stay_silent: "保持旁听（暂不插话）",
     // 群聊复读跟风
     join_meme: "可跟风玩梗",
     interrupt_playful: "俏皮打断",
@@ -480,6 +490,10 @@ window.CompanionLayaControlCenter = (() => {
   const PRESERVE_BEHAVIOR = Object.freeze({
     group_talk_value: undefined,
     group_natural_view_without_laya_enabled: undefined,
+    group_eavesdrop_non_recipient_framing_enabled: undefined,
+    group_post_gen_freshness_gate_enabled: undefined,
+    group_interject_style_preset: undefined,
+    group_interject_dynamic_decay_enabled: undefined,
     "runtime.group_banter_fast_path_enabled": undefined,
     "runtime.post_reply_sticker_enabled": undefined,
     "qq_pre_reply_reaction.semantics_mode": undefined,
@@ -647,6 +661,54 @@ window.CompanionLayaControlCenter = (() => {
           title: "未开 Laya 时也保留低频自然看群",
           codeLabel: "group_natural_view_without_laya_enabled",
           description: "当全局 Laya 关闭或暂不可用时，仍允许她以很克制的低频率顺手看群；关闭则仅在 Laya 在线把关时才启用自然看群。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
+        },
+        {
+          id: "group_eavesdrop_non_recipient_framing_enabled",
+          source: "reply",
+          field: "group_eavesdrop_non_recipient_framing_enabled",
+          scopeType: "reply_group",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "群聊非点名旁听防误认护栏（Zone C）",
+          codeLabel: "group_eavesdrop_non_recipient_framing_enabled",
+          description: "仅在未点名主动群聊插话时在用户侧注明原句是对群友说的而非质问你，自然接梗吐槽而不防御自证；零前缀缓存影响。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
+        },
+        {
+          id: "group_post_gen_freshness_gate_enabled",
+          source: "reply",
+          field: "group_post_gen_freshness_gate_enabled",
+          scopeType: "reply_group",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "群聊生成后时效新鲜度复核（预 TTS 首泡门控）",
+          codeLabel: "group_post_gen_freshness_gate_enabled",
+          description: "未点名群聊回复在发送首泡与合成语音前由 Laya 复核原话题是否已刷走；过时则 0 文字 0 语音静默放弃，直接 @ 零延迟直通。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
+        },
+        {
+          id: "group_interject_style_preset",
+          source: "group_participation",
+          field: "group_interject_style_preset",
+          scopeType: "role",
+          kind: "enum",
+          options: GROUP_INTERJECT_STYLE_OPTIONS,
+          title: "群聊主动插话风格档位（傲娇高冷克制档）",
+          codeLabel: "group_interject_style_preset",
+          description: "选择主动插话风格预设：支持「傲娇高冷克制档」（约 10 次/天软上限 + 18 分钟基准冷却 + 动态衰减 + reply_now 自然度评估），告别死板 2 次/天锁死。",
+          jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
+        },
+        {
+          id: "group_interject_dynamic_decay_enabled",
+          source: "group_participation",
+          field: "group_interject_dynamic_decay_enabled",
+          scopeType: "role",
+          kind: "bool",
+          options: BOOL_OPTIONS,
+          title: "群聊主动插话动态衰减冷却与软上限",
+          codeLabel: "group_interject_dynamic_decay_enabled",
+          description: "开启后配合 Laya reply_now 自然度评估按近期频次指数拉长冷却，超过软上限后平滑提高自然度门槛而非硬封死。",
           jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与" },
         },
         {
@@ -1569,6 +1631,23 @@ window.CompanionLayaControlCenter = (() => {
       description: "本群刚打断过一次复读后，至少间隔多少分钟才允许再次打断（0–60 分钟，0 为不限冷却，默认 5 分钟）。",
       jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与 · 复读" },
     },
+    {
+      id: "group_interject_reply_now_threshold",
+      section: "group_repeat",
+      source: "group_participation",
+      field: "group_interject_reply_now_threshold",
+      scopeType: "role",
+      kind: "float",
+      min: 0.15,
+      max: 0.95,
+      step: 0.02,
+      decimals: 2,
+      defaultValue: 0.58,
+      unit: "",
+      title: "群聊此刻插话自然度门槛（reply_now）",
+      description: "Laya 评估此刻自然插话的最低自然度门槛（0.15–0.95，默认 0.58；傲娇高冷克制档建议 0.62）。",
+      jump: { next: "manage", tab: "decision", subtab: "group", label: "群聊参与 · 主动插话" },
+    },
     ...DECISION_FIELD_SPECS.map(dim => ({
       id: dim.id,
       section: "decision_fields",
@@ -1688,6 +1767,7 @@ window.CompanionLayaControlCenter = (() => {
     { id: "group_image_reference", label: "群聊 @ 追问近期图片指代", head: "group_image_reference" },
     { id: "group_social_fold", label: "群氛围、玩笑边界与关系网折叠", head: "group_mood · turn_posture · turn_tone" },
     { id: "reply_intent_style", label: "表达意图与语气风格预判（风格向量召回）", head: "reply_intent · reply_style" },
+    { id: "group_reply_now_naturalness", label: "群聊此刻插话自然度与动态衰减冷却", head: "reply_now · action" },
     { id: "affect_dynamics", label: "关系情感动力学互动信号", head: "affect_interaction_cue" },
     { id: "memory_cep_bus", label: "外部记忆召回桥与 CEP 语义总线", head: "memory_recall_need" },
     { id: "temporal_recall_scope", label: "时间回溯跨度识别（昨天 / 上周 / 很久以前）", head: "temporal_recall_scope" },
@@ -2309,6 +2389,11 @@ window.CompanionLayaControlCenter = (() => {
         sourceReason = snap?.reason || "";
       } else if (spec.source === "state") {
         const snap = snapshots.state;
+        sourcePhase = snap?.phase || "loading";
+        baseSettings = snap?.settings || null;
+        sourceReason = snap?.reason || "";
+      } else if (spec.source === "group_participation") {
+        const snap = snapshots.groupParticipation;
         sourcePhase = snap?.phase || "loading";
         baseSettings = snap?.settings || null;
         sourceReason = snap?.reason || "";
@@ -4639,6 +4724,13 @@ window.CompanionLayaControlCenter = (() => {
       },
     ];
 
+    const detectedSiblings = siblingCards.filter(card => card.detected);
+
+    // Zero Ghost Settings: hide external extension controls completely when no extension is installed/detected.
+    if (!detected && detectedSiblings.length === 0) {
+      return "";
+    }
+
     const bodyHtml = detected
       ? `<div class="laya-hub-mc-grid">
           <div class="laya-hub-mc-item" data-laya-mc-key="recall_gate.mode">
@@ -4704,25 +4796,29 @@ window.CompanionLayaControlCenter = (() => {
         </div>`
       : `<p class="laya-hub-mc-empty">尚未检测到「我会牢牢记住你（astrbot_plugin_memory_companion）」运行实例；安装并启用后，将自动共享本页 Laya 通道，无需重复配置连接。</p>`;
 
-    const siblingHtml = `<div class="laya-hub-eco-grid" data-laya-eco-grid aria-label="其他陪伴生态插件决策联动">
-      ${siblingCards.map(card => `<article class="laya-hub-eco-card${card.detected ? " is-detected" : ""}" data-laya-eco-plugin="${esc(card.id)}">
+    const siblingHtml = detectedSiblings.length > 0
+      ? `<div class="laya-hub-eco-grid" data-laya-eco-grid aria-label="已安装陪伴生态插件决策联动">
+      ${detectedSiblings.map(card => `<article class="laya-hub-eco-card is-detected" data-laya-eco-plugin="${esc(card.id)}">
         <div class="laya-hub-mc-item-top">
           <strong>${esc(card.title)}</strong>
-          <span class="laya-hub-auto-pill ${card.detected ? "is-active" : "is-off"}">${card.detected ? "已检测到 · 只读" : "未启用"}</span>
+          <span class="laya-hub-auto-pill is-active">已检测到 · 只读</span>
         </div>
-        ${card.detected
-          ? `<div class="laya-hub-eco-rows">${card.items.map(([k, lbl, val]) => `<div class="laya-hub-eco-row"><span>${esc(lbl)}</span><b>${esc(val)}</b><code>${esc(k)}</code></div>`).join("")}</div>`
-          : '<small class="laya-hub-eco-empty">未检测到运行实例；启用后将自动在此展示决策配置摘要。</small>'}
+        <div class="laya-hub-eco-rows">${card.items.map(([k, lbl, val]) => `<div class="laya-hub-eco-row"><span>${esc(lbl)}</span><b>${esc(val)}</b><code>${esc(k)}</code></div>`).join("")}</div>
       </article>`).join("")}
-    </div>`;
+    </div>`
+      : "";
+
+    const headTitle = detected
+      ? "记忆伴侣（我会牢牢记住你）联动状态与陪伴生态"
+      : "已安装陪伴生态插件决策联动状态";
 
     return `<section class="laya-hub-mc-card" data-laya-mc-card data-search-key="memory_companion_laya" aria-label="跨插件生态决策联动状态">
       <header class="laya-hub-mc-head">
         <div class="laya-hub-mc-head-copy">
           <span class="laya-hub-group-icon">${icon("brain")}</span>
           <div>
-            <h3>记忆伴侣（我会牢牢记住你）联动状态与陪伴生态</h3>
-            <p>集中只读查看「记忆伴侣（7 项）」「陪伴地图」「刷视频」与「游戏伴侣」的 Laya 轻量决策门控状态（各插件参数仍归属各自面板独立管理）。</p>
+            <h3>${esc(headTitle)}</h3>
+            <p>集中只读查看已检测到陪伴生态插件的 Laya 轻量决策门控状态（各插件参数仍归属各自面板独立管理）。</p>
           </div>
         </div>
         ${statusPill}
@@ -5001,6 +5097,10 @@ window.CompanionLayaControlCenter = (() => {
     const activePreset = detectActivePreset(resolved);
     const meta = layaSummaryMeta(state.snapshots.laya);
     const autoGates = buildAutoGatesState(state.snapshots);
+    const mcInstalled = state.snapshots.laya?.data?.memory_companion_laya?.detected === true;
+    const visibleAutoGates = autoGates.filter(
+      gate => !(gate.id === "memory_companion_gates" && !mcInstalled)
+    );
     const intentHeadCount = intentHeadCountFromSnapshots(state.snapshots);
     const availableEntries = ALL_SWITCHES.map(spec => resolved[spec.id]).filter(item => item?.status === "available");
     const availableAdvEntries = ADVANCED_CONTROLS.map(spec => resolvedAdv[spec.id]).filter(item => item?.status === "available");
@@ -5066,12 +5166,12 @@ window.CompanionLayaControlCenter = (() => {
       }).join("");
 
       const extraStrip = group.id === "interaction"
-        ? `<div class="laya-hub-auto-strip" aria-label="自动随 Laya 启用的 ${autoGates.length} 项内置门控">
+        ? `<div class="laya-hub-auto-strip" aria-label="自动随 Laya 启用的 ${visibleAutoGates.length} 项内置门控">
             <div class="laya-hub-auto-head">
-              <strong>自动随 Laya 启用的 ${autoGates.length} 项内置门控</strong>
+              <strong>自动随 Laya 启用的 ${visibleAutoGates.length} 项内置门控</strong>
               <span>无需额外切换，开启全局 Laya 及对应主功能后自动生效</span>
             </div>
-            <div class="laya-hub-auto-grid">${autoGates.map(gate => {
+            <div class="laya-hub-auto-grid">${visibleAutoGates.map(gate => {
               const inlineSubId = gate.id === "private_closing" ? "private_closing_guard_enabled"
                 : gate.id === "group_repeat" ? "enable_group_repeat_follow"
                   : gate.id === "image_review_gate" ? "group_nsfw_image_review_enabled" : "";
@@ -5141,7 +5241,7 @@ window.CompanionLayaControlCenter = (() => {
           <div class="laya-hub-hero-copy">
             <span class="laya-hub-eyebrow">统一语义决策调度</span>
             <h2>Laya 决策控制中心</h2>
-            <p>集中打理全站 ${switchCount} 项决策开关、${autoGates.length} 项自动联动把关与 ${TURN_INTENT_SUBSYSTEMS.length} 类单轮意图分发（覆盖全部 ${intentHeadCount} 个语义判断维度）；写入层级一目了然，支持零副作用试测一句话。</p>
+            <p>集中打理全站 ${switchCount} 项决策开关、${visibleAutoGates.length} 项自动联动把关与 ${TURN_INTENT_SUBSYSTEMS.length} 类单轮意图分发（覆盖全部 ${intentHeadCount} 个语义判断维度）；写入层级一目了然，支持零副作用试测一句话。</p>
           </div>
           <div class="laya-hub-hero-actions">
             ${meta.loaded ? `<label class="laya-hub-master" title="切换全局 Laya 决策总开关">

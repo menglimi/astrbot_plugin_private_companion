@@ -3097,9 +3097,21 @@ def prepare_core_reply_event(
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                from .core_reply_outbound import format_sent_text_with_sticker_marker
-                sent_with_sticker = format_sent_text_with_sticker_marker(sent_core_text(part), part)
+                from .core_reply_outbound import (
+                    format_sent_text_with_sticker_marker,
+                    record_same_target_reply_confirmed,
+                )
+                sent_plain = sent_core_text(part)
+                sent_with_sticker = format_sent_text_with_sticker_marker(sent_plain, part)
                 notify_sent(sent_with_sticker)
+                if sent_plain.strip():
+                    active_route_ar = state.get("_multitarget_active_route")
+                    ar_anchor = (
+                        str(active_route_ar.get("quote_msg_id") or "")
+                        if isinstance(active_route_ar, Mapping) and active_route_ar.get("valid")
+                        else ""
+                    )
+                    record_same_target_reply_confirmed(event, sent_plain, anchor_id=ar_anchor)
                 if not state.get("_memory_segment_handled_by_seg"):
                     part_text = sent_with_sticker.strip()
                     if part_text:
