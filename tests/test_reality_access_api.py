@@ -200,10 +200,13 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(again["data"]["replayed"], again)
 
         event, req = await self.core_request("读一下我手机上报的位置", "location-event")
+        # Preparing the prompt may read the authorized phone for context.
+        # The explicit tool call must make exactly one additional fresh read.
+        prepared_reads = len(self.mobile.users)
         result = await self.call_core(event, req, ACTION, {}, "location-read")
         self.assertEqual(result["state"], "succeeded", result)
         self.assertIn("31.23", result["payload"])
-        self.assertEqual(self.mobile.users, ["200"])
+        self.assertEqual(self.mobile.users, ["200"] * (prepared_reads + 1))
         row = operation_row(self.app.runtime, result["invocation_id"])
         self.assertEqual((row["state"], row["action"], row["execution_path"]),
                          ("succeeded", ACTION, "astrbot_core"))
@@ -232,7 +235,8 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         newest = (await request_api(self.native, PERCEPTION_PREFIX + "/runtime"))["data"]["reality"]
         self.assertEqual(newest["snapshot"]["device"]["battery_percent"], 91)
         read_count = len(self.mobile.users)
-        self.assertEqual(read_count, 10)
+        self.assertEqual(read_count, prepared_reads + 10)
+        self.assertEqual(set(self.mobile.users), {"200"})
 
         latest = (await request_api(self.native))["data"]
         revoked = await request_api(self.native, body=command(latest, False, "revoke-first"))
@@ -270,11 +274,13 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["data"]["code"], "reality_request_invalid")
         denied = await request_api(self.native, body={**body, "capability_id":"reality.device.control"})
         self.assertEqual(denied["data"]["code"], "reality_request_invalid")
+        app = self.controller.session.application
+        target = self.controller.session.profile.target
+        initial_actions = {tool.action for tool in app.external.catalog_for(target)}
+        self.assertFalse(any(name.startswith("reality.") for name in initial_actions))
         enabled = await request_api(self.native, body=body)
         self.assertEqual(enabled["status"], "ok", enabled)
-        app = self.controller.session.application
-        self.assertEqual([tool.action for tool in app.external.catalog_for(self.controller.session.profile.target)],
-                         [ACTION])
+        self.assertEqual({tool.action for tool in app.external.catalog_for(target)}, initial_actions | {ACTION})
         await self.controller.terminate()
         self.assertFalse(any(path.startswith(PREFIX) for path, *_ in self.native.registered_web_apis))
 
@@ -342,8 +348,15 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_native_actions_have_fixed_scoped_access_routes(self):
         await self.start()
         paths = {action: PREFIX + suffix for action, suffix in CAPABILITY_PATHS.items()}
-        self.assertEqual(len(paths), 8)
-        enabled_actions = set()
+        self.assertEqual(set(paths), {
+            ACTION, CAMERA_ACTION, "reality.device.list", "reality.device.status", "reality.device.inspect",
+            "reality.device.control", "reality.device.action", "reality.operation.lookup", "reality.operation.cancel",
+        })
+        self.assertEqual(len(set(paths.values())), len(paths))
+        app = self.controller.session.application
+        target = self.controller.session.profile.target
+        enabled_actions = {tool.action for tool in app.external.catalog_for(target)}
+        self.assertFalse(any(name.startswith("reality.") for name in enabled_actions))
         for index, (action, path) in enumerate(paths.items()):
             with self.subTest(action=action):
                 response = await request_api(self.native, path)
@@ -355,8 +368,7 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
                     response["data"], True, f"enable-action-{index}"))
                 self.assertTrue(granted["data"]["status"]["invokable"], granted)
                 enabled_actions.add(action)
-                catalog = {tool.action for tool in self.controller.session.application.external.catalog_for(
-                    self.controller.session.profile.target)}
+                catalog = {tool.action for tool in app.external.catalog_for(target)}
                 self.assertEqual(catalog, enabled_actions)
 
                 current = (await request_api(self.native, path))["data"]
@@ -364,8 +376,7 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
                     current, False, f"revoke-action-{index}"))
                 self.assertFalse(revoked["data"]["status"]["invokable"], revoked)
                 enabled_actions.remove(action)
-                catalog = {tool.action for tool in self.controller.session.application.external.catalog_for(
-                    self.controller.session.profile.target)}
+                catalog = {tool.action for tool in app.external.catalog_for(target)}
                 self.assertEqual(catalog, enabled_actions)
 
     async def test_device_control_requires_its_own_consent_and_reaches_the_native_tool(self):
@@ -425,8 +436,12 @@ class RealityAccessSingleTests(unittest.IsolatedAsyncioTestCase):
         local_consent = await self.reality._perform_page_action({
             "action": "consent_camera", "user_id": "200", "confirmed": True})
         self.assertTrue(local_consent["ok"], local_consent)
+        # Consent cannot revive an already denied capture in the original turn.
+        repeated = await self.call_core(event, req, CAMERA_ACTION, arguments, "camera-retry")
+        self.assertEqual(repeated, {**denied, "replayed": True})
+        self.assertEqual(self.mobile.camera_calls, [])
+        event, req = await self.core_request("请再看看摄像头现在拍到什么", "camera-after-consent")
         mobile_reads = list(self.mobile.users)
-
         result = await self.call_core(event, req, CAMERA_ACTION, arguments, "camera-read")
         self.assertEqual(result["state"], "succeeded", result)
         self.assertNotIn("must-never-enter-V2", result["payload"])
