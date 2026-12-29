@@ -262,6 +262,8 @@
       quiet_start: "core",
       quiet_end: "core",
       quiet_timezone: "core",
+      cross_platform_quiet_scope: "core",
+      cross_platform_quiet_seconds: "core",
       unanswered_pause_after: "core",
       unanswered_slowdown_start: "advanced",
       unanswered_max_interval_multiplier: "expert",

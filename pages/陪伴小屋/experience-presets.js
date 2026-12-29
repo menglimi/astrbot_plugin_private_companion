@@ -11,6 +11,7 @@ window.CompanionExperiencePresets = (() => {
   const EXPERIENCE_VERSION = 4;
   const REPLY = "conversation.presentation";
   const GROUP_PART = "conversation.group_participation";
+  const CONTACT = "proactive.contact";
   const STATE = "role.state";
   const LIFE = "life";
   const EXPRESSION = "expression.learning";
@@ -141,6 +142,16 @@ window.CompanionExperiencePresets = (() => {
     { value: 120, label: "120 条（轻量）" },
     { value: 200, label: "200 条（推荐）" },
     { value: 320, label: "320 条（大容量）" },
+  ]);
+  const CROSS_PLATFORM_QUIET_SCOPE_OPTIONS = Object.freeze([
+    { value: "linked_only", label: "仅已关联同人账号（推荐 · 多用户安全）" },
+    { value: "off", label: "关闭跨平台防打扰" },
+  ]);
+  const CROSS_PLATFORM_QUIET_SECONDS_OPTIONS = Object.freeze([
+    { value: 0, label: "0 秒（跟随对话后等候）" },
+    { value: 900, label: "900 秒（15 分钟）" },
+    { value: 1800, label: "1800 秒（30 分钟 · 推荐）" },
+    { value: 3600, label: "3600 秒（1 小时）" },
   ]);
 
   // The server expands a named preset. These labels also cover hosts that do
@@ -290,6 +301,16 @@ window.CompanionExperiencePresets = (() => {
       { tier: "advanced",
         aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle"],
         note: "同阶段一次推理并行输出语气、姿态、记忆与贴纸偏好，减少多次往返延迟。" }),
+    field(CONTACT, "cross_platform_quiet_scope", "跨平台活跃防打扰范围", "linked_only", "linked_only",
+      { tier: "core", privateOnly: true,
+        choices: CROSS_PLATFORM_QUIET_SCOPE_OPTIONS,
+        aliases: ["跨平台防打扰", "跨平台活跃防打扰", "QQ微信防撞车", "跨端防打扰", "cross_platform_quiet_scope"],
+        note: "默认仅对「关系网 → 关联用户」中明确关联的同人账号生效（100% 多用户安全）；绝不自动开启「同角色全部私聊」。" }),
+    field(CONTACT, "cross_platform_quiet_seconds", "跨平台活跃静默时长（秒）", 1800, 0,
+      { tier: "core", privateOnly: true,
+        choices: CROSS_PLATFORM_QUIET_SECONDS_OPTIONS,
+        aliases: ["跨平台静默时长", "跨端静默秒数", "跨平台冷却", "cross_platform_quiet_seconds"],
+        note: "灵动升级设为 1800 秒（30 分钟）：另一平台刚聊完至少静默 30 分钟；设为 0 表示跟随「对话结束后至少等候」。" }),
 
     // === L2 可选进阶体验（默认保留用户当前选择，可按需勾选/选档） ===
     extra(MODEL_RT, "background_streaming_policy", "后台任务流式传输策略", "inherit",
@@ -595,6 +616,7 @@ window.CompanionExperiencePresets = (() => {
     return window.CompanionReplyPage?.choices?.[fieldName]
       || window.CompanionStateMaintenance?.fieldChoices?.(fieldName)
       || window.CompanionConfigEditors?.spec?.life?.choices?.[fieldName]
+      || window.CompanionConfigEditors?.spec?.[CONTACT]?.choices?.[fieldName]
       || window.CompanionConfigEditors?.spec?.["expression.learning"]?.choices?.[fieldName];
   }
 
@@ -915,6 +937,7 @@ window.CompanionExperiencePresets = (() => {
   const EXPERIENCE_GROUP_LABELS = Object.freeze({
     [REPLY]: "对话与表达节奏",
     [GROUP_PART]: "群聊主动插话与参与",
+    [CONTACT]: "跨平台主动防打扰",
     [LIFE]: "作息与睡眠策略",
     [STATE]: "日程与状态融入",
     [EXPRESSION]: "表达习惯学习",
@@ -1061,6 +1084,11 @@ window.CompanionExperiencePresets = (() => {
     tool_result_compaction_preset: Object.freeze({
       off: "关闭",
       conservative_lossless: "保守无损折叠（可回查原文）",
+    }),
+    cross_platform_quiet_scope: Object.freeze({
+      off: "关闭跨平台防打扰",
+      linked_only: "仅已关联同人账号（推荐 · 多用户安全）",
+      same_role_private: "同角色全部私聊（仅限单人自用 Bot）",
     }),
   });
 
@@ -1306,6 +1334,13 @@ window.CompanionExperiencePresets = (() => {
     if (fieldName === "group_interject_min_interval_minutes" && Number.isFinite(value)) {
       return Number(value) === 0 ? "0 分钟（不限间隔）" : `${value} 分钟`;
     }
+    if (fieldName === "cross_platform_quiet_seconds" && Number.isFinite(value)) {
+      const sec = Number(value);
+      if (sec <= 0) return "0 秒（跟随对话后等候）";
+      if (sec % 3600 === 0) return `${sec} 秒（${sec / 3600} 小时）`;
+      if (sec % 60 === 0) return `${sec} 秒（${sec / 60} 分钟）`;
+      return `${sec} 秒`;
+    }
     if ((fieldName === "tool_rate_limit_per_min" || fieldName === "group_rate_limit_per_min") && Number.isFinite(value)) {
       return Number(value) === 0 ? "0（不限频）" : `${value} 次/分`;
     }
@@ -1395,7 +1430,7 @@ window.CompanionExperiencePresets = (() => {
   }
 
   function layerLabelFor(group, writeLayer, routes) {
-    if (group.startsWith("host.") || group === SEMANTIC || group === LAYA_CFG) return "全局设置";
+    if (group.startsWith("host.") || group === SEMANTIC || group === LAYA_CFG || group === CONTACT) return "全局设置";
     if (group === LIFE) return "当前私聊";
     if (group === GROUP_PART) return routes?.isGroup ? "当前群聊" : "角色默认";
     if (group === EXPRESSION) return "角色表达";
@@ -1467,6 +1502,16 @@ window.CompanionExperiencePresets = (() => {
         layer: section.write_layer || section.configuration_layer || section.scope || "role",
       };
     }
+    if (group === CONTACT && !routes.isGroup) {
+      const raw = unwrapEnvelope(await req("GET", "config", { sections: CONTACT }));
+      const section = raw?.sections?.[CONTACT];
+      if (!section?.settings) return unavailable;
+      return {
+        available: true, settings: section.settings, fields: section.fields, token: section.edit_token || "",
+        provenance: section.provenance,
+        layer: section.write_layer || section.configuration_layer || section.scope || "installation",
+      };
+    }
     if (group === LAYA_CFG && routes.model) {
       const raw = unwrapEnvelope(await req("GET", routes.model + "/laya"));
       if (!raw || typeof raw !== "object" || raw.revision == null) return unavailable;
@@ -1507,17 +1552,19 @@ window.CompanionExperiencePresets = (() => {
     const layer = ["role", "window"].includes(writeLayer) ? writeLayer : defaultWriteLayerFor(routes);
     // Hero status badge (preview=false) must include all L1 groups (host MODEL_RT/BUDGET,
     // EXPRESSION, LAYA_CFG) so home badge parity matches the diff dialog 100%.
-    const [reply, life, state, host, semantic, expression, groupPart, layaCfg] = await Promise.all([
+    const [reply, life, state, host, semantic, expression, groupPart, layaCfg, contactCfg] = await Promise.all([
       readGroup(REPLY, routes, layer), readGroup(LIFE, routes, "window"), readGroup(STATE, routes, layer),
       routes.hostOptions ? req("GET", routes.hostOptions).then(unwrapEnvelope).catch(() => null) : null,
       preview ? readGroup(SEMANTIC, routes, "") : null,
       readGroup(EXPRESSION, routes, ""),
       preview && routes.groupConfig ? readGroup(GROUP_PART, routes, "") : null,
       routes.model ? readGroup(LAYA_CFG, routes, "") : null,
+      !routes.isGroup ? readGroup(CONTACT, routes, "installation") : null,
     ]);
     const groups = {
       [REPLY]: reply,
       [GROUP_PART]: groupPart,
+      [CONTACT]: contactCfg,
       [LIFE]: life,
       [STATE]: state,
       [SEMANTIC]: semantic,
@@ -1708,7 +1755,7 @@ window.CompanionExperiencePresets = (() => {
     if (spec.privateOnly && routes.isGroup) return "请先切换到私聊。";
     if (spec.groupOnly && !routes.isGroup && writeLayer === "window") return "请切到群聊或编辑角色默认。";
     if (spec.roleOnly && writeLayer === "window") return "仅支持角色默认。";
-    if (!routes.concreteWindow && !spec.group.startsWith("host.") && spec.group !== SEMANTIC && spec.group !== LAYA_CFG) {
+    if (!routes.concreteWindow && !spec.group.startsWith("host.") && spec.group !== SEMANTIC && spec.group !== LAYA_CFG && spec.group !== CONTACT) {
       return "请先选择具体会话。";
     }
     if (!live?.available || !live.token) return "暂时无法读取，请刷新重试。";
@@ -1734,6 +1781,7 @@ window.CompanionExperiencePresets = (() => {
       : group === GROUP_PART ? window.CompanionConfigEditors?.spec?.group_participation?.labels?.[field]
       : group === STATE ? window.CompanionStateMaintenance?.label?.(field)
       : group === LIFE ? window.CompanionConfigEditors?.spec?.life?.labels?.[field]
+      : group === CONTACT ? window.CompanionConfigEditors?.spec?.[CONTACT]?.labels?.[field]
       : group === EXPRESSION ? window.CompanionConfigEditors?.spec?.[EXPRESSION]?.labels?.[field] : null;
     const blocked = unavailableReason(spec, live, snapshot);
     const already = cur === next;
@@ -1838,6 +1886,7 @@ window.CompanionExperiencePresets = (() => {
     if (group === LIFE) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.life?.edit_token || "";
     if (group === GROUP_PART) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.group_participation?.edit_token || "";
     if (group === EXPRESSION) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.[EXPRESSION]?.edit_token || "";
+    if (group === CONTACT) return res?.result?.edit_token || res?.edit_token || res?.status?.sections?.[CONTACT]?.edit_token || "";
     if (group === STATE) {
       const key = layer === "window" ? "edit_token" : "role_edit_token";
       return res?.[key] || res?.status?.[key] || "";
@@ -1870,6 +1919,10 @@ window.CompanionExperiencePresets = (() => {
       if (!routes.groupConfig) throw new Error("missing_group_config_target");
       endpoint = routes.groupConfig + "/configure";
       payload.section = "group_participation";
+      if (reset.length) payload.reset = reset;
+    } else if (group === CONTACT) {
+      endpoint = "config/configure";
+      payload.section = CONTACT;
       if (reset.length) payload.reset = reset;
     } else if (group === LIFE || group === EXPRESSION) {
       if (!routes.config || routes.configApiBorrowed || routes.isGroup) throw new Error("missing_private_target");
@@ -2555,7 +2608,7 @@ window.CompanionExperiencePresets = (() => {
           selectAll.disabled = !subset.some(row => row.available && row.currentValue !== proposedValue(row, choices));
         }
         const hint = one("[data-exp-foot-hint]");
-        const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG).length;
+        const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG || row.group === CONTACT).length;
         if (hint) {
           hint.textContent = outside ? `另有 ${outside} 项在筛选外` : global ? `含 ${global} 项全局设置` : "只写入已选项";
           hint.classList.toggle("is-important", !!(outside || global));

@@ -156,16 +156,44 @@ class ScreenContactEvents:
             WHERE origin_key = ? AND task_id LIKE ?""", (context.key, prefix + "%"))
         return datetime.fromisoformat(row["latest"]) if row is not None and row["latest"] else None
 
-    def _user_spoke_after(self, context, moment):
-        if self.contacts.history is not None:
-            latest = self.contacts.history.interaction(context, self.contacts.tasks.now(), action="proactive.contact")
-            if latest.get("last_input_at") is not None and datetime.fromisoformat(latest["last_input_at"]) > moment:
+    def _user_spoke_after(self, context, moment, *, preferences=None):
+        now = self.contacts.tasks.now()
+        try:
+            coordinator = (
+                self.contacts._linked_coordinator_instance()
+                if callable(getattr(self.contacts, "_linked_coordinator_instance", None))
+                else None
+            )
+            if coordinator is None:
+                from .linked_group import LinkedProactiveCoordinator
+                coordinator = LinkedProactiveCoordinator(self.runtime)
+            schedule = getattr(self.contacts, "schedule", None)
+            known = schedule._known_linked_contexts() if schedule is not None and callable(getattr(schedule, "_known_linked_contexts", None)) else ()
+            peers = coordinator.suppression_peers(context, preferences=preferences, known_contexts=known)
+        except Exception:
+            coordinator = None
+            peers = (context,)
+
+        from companion_v2.conversation.native_turns import private_window_input_after
+
+        for peer in peers:
+            if private_window_input_after(self.runtime, getattr(peer, "scope", None), moment):
                 return True
-        row = self.runtime.read_one("""SELECT MAX(b.created_at) AS latest FROM conversation_inputs i
-            JOIN conversation_batches b ON b.batch_id = i.batch_id
-            JOIN conversation_flows f ON f.batch_id = b.batch_id
-            WHERE f.route_key = ? AND i.withdrawn = 0""", (context.scope.key,))
-        return row is not None and row["latest"] is not None and datetime.fromisoformat(row["latest"]) > moment
+            if coordinator is not None:
+                latest_in = coordinator.member_latest_input_at(peer, at=now, history=self.contacts.history)
+                if latest_in is not None and latest_in > moment:
+                    return True
+            elif self.contacts.history is not None:
+                latest = self.contacts.history.interaction(peer, now, action="proactive.contact")
+                if latest.get("last_input_at") is not None and datetime.fromisoformat(latest["last_input_at"]) > moment:
+                    return True
+            row = self.runtime.read_one("""SELECT MAX(b.created_at) AS latest FROM conversation_inputs i
+                JOIN conversation_batches b ON b.batch_id = i.batch_id
+                JOIN conversation_flows f ON f.batch_id = b.batch_id
+                WHERE f.route_key = ? AND i.withdrawn = 0""", (peer.scope.key,))
+            if row is not None and row["latest"] is not None and datetime.fromisoformat(row["latest"]) > moment:
+                return True
+        return False
 
     @staticmethod
     def _is_goodnight_delivery(row, *, turn_intent_bundle=None) -> bool:
@@ -211,7 +239,7 @@ class ScreenContactEvents:
                 continue
             if at < delivered + delay:
                 return None
-            if self._user_spoke_after(context, delivered):
+            if self._user_spoke_after(context, delivered, preferences=preferences):
                 return None
             task_id = GOODNIGHT_PREFIX + digest([context.key, row["part_id"]])
             if self._attempted(task_id) or self._cooling_down(context, preferences, at):
@@ -242,7 +270,7 @@ class ScreenContactEvents:
             return None
         delivered = datetime.fromisoformat(row["delivered_at"])
         task_id = FOLLOWUP_PREFIX + digest([context.key, row["contact_id"]])
-        if at < delivered + after or self._attempted(task_id) or self._user_spoke_after(context, delivered):
+        if at < delivered + after or self._attempted(task_id) or self._user_spoke_after(context, delivered, preferences=preferences):
             return None
         previous = self._latest_attempt(context, FOLLOWUP_PREFIX)
         if previous is not None and at < previous + cooldown:

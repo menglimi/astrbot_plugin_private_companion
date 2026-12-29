@@ -82,9 +82,10 @@ window.CompanionConfigEditors = (() => {
               "proactive_burst_gap_max_seconds", "proactive_hour_activity_enabled",
               "proactive_hour_activity_curve", "proactive_closing_grace_minutes",
               "proactive_closing_contacts_threshold", "proactive_share_probability"]},
-    {id: "quiet", title: "免打扰与临时暂停",
-     help: "全局暂停与个人暂停取较晚的结束时间；已登记的日程继续执行。",
-     fields: ["quiet_enabled", "quiet_start", "quiet_end", "quiet_timezone", "pause_until"]},
+    {id: "quiet", title: "免打扰、跨平台防打扰与临时暂停",
+     help: "全局暂停与个人暂停取较晚的结束时间；跨平台活跃防打扰默认只在「关联用户」同人账号间生效，已登记的日程继续执行。",
+     fields: ["quiet_enabled", "quiet_start", "quiet_end", "quiet_timezone",
+              "cross_platform_quiet_scope", "cross_platform_quiet_seconds", "pause_until"]},
     {id: "dedup", title: "重复与抑制",
      help: "关闭总闸后不再做任何内容去重；这里管理最近回复与已发同类内容的窗口。",
      fields: ["dedup_enabled", "dedup_last_message_enabled", "dedup_last_message_window_minutes",
@@ -1868,6 +1869,8 @@ window.CompanionConfigEditors = (() => {
         quiet_start: "免打扰开始",
         quiet_end: "免打扰结束",
         quiet_timezone: "免打扰时区",
+        cross_platform_quiet_scope: "跨平台活跃防打扰范围",
+        cross_platform_quiet_seconds: "跨平台活跃静默时长（秒）",
         pause_until: "暂缓全部联系至（ISO 时间）",
         dedup_enabled: "启用重复抑制",
         dedup_last_message_enabled: "与角色最后一条回复比对",
@@ -2018,6 +2021,8 @@ window.CompanionConfigEditors = (() => {
         quiet_start: "24 小时制，形如 23:00；与结束时间相同表示全天免打扰。",
         quiet_end: "可以早于开始时间，表示跨午夜。",
         quiet_timezone: "IANA 时区名，如 Asia/Shanghai；小时活跃曲线也按这个时区对齐。",
+        cross_platform_quiet_scope: "控制跨平台聊天活跃时如何防打扰另一端主动联系：推荐保持「仅已关联同人账号」（100% 多用户安全，即使主动渠道为不共享仍生效）；「同角色全部私聊」仅限单人自用 Bot。",
+        cross_platform_quiet_seconds: "同一人在另一平台刚聊完后，本端至少静默多少秒不发起新主动话题（0–86400）；0 表示跟随「对话结束后至少等候」。",
         pause_until: "留空取消全局暂停；个人暂停仍生效。时间需带时区，形如 2026-09-28T12:00:00+00:00。",
         dedup_enabled: "关闭时不再做任何内容去重，重复话题会照常发出。",
         dedup_last_message_enabled: "与角色最后一条回复比对，避免把刚说过的话再说一遍。",
@@ -2145,6 +2150,11 @@ window.CompanionConfigEditors = (() => {
       /* 枚举字段在注册表里都是 TEXT，取值合法性由 ContactField / NewsSource 校验；
          选项必须与后端常量一致，否则保存会被拒。 */
       choices: {
+        cross_platform_quiet_scope: {
+          linked_only: "仅已关联同人账号（推荐 · 多用户安全）",
+          off: "关闭跨平台防打扰",
+          same_role_private: "同角色全部私聊（仅限单人自用 Bot）",
+        },
         proactive_intensity_preset: {off: "关闭自动联系", custom: "自定义", balanced: "均衡", high_private: "私聊更主动",
                                      high_group: "群聊更主动", live: "高频"},
         news_source_kind: {host: "默认数据源", disabled: "停用资讯源", bilibili: "B 站动态",
@@ -2165,6 +2175,8 @@ window.CompanionConfigEditors = (() => {
       },
       searchAliases: {
         quiet_timezone: ["免打扰独立时区", "节律盘时区", "用户时区"],
+        cross_platform_quiet_scope: ["跨平台防打扰", "跨平台活跃防打扰", "QQ微信防撞车", "跨端防打扰", "linked_only", "same_role_private"],
+        cross_platform_quiet_seconds: ["跨平台静默时长", "跨端静默秒数", "跨平台冷却", "QQ聊天微信不发"],
         proactive_expression_style: ["真人随口", "经典完整", "短句", "随口", "主动表达风格", "casual_im", "classic_full"],
         proactive_cadence_engine: ["节奏辅助", "语义辅助", "Laya JEV", "JEV", "防单调", "去AI味", "AI味", "仅本地规则", "轻量LLM", "auto_jev", "rules_only"],
       },

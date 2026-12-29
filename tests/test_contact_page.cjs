@@ -217,7 +217,7 @@ test('挂载只读取安装级配置正本，不访问宿主当前会话', async
   assert.equal(h.page.state.data.settings.enabled, true);
   assert.equal(h.page.state.data.configToken, 'c'.repeat(64));
   assert.match(h.element.innerHTML, /全局设置/);
-  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override">[\s\S]*?<\/details>/);
+  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override"[^>]*>[\s\S]*?<\/details>/);
   assert.match(timezone?.[0] || "", /免打扰时区 · Asia\/Shanghai[\s\S]*data-field="quiet_timezone"/);
 });
 
@@ -615,7 +615,9 @@ test('曲线上还有文本口：拖涂只有指针设备能用，键盘用户�
    两个不是 data-field 的绑定要单独钉：强度档位。 */
 const CONTACT_FIELDS = {
   dial: [
-    "allow_insomnia_night_message", "automatic_enabled", "enable_daily_greetings", "enabled",
+    "allow_insomnia_night_message", "automatic_enabled",
+    "cross_platform_quiet_scope", "cross_platform_quiet_seconds",
+    "enable_daily_greetings", "enabled",
     "greeting_evening_window", "greeting_morning_window", "greeting_noon_window",
     "idle_seconds", "interval_seconds", "proactive_hour_activity_curve",
     "proactive_hour_activity_enabled", "quiet_enabled", "quiet_end", "quiet_start",
@@ -704,7 +706,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 162, '设置视图合起来必须是 162 个 data-field 绑定');
+  assert.equal(seen.size, 164, '设置视图合起来必须是 164 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});
@@ -752,10 +754,10 @@ test('节律盘第一行放盘面与三项主开关，其余三块铺满整页�
     assert.ok(!wrap.includes('data-field="' + name + '"'), name + ' 不该挤进第一行');
     assert.ok(rest.includes('data-field="' + name + '"'), name + ' 要落在铺满整页的那一层');
   }
-  assert.equal((rest.match(/<section class="ct-block/g) || []).length, 3,
-    '下面三块：活动曲线 / 强度档位 / 问候窗口');
-  assert.equal((rest.match(/class="ct-block is-wide/g) || []).length, 1,
-    '24 格曲线那一块占满整行——柱子要的是横向空间');
+  assert.equal((rest.match(/<section class="ct-block/g) || []).length, 4,
+    '下面四块：活动曲线 / 强度档位 / 问候窗口 / 跨平台活跃防打扰');
+  assert.equal((rest.match(/class="ct-block is-wide/g) || []).length, 2,
+    '24 格曲线与跨平台活跃防打扰占满整行');
   /* 三块各自的圈位色标齐全：标题前的色条就是盘面上那一圈的颜色。 */
   for (const ring of ['is-ring-curve', 'is-ring-tier', 'is-ring-greet']) {
     assert.ok(rest.includes(ring), '缺少圈位色标 ' + ring);
@@ -2181,4 +2183,35 @@ test('主动消息表达风格与主动节奏语义辅助引擎选项展示清�
   });
   assert.equal(h.page.state.data.draft.proactive_expression_style, 'classic_full');
   assert.equal(h.page.state.data.draft.proactive_cadence_engine, 'llm');
+});
+
+test('跨平台活跃防打扰卡片默认安全且仅在选择同角色全私聊时展示强风险警示', async () => {
+  const h = harness();
+  await boot(h, {...baseSettings(), cross_platform_quiet_scope: 'linked_only', cross_platform_quiet_seconds: 0});
+  let html = h.element.innerHTML;
+  assert.match(html, /跨平台活跃防打扰/);
+  assert.match(html, /data-field="cross_platform_quiet_scope"/);
+  assert.match(html, /data-field="cross_platform_quiet_seconds"/);
+  assert.match(html, /href="#manage\/identity-people"/);
+  assert.doesNotMatch(html, /data-xplat-same-role-warning/);
+  assert.equal(h.page.viewForField('cross_platform_quiet_scope', 'quiet'), 'dial');
+  assert.equal(h.page.viewForField('cross_platform_quiet_seconds', 'quiet'), 'dial');
+
+  // Switch to same_role_private -> strong amber warning appears immediately
+  h.element.dispatch('change', fieldEvent(
+    fakeInput({type: 'select-one', value: 'same_role_private', dataset: {field: 'cross_platform_quiet_scope'}}), 'change'));
+  html = h.element.innerHTML;
+  assert.equal(h.page.state.data.draft.cross_platform_quiet_scope, 'same_role_private');
+  assert.match(html, /data-xplat-same-role-warning/);
+  assert.match(html, /仅限单人自用 Bot/);
+
+  // Switch to off -> warning disappears and seconds input becomes muted
+  h.element.dispatch('change', fieldEvent(
+    fakeInput({type: 'select-one', value: 'off', dataset: {field: 'cross_platform_quiet_scope'}}), 'change'));
+  html = h.element.innerHTML;
+  assert.doesNotMatch(html, /data-xplat-same-role-warning/);
+  assert.match(html, /class="ct-field ct-field-number is-muted"[\s\S]*?data-field="cross_platform_quiet_seconds"/);
+
+  // Diagnostic reason code renders clear Chinese text for cross_platform_chat_active
+  assert.match(source, /cross_platform_chat_active:\s*"同一人在另一平台刚聊过，跨平台防打扰中/);
 });

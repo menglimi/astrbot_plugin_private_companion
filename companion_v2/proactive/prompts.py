@@ -571,7 +571,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
                 voice_available=False, poke_available=False, memory=(), expression=(), dialogue=(),
                 rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None,
                 daily_schedule=None, annual_calendars=(), cadence=None, prompt_overrides=None,
-                role_timezone_policy=None):
+                role_timezone_policy=None, linked_activity=None):
     """One proactive prompt; memory is optional material, never a requirement.
 
     The proactive path had no memory entry point at all, so a stored fact (for
@@ -632,6 +632,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     recent_timing = _recent_timing(
         dialogue, history, last_reply, preferences.observed_at,
         timezone_name=preferences.values["quiet_timezone"],
+        interaction=None if administrator_test else job.interaction,
+        linked_activity=None if administrator_test else linked_activity,
     )
     if recent_timing:
         contact_intent["recent_timing"] = recent_timing
@@ -840,7 +842,8 @@ def _parse_timing_entries(raw):
     return parsed
 
 
-def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
+def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None,
+                   interaction=None, linked_activity=None):
     if now.tzinfo is None or now.utcoffset() is None:
         return None
     dialogue_raw = []
@@ -851,6 +854,13 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
             dialogue_raw.append((role, item.get(field)))
     if last_reply is not None:
         dialogue_raw.append(("assistant", last_reply.get("delivered_at")))
+    if isinstance(interaction, Mapping) and interaction.get("last_input_at"):
+        dialogue_raw.append(("user", interaction.get("last_input_at")))
+    if isinstance(linked_activity, Mapping):
+        if linked_activity.get("latest_input_at"):
+            dialogue_raw.append(("user", linked_activity.get("latest_input_at")))
+        if linked_activity.get("latest_reply_at"):
+            dialogue_raw.append(("assistant", linked_activity.get("latest_reply_at")))
     proactive_raw = [("assistant", item.get("delivered_at")) for item in history]
 
     dialogue_parsed = _parse_timing_entries(dialogue_raw)

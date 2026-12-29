@@ -1050,21 +1050,46 @@ class MultiHostSession:
             if bus is not None and bus.events.has_subscribers(topic):
                 bus.emit_event_nowait(topic, payload)
 
-        def _has_external_busy_lease(context):
+        def _has_external_busy_lease(context, *, include_peers=True):
             from .extension_bus import extension_bus_for
             bus = extension_bus_for(native_context)
             if bus is None or context is None:
                 return False
-            scope = getattr(context, "scope", None)
-            uid = str(
-                getattr(scope, "native_scope_id", "")
-                or getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "")
-                or ""
-            ).strip()
-            rid = str(
-                getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
-            ).strip()
-            return bus.is_external_busy(user_id=uid, role_id=rid)
+            def _busy_for_one(ctx_obj):
+                scope = getattr(ctx_obj, "scope", None)
+                uid = str(
+                    getattr(scope, "native_scope_id", "")
+                    or getattr(getattr(getattr(ctx_obj, "actor", None), "principal", None), "native_account_id", "")
+                    or ""
+                ).strip()
+                rid = str(
+                    getattr(getattr(getattr(ctx_obj, "role_binding", None), "role", None), "subject_id", "") or ""
+                ).strip()
+                return bus.is_external_busy(user_id=uid, role_id=rid, window_id=ctx_obj.key)
+
+            if _busy_for_one(context):
+                return True
+            if include_peers and getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                try:
+                    prefs = None
+                    pref_res = self.application.proactive.preferences.read(
+                        context, observed_at=self.application.now(),
+                    )
+                    if pref_res.is_success:
+                        prefs = pref_res.unwrap()
+                    known = ()
+                    schedule = getattr(self.application, "contact_schedule", None)
+                    if schedule is not None and callable(getattr(schedule, "_known_linked_contexts", None)):
+                        known = schedule._known_linked_contexts()
+                    peers = linked_coordinator.suppression_peers(
+                        context, preferences=prefs, known_contexts=known,
+                    )
+                    for peer in peers:
+                        if peer is not None and peer.key != context.key and _busy_for_one(peer):
+                            return True
+                except Exception:
+                    pass
+            return False
 
         def _external_afterglows_for(context):
             from .extension_bus import extension_bus_for
