@@ -1983,7 +1983,7 @@
     notice(event.detail?.message || "目标入口暂时不可用，请重新读取群聊目录后再试。", true);
   });
   (async function start() {
-    window.lucide?.createIcons();
+    { const _n = [...(document.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({ nodes: _n, root: { querySelectorAll: s => (s === "[data-lucide]" ? _n : []) }, attrs: { "aria-hidden": "true" } }); }
     readDirectoryPreferences();
     switchTab(activeView);
     bridge = window.AstrBotPluginPage;

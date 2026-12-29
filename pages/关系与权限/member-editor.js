@@ -1979,7 +1979,7 @@
     // 熟人卡弹窗在重绘后重建，保证里面的草稿与保存条跟着最新状态。
     if (current.card) openCard(state, person);
     reportDraft();
-    window.lucide?.createIcons();
+    { const _n = [...(panel?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({ nodes: _n, root: { querySelectorAll: s => (s === "[data-lucide]" ? _n : []) }, attrs: { "aria-hidden": "true" } }); }
   }
   async function saveSettings(person, state) {
     if (state.busy || !state.dirty.size) return;

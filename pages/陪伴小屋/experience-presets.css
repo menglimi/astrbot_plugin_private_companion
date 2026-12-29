@@ -762,6 +762,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   display:grid;
   gap:var(--sp-2);
   min-width:0;
+  padding-top:var(--sp-2);
 }
 .exp-dialog-hints-title{
   margin:0;
@@ -772,11 +773,9 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
 }
 .exp-dialog-hint{
   margin:0;
-  display:grid;
-  grid-template-columns:18px minmax(0,1fr);
-  align-items:start;
-  gap:var(--sp-2);
-  padding:var(--sp-3);
+  display:block;
+  min-width:0;
+  padding:var(--sp-2) var(--sp-3);
   border:1px solid color-mix(in srgb,var(--t-accent) 20%,var(--t-line));
   border-radius:var(--r-sm);
   background:color-mix(in srgb,var(--t-surface-soft) 84%,var(--t-accent-quiet));
@@ -784,6 +783,14 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   font-size:var(--fs-tiny);
   line-height:1.6;
   overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.exp-dialog-hint:has(> svg),
+.exp-dialog-hint--with-icon{
+  display:grid;
+  grid-template-columns:18px minmax(0,1fr);
+  align-items:start;
+  gap:var(--sp-2);
 }
 .exp-dialog-hint svg{
   width:16px;

@@ -242,6 +242,7 @@ window.CompanionSetup = (() => {
   let wizardReopened = false;
   let quickstartOpen = false;
   let unsubscribeExperience = null;
+  let lastExperienceRefreshScope = null;
   let cancelDeferredSlotRender = null;
   let setupHealth = null;
   let setupHealthBusy = false;
@@ -1574,7 +1575,11 @@ window.CompanionSetup = (() => {
     if (state.ready && !wizardReopened) {
       root.innerHTML = renderStartGuide();
       window.CompanionExperiencePresets?.hydrateDynamicSlots?.(root);
-      void window.CompanionExperiencePresets?.refreshLiveStatus();
+      const liveScope = window.CompanionProduct?.scopeKey?.() || "__default__";
+      if (liveScope !== lastExperienceRefreshScope) {
+        lastExperienceRefreshScope = liveScope;
+        void window.CompanionExperiencePresets?.refreshLiveStatus();
+      }
       return;
     }
     const step = currentStep();
@@ -2536,10 +2541,12 @@ window.CompanionSetup = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
-    const scheduleExperienceRender = () => {
-      renderWhenSlotIdle(() => Boolean(root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen));
+    const scheduleExperienceSync = () => {
+      if (!root || !state?.ready || wizardReopened || advancedOpen || quickstartOpen) return;
+      window.CompanionExperiencePresets?.syncHost?.(root);
     };
-    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(scheduleExperienceRender);
+    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(scheduleExperienceSync);
+    lastExperienceRefreshScope = null;
     state = null;
     notice = "";
     progressError = "";
@@ -2591,6 +2598,7 @@ window.CompanionSetup = (() => {
     mountGeneration++;
     unsubscribeExperience?.();
     unsubscribeExperience = null;
+    lastExperienceRefreshScope = null;
     cancelDeferredSlotRender?.();
     cancelDeferredSlotRender = null;
     proactiveWatcher = null;

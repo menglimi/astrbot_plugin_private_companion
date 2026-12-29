@@ -1162,6 +1162,10 @@
   .cep-diag-strip {
     animation: cep-v25-glide var(--dur) cubic-bezier(0.22, 1, 0.36, 1) both;
   }
+  .is-cep-warm .cep-v25-card,
+  .is-cep-warm .cep-diag-strip {
+    animation: none;
+  }
 }
 
 @keyframes cep-v25-glide {

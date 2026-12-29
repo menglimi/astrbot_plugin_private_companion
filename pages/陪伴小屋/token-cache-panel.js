@@ -646,7 +646,7 @@
         const activeTab = host.querySelector(`[data-tcd-range="${state.range}"]`);
         activeTab?.focus?.();
       }
-      rootScope.lucide?.createIcons?.({root: host});
+      { const _n = [...(host?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) rootScope.lucide?.createIcons?.({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
     }
 
     async function loadSummaryAndRecent({silent = false, focusRangeTab = false} = {}) {

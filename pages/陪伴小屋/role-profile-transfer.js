@@ -225,7 +225,10 @@
     status.setAttribute("data-role-profile-transfer-alert", "");
     status.setAttribute("role", "alert");
     actions.appendChild(status);
-    if (window.lucide?.createIcons) window.lucide.createIcons({ root: actions, attrs: { "aria-hidden": "true" } });
+    if (window.lucide?.createIcons) {
+      const pending = [...(actions?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+      if (pending.length) window.lucide.createIcons({ nodes: pending, root: { querySelectorAll: s => (s === "[data-lucide]" ? pending : []) }, attrs: { "aria-hidden": "true" } });
+    }
   }
 
   function ensureInput() {

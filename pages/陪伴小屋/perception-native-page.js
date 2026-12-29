@@ -242,6 +242,7 @@ window.CompanionNativePerceptionPage = (() => {
   let nodes = null, path = "", scope = "", status = null, drafts = {}, notices = {}, busy = false, loading = false, refreshing = false, refreshedAt = "";
   let generation = 0, abort = null;
   let refreshTimer = null;
+  let sectionMarkupCache = {};
   const subscribers = new Set();
   const expandedFeedItems = new Set();
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
@@ -550,18 +551,23 @@ window.CompanionNativePerceptionPage = (() => {
     }).join("")}</ol>` : `<p class="memory-notice native-news-feed-empty">${emptyText}</p>`;
     return `<section class="native-news-feed" aria-label="已获取资讯"><header><div><span class="perception-section-index">PERSISTED FEED</span><h4>${isDaily ? "AI 日报" : "已获取资讯"}</h4><p>${esc(label)} · ${lastText} · 已保留 ${items.length} 条</p></div><span class="native-news-feed-state">${paused ? "已暂停" : "后台自动维护"}</span></header>${itemMarkup}</section>`;
   }
+  function setSectionMarkup(section, node, html) {
+    if (sectionMarkupCache[section] === html && node.childElementCount > 0) return;
+    sectionMarkupCache[section] = html;
+    node.innerHTML = html;
+  }
   function renderSection(section, options = {}) {
     const node = nodes?.[section]; if (!node) return;
     if (options.background && status && (section === "calendar" || section === "model")
         && typeof document !== "undefined" && document.activeElement && node.contains?.(document.activeElement)) {
       return;
     }
-    if (!product.hosted()) { node.innerHTML = '<p class="memory-notice" role="status">角色与会话目录暂未读到。</p><div class="native-perception-actions"><button class="button small" type="button" data-workspace-retry>重新读取</button></div>'; return; }
-    if(section==="news"&&!selectedWindowRole()){node.innerHTML='<p class="memory-notice">请先选择当前角色的私聊窗口，再查看资讯与联系状态。</p>';return;}
-    if (!path) { node.innerHTML = '<p class="memory-notice">请选择有管理权限的私聊对象和角色。</p>'; return; }
+    if (!product.hosted()) { setSectionMarkup(section, node, '<p class="memory-notice" role="status">角色与会话目录暂未读到。</p><div class="native-perception-actions"><button class="button small" type="button" data-workspace-retry>重新读取</button></div>'); return; }
+    if(section==="news"&&!selectedWindowRole()){setSectionMarkup(section, node, '<p class="memory-notice">请先选择当前角色的私聊窗口，再查看资讯与联系状态。</p>');return;}
+    if (!path) { setSectionMarkup(section, node, '<p class="memory-notice">请选择有管理权限的私聊对象和角色。</p>'); return; }
     const refreshButton = label => `<span class="refresh-cluster">${refreshedAt ? `<span class="refresh-stamp" role="status">刚刚已刷新 ${esc(refreshedAt)}</span>` : ""}<button class="button small${refreshing ? " is-refreshing" : ""}" type="button" data-native-action="refresh" aria-busy="${refreshing ? "true" : "false"}" ${busy || refreshing ? "disabled" : ""}>${refreshing ? "读取中…" : label}</button></span>`;
     if (!status) {
-      node.innerHTML = `<p class="memory-notice" role="status">${esc(notices.load || "正在读取当前配置…")}</p>${refreshButton("重新读取")}`;
+      setSectionMarkup(section, node, `<p class="memory-notice" role="status">${esc(notices.load || "正在读取当前配置…")}</p>${refreshButton("重新读取")}`);
       return;
     }
     if (section === "environment") {
@@ -569,19 +575,19 @@ window.CompanionNativePerceptionPage = (() => {
       let location={};
       try {location=JSON.parse(settings.planning_weather_location||"{}");} catch (_) {}
       if(!location||typeof location!=="object"||Array.isArray(location))location={};
-      node.innerHTML=`${context(section)}<div class="native-environment-summary"><dl>
+      setSectionMarkup(section, node, `${context(section)}<div class="native-environment-summary"><dl>
         <div><dt>角色所在地</dt><dd>${esc(location.name||"尚未设置")}</dd></div>
         <div><dt>角色天气</dt><dd>${settings.planning_weather_enabled?"已开启":"已关闭"} · 同一角色的私聊共用</dd></div>
         <div><dt>天气信息时效</dt><dd>${esc(settings.planning_weather_max_age_minutes)} 分钟</dd></div>
       </dl>
-        <div class="native-perception-actions"><button class="button small" type="button" data-shell-furniture="calendar">打开日程与规划</button>${refreshButton("刷新状态")}</div></div>`;
+        <div class="native-perception-actions"><button class="button small" type="button" data-shell-furniture="calendar">打开日程与规划</button>${refreshButton("刷新状态")}</div></div>`);
       return;
     }
     const sourceSection=section==="calendar"?"model":section;
     const draft = drafts[sourceSection], pending = !!draft.pending;
     const message = draft.stale ? errors.configuration_revision_conflict : notices[sourceSection] || "";
     if (section === "news") {
-      node.innerHTML = `${context(section)}${feedMarkup(status.news)}<div class="native-perception-actions">${refreshButton("刷新状态")}</div><p class="perception-save-status" role="status" aria-live="polite">${esc(message)}</p>`;
+      setSectionMarkup(section, node, `${context(section)}${feedMarkup(status.news)}<div class="native-perception-actions">${refreshButton("刷新状态")}</div><p class="perception-save-status" role="status" aria-live="polite">${esc(message)}</p>`);
       return;
     }
     const specs=sourceSection==="model"?(section==="calendar"?fields.model.slice(0,calendarFieldCount):fields.model.slice(calendarFieldCount)):fields[section];
@@ -607,7 +613,7 @@ window.CompanionNativePerceptionPage = (() => {
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
     </form>`;
     const disclosureOpenAttr = window.CompanionCollapsibleState?.openAttr?.(`perception-native.section:${section}`, true) ?? " open";
-    node.innerHTML = `${context(section)}<details class="perception-settings-disclosure" data-collapsible-id="perception-native.section:${esc(section)}"${disclosureOpenAttr}><summary><span>${title}</span></summary>${formMarkup}</details>`;
+    setSectionMarkup(section, node, `${context(section)}<details class="perception-settings-disclosure" data-collapsible-id="perception-native.section:${esc(section)}"${disclosureOpenAttr}><summary><span>${title}</span></summary>${formMarkup}</details>`);
   }
   function render(options) { for (const section of ["environment","calendar","model","news"]) renderSection(section, options); }
   async function load(options = {}) {
@@ -643,16 +649,24 @@ window.CompanionNativePerceptionPage = (() => {
     } catch (failure) {
       if (active(ticket)) {
         notices.load = errors[failure.code || failure.message] || "读取失败，请重试。";
-        /* 读取失败时清掉旧状态，避免把上一份环境、模型和资讯配置继续画成
-           当前生效值。输入过但尚未保存的草稿留在内存，并在下一次成功读取时由
-           merge() 按令牌核对；没有 status 时 publicSnapshot() 也会明确 ready:false。 */
-        status = null;
-        stateByScope.delete(cacheKey());
-        for (const draft of Object.values(drafts)) {
-          if (draft && (draft.touched?.size || draft.pending)) draft.stale = true;
+        const isBackgroundPoll = !manual && !refreshing && Boolean(status);
+        if (isBackgroundPoll) {
+          // Retain the last good snapshot on transient background poll failure so 4 sections never flash blank.
+          for (const section of Object.keys(fields)) {
+            notices[section] = `后台同步暂时失败，已保留上次显示：${notices.load}`;
+          }
+        } else {
+          /* 手动刷新或首屏读取失败时清掉旧状态，避免把上一份环境、模型和资讯配置继续画成
+             当前生效值。输入过但尚未保存的草稿留在内存，并在下一次成功读取时由
+             merge() 按令牌核对；没有 status 时 publicSnapshot() 也会明确 ready:false。 */
+          status = null;
+          stateByScope.delete(cacheKey());
+          for (const draft of Object.values(drafts)) {
+            if (draft && (draft.touched?.size || draft.pending)) draft.stale = true;
+          }
+          for (const section of Object.keys(fields)) notices[section] = notices.load;
+          publishStatus();
         }
-        for (const section of Object.keys(fields)) notices[section] = notices.load;
-        publishStatus();
       }
     } finally {
       if (active(ticket)) {
@@ -870,6 +884,7 @@ window.CompanionNativePerceptionPage = (() => {
       refreshTimer = null;
     }
     nodes = null; path = ""; scope = ""; status = null; drafts = {}; notices = {}; busy = false; loading = false; refreshing = false; refreshedAt = "";
+    sectionMarkupCache = {};
     expandedFeedItems.clear();
     if (!options?.silent) publishStatus();
   }

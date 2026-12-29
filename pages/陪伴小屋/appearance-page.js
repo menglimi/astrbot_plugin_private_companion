@@ -279,10 +279,14 @@ window.CompanionAppearancePage = (() => {
 
   function hydrateConfigTierIcons(scope) {
     if (!scope || typeof scope.querySelectorAll !== "function") return;
-    const nodes = scope.querySelectorAll("[data-lucide]");
-    if (nodes && nodes.length && typeof window.lucide?.createIcons === "function") {
-      window.lucide.createIcons({ nodes: [...nodes], attrs: { "aria-hidden": "true" } });
-    }
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const nodes = [...(scope.querySelectorAll("[data-lucide]:not(svg)") || [])];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
   }
 
   function captureConfigTierFocus(slot) {
@@ -305,69 +309,6 @@ window.CompanionAppearancePage = (() => {
     const panel = slot.closest?.(".ap-config-tier-panel");
     if (panel) panel.hidden = !markup;
     /* 原地覆盖独立槽位 innerHTML，确保外观与设置页内 [data-cfg-tier-shell] 严格恒为 1 份。 */
-    slot.innerHTML = markup;
-    hydrateConfigTierIcons(slot);
-    if (focusSelector && typeof slot.querySelector === "function") {
-      slot.querySelector(focusSelector)?.focus?.({ preventScroll: true });
-    }
-  }
-
-  function countHiddenRailSections() {
-    if (typeof document === "undefined" || typeof document.getElementById !== "function") return 0;
-    const nav = document.getElementById("shellNav");
-    if (!nav || typeof nav.querySelectorAll !== "function") return 0;
-    return nav.querySelectorAll("[data-shell-section][hidden]").length;
-  }
-
-  function configTierBarMarkup() {
-    const tiers = window.CompanionConfigTiers;
-    if (!tiers || typeof tiers.renderTierBar !== "function") return "";
-    const dirtyCount = typeof tiers.collectDirtyCount === "function" ? tiers.collectDirtyCount() : 0;
-    return tiers.renderTierBar({
-      activeSection: "appearance",
-      dirtyCount,
-      hiddenNavCount: countHiddenRailSections(),
-      showCoreHub: true,
-    });
-  }
-
-  function configTierSection() {
-    const markup = configTierBarMarkup();
-    return `<section class="ap-surface ap-config-tier-panel" aria-label="配置视图"${markup ? "" : " hidden"}>
-      <header class="ap-panel-head"><div class="ap-panel-title"><h2>配置视图层级</h2>
-        <p>按使用深度控制左侧导航与各配置页的参数展示密度；你修改过的设置始终自动保留可见。</p></div>
-        <span class="ap-count-badge">全站即时生效</span></header>
-      <div class="ap-config-tier-slot" data-ap-config-tier-slot>${markup}</div>
-    </section>`;
-  }
-
-  function hydrateConfigTierIcons(scope) {
-    if (!scope || typeof scope.querySelectorAll !== "function") return;
-    const nodes = scope.querySelectorAll("[data-lucide]");
-    if (nodes && nodes.length && typeof window.lucide?.createIcons === "function") {
-      window.lucide.createIcons({ nodes: [...nodes], attrs: { "aria-hidden": "true" } });
-    }
-  }
-
-  function captureConfigTierFocus(slot) {
-    if (typeof document === "undefined" || !slot || typeof slot.contains !== "function") return "";
-    const active = document.activeElement;
-    if (!active || !slot.contains(active)) return "";
-    if (active.dataset?.cfgTier) return `[data-cfg-tier="${active.dataset.cfgTier}"]`;
-    if (active.hasAttribute?.("data-cfg-core-hub-toggle")) return "[data-cfg-core-hub-toggle]";
-    if (active.hasAttribute?.("data-cfg-tier-clear-penetration")) return "[data-cfg-tier-clear-penetration]";
-    if (active.dataset?.cfgCoreJump) return `[data-cfg-core-jump="${active.dataset.cfgCoreJump}"]`;
-    return "";
-  }
-
-  function syncConfigTierSlot() {
-    if (!root) return;
-    const slot = root.querySelector?.("[data-ap-config-tier-slot]");
-    if (!slot) return;
-    const focusSelector = captureConfigTierFocus(slot);
-    const markup = configTierBarMarkup();
-    const panel = slot.closest?.(".ap-config-tier-panel");
-    if (panel) panel.hidden = !markup;
     slot.innerHTML = markup;
     hydrateConfigTierIcons(slot);
     if (focusSelector && typeof slot.querySelector === "function") {

@@ -1058,6 +1058,12 @@
   cursor: pointer;
   transition: border-color var(--dur-fast, .16s ease), color var(--dur-fast, .16s ease), background var(--dur-fast, .16s ease);
 }
+.stage-furniture-strip button svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
 .stage-furniture-strip button:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .stage-furniture-strip button[aria-pressed="true"] {
   border-color: var(--t-accent);
