@@ -640,14 +640,35 @@ function onModelsTabChange(tab){
   const href=navHref('manage','models',modelsPane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
 }
+let maintenanceCacheSurface='telemetry';
+function syncMaintenanceCacheSurface(view){
+  const isCache=view==='cache';
+  const page=$('.maintenance-page');
+  if(page)page.dataset.cacheSurface=isCache?maintenanceCacheSurface:'';
+  const switcher=$('#cacheSurfaceSwitch');
+  if(switcher){
+    switcher.hidden=!isCache;
+    for(const btn of $$('[data-cache-surface-btn]',switcher)){
+      const active=btn.dataset.cacheSurfaceBtn===maintenanceCacheSurface;
+      btn.setAttribute('aria-pressed',active?'true':'false');
+    }
+  }
+  const kvCompactionHost=$('#kvCompactionWorkspace');
+  if(kvCompactionHost)kvCompactionHost.hidden=!isCache;
+  const tokenCacheHost=$('#tokenCacheDashboardWorkspace');
+  if(tokenCacheHost){
+    const showTelemetry=isCache&&maintenanceCacheSurface==='telemetry';
+    tokenCacheHost.hidden=!showTelemetry;
+    window.CompanionTokenCachePanel?.setView?.(showTelemetry?'cache':'');
+  }
+}
 function onMaintenanceViewChange(view){
   if(route!=='manage'||manageTab!=='maintenance')return;
   maintenancePane=view==='overview'?'':view;
   const href=navHref('manage','maintenance',maintenancePane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
   $('#shellNav [data-shell-section="maintenance"]')?.setAttribute('aria-pressed','true');
-  const kvCompactionHost=$('#kvCompactionWorkspace');
-  if(kvCompactionHost)kvCompactionHost.hidden=view!=='cache';
+  syncMaintenanceCacheSurface(view);
 }
 function scrollToPageAnchor(id){
   if($$('[data-expression-panel]').some(panel=>panel.dataset.expressionPanel===id)){
@@ -2464,6 +2485,7 @@ function unmountNonPerceptionPanelWorkspaces(){
   window.CompanionMemoryPage?.unmount?.();
   window.CompanionMemorySettingsSection?.unmount?.();
   window.CompanionMaintenancePage?.unmount?.();
+  window.CompanionTokenCachePanel?.unmount?.();
   window.CompanionReplyDiagnostics?.unmount?.();
   window.CompanionDeliveryAuditPanel?.unmount?.();
   window.CompanionSoulSandboxPanel?.unmount?.();
@@ -2705,6 +2727,23 @@ function mountPanelWorkspaces(){
   guarded('治理与维护',()=>maintenanceHost
     ?window.CompanionMaintenancePage?.mount(maintenanceHost,{activeView:maintenancePane,onViewChange:onMaintenanceViewChange})
     :window.CompanionMaintenancePage?.unmount());
+  const cacheSwitchHost=$('#cacheSurfaceSwitch');
+  if(cacheSwitchHost&&!cacheSwitchHost.dataset.bound){
+    cacheSwitchHost.dataset.bound='1';
+    cacheSwitchHost.addEventListener('click',event=>{
+      const btn=event.target?.closest?.('[data-cache-surface-btn]');
+      if(!btn)return;
+      const next=btn.dataset.cacheSurfaceBtn==='ledger'?'ledger':'telemetry';
+      if(next!==maintenanceCacheSurface){
+        maintenanceCacheSurface=next;
+        syncMaintenanceCacheSurface(maintenancePane);
+      }
+    });
+  }
+  const tokenCacheHost=$('#tokenCacheDashboardWorkspace');
+  guarded('Token 与缓存诊断仪表盘',()=>tokenCacheHost
+    ?window.CompanionTokenCachePanel?.mount(tokenCacheHost,{view:maintenancePane==='cache'&&maintenanceCacheSurface==='telemetry'?'cache':''})
+    :window.CompanionTokenCachePanel?.unmount());
   const diagnosticsHost=$('#replyDiagnosticsWorkspace');
   guarded('本会话回复诊断',()=>diagnosticsHost
     ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
@@ -6735,7 +6774,7 @@ function renderMaintenancePageOriginal(){
   if(maintenancePane==='delivery-audit')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">投递账本</button></nav><section id="deliveryAuditWorkspace" aria-label="投递状态审计账本"></section></div>`;
   if(maintenancePane==='soul-sandbox')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">灵性沙盒</button></nav><section id="soulSandboxWorkspace" aria-label="灵性提示词对比沙盒"></section></div>`;
   if(maintenancePane==='context-editor')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">上下文编辑器</button></nav><section id="contextEditorWorkspace" aria-label="可视化上下文编辑器"></section></div>`;
-  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
+  return `<div class="maintenance-page" data-cache-surface="${maintenancePane==='cache'?maintenanceCacheSurface:''}"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><div id="cacheSurfaceSwitch" class="tcd-surface-switch" role="group" aria-label="缓存诊断视图切换"${maintenancePane==='cache'?'':' hidden'}><button type="button" class="tcd-surface-btn" data-cache-surface-btn="telemetry" aria-pressed="${maintenanceCacheSurface==='telemetry'?'true':'false'}">四协议全链路缓存体检</button><button type="button" class="tcd-surface-btn" data-cache-surface-btn="ledger" aria-pressed="${maintenanceCacheSurface==='ledger'?'true':'false'}">V2 角色缓存账本</button></div><section id="tokenCacheDashboardWorkspace" class="maint-token-cache-workspace" aria-label="Token 与缓存诊断仪表盘"${(maintenancePane==='cache'&&maintenanceCacheSurface==='telemetry')?'':' hidden'}></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
 }
 function renderExpressionLearning(){
   return `<section id="expressionWorkspace" aria-label="表达学习设置">${consoleLoading('正在读取表达学习设置…')}</section>`;
