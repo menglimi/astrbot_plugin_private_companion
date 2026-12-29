@@ -1619,7 +1619,11 @@ class LiveActivityMethods:
                 setattr(self, flag_name, True)
                 session_events.clear()
                 setattr(self, '_twitch_session_started_at' if platform == 'twitch' else '_bili_session_started_at', 0.0)
-            await self._live_state_store.save_async(force=True)
+            store = self._live_state_store
+            if callable(getattr(store, "save_async", None)):
+                await store.save_async(force=True)
+            else:
+                await asyncio.to_thread(store.save)
         except Exception as e:
             logger.warning(f'[Live] 写入 V2 直播小结失败: {e}')
 

@@ -183,8 +183,17 @@ class LiveStateStore:
         if snapshot is not None:
             self._write_serialized(snapshot)
 
+    async def _cancel_debounce(self) -> None:
+        task = self._debounce_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            self._debounce_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def save_async(self, *, force: bool = False) -> None:
         """Capture consistent state on the owner loop and await the atomic write off-loop."""
+        if force:
+            await self._cancel_debounce()
         snapshot = self._prepare_save(force)
         if snapshot is None:
             return
@@ -223,11 +232,7 @@ class LiveStateStore:
 
     async def flush_async(self) -> None:
         """Immediately flush any dirty live state off the event loop via ``asyncio.to_thread``."""
-        task = self._debounce_task
-        if task is not None and task is not asyncio.current_task() and not task.done():
-            self._debounce_task = None
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await self._cancel_debounce()
         if not self._dirty:
             return
         self.prune_stale_viewers()
