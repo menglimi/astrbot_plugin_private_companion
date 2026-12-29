@@ -419,7 +419,7 @@ def configuration_fields():
         for name, default, minimum, maximum in (
             ("generation_history_limit", 8, 0, 64),
             ("history_max_chars", 8192, 0, 8192),
-            ("planning_history_material_limit", 3, 0, 24),
+            ("planning_history_material_limit", 8, 0, 24),
             ("writing_history_material_limit", 5, 0, 24),
             ("cache_sharing_history_turns", 8, 0, 24),
             ("official_alert_poll_minutes", 5, 1, 1440),

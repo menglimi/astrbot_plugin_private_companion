@@ -311,7 +311,7 @@ def test_state_maintenance_context_budgets_and_plan_history_limit(monkeypatch):
     # Confirm planning_history_material_limit is registered and respected by plan_request_for.
     proactive_fields = {field.field_id: field for field in proactive_config.configuration_fields()}
     plan_field = proactive_fields["proactive.contact.planning_history_material_limit"]
-    assert (plan_field.default, plan_field.minimum, plan_field.maximum) == (3, 0, 24)
+    assert (plan_field.default, plan_field.minimum, plan_field.maximum) == (8, 0, 24)
 
     materials = tuple(
         PromptMaterial("delivery.history", "confirmed_background_message", json.dumps({"i": i}))

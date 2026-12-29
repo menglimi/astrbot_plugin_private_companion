@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import math
 
 from companion_v2.system_prompts.background_rules import (
     CONTACT_PLAN_GUIDANCE, CONTACT_PLAN_FORMAT, CONTACT_WRITE_GUIDANCE, CONTACT_WRITE_FORMAT,
@@ -106,7 +107,7 @@ def plan_request_for(
     *,
     preferences=None,
     prompt_overrides=None,
-    history_count=3,
+    history_count=8,
     include_media_plan=False,
     voice_available=False,
     reactions_available=False,
@@ -191,9 +192,16 @@ def _validate_media_plan(raw_media):
     return cleaned or None
 
 
+MIN_PLAN_DEFER_MINUTES = 15
+MAX_PLAN_DEFER_MINUTES = 180
+
+
 def plan_output(text):
     raw_data = parse_contact_json_object(text, required_keys=("decision", "decision_confidence"))
-    allowed_keys = {"decision", "decision_confidence", "skip_reason", "angle", "facts", "avoid", "media_plan"}
+    allowed_keys = {
+        "decision", "decision_confidence", "skip_reason", "defer_minutes",
+        "angle", "facts", "avoid", "media_plan",
+    }
     if type(raw_data) is not dict or set(raw_data) - allowed_keys or raw_data.get("decision") not in ("send", "skip"):
         raise ValueError("contact plan requires send or skip")
     data = normalize_contact_decision_data(raw_data, required_keys=("decision", "decision_confidence"))
@@ -202,19 +210,53 @@ def plan_output(text):
         raise ValueError("contact plan requires bounded confidence")
     if data["decision"] == "skip":
         # Tolerate empty brief placeholders ("", [], {}) alongside null emitted by
-        # strict-schema providers on skip, while rejecting non-empty brief content.
-        for key in ("angle", "facts", "avoid", "media_plan"):
+        # strict-schema providers on skip, and accept optional bounded avoid lists
+        # (e.g. recording a vetoed/retired topic) while rejecting non-empty angle/facts/media_plan.
+        validated_skip_avoid = None
+        if "avoid" in data:
+            raw_avoid = data.pop("avoid")
+            if raw_avoid is None or raw_avoid == []:
+                validated_skip_avoid = None
+            elif (
+                type(raw_avoid) is list
+                and len(raw_avoid) <= 6
+                and all(type(item) is str and item.strip() and len(item) <= 300 for item in raw_avoid)
+            ):
+                validated_skip_avoid = [item.strip() for item in raw_avoid]
+            else:
+                raise ValueError("skipped contact plan requires one reason")
+        for key in ("angle", "facts", "media_plan"):
             if key in data:
                 val = data[key]
-                if (key == "angle" and val == "") or (key in ("facts", "avoid") and val == []) or (key == "media_plan" and val == {}):
+                if (key == "angle" and val == "") or (key == "facts" and val == []) or (key == "media_plan" and val == {}):
                     data.pop(key)
                 else:
                     raise ValueError("skipped contact plan requires one reason")
+        raw_defer = data.pop("defer_minutes", None)
+        validated_defer = None
+        if raw_defer is not None and raw_defer != "":
+            if type(raw_defer) is bool or not isinstance(raw_defer, (int, float)) or not math.isfinite(raw_defer):
+                raise ValueError("contact plan defer_minutes must be a finite number")
+            if raw_defer < 0:
+                raise ValueError("contact plan defer_minutes cannot be negative")
+            if isinstance(raw_defer, float) and not raw_defer.is_integer():
+                raise ValueError("contact plan defer_minutes must be an integer value")
+            numeric_defer = int(raw_defer)
+            if numeric_defer > 0:
+                validated_defer = max(MIN_PLAN_DEFER_MINUTES, min(MAX_PLAN_DEFER_MINUTES, numeric_defer))
         if set(data) != {"decision", "decision_confidence", "skip_reason"} or data["skip_reason"] not in SKIP_REASONS:
             raise ValueError("skipped contact plan requires one reason")
+        if validated_defer is not None:
+            data["defer_minutes"] = validated_defer
+        if validated_skip_avoid is not None:
+            data["avoid"] = validated_skip_avoid
     else:
         raw_media = data.pop("media_plan", None)
         validated_media = _validate_media_plan(raw_media)
+        raw_defer = data.pop("defer_minutes", None)
+        if raw_defer is not None and raw_defer != "":
+            if type(raw_defer) is bool or raw_defer not in (0, 0.0):
+                raise ValueError("sendable contact plan requires a brief")
         if set(data) != {"decision", "decision_confidence", "angle", "facts", "avoid"}:
             raise ValueError("sendable contact plan requires a brief")
         if (type(data["angle"]) is not str or not 1 <= len(data["angle"].strip()) <= 500

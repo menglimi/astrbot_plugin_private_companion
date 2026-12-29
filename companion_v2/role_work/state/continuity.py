@@ -80,12 +80,12 @@ def normalize_life_lease(raw: Any) -> dict[str, Any] | None:
     """Validate and bound a model-authored ``life_lease`` object.
 
     Accepted shapes:
-    - Release: ``{"done": true}``
+    - Release / cancel: ``{"done": true}`` or ``{"cancelled": true}`` / ``{"cancel": true}``
     - Active lease: ``{"activity": "<brief label>", "minutes": <int 5..240>}``
     """
     if not isinstance(raw, Mapping):
         return None
-    if raw.get("done") is True:
+    if raw.get("done") is True or raw.get("cancelled") is True or raw.get("cancel") is True:
         return {"done": True}
     activity = _clean_single_line(raw.get("activity"), limit=LIFE_LEASE_ACTIVITY_MAX_CHARS)
     if not activity:
