@@ -1,6 +1,7 @@
 """Optional V2 context for the exact private window that opened a room."""
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
@@ -12,6 +13,10 @@ from companion_v2.together.provider import scope_key
 from astrbot_host.core_reply_context import build_core_reply_prompt
 from astrbot_host.external_memory import prepare_external_memory
 from astrbot_host.mobile_together import MobileTogetherBridge
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    resolve_astrbot_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
 from companion_v2.adapters.astrbot.native import bounded_native_lookup
@@ -44,27 +49,50 @@ def private_memory_session_context(resolved, binding, query: str = "") -> dict[s
     platform_id = str(getattr(scope, "platform", "") or getattr(binding, "platform", "") or "").strip()
     raw_session = str(getattr(scope, "session_id", "") or getattr(binding, "session_id", "") or "").strip()
     native_user_id = str(getattr(scope, "native_scope_id", "") or "").strip()
-    mem_identity: dict = {}
+    mem_identity = None
+    from_canonical_getter = False
     session_obj = getattr(resolved, "session", None)
-    resolver = getattr(session_obj, "_memory_push_identity", None)
-    if callable(resolver):
+    host_context = getattr(getattr(resolved, "application", None), "host_context", None)
+    canonical_getter = getattr(session_obj, "_canonical_memory_identity", None)
+    if callable(canonical_getter):
         try:
-            resolved_id = resolver(resolved.context)
-            if isinstance(resolved_id, dict):
-                mem_identity = resolved_id
+            candidate = canonical_getter(resolved.context, native_context=host_context)
+            if isinstance(candidate, (Mapping, CanonicalMemoryIdentity)):
+                mem_identity = candidate
+                from_canonical_getter = True
         except Exception:
-            mem_identity = {}
-    adapter_platform = str(mem_identity.get("adapter_platform_name") or "").strip()
-    platform = adapter_platform or platform_id
-    bot_id = str(
-        mem_identity.get("runtime_self_id")
-        or mem_identity.get("owner_bot_id")
-        or getattr(scope, "account_id", "")
-        or getattr(binding, "account_id", "")
-        or getattr(scope, "bot_id", "")
-        or getattr(binding, "bot_id", "")
-        or ""
-    ).strip()
+            mem_identity = None
+    if mem_identity is None:
+        resolver = getattr(session_obj, "_memory_push_identity", None)
+        if callable(resolver):
+            try:
+                resolved_id = resolver(resolved.context)
+                if isinstance(resolved_id, (Mapping, CanonicalMemoryIdentity)):
+                    mem_identity = resolved_id
+            except Exception:
+                mem_identity = None
+    canonical = (
+        mem_identity
+        if from_canonical_getter and isinstance(mem_identity, CanonicalMemoryIdentity)
+        else resolve_astrbot_memory_identity(
+            resolved.context,
+            fallback_platform=platform_id,
+            fallback_scope="private",
+            native_context=host_context,
+            bridge=getattr(session_obj, "bridge", None),
+            runtime=getattr(getattr(resolved, "application", None), "runtime", None),
+            resolved=mem_identity,
+        )
+    )
+    platform = canonical.platform or platform_id
+    bot_id = (
+        canonical.owner_bot_id
+        or str(
+            getattr(binding, "account_id", "")
+            or getattr(binding, "bot_id", "")
+            or ""
+        ).strip()
+    )
     persona_id = str(getattr(binding, "persona_id", "") or "").strip()
     result = {
         "scope": "private",
@@ -75,8 +103,8 @@ def private_memory_session_context(resolved, binding, query: str = "") -> dict[s
         "persona_id": persona_id,
         "message_text": str(query or "").strip()[:1000],
     }
-    if platform_id and platform and platform_id != platform:
-        result["platform_instance_id"] = platform_id
+    if canonical.platform_instance_id:
+        result["platform_instance_id"] = canonical.platform_instance_id
     return result
 
 
@@ -272,7 +300,7 @@ async def recall_room_memory(runtime, room, query: str, *,
     application = resolved.application
     if not _memory_access_allowed(application, resolved.context, require_automatic=False):
         return ""
-    session_context = private_memory_session_context(resolved, room.native_v2, clean_query)
+    session_context = await asyncio.to_thread(private_memory_session_context, resolved, room.native_v2, clean_query)
     handle = _delegated_memory_handle(runtime, application)
     recalled = ""
     if handle is not None:
@@ -347,7 +375,9 @@ async def room_background(runtime, room, query):
     else:
         handle = _delegated_memory_handle(runtime, application)
         if handle is not None and _memory_access_allowed(application, resolved.context, require_automatic=True):
-            session_context = private_memory_session_context(resolved, room.native_v2, str(query or ""))
+            session_context = await asyncio.to_thread(
+                private_memory_session_context, resolved, room.native_v2, str(query or "")
+            )
             delegated_memory_text = await _read_delegated_room_memory(
                 handle, session_context, str(query or ""),
                 max_chars=ROOM_MEMORY_MAX_CHARS, timeout_seconds=ROOM_MEMORY_TIMEOUT_SECONDS,

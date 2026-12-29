@@ -10,6 +10,33 @@ import logging
 import re
 
 from companion_v2.adapters.astrbot.application import AstrBotCompanionHost
+from companion_v2.adapters.astrbot.memory_identity import (
+    ADAPTER_PLATFORM_NAME_METADATA_PREFIX as _ADAPTER_PLATFORM_NAME_METADATA_PREFIX,
+    CanonicalMemoryIdentity,
+    RUNTIME_SELF_ID_METADATA_PREFIX as _RUNTIME_SELF_ID_METADATA_PREFIX,
+    SCOPE_DIVERGENT_SELF_ID_PLATFORMS as _SCOPE_DIVERGENT_SELF_ID_PLATFORMS,
+    adapter_platform_name_storage_key as _adapter_platform_name_storage_key,
+    bridge_adapter_platform_name,
+    bridge_runtime_self_id,
+    clean_concrete_runtime_self_id as _clean_concrete_runtime_self_id,
+    clean_runtime_self_id as _clean_runtime_self_id,
+    event_adapter_platform_name as _event_adapter_platform_name,
+    event_runtime_scope_kind as _event_runtime_scope_kind,
+    event_runtime_self_id as _event_runtime_self_id,
+    flush_bridge_identity_persistence,
+    is_main_thread_sync_sqlite_guard_error,
+    lookup_bridge_cached_or_stored_runtime_self_id,
+    normalize_identity_scope_kind as _normalize_runtime_scope_kind,
+    probe_platform_adapter_name as _probe_platform_adapter_name,
+    probe_platform_runtime_self_id as _probe_platform_runtime_self_id,
+    remember_bridge_runtime_self_id,
+    resolve_astrbot_adapter_platform_name,
+    resolve_astrbot_memory_identity,
+    resolve_astrbot_memory_identity_with_adapter,
+    runtime_self_id_storage_key as _runtime_self_id_storage_key,
+    store_bridge_adapter_platform_name,
+    store_bridge_runtime_self_id,
+)
 from companion_v2.adapters.astrbot.memory_owner import memory_owner_provider
 from companion_v2.adapters.astrbot.memory_push import memory_push_provider
 from companion_v2.adapters.astrbot.native import (
@@ -165,139 +192,6 @@ async def _verify_current_binding(bridge, scope, binding):
         raise TaskError("role_binding_changed", "the native role context was replaced")
 
 
-_RUNTIME_SELF_ID_METADATA_PREFIX = "host.runtime_self_id.v1:"
-_RUNTIME_SELF_ID_PLACEHOLDERS = frozenset({
-    "", "self", "unknown", "bot", "bot_self", "none", "null", "astrbot", "n/a",
-})
-_SCOPE_DIVERGENT_SELF_ID_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
-_V2_DERIVED_BOT_HASH_RE = re.compile(r"^bot-[0-9a-f]{32}$", re.IGNORECASE)
-
-
-def _normalize_runtime_scope_kind(value) -> str:
-    """Normalize a scope kind or AstrBot message type to 'private', 'group', or ''."""
-    if isinstance(value, ScopeKind):
-        kind = value.value
-    else:
-        kind = str(value or "").strip().lower()
-    if kind in {"private", "friend", "friendmessage", "c2c", "dm"}:
-        return "private"
-    if kind in {"group", "groupmessage", "guild", "channel"}:
-        return "group"
-    return ""
-
-
-def _event_runtime_scope_kind(event) -> str:
-    message = getattr(event, "message_obj", None)
-    session = getattr(event, "session", None)
-    for raw in (
-        getattr(getattr(message, "type", None), "value", getattr(message, "type", None)),
-        getattr(getattr(session, "message_type", None), "value", getattr(session, "message_type", None)),
-    ):
-        normalized = _normalize_runtime_scope_kind(raw)
-        if normalized:
-            return normalized
-    if getattr(message, "group_id", None):
-        return "group"
-    return ""
-
-
-def _clean_runtime_self_id(value) -> str:
-    """Return a clean host adapter self_id (e.g. QQ Official 'unknown_selfid' or Telegram bot username)."""
-    if type(value) is bool or value is None:
-        return ""
-    if isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, str):
-        text = value.strip()
-    else:
-        return ""
-    if not text or len(text) > 120 or any(ord(ch) < 32 for ch in text):
-        return ""
-    if text.casefold() in _RUNTIME_SELF_ID_PLACEHOLDERS:
-        return ""
-    if _V2_DERIVED_BOT_HASH_RE.fullmatch(text):
-        return ""
-    return text
-
-
-def _event_runtime_self_id(event) -> str:
-    getter = getattr(event, "get_self_id", None)
-    if callable(getter):
-        try:
-            cleaned = _clean_runtime_self_id(getter())
-            if cleaned:
-                return cleaned
-        except Exception:
-            pass
-    message = getattr(event, "message_obj", None)
-    return _clean_runtime_self_id(getattr(message, "self_id", None))
-
-
-def _runtime_self_id_storage_key(platform_id: str, account_id: str, scope_kind: str = "") -> str:
-    kind = _normalize_runtime_scope_kind(scope_kind)
-    if kind:
-        return _RUNTIME_SELF_ID_METADATA_PREFIX + digest([str(platform_id), str(account_id), kind])
-    return _RUNTIME_SELF_ID_METADATA_PREFIX + digest([str(platform_id), str(account_id)])
-
-
-def _probe_platform_runtime_self_id(platform, *, scope_kind: str = "") -> str:
-    """Best-effort read-only probe of a live AstrBot platform adapter's native self_id."""
-    if platform is None:
-        return ""
-    try:
-        meta = platform.meta()
-    except Exception:
-        meta = None
-    meta_name = str(getattr(meta, "name", "") or "").strip().casefold()
-    meta_id = str(getattr(meta, "id", "") or "").strip()
-    kind = _normalize_runtime_scope_kind(scope_kind)
-    if meta_name == "telegram":
-        client = getattr(platform, "client", None)
-        if client is None and callable(getattr(platform, "get_client", None)):
-            try:
-                client = platform.get_client()
-            except Exception:
-                client = None
-        return _clean_runtime_self_id(
-            getattr(client, "username", None)
-            or getattr(getattr(client, "bot", None), "username", None)
-            or getattr(getattr(getattr(platform, "application", None), "bot", None), "username", None)
-        )
-    if meta_name == "discord":
-        client = getattr(platform, "client", None)
-        return _clean_runtime_self_id(
-            getattr(platform, "bot_self_id", None)
-            or getattr(getattr(client, "user", None), "id", None)
-        )
-    if meta_name in {"slack", "mattermost", "wechat_native"}:
-        return _clean_runtime_self_id(getattr(platform, "bot_self_id", None))
-    if meta_name == "lark":
-        return _clean_runtime_self_id(
-            getattr(platform, "bot_open_id", None)
-            or getattr(platform, "bot_name", None)
-        )
-    if meta_name == "kook":
-        client = getattr(platform, "client", None)
-        return _clean_runtime_self_id(getattr(client, "bot_id", None))
-    if meta_name == "wecom":
-        return _clean_runtime_self_id(getattr(platform, "agent_id", None))
-    if meta_name == "wecom_ai_bot":
-        return _clean_runtime_self_id(getattr(platform, "bot_name", None))
-    if meta_name == "dingtalk":
-        return _clean_runtime_self_id(getattr(platform, "client_id", None))
-    if meta_name == "line":
-        return _clean_runtime_self_id(getattr(platform, "destination", None) or meta_id)
-    if meta_name == "weixin_oc":
-        return _clean_runtime_self_id(meta_id)
-    if meta_name == "webchat":
-        return "webchat"
-    if meta_name in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
-        if kind == "private":
-            return "unknown_selfid"
-        return ""
-    return _clean_runtime_self_id(getattr(platform, "bot_self_id", None))
-
-
 class MultiPrivateBridge(NativePrivateBridge):
     def __init__(self, *args, settings, authority, group_quote_loader=None, group_forward_loader=None,
                  group_component_reader=None, **kwargs):
@@ -305,6 +199,8 @@ class MultiPrivateBridge(NativePrivateBridge):
         self.targets = {target.route_key: target for target in settings.targets}
         self._runtime_self_ids: dict[tuple[str, ...], str] = {}
         self._persisted_runtime_self_ids: dict[tuple[str, ...], str] = {}
+        self._adapter_platform_names: dict[str, str] = {}
+        self._persisted_adapter_platform_names: dict[str, str] = {}
         super().__init__(*args, **kwargs)
         group_options = {**kwargs, "connection_manager": self.connections, "quote_loader": group_quote_loader, "component_reader": group_component_reader,
                          "reply_type": kwargs.get("reply_type") if group_quote_loader is not None else None,
@@ -313,44 +209,18 @@ class MultiPrivateBridge(NativePrivateBridge):
         self.groups = MultiGroupBridge(*args, group_targets=settings.group_targets, authority=authority,
                                        settings=settings, **group_options)
 
+    def _store_adapter_platform_name(self, pid: str, platform_name: str) -> None:
+        store_bridge_adapter_platform_name(self, pid, platform_name)
+
+    def adapter_platform_name(self, platform_id: str) -> str:
+        """Resolve adapter platform name (e.g. 'qq_official') from live instance, cache, or persisted metadata."""
+        return bridge_adapter_platform_name(self, platform_id)
+
     def _store_runtime_self_id_entry(self, pid: str, aid: str, kind: str, self_id: str) -> None:
-        cache_key = (pid, aid, kind) if kind else (pid, aid)
-        self._runtime_self_ids[cache_key] = self_id
-        persisted = getattr(self, "_persisted_runtime_self_ids", None)
-        if not isinstance(persisted, dict):
-            persisted = {}
-            self._persisted_runtime_self_ids = persisted
-        if persisted.get(cache_key) != self_id:
-            authority = getattr(self, "authority", None)
-            writer = getattr(authority, "write", None)
-            if callable(writer):
-                try:
-                    writer(_runtime_self_id_storage_key(pid, aid, kind), self_id)
-                    persisted[cache_key] = self_id
-                except Exception:
-                    pass
+        store_bridge_runtime_self_id(self, pid, aid, kind, self_id)
 
     def _lookup_cached_or_stored_runtime_self_id(self, pid: str, aid: str, kind: str) -> str:
-        cache_key = (pid, aid, kind) if kind else (pid, aid)
-        cached = self._runtime_self_ids.get(cache_key)
-        if cached:
-            return cached
-        authority = getattr(self, "authority", None)
-        reader = getattr(authority, "read", None)
-        if callable(reader):
-            try:
-                stored = _clean_runtime_self_id(reader(_runtime_self_id_storage_key(pid, aid, kind)))
-                if stored:
-                    self._runtime_self_ids[cache_key] = stored
-                    persisted = getattr(self, "_persisted_runtime_self_ids", None)
-                    if not isinstance(persisted, dict):
-                        persisted = {}
-                        self._persisted_runtime_self_ids = persisted
-                    persisted[cache_key] = stored
-                    return stored
-            except Exception:
-                pass
-        return ""
+        return lookup_bridge_cached_or_stored_runtime_self_id(self, pid, aid, kind)
 
     def remember_runtime_self_id(
         self,
@@ -359,78 +229,40 @@ class MultiPrivateBridge(NativePrivateBridge):
         platform_id: str = "",
         account_id: str = "",
         scope_kind: str = "",
+        persist: bool = True,
     ) -> str:
-        """Capture and persist the real adapter ``event.get_self_id()`` for external memory pushes."""
-        self_id = _event_runtime_self_id(event)
-        if not self_id:
-            return ""
-        try:
-            pid = str(platform_id or getattr(getattr(event, "platform_meta", None), "id", "") or "").strip()
-            aid = str(account_id or event_account_id(event) or "").strip()
-        except Exception:
-            pid = str(platform_id or "").strip()
-            aid = str(account_id or "").strip()
-        if not pid or not aid:
-            return ""
-        kind = _normalize_runtime_scope_kind(scope_kind) or _event_runtime_scope_kind(event)
-        meta_name = str(getattr(getattr(event, "platform_meta", None), "name", "") or "").strip().casefold()
-        if meta_name in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS and not kind:
-            return ""
-        self._store_runtime_self_id_entry(pid, aid, kind, self_id)
-        if kind and meta_name not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
-            self._store_runtime_self_id_entry(pid, aid, "", self_id)
-        return self_id
+        """Capture and optionally persist the real adapter ``event.get_self_id()`` and adapter platform name."""
+        return remember_bridge_runtime_self_id(
+            self,
+            event,
+            platform_id=platform_id,
+            account_id=account_id,
+            scope_kind=scope_kind,
+            account_id_resolver=event_account_id,
+            persist=persist,
+        )
+
+    def flush_identity_persistence(self) -> bool:
+        """Persist queued adapter-name updates, stale-key invalidations, and runtime self_ids."""
+        return flush_bridge_identity_persistence(self)
 
     def runtime_self_id(self, platform_id: str, account_id: str, scope_kind: str = "") -> str:
-        """Look up the real adapter self_id from scope-aware cache, persisted metadata, or live platform."""
-        pid = str(platform_id or "").strip()
-        aid = str(account_id or "").strip()
-        if not pid or not aid:
-            return ""
-        kind = _normalize_runtime_scope_kind(scope_kind)
-        if kind:
-            scoped = self._lookup_cached_or_stored_runtime_self_id(pid, aid, kind)
-            if scoped:
-                return scoped
-        platform = None
-        meta_name = ""
-        ctx = getattr(self, "context", None)
-        getter = getattr(ctx, "get_platform_inst", None)
-        if callable(getter):
-            try:
-                platform = getter(pid)
-                if platform is not None:
-                    meta_name = str(getattr(platform.meta(), "name", "") or "").strip().casefold()
-            except Exception:
-                platform = None
-                meta_name = ""
-        # Scope-divergent platforms (e.g. QQ Official C2C 'unknown_selfid' vs Group mention ID)
-        # must never fall back across scopes to an untyped entry; probe live scope first.
-        if meta_name not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
-            base = self._lookup_cached_or_stored_runtime_self_id(pid, aid, "")
-            if base:
-                return base
-            if not kind:
-                priv_fallback = self._lookup_cached_or_stored_runtime_self_id(pid, aid, "private")
-                if priv_fallback:
-                    return priv_fallback
-        if platform is not None:
-            try:
-                probed = _probe_platform_runtime_self_id(platform, scope_kind=kind)
-                if probed:
-                    cache_key = (pid, aid, kind) if kind else (pid, aid)
-                    self._runtime_self_ids[cache_key] = probed
-                    return probed
-            except Exception:
-                pass
-        return ""
+        """Look up the real adapter self_id from live probe, cache, persisted metadata, or static rules."""
+        return bridge_runtime_self_id(self, platform_id, account_id, scope_kind=scope_kind)
 
     def remember_private_session(self, event):
         session_id = super().remember_private_session(event)
         try:
-            self.remember_runtime_self_id(event, scope_kind="private")
-        except Exception:
-            pass
+            self.remember_runtime_self_id(event, scope_kind="private", persist=False)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self.flush_identity_persistence()
+            else:
+                loop.run_in_executor(None, self.flush_identity_persistence)
+        except Exception as exc:
+            if is_main_thread_sync_sqlite_guard_error(exc):
+                raise
         return session_id
 
     def sync_settings(self, settings):
@@ -580,7 +412,7 @@ class MultiPrivateBridge(NativePrivateBridge):
         if getattr(getattr(event.message_obj, "type", None), "value", None) == "GroupMessage":
             captured = await self.groups.capture(event, allow_text_fallback=True)
             if captured.is_success:
-                self.remember_runtime_self_id(event, scope_kind="group")
+                await asyncio.to_thread(self.remember_runtime_self_id, event, scope_kind="group")
             return captured
         message, session, meta = event.message_obj, event.session, event.platform_meta
         if (not isinstance(event, self.event_type)
@@ -606,7 +438,13 @@ class MultiPrivateBridge(NativePrivateBridge):
                 raise TaskError("host_client_mismatch", "private event did not originate from its registered Bot account")
             self.authority.ensure_actor(target)
             try:
-                self.remember_runtime_self_id(event, platform_id=meta.id, account_id=login, scope_kind="private")
+                await asyncio.to_thread(
+                    self.remember_runtime_self_id,
+                    event,
+                    platform_id=meta.id,
+                    account_id=login,
+                    scope_kind="private",
+                )
             except Exception:
                 pass
         except (ValueError, AttributeError, TypeError):
@@ -667,7 +505,7 @@ class MultiPrivateBridge(NativePrivateBridge):
         captured = await self.groups.capture_text_only(
             event, include_parsed_forwards=include_parsed_forwards)
         if captured.is_success:
-            self.remember_runtime_self_id(event, scope_kind="group")
+            await asyncio.to_thread(self.remember_runtime_self_id, event, scope_kind="group")
             if positions:
                 remember_capture(captured.unwrap(), positions)
         return captured
@@ -1485,8 +1323,24 @@ class MultiHostSession:
                         target.bot_id, target.account_id, conversation_id, self.bridge.private_session_id(
                             self.bridge.accounts[(target.platform_id, target.account_id)], target.participant_id))
 
-    def _memory_push_identity(self, context):
-        """Resolve AstrBot persona, bot, adapter platform name, and private user display identity."""
+    def _canonical_memory_identity(
+        self,
+        context,
+        *,
+        record_kind: str = "",
+        native_context=None,
+    ) -> CanonicalMemoryIdentity:
+        """Resolve pure canonical external-memory identity without user_name/persona DB lookups."""
+        return resolve_astrbot_memory_identity(
+            context,
+            record_kind=record_kind,
+            native_context=native_context or getattr(getattr(self, "bridge", None), "context", None),
+            bridge=getattr(self, "bridge", None),
+            runtime=getattr(self, "runtime", None),
+        )
+
+    def _memory_push_identity(self, context, *, record_kind: str = ""):
+        """Resolve AstrBot persona, bot, adapter platform name, and private user display identity via SSOT."""
         from companion_v2.capabilities.memory_push import (
             resolve_push_user_name,
             sanitize_memory_push_id,
@@ -1496,63 +1350,17 @@ class MultiHostSession:
         scope = getattr(context, "scope", None)
         role = getattr(getattr(context, "role_binding", None), "role", None)
         role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
-        platform_id = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
-        scope_kind = _normalize_runtime_scope_kind(getattr(scope, "kind", None))
         bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
-        account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
         bridge = getattr(self, "bridge", None)
+        runtime = getattr(self, "runtime", None)
 
-        adapter_platform_name = ""
-        if platform_id and bridge is not None:
-            ctx_obj = getattr(bridge, "context", None)
-            platform_getter = getattr(ctx_obj, "get_platform_inst", None)
-            if callable(platform_getter):
-                try:
-                    platform_inst = platform_getter(platform_id)
-                    if platform_inst is not None:
-                        adapter_platform_name = sanitize_memory_push_id(
-                            getattr(platform_inst.meta(), "name", None), limit=80
-                        )
-                except Exception:
-                    adapter_platform_name = ""
+        canonical, adapter_platform_name = resolve_astrbot_memory_identity_with_adapter(
+            context,
+            record_kind=record_kind,
+            bridge=bridge,
+            runtime=runtime,
+        )
 
-        runtime_self_id = ""
-        lookup = getattr(bridge, "runtime_self_id", None)
-        if callable(lookup) and platform_id and account_id:
-            try:
-                try:
-                    raw_self_id = lookup(platform_id, account_id, scope_kind=scope_kind)
-                except TypeError:
-                    raw_self_id = lookup(platform_id, account_id)
-                runtime_self_id = sanitize_memory_push_id(raw_self_id, limit=120)
-            except Exception:
-                runtime_self_id = ""
-        if not runtime_self_id and platform_id and account_id and getattr(self, "runtime", None) is not None:
-            meta_name_norm = adapter_platform_name.casefold()
-            candidate_kinds = []
-            if scope_kind:
-                candidate_kinds.append(scope_kind)
-            if meta_name_norm not in _SCOPE_DIVERGENT_SELF_ID_PLATFORMS:
-                candidate_kinds.append("")
-            for candidate_kind in candidate_kinds:
-                try:
-                    row = self.runtime.read_one(
-                        "SELECT value FROM runtime_metadata WHERE key = ?",
-                        (_runtime_self_id_storage_key(platform_id, account_id, candidate_kind),),
-                    )
-                    if row is not None:
-                        raw_val = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
-                        if isinstance(raw_val, str):
-                            try:
-                                raw_val = json.loads(raw_val)
-                            except ValueError:
-                                pass
-                        cleaned = _clean_runtime_self_id(raw_val)
-                        if cleaned:
-                            runtime_self_id = cleaned
-                            break
-                except Exception:
-                    runtime_self_id = ""
         persona_id = ""
         for projection in tuple(getattr(bridge, "personas", {}).values()):
             proj_role = getattr(getattr(projection, "role", None), "subject_id", "")
@@ -1574,26 +1382,17 @@ class MultiHostSession:
             if persona_id and persona_id.casefold() not in {"default", "[%none]"}
             else ""
         )
-        user_name = resolve_push_user_name(self.runtime, context, at=self.now())
+        user_name = resolve_push_user_name(runtime, context, at=self.now())
         info = {}
-        concrete_account = (
-            account_id
-            if (
-                account_id
-                and account_id.casefold() != platform_id.casefold()
-                and not account_id.casefold().startswith("bot-")
-                and account_id.casefold() != "staging-bot"
-            )
-            else ""
-        )
-        effective_owner = runtime_self_id or concrete_account or bot_id
-        if effective_owner:
-            info["owner_bot_id"] = effective_owner
-            info["bot_id"] = effective_owner
-        if runtime_self_id:
-            info["runtime_self_id"] = runtime_self_id
-        if bot_id:
-            info["v2_derived_bot_id"] = bot_id
+        if canonical.owner_bot_id:
+            info["owner_bot_id"] = canonical.owner_bot_id
+            info["bot_id"] = canonical.bot_id
+        if canonical.runtime_self_id:
+            info["runtime_self_id"] = canonical.runtime_self_id
+        if canonical.v2_derived_bot_id:
+            info["v2_derived_bot_id"] = canonical.v2_derived_bot_id
+        if canonical.platform_instance_id:
+            info["platform_instance_id"] = canonical.platform_instance_id
         if adapter_platform_name:
             info["adapter_platform_name"] = adapter_platform_name
         if role_id:
@@ -2505,7 +2304,8 @@ class MultiHostSession:
             try:
                 remember_self = getattr(self.bridge, "remember_runtime_self_id", None)
                 if callable(remember_self):
-                    remember_self(
+                    await asyncio.to_thread(
+                        remember_self,
                         event,
                         platform_id=target.platform_id,
                         account_id=target.account_id,
@@ -4366,15 +4166,31 @@ class MultiHostSession:
         return selected if selected in mapped and selected != "[%None]" else None
 
     def _linked_memory_identity(self, context):
-        # Resolve the live adapter, including its account-qualified session check.
-        # The configured adapter ID is not necessarily the native login ID.
+        # Resolve the live adapter, including its account-qualified session check,
+        # and derive canonical owner_bot_id via the shared AstrBot identity SSOT.
         platform = self.bridge.platform(context.scope)
-        if platform.meta().name == "wechat_native":
-            owner = str(getattr(platform, "bot_self_id", "") or "").strip()
-            if not owner or owner == "self":
+        platform_name = _probe_platform_adapter_name(platform) or str(getattr(platform.meta(), "name", "") or "").strip()
+        if platform_name.casefold() == "wechat_native":
+            from companion_v2.capabilities.memory_identity import is_v2_derived_bot_id
+
+            scope_bot_id = str(getattr(context.scope, "bot_id", "") or "").strip()
+            known_derived = (scope_bot_id,) if (scope_bot_id and is_v2_derived_bot_id(scope_bot_id)) else ()
+            owner = _clean_concrete_runtime_self_id(
+                _probe_platform_runtime_self_id(platform, scope_kind="private"),
+                known_derived=known_derived,
+            )
+            if not owner:
                 raise TaskError("account_link_memory_scope_unavailable", "native WeChat login identity is unavailable")
             return {"owner_bot_id": owner, "platform_name": "wechat_native"}
-        return {"owner_bot_id": context.scope.account_id, "platform_name": platform.meta().name}
+        canonical = resolve_astrbot_memory_identity(
+            context,
+            fallback_scope="private",
+            platform_inst=platform,
+            bridge=self.bridge,
+            runtime=getattr(self, "runtime", None),
+        )
+        owner = canonical.owner_bot_id or str(getattr(context.scope, "account_id", "") or "").strip()
+        return {"owner_bot_id": owner, "platform_name": platform_name or canonical.platform}
 
     def _linked_private_available(self, context):
         self.authorize(context)

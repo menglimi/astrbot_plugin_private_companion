@@ -1,9 +1,14 @@
 """Scoped recall and summary requests to explicitly registered memory plugins."""
 
+import asyncio
 from collections.abc import Mapping
 import json
 import logging
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    resolve_astrbot_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
@@ -22,15 +27,76 @@ logger = logging.getLogger(__name__)
 SOURCE_PLUGIN = "astrbot_plugin_private_companion"
 
 
-def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400, turn_intent_bundle=None):
+def _resolve_read_identity(native_context, application, context) -> CanonicalMemoryIdentity:
+    effective_native = native_context or getattr(application, "host_context", None)
+    resolved = None
+    bridge = None
+    memory_push = getattr(application, "memory_push", None)
+    resolver = getattr(memory_push, "_identity_resolver", None)
+    owner = getattr(resolver, "__self__", None) if callable(resolver) else None
+    if owner is not None:
+        bridge = getattr(owner, "bridge", None)
+        canonical_getter = getattr(owner, "_canonical_memory_identity", None)
+        if callable(canonical_getter):
+            try:
+                candidate = canonical_getter(context, native_context=effective_native)
+                if isinstance(candidate, CanonicalMemoryIdentity):
+                    return candidate
+                if isinstance(candidate, Mapping):
+                    resolved = candidate
+            except Exception:
+                resolved = None
+    elif callable(resolver) and getattr(resolver, "__name__", "") != "_memory_push_identity":
+        try:
+            candidate = resolver(context)
+            if isinstance(candidate, (Mapping, CanonicalMemoryIdentity)):
+                resolved = candidate
+        except Exception:
+            resolved = None
+    return resolve_astrbot_memory_identity(
+        context,
+        native_context=effective_native,
+        bridge=bridge,
+        runtime=getattr(application, "runtime", None),
+        resolved=resolved,
+    )
+
+
+def memory_read_request(
+    context,
+    *,
+    purpose,
+    query="",
+    limit=8,
+    max_chars=2400,
+    turn_intent_bundle=None,
+    native_context=None,
+    identity=None,
+    bridge=None,
+    runtime=None,
+):
     if (context.scope.kind is not ScopeKind.PRIVATE
             or context.audience.recipients != (context.actor.subject,)):
         raise TaskError("memory_private_context_required", "external recall requires the original private audience")
     # Use the same serialized identities as the core; native user, bot, account,
     # persona and window identifiers must never be inferred from a query string.
+    canonical = (
+        identity
+        if isinstance(identity, CanonicalMemoryIdentity)
+        else resolve_astrbot_memory_identity(
+            context,
+            native_context=native_context,
+            bridge=bridge,
+            runtime=runtime,
+            resolved=identity if isinstance(identity, Mapping) else None,
+        )
+    )
     payload = {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
                "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
                "context": memory_context_document(context)}
+    identity_block = canonical.read_identity_block()
+    if identity_block:
+        payload["identity"] = identity_block
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if bundle is not None and bundle.is_laya_bundle:
         payload["laya_turn_bundle"] = bundle.memory_bridge_payload()
@@ -74,32 +140,51 @@ async def _read_external_memory(native_context, application, context, *, query="
     if entry is None:
         return None
     try:
-        access = application.memory.writer.access
-        access.check(context)
-        policy = access.policy_for(context)
-        if respect_model_memory_owner and (
-                not policy.automatic_context or not policy.context_items or not policy.context_chars):
+        def _prepare_read():
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            if respect_model_memory_owner and (
+                    not policy.automatic_context or not policy.context_items or not policy.context_chars):
+                return None
+            eff_limit = policy.context_items if limit is None else int(limit)
+            eff_chars = policy.context_chars if max_chars is None else int(max_chars)
+            if eff_limit <= 0 or eff_chars <= 0:
+                return None
+            raw_query = str(query or "")
+            if policy.query_chars <= 0:
+                bounded_query = ""
+            elif respect_model_memory_owner:
+                bounded_query = raw_query[-policy.query_chars:]
+            else:
+                bounded_query = raw_query[:policy.query_chars]
+            read_identity = _resolve_read_identity(native_context, application, context)
+            req = memory_read_request(
+                context,
+                purpose=purpose,
+                query=bounded_query,
+                limit=eff_limit,
+                max_chars=eff_chars,
+                turn_intent_bundle=turn_intent_bundle,
+                identity=read_identity,
+            )
+            req = authorize_memory_request(application, context, registry, entry, req)
+            return req, eff_limit, eff_chars
+
+        prepared = await asyncio.to_thread(_prepare_read)
+        if prepared is None:
             return None
-        effective_limit = policy.context_items if limit is None else int(limit)
-        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
-        if effective_limit <= 0 or effective_chars <= 0:
-            return None
-        raw_query = str(query or "")
-        if policy.query_chars <= 0:
-            bounded_query = ""
-        elif respect_model_memory_owner:
-            bounded_query = raw_query[-policy.query_chars:]
-        else:
-            bounded_query = raw_query[:policy.query_chars]
-        request = memory_read_request(context, purpose=purpose,
-            query=bounded_query,
-            limit=effective_limit, max_chars=effective_chars, turn_intent_bundle=turn_intent_bundle)
-        request = authorize_memory_request(application, context, registry, entry, request)
+        request, effective_limit, effective_chars = prepared
         result = await registry.invoke(entry, "read", request)
-        validate_memory_request(registry, request)
-        access.check(context)
-        policy = access.policy_for(context)
-        if respect_model_memory_owner and not policy.automatic_context:
+
+        def _post_validate() -> bool:
+            validate_memory_request(registry, request)
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            return not (respect_model_memory_owner and not policy.automatic_context)
+
+        if not await asyncio.to_thread(_post_validate):
             return None
         if not isinstance(result, Mapping) or not isinstance(result.get("items"), (list, tuple)):
             raise ValueError("memory reader must return an items list")
@@ -159,18 +244,27 @@ async def _read_memory_owner_fallback(native_context, application, context, *, q
     if reader is None:
         return None
     try:
-        access = application.memory.writer.access
-        access.check(context)
-        policy = access.policy_for(context)
-        effective_limit = policy.context_items if limit is None else int(limit)
-        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
-        if effective_limit <= 0 or effective_chars <= 0:
+        def _prepare_fallback():
+            access = application.memory.writer.access
+            access.check(context)
+            policy = access.policy_for(context)
+            eff_limit = policy.context_items if limit is None else int(limit)
+            eff_chars = policy.context_chars if max_chars is None else int(max_chars)
+            if eff_limit <= 0 or eff_chars <= 0:
+                return None
+            bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
+            read_identity = _resolve_read_identity(native_context, application, context)
+            req = memory_read_request(
+                context, purpose=purpose, query=bounded_query,
+                limit=eff_limit, max_chars=eff_chars,
+                identity=read_identity,
+            )
+            return req, eff_limit, eff_chars
+
+        prepared = await asyncio.to_thread(_prepare_fallback)
+        if prepared is None:
             return None
-        bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
-        request = memory_read_request(
-            context, purpose=purpose, query=bounded_query,
-            limit=effective_limit, max_chars=effective_chars,
-        )
+        request, effective_limit, effective_chars = prepared
         raw = reader(request)
         if hasattr(raw, "__await__"):
             raw = await raw
