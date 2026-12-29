@@ -668,11 +668,6 @@ class CompanionApplication:
         self.diagnostics.register_capability_probe(QZONE_EXTENSION, qzone_capability_probe(self))
         if external is not None:
             external.attach(self.messages)
-            if {"game.tictactoe.move", "game.gomoku.move", "game.pig_dice.roll",
-                    "game.pig_dice.hold", "game.blackjack.create", "game.blackjack.hit",
-                    "game.blackjack.stand", "game.xiangqi.create",
-                    "game.xiangqi.move"} & external.actions:
-                self.memory.attach_game(external, require_running=self.require_running)
         self.tools = LocalRoleTools(self.messages, diagnostics=self.diagnostics, external=external, memory=self.memory,
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
@@ -1707,22 +1702,6 @@ class CompanionApplication:
                 return
             await self._run_in_thread(self.memory.activity.advance_bound, windows)
 
-        def stage_bound_game() -> StagedOffload:
-            if self.memory.game is None:
-                return StagedOffload("skip")
-            windows = tuple(self.state_maintenance.bindings.values())
-            if not self.memory.game.has_due_bindings(windows):
-                return StagedOffload("skip")
-            return StagedOffload("offload", scan=lambda: self.memory.game.advance_bound(windows))
-
-        async def bound_game() -> None:
-            if self.memory.game is None:
-                return
-            windows = tuple(self.state_maintenance.bindings.values())
-            if not self.memory.game.has_due_bindings(windows):
-                return
-            await self._run_in_thread(self.memory.game.advance_bound, windows)
-
         def stage_reflection() -> StagedOffload | None:
             tools = self.messages.tools
             participation = getattr(tools, "group_participation", None) if tools is not None else None
@@ -1839,7 +1818,6 @@ class CompanionApplication:
             TickUnit("state-maintenance", lambda: advance_state_maintenance_async(self.state_maintenance),
                      stage=lambda: stage_state_maintenance(self.state_maintenance)),
             TickUnit("memory-activity", bound_activity, stage=stage_bound_activity),
-            TickUnit("memory-game", bound_game, stage=stage_bound_game),
             TickUnit("calendar-planning", lambda: advance_calendar_planning_async(self.calendar_planning),
                      stage=lambda: stage_calendar_planning(self.calendar_planning)),
             TickUnit("daily-outfit", lambda: advance_daily_outfit_async(self.daily_outfit),

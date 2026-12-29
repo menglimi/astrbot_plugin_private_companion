@@ -6,6 +6,7 @@ provider status and its own execution readiness are deliberately separate.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import inspect
 import logging
 from pathlib import Path
@@ -4502,6 +4503,7 @@ class UnifiedCompanionExtensionAPI:
         from datetime import datetime, timezone
         from companion_v2.role_work.state.continuity import continuity_snapshot
         from companion_v2.role_work.state.snapshot_projection import (
+            read_appearance_hint_projection,
             read_body_clock_projection,
             read_daily_outfit_projection,
             read_last_dream_projection,
@@ -4522,6 +4524,10 @@ class UnifiedCompanionExtensionAPI:
             "role_name": None,
             "ui_theme": None,
             "role_state": None,
+            "mood": None,
+            "mood_axes": None,
+            "mood_summary": None,
+            "appearance_hint": None,
             "timezone_policy": None,
             "active_calendar_item": None,
             "today_calendar_items": [],
@@ -4556,7 +4562,17 @@ class UnifiedCompanionExtensionAPI:
             if runtime is not None
             else {"life_lease": None, "active_episode": None}
         )
-        role_state, _mood = read_role_state_projection(app, runtime, target_ctx, now=observed_at)
+        role_state, mood = read_role_state_projection(app, runtime, target_ctx, now=observed_at)
+        mood_axes = (
+            dict(mood["mood_axes"])
+            if isinstance(mood, Mapping) and isinstance(mood.get("mood_axes"), Mapping)
+            else None
+        )
+        mood_summary = (
+            (mood.get("mood_summary") or None)
+            if isinstance(mood, Mapping) and mood.get("mood_summary")
+            else (role_state.get("mood_summary") if isinstance(role_state, Mapping) else None)
+        )
         active_calendar_item, today_calendar_items = read_today_calendar_projection(
             app,
             runtime,
@@ -4571,6 +4587,12 @@ class UnifiedCompanionExtensionAPI:
             now=observed_at,
         )
         daily_outfit = read_daily_outfit_projection(app, runtime, target_ctx, now=observed_at)
+        appearance_hint = read_appearance_hint_projection(
+            app,
+            runtime,
+            target_ctx,
+            daily_outfit=daily_outfit,
+        )
         body_clock = read_body_clock_projection(app, runtime, target_ctx, now=observed_at)
         last_dream = read_last_dream_projection(app, runtime, target_ctx, now=observed_at)
         timezone_policy = read_timezone_policy_projection(app, runtime, target_ctx)
@@ -4582,6 +4604,8 @@ class UnifiedCompanionExtensionAPI:
             continuity.get("life_lease") is not None
             or continuity.get("active_episode") is not None
             or role_state is not None
+            or mood is not None
+            or appearance_hint is not None
             or active_calendar_item is not None
             or bool(today_calendar_items)
             or weather is not None
@@ -4598,6 +4622,10 @@ class UnifiedCompanionExtensionAPI:
             "role_name": role_name,
             "ui_theme": ui_theme,
             "role_state": role_state,
+            "mood": dict(mood) if isinstance(mood, Mapping) else None,
+            "mood_axes": mood_axes,
+            "mood_summary": mood_summary,
+            "appearance_hint": appearance_hint,
             "timezone_policy": timezone_policy,
             "active_calendar_item": active_calendar_item,
             "today_calendar_items": today_calendar_items,

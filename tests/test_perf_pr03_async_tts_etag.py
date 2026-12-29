@@ -164,7 +164,6 @@ class AsyncTickUnitOffloadTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             "phone-actions",
             "state-maintenance",
             "memory-activity",
-            "memory-game",
             "calendar-planning",
             "daily-outfit",
             "growth-progress",

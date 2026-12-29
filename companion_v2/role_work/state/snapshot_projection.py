@@ -845,6 +845,85 @@ def read_daily_outfit_projection(
     }
 
 
+_SAFE_APPEARANCE_PROFILE_FIELDS = (
+    ("appearance_points", "外貌要点"),
+    ("hair", "发型发色"),
+    ("eyes", "瞳色"),
+    ("clothing", "服饰风格"),
+    ("appearance", "外貌特征"),
+)
+
+
+def read_appearance_hint_projection(
+    application: Any,
+    runtime: Any,
+    context: Any,
+    *,
+    daily_outfit: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Project a redacted, secret-free visual appearance cue string for extensions."""
+    if context is None:
+        return None
+    if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None
+
+    values: dict[str, str] = {}
+    messages = getattr(application, "messages", None) if application is not None else None
+    profile_ctx = getattr(messages, "role_profile_context", None) if messages is not None else None
+    if profile_ctx is not None and callable(getattr(profile_ctx, "capture", None)):
+        try:
+            captured = profile_ctx.capture(context, _observed_now(application))
+            raw_fields = captured.get("fields") if isinstance(captured, Mapping) else None
+            if isinstance(raw_fields, Mapping):
+                for key, _label in _SAFE_APPEARANCE_PROFILE_FIELDS:
+                    cleaned = _clean_text(raw_fields.get(key), limit=120)
+                    if cleaned:
+                        values[key] = cleaned
+        except Exception:
+            values = {}
+
+    if not values and runtime is not None:
+        try:
+            from companion_v2.role_profile.configuration import (
+                GROUP as PROFILE_GROUP,
+                RoleProfileConfigurationOwner,
+                configuration_fields as profile_fields,
+                target_for as profile_target_for,
+            )
+
+            snap = RoleProfileConfigurationOwner(runtime).read(profile_target_for(context), profile_fields())
+            fields_map = getattr(snap, "fields", None)
+            if isinstance(fields_map, Mapping):
+                for key, _label in _SAFE_APPEARANCE_PROFILE_FIELDS:
+                    field_obj = fields_map.get(f"{PROFILE_GROUP}.{key}")
+                    cleaned = _clean_text(getattr(field_obj, "value", None), limit=120)
+                    if cleaned:
+                        values[key] = cleaned
+        except Exception:
+            values = {}
+
+    parts: list[str] = []
+    seen: set[str] = set()
+    for key, label in _SAFE_APPEARANCE_PROFILE_FIELDS:
+        piece = values.get(key)
+        if not piece:
+            continue
+        norm = piece.casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        parts.append(f"{label}：{piece}" if key != "appearance_points" else piece)
+
+    if isinstance(daily_outfit, Mapping):
+        outfit_cue = _clean_text(daily_outfit.get("name") or daily_outfit.get("prompt"), limit=120)
+        if outfit_cue and outfit_cue.casefold() not in seen:
+            parts.append(f"今日穿搭：{outfit_cue}")
+
+    if not parts:
+        return None
+    return "；".join(parts)[:320].strip() or None
+
+
 def read_body_clock_projection(
     application: Any,
     runtime: Any,
