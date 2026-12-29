@@ -1498,7 +1498,7 @@ class AstrBotTextProvider:
                 structured_tool = STRUCTURED_TOOL
             tools = self.tool_set_type(tools=tool_specs) if tool_specs else None
 
-            async def parse(completion, offered):
+            async def parse(completion, *args, **kwargs):
                 # Retain actual usage even if the host parser rejects an empty/filtered result.
                 nonlocal parse_failed, verified_refusal, diagnostics
                 observed.append(completion)
@@ -1519,7 +1519,9 @@ class AstrBotTextProvider:
                     # a native text parser would reject an empty/refused reply.
                     return completion
                 try:
-                    parsed = await self.provider_type._parse_openai_completion(native, completion, offered)
+                    parsed = await self.provider_type._parse_openai_completion(
+                        native, completion, *args, **kwargs
+                    )
                     parsed_text = getattr(parsed, "completion_text", None)
                     diagnostics = replace(diagnostics, parse_state="native_parsed",
                         parsed=ResponseTextSummary.from_text(parsed_text),
@@ -1541,7 +1543,7 @@ class AstrBotTextProvider:
                     # V2 has already materialized and validated exact data URLs. The
                     # host's general image resolver may download, re-encode or log
                     # unresolved locations; none of those are needed for these bytes.
-                    async def keep_original_images(contexts):
+                    async def keep_original_images(contexts, *args, **kwargs):
                         return deepcopy(contexts)
                     native._materialize_context_image_parts = keep_original_images
                 from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens

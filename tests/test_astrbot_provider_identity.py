@@ -533,5 +533,347 @@ class GeminiStructuredJsonMimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, [("application/json", "application/json"), (None, None)])
 
 
+class OpenAIParseForwardingTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _make_envelope(*, with_image: bool = False):
+        import base64
+        import hashlib
+        from datetime import datetime, timezone
+        from companion_v2.conversation.foreground import (
+            BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext,
+        )
+        from companion_v2.conversation.media.models import ImageDescriptor, OWNER as IMAGE_OWNER, PromptImage
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef, SourceRef, SubjectKind, SubjectRef, VersionRef
+        from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, RoleBinding
+        from companion_v2.model_gateway.models import ModelEnvelope
+
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        scope = ScopeRef("inst-1", "onebot", ScopeKind.PRIVATE, "u-1", "bot-1", "acc-1", "c-1", "s-1")
+        principal = AuthenticatedHostPrincipal("inst-1", "host-1", "onebot", "u-1", "bot-1", "acc-1")
+        role = RoleBinding(scope, SubjectRef("inst-1", SubjectKind.BOT, "role-1"), 1)
+        trigger = BackgroundPromptTrigger("req-oai-1", principal, scope, now)
+        images = ()
+        materials = ()
+        if with_image:
+            raw_bytes = b"\x89PNG\r\n\x1a\n"
+            parent_ref = SourceRef("msg-img-1", "conversation.message", scope, VersionRef("lineage-msg", 1), now)
+            img_ref = SourceRef("img-1", IMAGE_OWNER, scope, VersionRef("lineage-img", 1), now)
+            desc = ImageDescriptor(
+                position=0,
+                mime_type="image/png",
+                width=1,
+                height=1,
+                byte_count=len(raw_bytes),
+                content_hash=hashlib.sha256(raw_bytes).hexdigest(),
+            )
+            images = (
+                PromptImage(
+                    source=img_ref,
+                    parent=parent_ref,
+                    descriptor=desc,
+                    data_base64=base64.b64encode(raw_bytes).decode("ascii"),
+                ),
+            )
+            materials = (
+                PromptMaterial("conversation.message", "current_source", "看看这张图", parent_ref),
+                PromptMaterial(IMAGE_OWNER, "image_attachment", "image", img_ref),
+            )
+        req = PromptRequest(
+            event=trigger,
+            role_instruction="role instruction",
+            context=SealedForegroundContext(materials, (), ()),
+            instruction="reply briefly",
+            role_binding=role,
+            output_format="role_state",
+            response_format="text",
+            images=images,
+        )
+        return ModelEnvelope(
+            original=req,
+            task_prompt="task prompt",
+            max_output_tokens=512,
+            configuration_token="cfg-oai-1",
+            before_dispatch=lambda: None,
+        )
+
+    @staticmethod
+    def _fake_openai_completion(text: str = "好的。"):
+        return NS(
+            id="chatcmpl-replay-1",
+            choices=[
+                NS(
+                    index=0,
+                    finish_reason="stop",
+                    message=NS(content=text, refusal=None, tool_calls=None),
+                )
+            ],
+            usage=NS(prompt_tokens=120, completion_tokens=18, total_tokens=138),
+        )
+
+    async def test_openai_streaming_parse_forwards_replay_origin_and_future_kwargs(self):
+        forwarded_calls: list[tuple[tuple, dict]] = []
+        payload_text = '{"ok": true}'
+        final_completion = self._fake_openai_completion(payload_text)
+
+        class _FakeAsyncStream:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.closed = False
+
+            def __aiter__(self):
+                async def _gen():
+                    for item in self._chunks:
+                        yield item
+                return _gen()
+
+            async def close(self):
+                self.closed = True
+
+        class _FakeClient:
+            max_retries = 0
+
+            def __init__(self):
+                self.chat = NS(completions=NS(create=self._create))
+
+            def with_options(self, **_kwargs):
+                return self
+
+            async def _create(self, **kwargs):
+                return _FakeAsyncStream([
+                    NS(
+                        id="chatcmpl-replay-1",
+                        choices=[NS(index=0, delta=NS(content=payload_text, tool_calls=None, refusal=None, reasoning_content=None), finish_reason=None)],
+                        usage=None,
+                    ),
+                    NS(
+                        id="chatcmpl-replay-1",
+                        choices=[NS(index=0, delta=NS(content="", tool_calls=None, refusal=None, reasoning_content=None), finish_reason="stop")],
+                        usage=NS(prompt_tokens=120, completion_tokens=18, total_tokens=138),
+                    ),
+                ])
+
+        class _AstrBot4305OpenAIProvider(StubProvider):
+            def __init__(self):
+                super().__init__()
+                self.provider_config = {
+                    "id": "oai-stream",
+                    "type": "openai_chat_completion",
+                    "model": "gpt-4o-mini",
+                    "key": ["sk-test"],
+                }
+                self.client = _FakeClient()
+
+            async def _prepare_chat_payload(self, *, prompt=None, contexts=None, model=None):
+                return {"model": model or "gpt-4o-mini", "messages": list(contexts or [])}, []
+
+            async def _query_stream(self, payload, tools, *, request_max_retries=None):
+                stream = await self.client.chat.completions.create(stream=True, **payload)
+                async for _chunk in stream:
+                    pass
+                # Matches AstrBot v4.30.5+ (#12121) openai_source.py:1672 call site.
+                yield await self._parse_openai_completion(
+                    final_completion,
+                    tools,
+                    replay_origin="v1:abc123def456",
+                    future_trace_id="trace-99",
+                )
+
+            async def _parse_openai_completion(self, completion, offered, *args, **kwargs):
+                forwarded_calls.append(((completion, offered, *args), dict(kwargs)))
+                return NS(
+                    role="assistant",
+                    id=completion.id,
+                    completion_text=completion.choices[0].message.content,
+                    tools_call_name=[],
+                    tools_call_args=[],
+                    tools_call_ids=[],
+                    raw_completion=completion,
+                    is_chunk=False,
+                )
+
+        async def _verify_role(*_args, **_kwargs):
+            return None
+
+        native = _AstrBot4305OpenAIProvider()
+        provider = AstrBotTextProvider(
+            StubContext(native),
+            bridge=NS(verify_role=_verify_role),
+            binding=ProviderBinding("model.text", "oai-stream", "4.30.5", "generation-1"),
+            provider_id="oai-stream",
+            version="4.30.5",
+            provider_type=(_AstrBot4305OpenAIProvider,),
+            function_tool_type=lambda **kw: NS(**kw),
+            tool_set_type=lambda tools: NS(tools=tools),
+            tariff=UsageTariff(3, 1, 9),
+            maximum_output_tokens=2048,
+            streaming=True,
+        )
+
+        result = await provider.generate(self._make_envelope())
+        self.assertEqual(result.status, "generated")
+        self.assertEqual(result.draft.text, payload_text)
+        self.assertEqual(len(forwarded_calls), 1)
+        pos_args, kw_args = forwarded_calls[0]
+        self.assertIs(pos_args[0], final_completion)
+        self.assertEqual(kw_args, {"replay_origin": "v1:abc123def456", "future_trace_id": "trace-99"})
+
+    async def test_openai_non_streaming_parse_forwards_replay_origin_positional_and_kw_tools(self):
+        forwarded_calls: list[tuple[tuple, dict]] = []
+        payload_text = '{"ok": true}'
+        final_completion = self._fake_openai_completion(payload_text)
+
+        class _FakeClient:
+            max_retries = 0
+
+            def with_options(self, **_kwargs):
+                return self
+
+        class _AstrBot4305NonStreamProvider(StubProvider):
+            def __init__(self, call_style: str):
+                super().__init__()
+                self._call_style = call_style
+                self.provider_config = {
+                    "id": "oai-nonstream",
+                    "type": "openai_chat_completion",
+                    "model": "gpt-4o-mini",
+                    "key": ["sk-test"],
+                }
+                self.client = _FakeClient()
+
+            async def _prepare_chat_payload(self, *, prompt=None, contexts=None, model=None):
+                return {"model": model or "gpt-4o-mini", "messages": list(contexts or [])}, []
+
+            async def _query(self, payload, tools, *, request_max_retries=None):
+                if self._call_style == "kw_tools":
+                    return await self._parse_openai_completion(
+                        final_completion,
+                        tools=tools,
+                        replay_origin="v1:kw-origin",
+                        future_flag=True,
+                    )
+                return await self._parse_openai_completion(
+                    final_completion,
+                    tools,
+                    "extra-positional",
+                    replay_origin="v1:pos-origin",
+                    future_flag=True,
+                )
+
+            async def _parse_openai_completion(self, completion, *args, **kwargs):
+                forwarded_calls.append(((completion, *args), dict(kwargs)))
+                return NS(
+                    role="assistant",
+                    id=completion.id,
+                    completion_text=completion.choices[0].message.content,
+                    tools_call_name=[],
+                    tools_call_args=[],
+                    tools_call_ids=[],
+                    raw_completion=completion,
+                    is_chunk=False,
+                )
+
+        async def _verify_role(*_args, **_kwargs):
+            return None
+
+        for style, expected_extra_pos, expected_kw in (
+            ("pos_extra", ("extra-positional",), {"replay_origin": "v1:pos-origin", "future_flag": True}),
+            ("kw_tools", (), {"tools": None, "replay_origin": "v1:kw-origin", "future_flag": True}),
+        ):
+            with self.subTest(style=style):
+                forwarded_calls.clear()
+                native = _AstrBot4305NonStreamProvider(style)
+                provider = AstrBotTextProvider(
+                    StubContext(native),
+                    bridge=NS(verify_role=_verify_role),
+                    binding=ProviderBinding("model.text", "oai-nonstream", "4.30.5", "generation-1"),
+                    provider_id="oai-nonstream",
+                    version="4.30.5",
+                    provider_type=(_AstrBot4305NonStreamProvider,),
+                    function_tool_type=lambda **kw: NS(**kw),
+                    tool_set_type=lambda tools: NS(tools=tools),
+                    tariff=UsageTariff(3, 1, 9),
+                    maximum_output_tokens=2048,
+                    streaming=False,
+                )
+                result = await provider.generate(self._make_envelope())
+                self.assertEqual(result.status, "generated")
+                self.assertEqual(result.draft.text, payload_text)
+                self.assertEqual(len(forwarded_calls), 1)
+                pos_args, kw_args = forwarded_calls[0]
+                self.assertIs(pos_args[0], final_completion)
+                if expected_extra_pos:
+                    self.assertEqual(pos_args[2:], expected_extra_pos)
+                else:
+                    self.assertEqual(len(pos_args), 1)
+                self.assertEqual(kw_args, expected_kw)
+
+    async def test_openai_keep_original_images_wrapper_accepts_future_host_kwargs(self):
+        final_completion = self._fake_openai_completion('{"ok": true}')
+        materialize_result: list[list] = []
+
+        class _FakeClient:
+            max_retries = 0
+
+            def with_options(self, **_kwargs):
+                return self
+
+        class _ImageOpenAIProvider(StubProvider):
+            def __init__(self):
+                super().__init__()
+                self.provider_config = {
+                    "id": "oai-img",
+                    "type": "openai_chat_completion",
+                    "model": "gpt-4o-mini",
+                    "key": ["sk-test"],
+                }
+                self.client = _FakeClient()
+
+            async def _materialize_context_image_parts(self, contexts, *_args, **_kwargs):
+                raise AssertionError("host image materializer should be bypassed by keep_original_images")
+
+            async def _prepare_chat_payload(self, *, prompt=None, contexts=None, model=None):
+                materialized = await self._materialize_context_image_parts(
+                    contexts, "extra-arg", replay_origin="v1:img", future_flag=True,
+                )
+                materialize_result.append(materialized)
+                return {"model": model or "gpt-4o-mini", "messages": materialized}, []
+
+            async def _query(self, payload, tools, *, request_max_retries=None):
+                return await self._parse_openai_completion(final_completion, tools, replay_origin="v1:img")
+
+            async def _parse_openai_completion(self, completion, offered, *, replay_origin=None):
+                return NS(
+                    role="assistant",
+                    id=completion.id,
+                    completion_text=completion.choices[0].message.content,
+                    tools_call_name=[],
+                    tools_call_args=[],
+                    tools_call_ids=[],
+                    raw_completion=completion,
+                    is_chunk=False,
+                )
+
+        async def _verify_role(*_args, **_kwargs):
+            return None
+
+        native = _ImageOpenAIProvider()
+        provider = AstrBotTextProvider(
+            StubContext(native),
+            bridge=NS(verify_role=_verify_role),
+            binding=ProviderBinding("model.text", "oai-img", "4.30.5", "generation-1"),
+            provider_id="oai-img",
+            version="4.30.5",
+            provider_type=(_ImageOpenAIProvider,),
+            function_tool_type=lambda **kw: NS(**kw),
+            tool_set_type=lambda tools: NS(tools=tools),
+            tariff=UsageTariff(3, 1, 9),
+            maximum_output_tokens=2048,
+            streaming=False,
+        )
+        result = await provider.generate(self._make_envelope(with_image=True))
+        self.assertEqual(result.status, "generated")
+        self.assertEqual(len(materialize_result), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

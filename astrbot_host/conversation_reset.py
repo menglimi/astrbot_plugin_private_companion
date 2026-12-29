@@ -42,18 +42,18 @@ def install_native_reset_marker(native_context):
     originals = {binding: getattr(*binding) for binding in bindings}
 
     @wraps(original_clear)
-    async def clear(context, umo, agent_runner_type):
-        await original_clear(context, umo, agent_runner_type)
+    async def clear(context, umo, agent_runner_type, *args, **kwargs):
+        await original_clear(context, umo, agent_runner_type, *args, **kwargs)
         event = active.get()
         if event is not None and context is native_context and event.unified_msg_origin == umo:
             event.set_extra(SUCCESS_MARKER, True)
 
     def decorate(original):
         @wraps(original)
-        async def command(instance, event):
+        async def command(instance, event, *args, **kwargs):
             token = active.set(event if instance.context is native_context else None)
             try:
-                return await original(instance, event)
+                return await original(instance, event, *args, **kwargs)
             finally:
                 active.reset(token)
         return command
