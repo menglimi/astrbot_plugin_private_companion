@@ -50,12 +50,11 @@ AUTH_FAILURE_CODES = frozenset({"-3000", "-3001", "-4009"})
 _REDACT_FIELDS = "|".join(re.escape(name) for name in dict.fromkeys(
     (*COOKIE_KEY_HINTS, *FIELD_ALIASES, "csrf_token", "cookies", "cookie")
 ))
-_REDACT_FIELD_RE = re.compile(_REDACT_FIELDS, re.I)
 _REDACT_PAIR_RE = re.compile(
-    rf"""(?i)\b({_REDACT_FIELDS})\s*=\s*(?:"(?:[^"\\]|\\.)*(?:"|\Z)|'(?:[^'\\]|\\.)*(?:'|\Z)|[^\s;,"']+)"""
+    rf"""(?i)\b(?P<key>{_REDACT_FIELDS})\s*=\s*(?P<value>"(?:[^"\\]|\\.)*(?:"|\Z)|'(?:[^'\\]|\\.)*(?:'|\Z)|[^\s;,"'&]+)"""
 )
 _REDACT_JSON_RE = re.compile(
-    rf"""(?i)(["'])({_REDACT_FIELDS})\1\s*:\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[0-9]+)"""
+    rf"""(?i)(["'])({_REDACT_FIELDS})\1\s*:\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?[0-9]+)"""
 )
 MAX_FEED_TEXT = 400
 MAX_COMMENT_CHARS = 120
@@ -303,39 +302,37 @@ def _bounded_diagnostic_json(value, limit):
     return encode(brief)
 
 
+def _redact_qzone_pair(match: re.Match[str]) -> str:
+    raw = match.group("value")
+    if len(raw) >= 2 and raw[0] in ('"', "'") and raw[-1] == raw[0]:
+        return f"{match.group('key')}={raw[0]}***{raw[0]}"
+    return f"{match.group('key')}=***"
+
+
 def redact_secret_text(text, *, limit=160) -> str:
-    """Return one bounded single-line string with cookie/key/g_tk tokens redacted."""
-    from companion_v2.sources.privacy import SECRET_FIELD_SUFFIX, redact_secret_text as redact
+    """Return one bounded single-line string with cookie/key/g_tk and generic secrets redacted."""
+    from companion_v2.sources.privacy import _redact_plain_secret_text, redact_structured_secret_text
 
-    def clean_string(value):
-        cleaned = _REDACT_PAIR_RE.sub(r"\1=***", value)
-        return redact(_REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned))
+    def _leaf(segment: str) -> str:
+        cleaned = _REDACT_PAIR_RE.sub(_redact_qzone_pair, segment)
+        cleaned = _REDACT_JSON_RE.sub(r"\1\2\1: \1***\1", cleaned)
+        return _redact_plain_secret_text(cleaned, placeholder="***", preserve_quotes=True)
 
-    def sensitive(name):
-        return isinstance(name, str) and (
-            _REDACT_FIELD_RE.fullmatch(name.strip()) or SECRET_FIELD_SUFFIX.search(name.strip())
-        )
-
-    def clean_json(value):
-        if isinstance(value, dict):
-            hide_value = sensitive(value.get("name"))
-            return {
-                clean_string(key): "***" if sensitive(key) or (key == "value" and hide_value)
-                else clean_json(item)
-                for key, item in value.items()
-            }
-        if isinstance(value, list):
-            return [clean_json(item) for item in value]
-        return clean_string(value) if isinstance(value, str) else value
-
-    raw = str(text or "").strip()
-    if raw.startswith(("{", "[")):
+    cleaned = redact_structured_secret_text(
+        str(text or ""),
+        placeholder="***",
+        leaf_redactor=_leaf,
+    )
+    cleaned = cleaned.strip()
+    if cleaned.startswith(("{", "[")):
         try:
-            # Redact decoded values so quotes, escapes and Bearer strings cannot consume JSON syntax.
-            return _bounded_diagnostic_json(clean_json(json.loads(raw)), limit)
+            parsed = json.loads(cleaned)
+            if len(cleaned) <= limit and "\n" not in cleaned and "\r" not in cleaned:
+                return cleaned
+            return _bounded_diagnostic_json(parsed, limit)
         except (ValueError, RecursionError):
             pass
-    return clean_string(raw)[:limit]
+    return " ".join(cleaned.split())[:limit]
 
 
 def looks_like_auth_failure(*messages):
