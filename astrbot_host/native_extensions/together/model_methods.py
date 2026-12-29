@@ -1,6 +1,7 @@
 """V2 together model services."""
 from __future__ import annotations
 
+from companion_v2.adapters.astrbot.anthropic_compat import anthropic_parameters, is_anthropic_provider
 from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter, strip_tool_call_protocol
 
 from .common import *
@@ -25,12 +26,13 @@ ROOM_MEMORY_TOOL_HINT = (
 )
 
 
-def _build_room_tool_set(include_memory, extensions):
+def _build_room_tool_set(include_memory, extensions, provider=None):
     """Expose schemas only. Dispatch stays on the verified room turn."""
     try:
         from astrbot.core.agent.tool import FunctionTool, ToolSet
     except Exception:
         return None
+    anthropic = is_anthropic_provider(provider)
 
     class _TogetherPrivateMemoryRecallTool(FunctionTool):
         def __init__(self) -> None:
@@ -55,8 +57,11 @@ def _build_room_tool_set(include_memory, extensions):
 
     tools = [_TogetherPrivateMemoryRecallTool()] if include_memory else []
     for tool in extensions.values():
+        parameters = json.loads(tool.parameters_json)
+        if anthropic:
+            parameters = anthropic_parameters(parameters, index=len(tools), name=tool.name)
         tools.append(FunctionTool(
-            name=tool.name, description=tool.description, parameters=json.loads(tool.parameters_json),
+            name=tool.name, description=tool.description, parameters=parameters,
         ))
     return ToolSet(tools=tools)
 
@@ -821,7 +826,7 @@ class TogetherModelMethods:
         include_memory: bool,
         extension_turn: RoomToolTurn,
     ) -> str | None:
-        tool_set = _build_room_tool_set(include_memory, extension_turn.tools)
+        tool_set = _build_room_tool_set(include_memory, extension_turn.tools, provider=provider)
         if tool_set is None:
             return None
         tool_results: list[Any] = []

@@ -734,9 +734,11 @@ window.CompanionSetup = (() => {
         context,
       });
     }
-    const connected = info.state === "connected" || info.state === "external_other";
+    const connected = info.state === "connected" || info.state === "external_other" || info.state === "third_party_unmanaged";
     const summary = connected
-      ? `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`
+      ? (info.state === "third_party_unmanaged"
+        ? `已检测到第三方记忆插件〈${info.external_name || "第三方记忆插件"}〉接管，长期记忆由它提供。`
+        : `长期记忆搭档「${info.display_name || "我会牢牢记住你"}」已连接。`)
       : "当前仅启用本插件轻量内置记忆，长期记忆与深度回忆不完整，强烈建议安装配合插件「我会牢牢记住你」。";
     return `<section class="mc-hint-card ${connected ? "is-ok" : "is-warn"}" data-mc-hint-card data-mc-hint-state="${escape(info.state || "missing")}"><div class="mc-hint-head"><strong class="mc-hint-title">${connected ? "长期记忆搭档已就绪" : "当前仅启用轻量内置记忆"}</strong></div><p class="mc-hint-body">${escape(summary)}</p></section>`;
   }
@@ -1287,7 +1289,7 @@ window.CompanionSetup = (() => {
       <button type="button" class="button small" data-setup-open-block="${escape(item.id)}">展开设置</button>
     </li>`).join("");
     const mcInfo = memoryCompanionStatus();
-    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled"].includes(mcInfo.state)
+    const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled", "third_party_unmanaged"].includes(mcInfo.state)
       ? memoryCompanionCardMarkup("setup-ready")
       : "";
     const accepting = Boolean(state?.host?.accepting);
@@ -1571,19 +1573,31 @@ window.CompanionSetup = (() => {
     } finally { clearTimeout(timer); }
   }
 
-  async function saveProfileDraft() {
+  async function saveProfileDraft({ifChanged = false} = {}) {
+    const activeGeneration = mountGeneration;
+    if (ifChanged && (!profileDraft || !profileSelected.size)) return;
     if (profileState?.read_only) throw new Error("本地档案只读，请在 Bot 上线后重新读取再保存。");
     const target = currentStep() === "relationships" ? "relationship_profile" : "role_profile";
     const current = profileState?.[target];
     if (!current?.edit_token || profileDraftTarget !== target || !profileDraft?.fields) throw new Error("当前草稿或配置版本已变化，请重新读取后生成。");
     const changes = {};
+    const overwriteHint = "所选字段已有内容；打开“覆盖已有字段”后再保存。";
     for (const name of profileSelected) {
-      const value = profileFieldDrafts[name] ?? profileDraft.fields[name] ?? "";
-      if (!String(value).trim()) continue;
-      if (!profileOverwrite && String(current.settings?.[name] || "").trim()) continue;
+      const generated = profileDraft.fields[name] ?? "";
+      const value = profileFieldDrafts[name] ?? generated;
+      const saved = String(current.settings?.[name] ?? "");
+      if (!String(value).trim() || (ifChanged && saved === String(value))) continue;
+      if (!profileOverwrite && saved.trim()) {
+        // 完成步骤时，手动改过的字段需明确确认覆盖。
+        if (ifChanged && value !== generated) throw new Error(overwriteHint);
+        continue;
+      }
       changes[name] = value;
     }
-    if (!Object.keys(changes).length) throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : "所选字段已有内容；打开“覆盖已有字段”后再保存。");
+    if (!Object.keys(changes).length) {
+      if (ifChanged) return;
+      throw new Error(profileOverwrite ? "先选择至少一个有内容的字段。" : overwriteHint);
+    }
     const post = token => api("POST", "/profile/save", {target, operation_key: operationKey("setup-profile"),
       edit_token: token, changes});
     try {
@@ -1595,10 +1609,17 @@ window.CompanionSetup = (() => {
       if (!["supervisor_fenced", "supervisor_generation_conflict"].includes(error?.code)) throw error;
       const refreshed = await api("GET", "/profile", undefined, {bypassCache: true})
         .then(value => value?.[target]).catch(() => null);
+      if (mountGeneration !== activeGeneration) return;
       if (!refreshed?.edit_token) throw error;
+      if (Object.keys(changes).some(name => (refreshed.settings?.[name] ?? "") !== (current.settings?.[name] ?? ""))) {
+        throw error;
+      }
       await post(refreshed.edit_token);
     }
-    profileState = await api("GET", "/profile");
+    if (mountGeneration !== activeGeneration) return;
+    const latest = await api("GET", "/profile");
+    if (mountGeneration !== activeGeneration) return;
+    profileState = latest;
     profileSelected = new Set();
     notice = `已保存 ${Object.keys(changes).length} 项${target === "role_profile" ? "角色设定" : "熟人卡资料"}。`;
   }
@@ -1912,6 +1933,10 @@ window.CompanionSetup = (() => {
             notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
             return;
           }
+        }
+        if (action === "complete-step" && ["knowledge", "relationships"].includes(step)) {
+          await saveProfileDraft({ifChanged: true});
+          if (mountGeneration !== activeGeneration || currentStep() !== step) return;
         }
         if (action === "complete-step" && STEP_EDITORS[step]) {
           if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");

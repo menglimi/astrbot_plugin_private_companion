@@ -52,9 +52,11 @@ STATES = ("active", "historical", "unavailable")
 _SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
-def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int):
+def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int,
+                    max_edge: int | None = None, max_pixels: int | None = None):
     """Keep originals that fit the destination, otherwise make a bounded static cover."""
-    if len(raw) <= max_bytes:
+    if (len(raw) <= max_bytes and (max_edge is None or max(width, height) <= max_edge)
+            and (max_pixels is None or width * height <= max_pixels)):
         return raw, mime_type, width, height
     try:
         from PIL import Image, ImageOps
@@ -62,7 +64,10 @@ def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_
         with Image.open(BytesIO(raw)) as opened:
             image = ImageOps.exif_transpose(opened)
             resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            image.thumbnail((COVER_JSON_MAX_EDGE, COVER_JSON_MAX_EDGE), resample)
+            edge = min(COVER_JSON_MAX_EDGE, max_edge or COVER_JSON_MAX_EDGE)
+            if max_pixels is not None:
+                edge = min(edge, int(max_pixels ** 0.5))
+            image.thumbnail((edge, edge), resample)
             resized_w, resized_h = image.size
             for fmt, target_mime in (("WEBP", "image/webp"), ("JPEG", "image/jpeg")):
                 out = BytesIO()

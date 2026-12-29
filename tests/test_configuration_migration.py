@@ -319,6 +319,12 @@ class RuleTableTests(unittest.TestCase):
         rules = plugin_configuration_rules()
         schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
 
+        defaults = {
+            f"{section}.{name}": field["default"]
+            for section, group in schema.items() if group.get("type") == "object"
+            for name, field in group.get("items", {}).items() if "default" in field
+        }
+        self.assertEqual(plugin_configuration_defaults(), defaults)
         self.assertEqual(len(rules), 48)
         for rule in rules:
             section, _, name = rule["target"].partition(".")

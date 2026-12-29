@@ -1236,6 +1236,13 @@ class SoulPresetsAndHardenedWebAPITests(ContactFixture, unittest.IsolatedAsyncio
 
             root_ctrl.context = SimpleNamespace(get_using_provider=lambda: _FakeProvider())
             root_ctrl.persona_text_for = lambda _ctx: "你是魔法学院的精灵学徒，嘴硬心软又爱黏人。"
+            for option in ("force", "use_llm"):
+                for invalid in ("false", 1, None):
+                    body = {option: invalid, "edit_token": next_tok}
+                    with patch("astrbot_host.soul_api.request", _FakeReq(body)):
+                        rejected = await scoped_api.refresh_profile()
+                    self.assertEqual(rejected["message"], "soul_profile_refresh_invalid")
+            self.assertEqual(llm_prompts, [])
             with patch("astrbot_host.soul_api.request", _FakeReq({"force": False, "edit_token": next_tok})):
                 ref_llm = await scoped_api.refresh_profile()
             self.assertEqual(ref_llm["status"], "ok")

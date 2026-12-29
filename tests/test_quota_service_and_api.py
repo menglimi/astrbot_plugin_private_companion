@@ -418,6 +418,14 @@ class QuotaWebApiIntegrationTests(unittest.TestCase):
                     self.assertNotIn("secret-ds-provider-key-999", dash_json)
                     self.assertNotIn("secret-or-provider-key-888", dash_json)
 
+                    for method, option in (("detect", "allow_http"), ("exchange_token", "allow_http"), ("refresh", "force")):
+                        for value in ("false", 0, None):
+                            with self.subTest(method=method, value=value):
+                                with patch("astrbot_host.quota_api.request", _FakeRequest(body={option: value})):
+                                    result = await getattr(api._quota_api, method)()
+                                self.assertEqual(result["message"], "quota_request_invalid")
+                                self.assertIn(option, result["reason"])
+
                     # 2. POST /quota/detect
                     with patch("astrbot_host.quota_api.request", _FakeRequest(body={"base_url": "https://relay.example.test/v1"})):
                         res_det = await api._quota_api.detect()

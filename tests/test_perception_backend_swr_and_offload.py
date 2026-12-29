@@ -57,6 +57,23 @@ class WeatherSwrAndAlertGatingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alert.refresh_minutes, ALERT_CACHE_MINUTES)
         self.assertEqual(ALERT_CACHE_MINUTES, 15)
 
+    async def test_alert_cache_expires_at_the_observation_limit(self):
+        from astrbot_host.qweather_alerts import QWeatherAlertPort
+        from companion_v2.proactive.weather_alerts import MAX_OBSERVATION_AGE
+        from unittest.mock import AsyncMock, patch
+
+        port = NS(provider=QWeatherAlertPort.provider, fetch=AsyncMock(side_effect=["first", "fresh"]))
+        with patch("astrbot_host.weather_settings.configured_qweather_alert_port", return_value=port):
+            _, alert = configured_weather_ports({"weather": {"provider": "open-meteo"}})
+        self.assertEqual(alert.provider, "qweather")
+        now = 0
+        alert.clock = lambda: now
+        self.assertEqual(await alert.fetch("city"), "first")
+        now = MAX_OBSERVATION_AGE.total_seconds() - 1
+        self.assertEqual(await alert.fetch("city"), "first")
+        now += 1
+        self.assertEqual(await alert.fetch("city"), "fresh")
+
     async def test_cached_weather_port_peek_swr_returns_stale_immediately_and_kicks_single_flight(self):
         calls = 0
         release = asyncio.Event()

@@ -89,6 +89,13 @@ class FakeSettings:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_diagnostics_redact_before_truncation(self):
+        value = "sk-" + "demo-" + "a" * 150
+        safe = P.redact_secret_text(f"api_key={value}", limit=24)
+        self.assertLessEqual(len(safe), 24)
+        self.assertNotIn("sk-demo-", safe)
+        self.assertIn("api_key=", safe)
+
     def test_cookie_shapes_and_signing(self):
         for raw in (COOKIE, {"cookies": COOKIE}, [{"name": "uin", "value": "o123456789"}, {"name": "p_skey", "value": "SECRET"}]):
             fields = P.parse_cookie_text(raw)

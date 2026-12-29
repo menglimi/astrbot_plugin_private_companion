@@ -1040,7 +1040,10 @@ class PageWebAPI:
                                  **{name + "_api": role.get(name + "_api") for name in
                                     ("memory", "state", "life", "relationships", "growth", "reply", "model",
                                      "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
-                                     "qzone_extension", "image_material", "soul")}}
+                                     "qzone_extension", "image_material", "soul")},
+                                 **({"config_api_borrowed": bool(role.get("config_api_borrowed")),
+                                     "role_config_api": role.get("role_config_api")}
+                                    if raw_targets is not None else {})}
                                  for role in target["roles"]]} for target in targets]
                 _attach_expression_groups(runtime, settings_snapshot, public)
                 return operator, GroupRemarks(runtime).apply(public), raw_targets

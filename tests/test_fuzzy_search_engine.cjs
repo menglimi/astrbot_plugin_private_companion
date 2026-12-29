@@ -37,6 +37,12 @@ function loadEngineWindow() {
   return win;
 }
 
+test("registry exposes canonical paths for search and settings navigation", () => {
+  const registry = loadEngineWindow().CompanionSearchRegistry;
+  assert.equal(registry.canonicalSettingPath({group: "life", field: "diary_enabled"}), "role.life.diary_enabled");
+  assert.equal(registry.canonicalSettingPath({group: "forward_intake", field: "max_forwards"}), "runtime.forward_max_forwards");
+});
+
 function makeFakeElement(attrs = {}) {
   const listeners = new Map();
   const el = {

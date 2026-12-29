@@ -1607,11 +1607,11 @@ class LiveActivityMethods:
                 async with lock:
                     changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
                     if changed:
-                        self._save_private_companion(plugin)
+                        self._save_private_companion(plugin, persist_immediately=True)
             else:
                 changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
                 if changed:
-                    self._save_private_companion(plugin)
+                    self._save_private_companion(plugin, persist_immediately=True)
         except Exception as e:
             logger.debug(f'[B站直播] 写入 V2 直播小结失败: {e}')
             setattr(self, flag_name, False)
@@ -1682,8 +1682,12 @@ class LiveActivityMethods:
         today = time.strftime('%Y-%m-%d', time.localtime())
         return f'{suffix}-{today}' if suffix else today
 
-    def _save_private_companion(self, plugin: Any) -> None:
-        saver = getattr(getattr(self, '_live_state_store', None), 'save', None)
+    def _save_private_companion(self, plugin: Any, *, persist_immediately: bool = False) -> None:
+        store = getattr(self, '_live_state_store', None)
+        saver = getattr(store, 'save', None)
+        if persist_immediately and callable(saver):
+            saver(force=True)
+            return
         if not callable(saver):
             saver = getattr(plugin, '_save_data_sync', None)
         if callable(saver):

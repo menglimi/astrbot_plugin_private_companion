@@ -14,6 +14,8 @@ from .qweather_location import resolve_qweather_location
 
 
 class QWeatherAlertPort:
+    provider = "qweather"
+
     def __init__(self, credentials, *, now=None):
         self._credentials = credentials
         self._now = now or (lambda: datetime.now(timezone.utc))

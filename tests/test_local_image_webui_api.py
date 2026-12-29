@@ -28,6 +28,14 @@ from tests import test_astrbot_staging_host as support
 
 
 class LocalProbeServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_url_is_omitted_from_local_probe_diagnostics(self):
+        url = "http://example:private-value@localhost:8188"
+        for probe in (probe_comfyui, probe_sd_webui):
+            result = await probe(url)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["base_url"], "")
+            self.assertNotIn("private-value", json.dumps(result))
+
     async def test_probe_comfyui_returns_vram_queue_models_and_missing_nodes_without_full_object_info(self):
         full_hits = 0
         free_hits = 0

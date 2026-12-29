@@ -2772,6 +2772,9 @@ def install_core_reply_wire_projection(
     if callable(sanitizer):
         had_local = "_sanitize_contexts_for_provider" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_sanitize_contexts_for_provider")
+        resolver = getattr(runner, "_func_tool_for_provider", None)
+        had_tool_local = "_func_tool_for_provider" in getattr(runner, "__dict__", {})
+        old_tool_local = getattr(runner, "__dict__", {}).get("_func_tool_for_provider")
 
         def projected_sanitize(contexts, *args, **kwargs):
             projected, stats = project_wire_messages(
@@ -2793,7 +2796,25 @@ def install_core_reply_wire_projection(
             _record_projection_stats(event, stats)
             return sanitizer(projected, *args, **kwargs)
 
+        def projected_func_tool_for_anthropic(*args, **kwargs):
+            # Older hosts send ``_func_tool_for_provider()`` without a payload;
+            # only an Anthropic attempt needs detached tool copies.
+            func_tool = resolver(*args, **kwargs)
+            if func_tool is None:
+                return None
+            return _project_anthropic_tools(
+                {"func_tool": func_tool}, _projection_provider(runner, kwargs.get("provider")),
+            )["func_tool"]
+
         setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
+        tool_wrapper = None
+        if callable(resolver):
+            try:
+                setattr(runner, "_func_tool_for_provider", projected_func_tool_for_anthropic)
+            except (AttributeError, TypeError):
+                pass  # A read-only resolver can still use the context sanitizer.
+            else:
+                tool_wrapper = projected_func_tool_for_anthropic
         state = {
             "runner": runner,
             "run_context": run_context,
@@ -2801,6 +2822,10 @@ def install_core_reply_wire_projection(
             "had_local": had_local,
             "old_local": old_local,
             "wrapper": projected_sanitize,
+            "tool_method": "_func_tool_for_provider" if tool_wrapper is not None else None,
+            "had_tool_local": had_tool_local,
+            "old_tool_local": old_tool_local,
+            "tool_wrapper": tool_wrapper,
             "invocations": 0,
             "changed_invocations": 0,
             "last_stats": WireProjectionStats(),
@@ -2829,12 +2854,15 @@ def restore_core_reply_wire_projection(event: Any, run_context: Any = None) -> N
     if run_context is not None and state.get("run_context") is not run_context:
         return
     runner = state.get("runner")
-    method = state.get("method")
-    wrapper = state.get("wrapper")
-    if runner is not None and isinstance(method, str) and getattr(runner, method, None) is wrapper:
+    for method, wrapper, had_local, old_local in (
+        (state.get("method"), state.get("wrapper"), state.get("had_local"), state.get("old_local")),
+        (state.get("tool_method"), state.get("tool_wrapper"), state.get("had_tool_local"), state.get("old_tool_local")),
+    ):
+        if runner is None or not isinstance(method, str) or getattr(runner, method, None) is not wrapper:
+            continue
         try:
-            if state.get("had_local"):
-                setattr(runner, method, state.get("old_local"))
+            if had_local:
+                setattr(runner, method, old_local)
             else:
                 delattr(runner, method)
         except Exception:

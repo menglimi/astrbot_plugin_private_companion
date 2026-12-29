@@ -53,6 +53,13 @@ PRIVATE_REPLY_FIELDS = frozenset((
     "voice_qq_voice_normalize",
     "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds",
     "voice_stream_read_idle_timeout_seconds",
+    # 7.6.11 prosody: 口语节奏与声学微调（与 reply_settings 的 voice_prosody_* 字段同步）
+    "voice_prosody_enabled", "voice_prosody_rhythm", "voice_prosody_tidy",
+    "voice_prosody_shape_enabled", "voice_prosody_emotion_shape",
+    "voice_prosody_zh_pitch", "voice_prosody_zh_tempo", "voice_prosody_zh_eq",
+    "voice_prosody_ja_pitch", "voice_prosody_ja_tempo", "voice_prosody_ja_eq",
+    "voice_prosody_en_pitch", "voice_prosody_en_tempo", "voice_prosody_en_eq",
+    "voice_prosody_extension_id",
     "enable_private_image_self_recognition",
     "private_image_self_recognition_hint", "image_understanding_private_enabled",
     "video_understanding_private_enabled", "file_understanding_private_enabled",

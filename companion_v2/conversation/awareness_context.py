@@ -136,20 +136,22 @@ def _apply_budget(payload, *, max_items, max_chars):
               if isinstance(value, list) else value)
         for key, value in payload.items()
     }
-    for list_key in ("recent_group_activity", "cross_group_activity"):
+    activity_keys = ("recent_group_activity", "cross_group_activity", "recent_together_activity")
+    for list_key in activity_keys:
         if list_key in trimmed and isinstance(trimmed[list_key], list):
-            if len(trimmed[list_key]) > max_items:
-                trimmed[list_key] = trimmed[list_key][:max_items]
+            # Activity lists are chronological. Keep the most recent entries.
+            limit = min(max_items, MAX_TOGETHER_ITEMS) if list_key == "recent_together_activity" else max_items
+            trimmed[list_key] = trimmed[list_key][-limit:] if limit > 0 else []
             if not trimmed[list_key]:
                 trimmed.pop(list_key, None)
     if not trimmed:
         return None
     while trimmed and len(encode(trimmed)) > max_chars:
         shrunk = False
-        for list_key in ("recent_group_activity", "cross_group_activity", "recent_together_activity"):
+        for list_key in activity_keys:
             items = trimmed.get(list_key)
             if isinstance(items, list) and items:
-                items.pop()
+                items.pop(0)
                 if not items:
                     trimmed.pop(list_key, None)
                 shrunk = True
@@ -178,7 +180,7 @@ class ConversationAwarenessContext:
         if item_limit == 0 or char_limit == 0:
             return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": None}
         payload = self.service.snapshot(context, at, current_text=current_text, input_at=input_at)
-        if payload is not None and (item_limit < MAX_ITEMS or char_limit < MAX_PAYLOAD_CHARS):
+        if payload is not None:
             payload = _apply_budget(payload, max_items=item_limit, max_chars=char_limit)
         return {"version": SNAPSHOT_VERSION, "context_key": context.key, "payload": payload}
 

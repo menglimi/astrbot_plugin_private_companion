@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 
@@ -237,12 +238,11 @@ class QzoneLifeImageGenerator:
             invocation_id=spec.request_ref,
             call_id=CALL_ID,
         )
-        if result.state != "succeeded" or not result.images:
+        image = await asyncio.to_thread(self._publish_image, spec, result)
+        if image is None:
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
-        captured = result.images[0]
-        image = PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
         with self.runtime.transaction():
             run.validate()
             run.record_operation(result.operation_id)
@@ -254,6 +254,26 @@ class QzoneLifeImageGenerator:
             operation_id=result.operation_id,
             receipt_ref=result.receipt_ref,
         )
+
+    def _publish_image(self, spec, result):
+        if result.state != "succeeded":
+            return None
+        if result.images:
+            captured = result.images[0]
+            return PublishImage.read(captured.content, mime_type=captured.descriptor.mime_type)
+        reader = getattr(self.port, "read_qzone_life_image", None)
+        if (result.effect != "committed" or result.error_code != "host_image_limit"
+                or not result.operation_id or not result.receipt_ref or not callable(reader)):
+            return None
+        original = reader(spec, result.operation_id, result.receipt_ref)
+        if original is None:
+            return None
+        metadata, raw = original
+        image = PublishImage.read(raw, mime_type=metadata["media_type"])
+        if (metadata["operation_id"] != result.operation_id or metadata["frame_count"] != 1
+                or metadata["sha256"] != image.content_hash):
+            raise TaskError("qzone_image_invalid", "生活图与静态图片回执不一致")
+        return image
 
     @property
     def active_handles(self):

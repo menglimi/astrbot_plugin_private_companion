@@ -97,11 +97,28 @@ class LiveNativeMemoryTests(unittest.IsolatedAsyncioTestCase):
         prompt = provider.text_chat.call_args.kwargs["system_prompt"]
         self.assertIn("直播专用记忆上下文", prompt)
         self.assertIn(event.content, prompt)
+        store = self.live._live_state_store
+        stale = store._serialize_compact()
         await self.live._stop_twitch_live(log=False)
+        store._write_serialized(stale)
         state = LiveStateStore(self.live).data["live_stream_companion"]["platforms"]["twitch"]
         self.assertEqual(state["memory_items"][0]["text"], event.content)
         self.assertEqual(state["summaries"][0]["platform"], "twitch")
         self.assertIn("Twitch", state["summaries"][0]["summary"])
+
+    def test_viewer_cleanup_checks_each_platform_and_preserves_undated_records(self):
+        store = self.live._live_state_store
+        now = time.time()
+        state = store.data["live_stream_companion"]
+        state["viewer_observations"] = {"old": {"last_seen": 1}}
+        state["platforms"] = {
+            "twitch": {"viewer_activity": {"old": {"last_seen": 1}, "new": {"last_seen": now}}},
+            "bili": {"viewer_observations": {"old": {"updated_at": 1}, "unknown": {}}},
+        }
+        self.assertEqual(store.prune_stale_viewers(now_ts=now), 3)
+        self.assertEqual(state["viewer_observations"], {})
+        self.assertEqual(list(state["platforms"]["twitch"]["viewer_activity"]), ["new"])
+        self.assertEqual(list(state["platforms"]["bili"]["viewer_observations"]), ["unknown"])
 
     async def test_relationship_context_requires_account_link_and_obeys_switch(self):
         event = self.event("早呀")

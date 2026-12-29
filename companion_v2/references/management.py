@@ -25,6 +25,7 @@ from PIL import Image, ImageOps
 from companion_v2.conversation.media.external_generated_album import ExternalImageDescriptor
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, ImageDescriptor
 from companion_v2.conversation.media.output_settings import effective_settings as image_settings, parse_scene_presets
+from companion_v2.conversation.media.qzone_generated_album import QzoneLifeImageDescriptor
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
 from companion_v2.foundation.refs import ReferenceValidationError, ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -1389,7 +1390,7 @@ class ReferenceMaterialManagement:
         if len(payload) > MAX_ASSET_BYTES:
             raise TaskError("reference_asset_too_large", "this image exceeds the 20 MiB reference limit")
         descriptor = original.descriptor
-        if type(descriptor) not in (ImageDescriptor, ExternalImageDescriptor):
+        if type(descriptor) not in (ImageDescriptor, ExternalImageDescriptor, QzoneLifeImageDescriptor):
             raise TaskError("reference_image_animated", "animated images cannot be registered as reference material")
         identifier = self._asset_id(owner, operation_key)
         media_ref = OWNED_REFERENCE_PREFIX + "album:" + sha256(image_id.encode("utf-8")).hexdigest() + ":" + identifier

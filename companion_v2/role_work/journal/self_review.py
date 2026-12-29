@@ -342,3 +342,13 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str],
                 seen_signals.add(signal_id)
                 feedback_items.append(RuleFeedbackCandidate(signal_id, verdict, evidence_handle))
     return SelfReviewOutput(summary.strip(), tuple(accepted), tuple(feedback_items))
+
+
+def invalidate_pin_cache(app, *, context_key=None):
+    pin_cache = getattr(app, "_daily_pin_cache", None)
+    if pin_cache is None or not callable(getattr(pin_cache, "invalidate", None)):
+        return
+    try:
+        pin_cache.invalidate(role_key=context_key, section="self_review")
+    except TypeError:
+        pin_cache.invalidate(role_key=context_key)

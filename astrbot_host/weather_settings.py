@@ -7,6 +7,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from companion_v2.execution.models import TaskError, digest
+from companion_v2.proactive.weather_alerts import MAX_OBSERVATION_AGE
 
 from .qweather_credentials import HOST_PATTERN, credentials_from_environment, read_credentials
 from .qweather_weather import configured_qweather_weather_port
@@ -62,12 +63,21 @@ class FallbackWeatherPort:
 
 
 class CachedWeatherPort:
-    """Reuse a source observation across page, planning and contact reads."""
+    """Reuse a source observation across page, planning and contact reads.
 
-    def __init__(self, port, refresh_minutes, *, clock=monotonic):
+    ``max_fresh_seconds`` optionally caps how long a cached snapshot counts as fresh.
+    """
+
+    def __init__(self, port, refresh_minutes, *, clock=monotonic, max_fresh_seconds=None):
         self.port, self.refresh_minutes, self.clock = port, refresh_minutes, clock
+        self.max_fresh_seconds = max_fresh_seconds
         self.provider = getattr(port, "provider", "")
         self.cache, self.pending = {}, {}
+
+    @property
+    def _fresh_seconds(self):
+        limit = self.refresh_minutes * 60
+        return limit if self.max_fresh_seconds is None else min(limit, self.max_fresh_seconds)
 
     @property
     def _credentials(self):
@@ -88,7 +98,7 @@ class CachedWeatherPort:
         a single-flight background refresh task on the current event loop.
         """
         saved = self.cache.get(location)
-        if saved is not None and 0 <= self.clock() - saved[0] < self.refresh_minutes * 60:
+        if saved is not None and 0 <= self.clock() - saved[0] < self._fresh_seconds:
             return saved[1], "fresh"
         try:
             asyncio.get_running_loop()
@@ -102,7 +112,7 @@ class CachedWeatherPort:
 
     async def fetch(self, location):
         saved = self.cache.get(location)
-        if saved is not None and 0 <= self.clock() - saved[0] < self.refresh_minutes * 60:
+        if saved is not None and 0 <= self.clock() - saved[0] < self._fresh_seconds:
             return saved[1]
         pending = self._ensure_pending(location)
         return await asyncio.shield(pending)
@@ -140,7 +150,11 @@ def configured_weather_ports(config):
         from .weather import OpenMeteoWeatherPort
         primary = FallbackWeatherPort(primary, OpenMeteoWeatherPort())
     alert_port = configured_qweather_alert_port(config) or configured_nmc_alert_port()
-    cached_alert = CachedWeatherPort(alert_port, ALERT_CACHE_MINUTES) if alert_port is not None else None
+    # Every consumer discards an alert observation older than MAX_OBSERVATION_AGE, so
+    # the alert cache must stop reporting it as fresh once that age is reached.
+    cached_alert = (CachedWeatherPort(alert_port, ALERT_CACHE_MINUTES,
+                                      max_fresh_seconds=int(MAX_OBSERVATION_AGE.total_seconds()))
+                    if alert_port is not None else None)
     return (CachedWeatherPort(primary, settings["refresh_minutes"]), cached_alert)
 
 

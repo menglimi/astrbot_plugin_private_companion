@@ -424,6 +424,8 @@ class SelfReviewService:
                 return run_id
 
             run_id = await asyncio.to_thread(_commit_review_sync)
+            if any(item.kind in AUTO_APPLY_KINDS for item in output.guidance):
+                self_review.invalidate_pin_cache(self.app, context_key=context.key)
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run_id,
                 receipt_ref=run.task.task_id, operation_id=run.task.task_id)

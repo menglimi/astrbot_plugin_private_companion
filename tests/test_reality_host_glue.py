@@ -218,10 +218,10 @@ class RealityHostGlueTests(unittest.IsolatedAsyncioTestCase):
         return next(iter(self.user["reality_touch_reminders"].values()))
 
     async def drain(self):
-        persistent = {self.runtime._alarm_task, getattr(self.runtime, "_care_task", None)}
+        persistent = {self.runtime._alarm_task, self.runtime._care_task, self.runtime._home_care_task}
         jobs = [
             job for job in self.runtime._background_tasks
-            if job not in persistent and job.get_name() != "companion_v2.reality:care"
+            if job not in persistent
         ]
         if jobs:
             await asyncio.gather(*jobs)
@@ -442,15 +442,20 @@ class RealityHostGlueTests(unittest.IsolatedAsyncioTestCase):
     async def test_disable_pauses_owned_cron_and_stops_alarm_loop_then_resume(self):
         reminder = await self.schedule()
         alarm = self.runtime._alarm_task
+        care = self.runtime._home_care_task
         self.assertIsNotNone(alarm)
+        self.assertIsNotNone(care)
         await self.runtime.terminate()
         self.assertTrue(alarm.done())
+        self.assertTrue(care.done())
+        self.assertIsNone(self.runtime._home_care_task)
         self.assertTrue(reminder["paused_by_v2"])
         self.native.cron_manager.update_job.assert_awaited_once_with("job-a", enabled=False)
         await self.runtime.initialize()
         self.assertFalse(reminder["paused_by_v2"])
         self.assertEqual(self.native.cron_manager.update_job.await_args.kwargs, {"enabled": True})
         self.assertFalse(self.runtime._alarm_task.done())
+        self.assertFalse(self.runtime._home_care_task.done())
 
     def allow_snapshot(self):
         repository = CapabilityRepository(self.app.runtime)

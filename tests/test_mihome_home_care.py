@@ -5,6 +5,7 @@ import json
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from astrbot_host.native_extensions.reality.mihome_web_api import MiHomeWebAPI, WebAPIError
 
@@ -74,6 +75,21 @@ class HomeCareTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(status["enable"])
         self.assertEqual(status["routines"][0]["time"], "23:30")
         self.assertEqual(status["devices"][0]["alias"], ALIAS)
+
+    async def test_scheduled_check_aligns_to_next_minute_and_survives_a_provider_error(self):
+        from astrbot_host.native_extensions.reality import runtime
+
+        tick = AsyncMock(side_effect=[RuntimeError("offline"), {"ran": 0}])
+        owner = SimpleNamespace(mihome_web_api=SimpleNamespace(extension_home_care_tick=tick))
+        delay = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        with (patch.object(runtime, "time", SimpleNamespace(time=lambda: 104.5)),
+              patch.object(runtime.asyncio, "sleep", delay),
+              patch.object(runtime.logger, "warning") as warning):
+            with self.assertRaises(asyncio.CancelledError):
+                await runtime.RealityRuntime._home_care_loop(owner)
+        self.assertEqual(tick.await_count, 2)
+        self.assertEqual([call.args[0] for call in delay.await_args_list], [15.5, 15.5])
+        warning.assert_called_once()
 
     async def test_due_routine_runs_once_per_day(self):
         api = api_for()

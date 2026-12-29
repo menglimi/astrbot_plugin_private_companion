@@ -15,6 +15,7 @@ from astrbot_host.native_extensions.together.model_methods import (
     MAX_ROOM_MEMORY_TOOL_STEPS,
     ROOM_MEMORY_RECALL_TOOL_NAME,
     TogetherModelMethods,
+    _build_room_tool_set,
 )
 from astrbot_host.native_extensions.together.native_context import (
     canonical_private_session_id,
@@ -97,6 +98,20 @@ class _FakeToolResponse:
 
     def to_openai_tool_calls_model(self):
         return []
+
+
+class RoomSchemaTests(unittest.TestCase):
+    def test_only_anthropic_projects_the_room_tool(self):
+        schema = {"type": "object", "oneOf": [{"required": ["task"]}]}
+        tool = NS(name="room_tool_demo", description="查询任务", parameters_json=json.dumps(schema))
+        for kind in ("anthropic_chat_completion", "openai_chat_completion"):
+            provider = NS(provider_config={"type": kind})
+            tools = _build_room_tool_set(False, {tool.name: tool}, provider)
+            if kind == "anthropic_chat_completion":
+                self.assertNotIn("oneOf", tools.tools[0].parameters)
+            else:
+                self.assertEqual(tools.tools[0].parameters, schema)
+        self.assertEqual(json.loads(tool.parameters_json), schema)
 
 
 class TogetherPrivateMemoryBridgeTests(MultiFixture, unittest.IsolatedAsyncioTestCase):

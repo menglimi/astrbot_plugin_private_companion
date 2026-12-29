@@ -174,6 +174,14 @@ class ArchitectureAndCompatibilityTests(unittest.TestCase):
 
 
 class PrivacyBoundaryEnforcerTests(unittest.TestCase):
+    def test_public_error_text_masks_authorization(self):
+        from companion_v2.sources.privacy import redact_secret_text
+
+        for text in ("Authorization: Basic dGVzdDp0ZXN0", "socks5h://user:private-value@example.test:1080"):
+            safe = redact_secret_text(text)
+            self.assertNotIn("private-value", safe)
+            self.assertNotIn("dGVzdDp0ZXN0", safe)
+
     def setUp(self) -> None:
         self.enforcer = PrivacyBoundaryEnforcer()
 

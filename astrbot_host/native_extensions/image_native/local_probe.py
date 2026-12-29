@@ -252,7 +252,8 @@ async def probe_comfyui(
         return {
             "ok": False,
             "backend": "comfyui",
-            "base_url": str(base_url or "").strip(),
+            # Never echo the rejected input: it may carry userinfo, query or fragment secrets.
+            "base_url": "",
             "elapsed_ms": round((monotonic() - started) * 1000),
             "error": str(exc),
             "advice": build_local_troubleshooting_advice("comfyui", error_kind="invalid_url"),
@@ -404,7 +405,8 @@ async def probe_sd_webui(
         return {
             "ok": False,
             "backend": "sd_webui",
-            "base_url": str(base_url or "").strip(),
+            # Never echo the rejected input: it may carry userinfo, query or fragment secrets.
+            "base_url": "",
             "elapsed_ms": round((monotonic() - started) * 1000),
             "error": str(exc),
             "advice": build_local_troubleshooting_advice("sd_webui", error_kind="invalid_url"),

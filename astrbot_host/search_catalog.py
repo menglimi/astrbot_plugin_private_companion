@@ -613,6 +613,24 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     return None
 
 
+def _template_list_items(raw: dict[str, Any]) -> dict[str, Any]:
+    """Flatten ``templates.<name>.items`` of a template_list node into leaf children.
+
+    template_list rows render these subfields in the host config UI, so they are
+    the real searchable leaves; on duplicate keys across templates the first wins.
+    """
+    items: dict[str, Any] = {}
+    templates = raw.get("templates")
+    if not isinstance(templates, dict):
+        return items
+    for template in templates.values():
+        if not isinstance(template, dict) or not isinstance(template.get("items"), dict):
+            continue
+        for child_key, child_raw in template["items"].items():
+            items.setdefault(child_key, child_raw)
+    return items
+
+
 def _walk_schema_leaves(
     schema: dict[str, Any],
     *,
@@ -648,6 +666,19 @@ def _walk_schema_leaves(
                 out=out,
             )
             continue
+        if field_type == "template_list":
+            template_items = _template_list_items(raw)
+            if template_items:
+                _walk_schema_leaves(
+                    template_items,
+                    prefix=path,
+                    section=current_section,
+                    section_title=str(raw.get("description") or raw.get("title") or key),
+                    section_hint=str(raw.get("hint") or section_hint or ""),
+                    expose_invisible_sections=expose_invisible_sections,
+                    out=out,
+                )
+                continue
         entry: dict[str, Any] = {
             "path": path,
             "section": current_section,
@@ -725,6 +756,15 @@ def _walk_extension_items(ext_id: str, schema: dict[str, Any]) -> list[dict[str,
                 next_title = str(raw.get("description") or raw.get("title") or key)
                 visit(raw["items"], path, next_group, next_title)
                 continue
+            if field_type == "template_list":
+                template_items = _template_list_items(raw)
+                if template_items:
+                    if not group_id:
+                        next_group, next_title = _live_group(key) if ext_id == "live" else ("general", "基本设置")
+                    else:
+                        next_group, next_title = group_id, group_title
+                    visit(template_items, path, next_group, next_title)
+                    continue
             if "type" not in raw:
                 continue
             if not group_id:

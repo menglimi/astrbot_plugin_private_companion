@@ -186,7 +186,7 @@ MODEL_RUNTIME_SPECS = {
     "trim_historical_reasoning": (None, "trim_historical_reasoning", "bool", None, None, True),
     "trim_signed_historical_reasoning": (None, "trim_signed_historical_reasoning", "bool", None, None, False),
     "layered_image_decay_enabled": ("media", "layered_image_decay_enabled", "bool", None, None, True),
-    "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 2048, 640),
+    "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 1024, 640),
     "pre_first_token_steering_enabled": ("runtime", "pre_first_token_steering_enabled", "bool", None, None, True),
     "async_subagent_research_enabled": ("runtime", "async_subagent_research_enabled", "bool", None, None, True),
     "async_subagent_max_concurrent": ("runtime", "async_subagent_max_concurrent", "int", 1, 8, 3),

@@ -720,8 +720,8 @@ window.CompanionHostOptionsPage = (() => {
       label: "多图分层清晰度衰减与图文互斥", kind: "bool",
       help: "近轮图片保留高清细节、较远历史图片按分层逐步降低分辨率并避免重复带图，显著省 Token。"},
     {field: "layered_image_active_max_edge", searchKey: "media.layered_image_active_max_edge",
-      label: "近期活跃图片高清最长边", kind: "int", min: 256, max: 2048, unit: "px",
-      help: "近轮活跃图片缩放后的最长边像素上限（256–2048 px，默认 640 px）。"},
+      label: "近期活跃图片高清最长边", kind: "int", min: 256, max: 1024, unit: "px",
+      help: "近轮活跃图片缩放后的最长边像素上限（256–1024 px，默认 640 px）。"},
   ];
 
   const MODEL_RESILIENCE_FIELDS = [

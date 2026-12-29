@@ -41,6 +41,16 @@ def _parse_json_body(raw: bytes, *, limit: int = MAX_BODY_BYTES) -> dict[str, An
     return parsed
 
 
+def _strict_bool(body: dict[str, Any], key: str, default: bool) -> bool:
+    """Require JSON true/false when the field is present; never coerce strings or numbers."""
+    if key not in body:
+        return default
+    value = body[key]
+    if type(value) is not bool:
+        raise QuotaSettingsError("quota_request_invalid", f"{key} 必须是布尔值")
+    return value
+
+
 class QuotaWebEndpoints:
     """Delegate mounted onto ModelWebAPI for `/astrbot_plugin_private_companion/model/quota/*`."""
 
@@ -130,7 +140,7 @@ class QuotaWebEndpoints:
             result = await service.detect(
                 base_url=str(body.get("base_url") or ""),
                 astrbot_provider_id=str(body.get("astrbot_provider_id") or ""),
-                allow_http=bool(body.get("allow_http", False)),
+                allow_http=_strict_bool(body, "allow_http", False),
                 proxy_url=str(body.get("proxy_url") or ""),
                 session=session,
             )
@@ -179,7 +189,7 @@ class QuotaWebEndpoints:
                 username=str(body.get("username") or ""),
                 password=str(body.get("password") or ""),
                 user_id_header=str(body.get("user_id_header") or "New-Api-User"),
-                allow_http=bool(body.get("allow_http", False)),
+                allow_http=_strict_bool(body, "allow_http", False),
                 proxy_url=str(body.get("proxy_url") or ""),
                 session=session,
             )
@@ -320,7 +330,7 @@ class QuotaWebEndpoints:
                 raise QuotaSettingsError("quota_request_invalid", "刷新请求包含不支持的字段")
             service, runtime = self._service(session)
             sid = str(body.get("station_id") or "").strip()
-            force = bool(body.get("force", True))
+            force = _strict_bool(body, "force", True)
             if sid:
                 await service.refresh_station(sid, session=session)
             else:

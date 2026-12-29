@@ -59,6 +59,7 @@ class LiveStateStore:
         self._profile_refresh_at = 0.0
         self._profile_route = None
         self._save_lock = threading.Lock()
+        self._save_revision = 0
         self._last_saved_monotonic = 0.0
         self._last_viewer_prune_monotonic = 0.0
         self._dirty = False
@@ -108,39 +109,54 @@ class LiveStateStore:
         if not isinstance(nested, dict):
             return 0
         removed = 0
-        for bucket_name in ("viewer_observations", "viewer_activity"):
-            bucket = nested.get(bucket_name)
-            if not isinstance(bucket, dict) or not bucket:
+        # Twitch (and any other per-platform writer) stores the same viewer
+        # buckets under ``platforms.<name>``; prune every platform's copy too.
+        containers = [nested]
+        platforms = nested.get("platforms")
+        if isinstance(platforms, dict):
+            containers.extend(item for item in platforms.values() if isinstance(item, dict))
+        for container in containers:
+            for bucket_name in ("viewer_observations", "viewer_activity"):
+                removed += self._prune_viewer_bucket(container, bucket_name, cutoff)
+        return removed
+
+    @staticmethod
+    def _prune_viewer_bucket(container: dict[str, Any], bucket_name: str, cutoff: float) -> int:
+        bucket = container.get(bucket_name)
+        if not isinstance(bucket, dict) or not bucket:
+            return 0
+        removed = 0
+        for key, entry in list(bucket.items()):
+            if not isinstance(entry, dict):
                 continue
-            stale_keys = []
-            for key, entry in bucket.items():
-                if not isinstance(entry, dict):
-                    continue
-                ts = None
-                for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
-                    raw = entry.get(field)
-                    if type(raw) in (int, float) and raw > 0:
-                        ts = float(raw)
-                        break
-                if ts is not None and ts < cutoff:
-                    stale_keys.append(key)
-            for key in stale_keys:
+            ts = None
+            for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
+                raw = entry.get(field)
+                if type(raw) in (int, float) and raw > 0:
+                    ts = float(raw)
+                    break
+            if ts is not None and ts < cutoff:
                 bucket.pop(key, None)
                 removed += 1
         return removed
 
-    def _serialize_compact(self) -> str:
+    def _serialize_compact(self) -> tuple[int, str]:
         self.data["worldbook_member_profiles"] = self.data.get("profiles", {})
-        return json.dumps(self.data, ensure_ascii=False, separators=(",", ":")) + "\n"
+        return self._save_revision, json.dumps(self.data, ensure_ascii=False, separators=(",", ":")) + "\n"
 
-    def _write_serialized(self, payload: str) -> None:
+    def _write_serialized(self, snapshot: tuple[int, str]) -> None:
+        revision, payload = snapshot
         with self._save_lock:
+            # An older debounce worker may reach the lock after a stop summary was saved.
+            if revision != self._save_revision:
+                return
             self.data_dir.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(payload, encoding="utf-8", newline="\n")
             os.replace(temporary, self.path)
             self._last_saved_monotonic = time.monotonic()
-            self._dirty = False
+            if revision == self._save_revision:
+                self._dirty = False
 
     def save(self, *, force: bool = False) -> None:
         """Persist compact JSON atomically; coalesces rapid bursts via async debounce when a loop runs."""
@@ -157,10 +173,12 @@ class LiveStateStore:
             if loop is not None and not loop.is_closed():
                 self.schedule_async_save()
                 return
+        self._save_revision += 1
         self._write_serialized(self._serialize_compact())
 
     def schedule_async_save(self, *, delay_seconds: float | None = None) -> asyncio.Task | None:
         """Schedule a coalesced off-loop write (default >= 5s debounce)."""
+        self._save_revision += 1
         self._dirty = True
         try:
             loop = asyncio.get_running_loop()
@@ -174,11 +192,10 @@ class LiveStateStore:
 
         async def _debounced() -> None:
             try:
-                await asyncio.sleep(wait_s)
-                if self._dirty:
-                    await self.flush_async()
-            except asyncio.CancelledError:
-                raise
+                while self._dirty:
+                    await asyncio.sleep(wait_s)
+                    if self._dirty:
+                        await self.flush_async()
             finally:
                 if self._debounce_task is asyncio.current_task():
                     self._debounce_task = None
@@ -200,8 +217,7 @@ class LiveStateStore:
             return
         self.prune_stale_viewers()
         self._last_viewer_prune_monotonic = time.monotonic()
-        payload = self._serialize_compact()
-        await asyncio.to_thread(self._write_serialized, payload)
+        await asyncio.to_thread(self._write_serialized, self._serialize_compact())
 
     def _default_nickname(self) -> str:
         settings = getattr(self.controller, "settings", None)

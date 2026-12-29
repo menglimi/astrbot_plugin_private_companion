@@ -363,3 +363,31 @@ test("SD WebUI / Forge 4-family presets and live probed dropdowns render and per
     h.page.unmount();
   }
 });
+
+test("ComfyUI ignores stale imports after edits and file reads after unmount", async () => {
+  const h = makeHarness();
+  try {
+    await openImageTab(h, {routes: ["comfyui"]});
+    const edit = value => h.root.input("[data-img-config-json]", {imgConfigJson: "comfy.generate", value});
+    const imports = () => h.requests.filter(r => r.route === "model/image/comfyui/import-workflow");
+    edit('{"first":true}');
+    h.root.click("[data-img-comfy-import]", {imgComfyImport: "generate"});
+    edit('{"newer":true}');
+    imports()[0].resolve({ok: true, route: {workflow: {"1": {class_type: "OldWorkflow"}}}});
+    await flush();
+    h.root.click("[data-img-comfy-import]", {imgComfyImport: "generate"});
+    assert.equal(imports()[1].values.workflow, '{"newer":true}');
+    imports()[1].resolve({ok: false});
+    await flush();
+
+    let finishRead;
+    const file = {text: () => new Promise(resolve => { finishRead = resolve; })};
+    h.root.change("[data-img-comfy-file]", {imgComfyFile: "generate", files: [file]});
+    h.page.unmount();
+    finishRead('{"late":true}');
+    await flush();
+    assert.equal(imports().length, 2);
+  } finally {
+    h.page.unmount();
+  }
+});

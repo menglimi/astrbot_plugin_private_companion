@@ -16,6 +16,7 @@ from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.execution.service import outcome
 
 from ..growth.management import RoleGrowthManagement
+from . import self_review
 
 
 logger = getLogger(__name__)
@@ -239,17 +240,8 @@ class SelfReviewManagement:
         result = reviewer.set_enabled(enabled=enabled)
         if not result.is_success:
             raise TaskError(result.failure.code, result.failure.reason)
-        self._invalidate_pin_cache(context_key=None)
+        self_review.invalidate_pin_cache(self.app, context_key=None)
         return result.unwrap()
-
-    def _invalidate_pin_cache(self, *, context_key=None):
-        pin_cache = getattr(self.app, "_daily_pin_cache", None)
-        if pin_cache is None or not callable(getattr(pin_cache, "invalidate", None)):
-            return
-        try:
-            pin_cache.invalidate(role_key=context_key, section="self_review")
-        except TypeError:
-            pin_cache.invalidate(role_key=context_key)
 
     @outcome
     def command(self, *, operator, context, item_id, action, view_token, operation_key):
@@ -266,9 +258,14 @@ class SelfReviewManagement:
             if action == "retain":
                 retained = self._retain(connection, operator, context, row, at, decision_key,
                                         owner=owner)
-                self._invalidate_pin_cache(context_key=context.key)
+                self_review.invalidate_pin_cache(self.app, context_key=context.key)
                 return retained
             if action == "withdraw":
+                # A retried withdrawal replays the operation key the click already
+                # settled: answer with the settled state instead of refusing it.
+                if (str(row["decided_by"] or "").startswith("withdrawn:")
+                        and row["decision_key"] == decision_key):
+                    return {"item_id": item_id, "state": "withdrawn", "replayed": True}
                 if row["state"] != "accepted":
                     raise TaskError("self_review_command_invalid", "only accepted guidance can be withdrawn")
                 changed = connection.execute("""UPDATE role_self_review_items
@@ -278,7 +275,7 @@ class SelfReviewManagement:
                      item_id, digest(owner), digest(context.scope)))
                 if changed.rowcount != 1:
                     raise TaskError("self_review_decided", "self-review item changed during withdrawal")
-                self._invalidate_pin_cache(context_key=context.key)
+                self_review.invalidate_pin_cache(self.app, context_key=context.key)
                 self.app.notify()
                 return {"item_id": item_id, "state": "withdrawn", "replayed": False}
             if row["state"] != "pending":
@@ -304,7 +301,7 @@ class SelfReviewManagement:
                 WHERE run_id = ? AND state = 'pending' AND NOT EXISTS (
                     SELECT 1 FROM role_self_review_items WHERE run_id = ? AND state = 'pending')""",
                 (stamp(at), row["run_id"], row["run_id"]))
-            self._invalidate_pin_cache(context_key=context.key)
+            self_review.invalidate_pin_cache(self.app, context_key=context.key)
             self.app.notify()
             return {"item_id": item_id, "state": "accepted" if action == "accept" else "rejected",
                 "replayed": False}

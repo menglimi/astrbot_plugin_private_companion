@@ -106,6 +106,21 @@ class PrivateMemberTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                     **({"reset_to_inherit": resets[section]} if section in resets else {})}
                          for section in names}})
 
+    async def test_voice_prosody_overrides_can_be_reset_to_inherited_values(self):
+        await self.ready()
+        reply = (await self.settings())["reply"]
+        fields = {key for key in reply["settings"] if key.startswith("voice_prosody_")}
+        self.assertIn("voice_prosody_zh_pitch", fields)
+        self.assertTrue(fields.issubset(reply["editable_fields"]))
+        saved = await self.configure({"reply": {"voice_prosody_zh_pitch": 1.02}})
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(saved["data"]["sections"]["reply"]["settings"]["voice_prosody_zh_pitch"], 1.02)
+        reset = await self.configure({}, key="member-reset", resets={"reply": ["voice_prosody_zh_pitch"]})
+        self.assertEqual(reset["status"], "ok", reset)
+        restored = reset["data"]["sections"]["reply"]
+        self.assertEqual(restored["settings"]["voice_prosody_zh_pitch"], reply["settings"]["voice_prosody_zh_pitch"])
+        self.assertFalse(restored["provenance"]["voice_prosody_zh_pitch"]["explicit"])
+
     async def test_member_settings_read_failure_is_isolated_to_its_section(self):
         await self.ready()
 

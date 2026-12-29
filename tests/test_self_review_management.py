@@ -402,15 +402,21 @@ class SelfReviewListTests(unittest.TestCase):
         run_id = self.insert_run(day=0, state="accepted", live_hours=24)
         item_id = run_id + ":item:0"
         item = self.page()["items"][0]
-        result = self.management.command(operator=OPERATOR, context=CONTEXT, item_id=item_id,
-                                         action="withdraw", view_token=item["view_token"],
-                                         operation_key="withdraw-once")
+        def withdraw(key):
+            return self.management.command(
+                operator=OPERATOR, context=CONTEXT, item_id=item_id,
+                action="withdraw", view_token=item["view_token"], operation_key=key,
+            )
+
+        result = withdraw("withdraw-history")
         self.assertTrue(result.is_success, result.failure)
         self.assertEqual(result.unwrap()["state"], "withdrawn")
         self.assertEqual(self.page()["items"], [])
         decided = self.page(state="decided")["items"]
         self.assertEqual([row["item_id"] for row in decided], [item_id])
         self.assertEqual(decided[0]["state"], "withdrawn")
+        self.assertEqual(withdraw("withdraw-history").unwrap()["state"], "withdrawn")
+        self.assertFalse(withdraw("withdraw-other").is_success)
 
     def test_the_switch_is_visible_and_can_disable_the_whole_feature(self):
         enabled = self.management.settings(operator=OPERATOR, context=CONTEXT)
