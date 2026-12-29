@@ -416,6 +416,105 @@ class GatewayAndContextIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status_priv, body_priv["ok"]), (200, True))
         self.assertNotIn("now_playing", body_priv["data"])
 
+        # Private IM app (e.g. playing QQ voice message -> AudioManager.isMusicActive=True)
+        # without an actively playing now_playing session must clear music_playing.
+        body_qq_voice, status_qq_voice = await gateway.call_handler(
+            gateway.mobile_device_activity,
+            token,
+            {
+                "consent": True,
+                "app_id": "com.tencent.mobileqq",
+                "app_label": "QQ",
+                "category": "private",
+                "privacy_mode": True,
+                "music_playing": True,
+                "music_source": "",
+            },
+        )
+        self.assertEqual((status_qq_voice, body_qq_voice["ok"]), (200, True))
+        self.assertFalse(body_qq_voice["data"]["music"]["playing"])
+        self.assertEqual(body_qq_voice["data"]["music"]["source"], "")
+        proj_qq_voice = project_phone_context(gateway.mobile_context("u-100"), observed_at=datetime.now(timezone.utc))
+        self.assertIsNotNone(proj_qq_voice)
+        self.assertNotIn("music", proj_qq_voice)
+        self.assertNotIn("now_playing", proj_qq_voice)
+        self.assertNotIn("正在听", proj_qq_voice["summary"])
+
+        # Video/game app with STREAM_MUSIC audio but no active now_playing clears music_playing.
+        for non_music_cat, app_id, label in (
+            ("video", "tv.danmaku.bili", "B站"),
+            ("game", "com.example.game", "某游戏"),
+        ):
+            body_nm, status_nm = await gateway.call_handler(
+                gateway.mobile_device_activity,
+                token,
+                {
+                    "consent": True,
+                    "app_id": app_id,
+                    "app_label": label,
+                    "category": non_music_cat,
+                    "privacy_mode": True,
+                    "music_playing": True,
+                },
+            )
+            self.assertEqual((status_nm, body_nm["ok"]), (200, True))
+            self.assertFalse(body_nm["data"]["music"]["playing"])
+            self.assertEqual(body_nm["data"]["music"]["source"], "")
+
+        # Private IM app WITH genuine active background music preserves now_playing & music_playing.
+        body_qq_music, status_qq_music = await gateway.call_handler(
+            gateway.mobile_device_activity,
+            token,
+            {
+                "consent": True,
+                "app_id": "com.tencent.mobileqq",
+                "app_label": "QQ",
+                "category": "private",
+                "privacy_mode": True,
+                "music_playing": True,
+                "now_playing": {
+                    "title": "晴天",
+                    "artist": "周杰伦",
+                    "app": "网易云音乐",
+                    "is_playing": True,
+                },
+            },
+        )
+        self.assertEqual((status_qq_music, body_qq_music["ok"]), (200, True))
+        self.assertTrue(body_qq_music["data"]["music"]["playing"])
+        self.assertEqual(body_qq_music["data"]["music"]["source"], "网易云音乐")
+        self.assertEqual(body_qq_music["data"]["now_playing"]["title"], "晴天")
+
+        # Transition from playing -> paused clears live playback and now_playing on the gateway.
+        body_paused, status_paused = await gateway.call_handler(
+            gateway.mobile_device_activity,
+            token,
+            {
+                "consent": True,
+                "app_id": "com.netease.cloudmusic",
+                "app_label": "网易云音乐",
+                "category": "music",
+                "privacy_mode": True,
+                "music_playing": True,
+                "music_source": "网易云音乐",
+                "now_playing": {
+                    "title": "晴天",
+                    "artist": "周杰伦",
+                    "app": "网易云音乐",
+                    "is_playing": False,
+                },
+            },
+        )
+        self.assertEqual((status_paused, body_paused["ok"]), (200, True))
+        self.assertFalse(body_paused["data"]["music"]["playing"])
+        self.assertEqual(body_paused["data"]["music"]["source"], "")
+        self.assertNotIn("now_playing", body_paused["data"])
+        proj_paused = project_phone_context(gateway.mobile_context("u-100"), observed_at=datetime.now(timezone.utc))
+        self.assertIsNotNone(proj_paused)
+        self.assertNotIn("music", proj_paused)
+        self.assertNotIn("now_playing", proj_paused)
+        self.assertNotIn("正在听", proj_paused["summary"])
+
 
 class LifeSignalHelperTests(unittest.TestCase):
     def test_coord_system_sanitizer_and_wildcard_warning(self):
