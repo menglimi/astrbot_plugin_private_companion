@@ -10227,13 +10227,14 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-hub-presets{grid-template-columns:minmax(0,1fr)}
   .laya-hub-auto-grid,.laya-hub-bundle-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
-@media (max-width:760px){
+@media (max-width:768px){
   .laya-hub-hero-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;align-items:stretch}
   .laya-hub-hero-actions .button{min-height:44px;justify-content:center;text-align:center}
   .laya-hub-hero-actions .laya-hub-master{justify-content:space-between}
   .laya-hub-master,.laya-hub-adv-switch,.laya-sandbox-compare-check{min-height:44px}
-  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:var(--sp-1) var(--sp-3)}
-  .laya-hub-adv-num,.laya-hub-talk-num{min-height:40px}
+  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:0 var(--sp-3)}
+  .laya-hub-adv-num,.laya-hub-talk-num{min-height:44px;height:44px}
+  .laya-hub-adv-range{min-height:44px;height:44px}
   .laya-hub-adv-text{min-height:44px}
   .laya-hub-seg-btn{min-height:44px}
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
@@ -15864,8 +15865,8 @@ body.reduce-motion :is(.model-fb-portal,.model-fb-backdrop,.model-fb-trigger,.mo
   font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
 }
 .model-img-url-hint[hidden]{display:none}
-@media (max-width:760px),(pointer:coarse){
-  .model-secret-input-wrap input{padding-right:48px}
+@media (max-width:768px),(pointer:coarse){
+  .model-secret-input-wrap input{min-height:44px;padding-right:48px}
   .model-secret-eye{min-width:44px;min-height:44px;right:2px}
   .model-secret-clear-row{min-height:44px}
 }
@@ -22192,6 +22193,12 @@ body.reduce-motion .native-secret-eye { transition: none !important; }
   .mihome-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .mihome-filters button { flex-direction: row; gap: var(--sp-1); }
 }
+@media (max-width: 768px) {
+  .is-mihome .mihome-settings summary,
+  .native-management .mihome-account-bar summary {
+    min-height: 44px;
+  }
+}
 @media (max-width: 560px) {
   .native-management-actions.mihome-account { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -27425,6 +27432,16 @@ body.reduce-motion .native-secret-eye { transition: none !important; }
   border: 1px solid var(--line-strong); color: var(--muted); font-size:var(--fs-micro); font-variant-numeric: tabular-nums; }
 .setup-guide-copy h3 { margin:0 0 var(--sp-1); color: var(--ink); font-size:var(--fs-head); line-height: 1.35; }
 .setup-guide-copy p { margin:0; color: var(--muted); font-size:var(--fs-tiny); line-height: 1.6; }
+@media (max-width: 768px) {
+  .setup-hero-tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: var(--sp-2) var(--sp-3);
+    white-space: nowrap;
+  }
+}
 @media (max-width: 720px) {
   .setup-hero-card { padding: var(--sp-4); }
   .setup-guide-item { grid-template-columns: 36px minmax(0, 1fr); }
@@ -41283,7 +41300,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
 .qs-exp-dialog-head{
   flex:none;
   display:grid;
-  grid-template-columns:44px minmax(0,1fr) 34px;
+  grid-template-columns:44px minmax(0,1fr) auto;
   align-items:start;
   gap:var(--sp-3);
   padding:var(--sp-5) var(--sp-5) var(--sp-4);
@@ -41866,6 +41883,13 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   min-width:0;
 }
 .qs-exp-pick-buttons{justify-content:space-between}
+.qs-exp-pick-buttons .qs-exp-link,
+.exp-compact-actions .button,
+.text-exp-actions .button,
+.qs-exp-dialog-btns .button{
+  white-space:nowrap;
+  flex-shrink:0;
+}
 .qs-exp-link{
   padding:var(--sp-1);
   border:none;
@@ -42243,7 +42267,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   }
   .qs-exp-dialog-form{max-height:90%}
   .qs-exp-dialog-head{
-    grid-template-columns:38px minmax(0,1fr) 44px;
+    grid-template-columns:38px minmax(0,1fr) auto;
     padding:var(--sp-4);
   }
   .qs-exp-dialog-mark{
@@ -42276,8 +42300,13 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
     align-items:flex-start;
   }
   .qs-exp-dialog .qs-exp-dialog-head{
-    grid-template-columns:32px minmax(0,1fr) 44px;
+    grid-template-columns:32px minmax(0,1fr) auto;
     align-items:center;
+  }
+  .qs-exp-dialog .exp-restore-btn{
+    padding:var(--sp-1) var(--sp-2);
+    white-space:nowrap;
+    flex-shrink:0;
   }
   .qs-exp-dialog .qs-exp-dialog-head h3{margin:0}
   .qs-exp-dialog .qs-exp-dialog-mark{width:32px;height:32px;border-radius:var(--r-sm)}
@@ -42325,8 +42354,8 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   .qs-exp-dialog .qs-exp-link,.qs-exp-dialog .qs-exp-group-toggle{min-height:38px}
   .qs-exp-dialog .qs-exp-eco-item{flex-direction:column;align-items:stretch}
   .qs-exp-dialog .qs-exp-eco-jump{align-self:stretch;min-height:44px;padding:0 var(--sp-3)}
-  .qs-exp-dialog .qs-exp-row-check-label{min-height:42px}
-  .qs-exp-dialog .qs-exp-dialog-btns .button{min-height:44px;white-space:normal;min-width:0}
+  .qs-exp-dialog .qs-exp-row-check-label{min-height:44px}
+  .qs-exp-dialog .qs-exp-dialog-btns .button{min-height:44px;white-space:nowrap;flex-shrink:0;min-width:0}
   .qs-exp-dialog .qs-exp-dialog-btns .button:first-child{min-width:0}
   .qs-exp-dialog .qs-exp-dialog-actions{gap:var(--sp-1)}
   .qs-exp-dialog .qs-exp-dialog-head{padding:var(--sp-2) var(--sp-3)}

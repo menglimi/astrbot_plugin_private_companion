@@ -3196,9 +3196,9 @@ body.reduce-motion .ep-trigger * {
   .home-lede-nav button,.home-tabs button{min-height:44px}
   .shell-side .home-agenda-scroll{max-height:none;overflow:visible;overscroll-behavior:auto;padding-right:0;-webkit-mask-image:none;mask-image:none}
 }
-@media(max-width:760px),(pointer:coarse){
-  .home-agenda-list-head{min-height:40px;padding-block:var(--sp-2)}
-  .home-agenda-detail-more{min-height:40px;padding-inline:var(--sp-1)}
+@media(max-width:768px),(pointer:coarse){
+  .home-agenda-list-head{min-height:44px;padding-block:var(--sp-2)}
+  .home-agenda-detail-more{min-height:44px;padding-inline:var(--sp-1)}
 }
 @media(max-width:560px){
   .room-doors{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -5073,9 +5073,9 @@ body.is-entrance:not(.entrance-reveal) #toast{
 
   .stage-overlay-button {
     position: relative;
-    min-height: 40px;
-    min-width: 40px;
-    height: 40px;
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
     padding: 0 var(--sp-2);
   }
   .stage-overlay-button::after {
@@ -5570,6 +5570,12 @@ body.is-entrance:not(.entrance-reveal) #toast{
   background: var(--t-accent-solid);
   border-color: var(--t-accent-solid);
   color: var(--t-on-solid, #fff);
+}
+@media (max-width: 768px) {
+  .furniture-brief-actions button,
+  .furniture-brief-actions a {
+    min-height: 44px;
+  }
 }
 
 /* 瀹跺叿閫熻锛氫竷浠舵湁鏈轰綅鐨勫鍏凤紝鐐逛竴涓嬪氨閫変腑銆?*/
@@ -7430,9 +7436,9 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   .stage-topbar {gap:var(--sp-1)}
   .stage-topbar > .stage-role {padding:0 var(--sp-2);min-height:40px;height:40px}
   .stage-topbar .stage-role-title {font-size:var(--fs-tiny);gap:var(--sp-1)}
-  .stage-overlay.home-only .stage-overlay-button {min-height:40px;min-width:40px;height:40px;padding:0 calc(var(--sp-1) * 1.5);gap:var(--sp-1)}
-  .stage-overlay.home-only [data-voxel-reset] {width:40px;min-width:40px;height:40px;min-height:40px;padding:0;justify-content:center;font-size:0;gap:0}
-  .stage-overlay.home-only [data-voxel-reset]::after {inset:-4px 0}
+  .stage-overlay.home-only .stage-overlay-button {min-height:44px;min-width:44px;height:44px;padding:0 calc(var(--sp-1) * 1.5);gap:var(--sp-1)}
+  .stage-overlay.home-only [data-voxel-reset] {width:44px;min-width:44px;height:44px;min-height:44px;padding:0;justify-content:center;font-size:0;gap:0}
+  .stage-overlay.home-only [data-voxel-reset]::after {inset:-4px}
 }
 
 .cottage-module-dialog{box-sizing:border-box;width:min(720px,calc(100% - 24px));max-width:720px;max-height:min(88dvh,860px);padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-xl);background:var(--t-surface);color:var(--t-text);box-shadow:var(--t-shadow-lift)}

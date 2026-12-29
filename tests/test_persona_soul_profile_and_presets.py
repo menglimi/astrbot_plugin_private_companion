@@ -983,7 +983,18 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
             self.assertIsNone(app.soul_profiles.get(task_scoped_owner))
 
         with patch.object(
-            app.runtime, "_current_snapshot_diagnostic", lambda: {"writer_owned": False}, create=True,
+            app.runtime,
+            "_current_snapshot_diagnostic",
+            lambda: {
+                "writer_owned": False,
+                "read_count": 0,
+                "read_seconds": 0.0,
+                "read_wait_seconds": 0.0,
+                "max_read_seconds": 0.0,
+                "max_read_statement": "",
+                "slow_child": False,
+            },
+            create=True,
         ):
             self.assertTrue(app.soul_profiles._in_read_snapshot())
             derived_diag = app.soul_profiles.resolve(

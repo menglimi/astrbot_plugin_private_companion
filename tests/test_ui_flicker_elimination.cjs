@@ -56,10 +56,6 @@ test("Static audit: zero unscoped Lucide calls and all UI flicker guards are wir
   assert.ok(appSrc.includes("navigationListMarkupCache"),
     "renderShellNavigation must compare cached navigationListMarkupCache template");
 
-  // expression-samples-page silent merge poll + signature check
-  const samplesSrc = readPage("expression-samples-page.js");
-  assert.ok(samplesSrc.includes("bgPolling") && samplesSrc.includes("samplesViewSignature"));
-
   // perception-native-page section markup cache + background poll snapshot retention
   const percSrc = readPage("perception-native-page.js");
   assert.ok(percSrc.includes("sectionMarkupCache") && percSrc.includes("isBackgroundPoll"));

@@ -1437,8 +1437,8 @@ body.reduce-motion :is(.model-fb-portal,.model-fb-backdrop,.model-fb-trigger,.mo
   font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
 }
 .model-img-url-hint[hidden]{display:none}
-@media (max-width:760px),(pointer:coarse){
-  .model-secret-input-wrap input{padding-right:48px}
+@media (max-width:768px),(pointer:coarse){
+  .model-secret-input-wrap input{min-height:44px;padding-right:48px}
   .model-secret-eye{min-width:44px;min-height:44px;right:2px}
   .model-secret-clear-row{min-height:44px}
 }

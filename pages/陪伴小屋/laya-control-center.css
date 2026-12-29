@@ -419,13 +419,14 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-hub-presets{grid-template-columns:minmax(0,1fr)}
   .laya-hub-auto-grid,.laya-hub-bundle-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
-@media (max-width:760px){
+@media (max-width:768px){
   .laya-hub-hero-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;align-items:stretch}
   .laya-hub-hero-actions .button{min-height:44px;justify-content:center;text-align:center}
   .laya-hub-hero-actions .laya-hub-master{justify-content:space-between}
   .laya-hub-master,.laya-hub-adv-switch,.laya-sandbox-compare-check{min-height:44px}
-  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:var(--sp-1) var(--sp-3)}
-  .laya-hub-adv-num,.laya-hub-talk-num{min-height:40px}
+  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:0 var(--sp-3)}
+  .laya-hub-adv-num,.laya-hub-talk-num{min-height:44px;height:44px}
+  .laya-hub-adv-range{min-height:44px;height:44px}
   .laya-hub-adv-text{min-height:44px}
   .laya-hub-seg-btn{min-height:44px}
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
