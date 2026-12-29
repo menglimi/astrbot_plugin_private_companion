@@ -90,3 +90,12 @@ test("identity workspace bundle is regenerated with the prosody labels", () => {
   assert.ok(bundle.includes("启用口语节奏与声学微调"));
   assert.ok(bundle.includes("暖声均衡（+1 dB）"));
 });
+
+test("member editor exposes the stream idle timeout next to the synthesis timeout", () => {
+  const {replyGroups, replyLabels, replyHelps} = loadMemberStructures();
+  const voice = replyGroups.find(group => group.title === "语音回复");
+  const field = "voice_stream_read_idle_timeout_seconds";
+  assert.ok(voice.fields.includes(field));
+  assert.equal(replyLabels[field], "语音流读取空闲超时（秒）");
+  assert.match(replyHelps[field], /0 关闭空闲计时/);
+});

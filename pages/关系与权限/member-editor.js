@@ -39,6 +39,7 @@
     voice_probability: "语音触发概率", voice_cooldown_seconds: "语音冷却（秒）",
     voice_min_speech_chars: "极短纯文字免配音字数阈值",
     voice_max_speech_chars: "单段朗读上限", voice_timeout_seconds: "合成超时（秒）",
+    voice_stream_read_idle_timeout_seconds: "语音流读取空闲超时（秒）",
     voice_trigger_keywords: "语音触发词", voice_extra_prompt: "语音表达偏好",
     voice_asmr_enabled: "启用 ASMR 语音适配", voice_asmr_mode: "ASMR 触发方式",
     voice_asmr_reference_id: "ASMR 专属轻声音色 ID", voice_asmr_dsp_profile: "声学贴耳处理",
@@ -98,6 +99,7 @@
     video_understanding_oversize_action: {compress: "自动压缩后再发送", truncate: "截断至最大时长并压缩", reject: "超出限制时直接拒收"},
   };
   const replyHelps = {
+    voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
     streaming: "开启后会边生成边逐条发气泡；开启整段语音或表情包时文字照常先发，语音和表情包在文字发完后顺手补发，不再整轮干等。",
     streaming_mode: "默认推荐「边生成边发送」：边生成边逐条发气泡，整段语音与文字后表情包会在文字发完后顺手补发；仅语音或文字前发语音/表情包时会自动收齐。",
   };
@@ -133,7 +135,7 @@
       "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
       "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
       "voice_probability", "voice_cooldown_seconds", "voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds",
-      "voice_trigger_keywords", "voice_extra_prompt",
+      "voice_stream_read_idle_timeout_seconds", "voice_trigger_keywords", "voice_extra_prompt",
       "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
       "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
       "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone", "voice_qq_voice_normalize",

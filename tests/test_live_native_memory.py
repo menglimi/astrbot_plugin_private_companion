@@ -121,6 +121,50 @@ class LiveNativeMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["summaries"][0]["platform"], "twitch")
         self.assertIn("Twitch", state["summaries"][0]["summary"])
 
+    async def test_bili_stop_counts_events_received_while_listener_is_closing(self):
+        await self.live._on_bili_live_event(self.event("第一条"))
+
+        async def close_listener():
+            await self.live._on_bili_live_event(self.event("停播前最后一条"))
+
+        self.live._bili_live_client = NS(stop=close_listener)
+        await self.live._stop_bili_live()
+        state = LiveStateStore(self.live).data["live_stream_companion"]
+        self.assertEqual(len(state["summaries"]), 1)
+        self.assertEqual(state["summaries"][0]["counts"], {"danmaku": 2})
+        self.assertEqual(len(self.live._bili_session_events), 0)
+
+    async def test_twitch_restart_does_not_lose_new_session_while_previous_summary_is_saving(self):
+        self.live.config["twitch_enabled"] = True
+        await self.live._on_twitch_live_event(self.event("旧频道", platform="twitch"))
+        store = self.live._live_state_store
+        saving, resume = asyncio.Event(), asyncio.Event()
+        save = store.save_async
+
+        async def delayed_save(*, force=False):
+            if force:
+                saving.set()
+                await resume.wait()
+            await save(force=force)
+
+        async def connect():
+            await self.live._on_twitch_live_event(self.event("新频道", platform="twitch"))
+
+        client = NS(start=connect, stop=AsyncMock())
+        with patch.object(store, "save_async", side_effect=delayed_save), patch(
+                "astrbot_host.native_extensions.live.twitch_mixin.TwitchIrcClient", return_value=client):
+            stop = asyncio.create_task(self.live._stop_twitch_live(log=False))
+            await asyncio.wait_for(saving.wait(), timeout=2)
+            start = asyncio.create_task(self.live._start_twitch_live("new_channel"))
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.gather(stop, start)
+        self.assertTrue(self.live._twitch_session_id)
+        self.assertEqual([event.content for event in self.live._twitch_events], ["新频道"])
+        await self.live._stop_twitch_live(log=False)
+        state = LiveStateStore(self.live).data["live_stream_companion"]["platforms"]["twitch"]
+        self.assertEqual([item["counts"]["danmaku"] for item in state["summaries"]], [1, 1])
+
     async def test_stop_summary_survives_write_failure_without_duplicate_on_retry(self):
         await self.live._on_bili_live_event(self.event("还有一条"))
         store = self.live._live_state_store

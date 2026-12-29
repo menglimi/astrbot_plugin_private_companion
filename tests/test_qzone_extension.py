@@ -109,6 +109,34 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(json.loads(safe)["code"], -3000)
         self.assertTrue(json.loads(safe)["message"].startswith("登录失败"))
 
+    def test_quoted_qq_assignments_are_redacted_in_text_and_json_messages(self):
+        text = r"""登录失败 p_skey="demo \"tail" g_tk='quoted-value' uin="account"；请重试"""
+        for raw in (text, json.dumps({"message": text}, ensure_ascii=False)):
+            safe = P.redact_secret_text(raw)
+            for value in ("demo", "tail", "quoted-value", "account"):
+                self.assertNotIn(value, safe)
+            self.assertIn("请重试", safe)
+
+    def test_diagnostics_cover_the_cookie_names_and_pair_shape_accepted_on_input(self):
+        for key in (*P.COOKIE_KEY_HINTS, *P.FIELD_ALIASES):
+            with self.subTest(key=key):
+                self.assertNotIn("sample", P.redact_secret_text(f"{key}=sample"))
+                data = [{"name": key, "value": "sample", "note": "登录失败"}]
+                item = json.loads(P.redact_secret_text(json.dumps(data)))[0]
+                self.assertEqual(item["value"], "***")
+                self.assertEqual(item["note"], "登录失败")
+
+    def test_escaped_diagnostic_messages_keep_a_readable_prefix_within_budget(self):
+        detail = {"code": -3000, "message": '请求失败 "路径\\地址"' * 40}
+        for data in (detail, [detail]):
+            safe = P.redact_secret_text(json.dumps(data), limit=80)
+            self.assertLessEqual(len(safe), 80)
+            parsed = json.loads(safe)
+            item = parsed[0] if isinstance(data, list) else parsed
+            self.assertEqual(item["code"], -3000)
+            self.assertTrue(item["message"].startswith("请求失败"))
+            self.assertTrue(item["message"].endswith("…"))
+
     def test_diagnostics_redact_before_truncation(self):
         value = "sk-" + "demo-" + "a" * 150
         safe = P.redact_secret_text(f"api_key={value}", limit=24)

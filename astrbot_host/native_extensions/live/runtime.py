@@ -96,6 +96,7 @@ class LiveRuntime(NativeService, LiveSettingsMethods, LiveRoomsMethods, LiveMedi
         self._background_tasks: set[asyncio.Task] = set()
         self._bili_live_client: Optional[BilibiliBlivedmClient | BilibiliLaplaceClient | BilibiliLiveClient | BilibiliOpenLiveClient] = None
         self._bili_live_task: Optional[asyncio.Task] = None
+        self._bili_session_lock = asyncio.Lock()
         cache_size = max(10, min(5000, self._safe_parse_int(self.config.get('bili_live_cache_size'), 80)))
         self._bili_events: deque[LiveDanmakuEvent] = deque(maxlen=cache_size)
         self._bili_session_events: deque[LiveDanmakuEvent] = deque(maxlen=500)

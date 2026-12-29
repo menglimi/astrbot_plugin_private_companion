@@ -47,12 +47,13 @@ AUTH_MARKERS = ("code=-3000", "请先登录", "未登录", "login", "cookie", "p
                 "g_tk", "gtk", "http 401", "http 403")
 AUTH_HTTP_STATUSES = frozenset({401, 403})
 AUTH_FAILURE_CODES = frozenset({"-3000", "-3001", "-4009"})
-_REDACT_FIELDS = (
-    r"p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"
-    r"|clientkey|superkey|csrf_token|cookies?"
-)
+_REDACT_FIELDS = "|".join(re.escape(name) for name in dict.fromkeys(
+    (*COOKIE_KEY_HINTS, *FIELD_ALIASES, "csrf_token", "cookies", "cookie")
+))
 _REDACT_FIELD_RE = re.compile(_REDACT_FIELDS, re.I)
-_REDACT_PAIR_RE = re.compile(rf"(?i)\b({_REDACT_FIELDS})\s*=\s*[^\s;,\"']+")
+_REDACT_PAIR_RE = re.compile(
+    rf"""(?i)\b({_REDACT_FIELDS})\s*=\s*(?:"(?:[^"\\]|\\.)*(?:"|\Z)|'(?:[^'\\]|\\.)*(?:'|\Z)|[^\s;,"']+)"""
+)
 _REDACT_JSON_RE = re.compile(
     rf"""(?i)(["'])({_REDACT_FIELDS})\1\s*:\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[0-9]+)"""
 )
@@ -270,6 +271,12 @@ def _bounded_diagnostic_json(value, limit):
     if limit < 2:
         return ""
     if isinstance(value, list):
+        # Keep a useful error record even when the whole response won't fit.
+        for item in value:
+            if isinstance(item, dict):
+                record = _bounded_diagnostic_json(item, limit - 2)
+                if record and record != "{}":
+                    return "[" + record + "]"
         return "[]"
     brief = {}
     for key in ("code", "ret", "_raw_code", "message", "msg", "error", "reason"):
@@ -281,7 +288,15 @@ def _bounded_diagnostic_json(value, limit):
             room = limit - len(encode({**brief, key: "…"}))
             if room < 0:
                 continue
-            field = field[:room] + "…"
+            # Quotes, backslashes and control characters expand in JSON.
+            low, high = 0, min(room, len(field))
+            while low < high:
+                mid = (low + high + 1) // 2
+                if len(encode(field[:mid])) - 2 <= room:
+                    low = mid
+                else:
+                    high = mid - 1
+            field = field[:low] + "…"
             candidate = encode({**brief, key: field})
         if len(candidate) <= limit:
             brief[key] = field
@@ -293,13 +308,19 @@ def redact_secret_text(text, *, limit=160) -> str:
     from companion_v2.sources.privacy import SECRET_FIELD_SUFFIX, redact_secret_text as redact
 
     def clean_string(value):
-        cleaned = _REDACT_PAIR_RE.sub(r"\1=***", redact(value))
-        return _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
+        cleaned = _REDACT_PAIR_RE.sub(r"\1=***", value)
+        return redact(_REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned))
+
+    def sensitive(name):
+        return isinstance(name, str) and (
+            _REDACT_FIELD_RE.fullmatch(name.strip()) or SECRET_FIELD_SUFFIX.search(name.strip())
+        )
 
     def clean_json(value):
         if isinstance(value, dict):
+            hide_value = sensitive(value.get("name"))
             return {
-                clean_string(key): "***" if _REDACT_FIELD_RE.fullmatch(key.strip()) or SECRET_FIELD_SUFFIX.search(key.strip())
+                clean_string(key): "***" if sensitive(key) or (key == "value" and hide_value)
                 else clean_json(item)
                 for key, item in value.items()
             }

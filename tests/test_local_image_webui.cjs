@@ -443,3 +443,90 @@ test("Local key clearing applies to unsaved actions and can be undone or replace
     h.page.unmount();
   }
 });
+
+test("SD presets and checkpoint selection preserve advanced JSON and shared VAE settings", async () => {
+  const h = makeHarness();
+  try {
+    const shared = {sd_model_checkpoint: "base.safetensors", sd_vae: "shared.vae"};
+    await openImageTab(h, {routes: ["sd_webui"], sd_webui: {parameters: {override_settings: shared}}});
+    h.root.click("[data-img-local-probe]", {imgLocalProbe: "sd_webui"});
+    h.requests.find(r => r.route === "model/image/local/probe").resolve({
+      ok: true, capabilities: {models: [{title: "base.safetensors"}], schedulers: ["Simple", "Karras"]},
+    });
+    await flush();
+    assert.match(h.root.innerHTML, /value="base\.safetensors" selected/);
+    const advanced = {seed: 42, override_settings: {...shared, sd_vae: "draft.vae", CLIP_stop_at_last_layers: 2}};
+    h.root.input("[data-img-config-json]", {imgConfigJson: "sd.generate", value: JSON.stringify(advanced)});
+    h.root.click("[data-img-sd-preset]", {imgSdPreset: "flux"});
+    h.root.change("[data-img-sd-checkpoint]", {imgSdCheckpoint: "generate", value: ""});
+    h.root.change("[data-img-config-field]", {imgConfigField: "sd_webui.parameters.generate.scheduler", value: ""});
+    h.root.click("[data-img-config-save]");
+    const {parameters} = h.requests.find(r => r.route === "model/image/output/save").values.changes.sd_webui;
+    assert.equal(parameters.generate.seed, 42);
+    assert.equal(parameters.generate.steps, 24);
+    assert.equal(parameters.generate.scheduler, undefined, "server default must omit the sampler option");
+    assert.deepEqual({...parameters.generate.override_settings}, {sd_vae: "draft.vae", CLIP_stop_at_last_layers: 2});
+    assert.deepEqual({...parameters.override_settings}, shared);
+    assert.equal(parameters.edit, undefined);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test("SD checkpoint changes merge with draft overrides and presets keep malformed edits for correction", async () => {
+  const h = makeHarness();
+  try {
+    await openImageTab(h, {routes: ["sd_webui"]});
+    const edit = value => h.root.input("[data-img-config-json]", {imgConfigJson: "sd.generate", value});
+    edit('{"seed":');
+    h.root.click("[data-img-sd-preset]", {imgSdPreset: "sdxl"});
+    h.root.click("[data-img-config-save]");
+    assert.ok(!h.requests.some(r => r.route === "model/image/output/save"));
+    assert.match(h.root.innerHTML, /sd\.generate 必须是 JSON 对象/);
+    edit('{"override_settings":{"sd_vae":"draft.vae"}}');
+    h.root.change("[data-img-sd-checkpoint]", {imgSdCheckpoint: "generate", value: "new.safetensors"});
+    h.root.click("[data-img-config-save]");
+    const {parameters} = h.requests.find(r => r.route === "model/image/output/save").values.changes.sd_webui;
+    assert.deepEqual({...parameters.generate.override_settings}, {sd_vae: "draft.vae", sd_model_checkpoint: "new.safetensors"});
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test("Local diagnostics and workflow imports follow the connection draft that sent them", async () => {
+  const h = makeHarness();
+  try {
+    await openImageTab(h, {routes: ["comfyui", "sd_webui"]});
+    const last = path => h.requests.filter(r => r.route === "model/image/" + path).at(-1);
+    const setUrl = value => h.root.change("[data-img-config-field]", {imgConfigField: "sd_webui.base_url", value});
+    const probe = () => h.root.click("[data-img-local-probe]", {imgLocalProbe: "sd_webui"});
+    const free = () => h.root.click("[data-img-local-free-vram]", {imgLocalFreeVram: "sd_webui"});
+    const parse = () => h.root.click("[data-img-comfy-import]", {imgComfyImport: "generate"});
+    h.root.input("[data-img-config-json]", {imgConfigJson: "comfy.generate", value: '{"draft":1}'});
+    parse();
+    probe();
+    free();
+    h.root.input("[data-img-config-field]", {imgConfigField: "comfyui.api_key", value: "changed"});
+    setUrl("http://localhost:7862");
+    last("comfyui/import-workflow").resolve({ok: true, route: {workflow: {"1": {class_type: "OldGraph"}}}});
+    last("local/probe").resolve({ok: true, capabilities: {models: [{title: "old-model"}]}});
+    last("local/free-vram").resolve({ok: true, message: "old-result"});
+    await flush();
+    assert.doesNotMatch(h.root.innerHTML, /old-model|old-result|OldGraph/);
+    parse();
+    assert.equal(last("comfyui/import-workflow").values.workflow, '{"draft":1}');
+    last("comfyui/import-workflow").resolve({ok: false});
+    probe();
+    last("local/probe").resolve({ok: true, capabilities: {models: [{title: "current-model"}]}});
+    await flush();
+    assert.match(h.root.innerHTML, /current-model/);
+    setUrl("");
+    const count = h.requests.length;
+    probe();
+    free();
+    assert.equal(h.requests.length, count);
+    assert.doesNotMatch(h.root.innerHTML, /current-model/);
+  } finally {
+    h.page.unmount();
+  }
+});

@@ -193,6 +193,27 @@ class RoleAwarenessTests(unittest.TestCase):
         self.assertEqual(topics[-1], "Q4 第4个问题")
         self.assertNotIn("Q1 第1个问题", topics)
 
+    def test_char_budget_crosses_activity_lists_in_time_order(self):
+        with self.runtime.transaction() as connection:
+            self.service.record_together_experience(
+                connection, self.private, NOW - timedelta(hours=2), text="之前的观影", event_key="old-movie")
+        self.record_group("刚聊到的新话题")
+        at = NOW + timedelta(minutes=1)
+        raw = self.service.snapshot(self.private, at)
+        self.assertIn("recent_together_activity", raw)
+        latest = {key: value for key, value in raw.items() if key != "recent_together_activity"}
+        snapshot = self.prompt.capture(self.private, at, max_chars=len(encode(latest)))
+        ConversationAwarenessContext.validate_snapshot(snapshot, self.private)
+        self.assertEqual(snapshot["payload"], latest)
+        with self.runtime.transaction() as connection:
+            self.service.record_together_experience(
+                connection, self.private, at, text="现在的通话", event_key="new-call")
+        full = self.service.snapshot(self.private, at)
+        latest = {key: value for key, value in full.items() if key != "recent_group_activity"}
+        latest["recent_together_activity"] = latest["recent_together_activity"][-1:]
+        snapshot = self.prompt.capture(self.private, at, max_chars=len(encode(latest)))
+        self.assertEqual(snapshot["payload"], latest)
+
     def test_private_turn_sees_same_persons_public_group_activity(self):
         self.record_group(peer_count=3)
         payload = self.service.snapshot(self.private, NOW + timedelta(minutes=2))

@@ -121,6 +121,23 @@ class PrivateMemberTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["settings"]["voice_prosody_zh_pitch"], reply["settings"]["voice_prosody_zh_pitch"])
         self.assertFalse(restored["provenance"]["voice_prosody_zh_pitch"]["explicit"])
 
+    async def test_member_stream_idle_timeout_can_be_disabled_and_reset(self):
+        from companion_v2.conversation.reply_settings import voice_policy
+
+        await self.ready()
+        field = "voice_stream_read_idle_timeout_seconds"
+        original = (await self.settings())["reply"]["settings"]
+        saved = await self.configure({"reply": {field: 0}})
+        self.assertEqual(saved["status"], "ok", saved)
+        settings = saved["data"]["sections"]["reply"]["settings"]
+        policy = voice_policy({**settings, "voice_enabled": True})
+        self.assertEqual(policy.stream_read_idle_timeout_seconds, 0)
+        self.assertEqual(policy.timeout_seconds, original["voice_timeout_seconds"])
+        reset = await self.configure({}, key="idle-reset", resets={"reply": [field]})
+        restored = reset["data"]["sections"]["reply"]
+        self.assertEqual(restored["settings"][field], original[field])
+        self.assertFalse(restored["provenance"][field]["explicit"])
+
     async def test_member_settings_read_failure_is_isolated_to_its_section(self):
         await self.ready()
 

@@ -7025,6 +7025,7 @@ window.CompanionModelsPage = (() => {
         if (k.startsWith("img.")) s.revealedSecrets.delete(k);
       }
     }
+    for (const backend of ["comfyui", "sd_webui"]) imageInvalidateLocalResults(i, backend);
     i.config = data; i.configBase = JSON.parse(JSON.stringify(normalized));
     i.configDraft = JSON.parse(JSON.stringify(normalized));
     i.configTextBase = imageConfigText(normalized); i.configText = {...i.configTextBase};
@@ -7450,56 +7451,53 @@ window.CompanionModelsPage = (() => {
     else if (typeof draft.api_key === "string" && draft.api_key.trim()) connection.api_key = draft.api_key.trim();
     return connection;
   }
-  async function imageLocalProbe(s, backend) {
-    const i = s.image;
-    if (!["comfyui", "sd_webui"].includes(backend) || i.localProbing?.[backend]) return;
-    const body = {backend, ...imageLocalConnection(i.configDraft?.[backend])};
+  function imageInvalidateLocalResults(i, backend) {
+    delete i.localProbes[backend];
+    delete i.localVramNotice[backend];
+    delete i.localProbing[backend];
+    delete i.localFreeing[backend];
     if (backend === "comfyui") {
-      const wf = imageLocalDraftWorkflows(i);
-      if (Object.keys(wf).length) body.workflows = wf;
+      i.comfyImports = {};
+      i.comfyImporting = {};
     }
-    const ticket = version;
-    i.localProbing = {...(i.localProbing || {}), [backend]: true};
+  }
+  async function imageLocalAction(s, backend, action) {
+    const i = s.image, probing = action === "probe";
+    const pending = probing ? i.localProbing : i.localFreeing;
+    if (!["comfyui", "sd_webui"].includes(backend) || pending[backend] || i.configSaving || i.configLoading) return;
+    const body = {backend, ...imageLocalConnection(i.configDraft?.[backend])};
+    if (!body.base_url) {
+      i.configBad = true;
+      i.configNotice = "请先填写本地绘图服务的 API 地址。";
+      render();
+      return;
+    }
+    if (probing && backend === "comfyui") body.workflows = imageLocalDraftWorkflows(i);
+    const ticket = version, request = {};
+    pending[backend] = request;
+    const active = () => current(ticket, s) && pending[backend] === request;
     render();
     try {
-      const result = await api("POST", path + "/image/local/probe", body, 20000);
-      if (!current(ticket, s)) return;
-      i.localProbes = {...(i.localProbes || {}), [backend]: result};
+      const result = await api("POST", path + "/image/local/" + action, body, probing ? 20000 : 15000);
+      if (!active()) return;
+      if (probing) i.localProbes[backend] = result;
+      else i.localVramNotice[backend] = result;
     } catch (err) {
-      if (!current(ticket, s)) return;
-      i.localProbes = {
-        ...(i.localProbes || {}),
-        [backend]: {
+      if (!active()) return;
+      if (probing) {
+        i.localProbes[backend] = {
           ok: false, backend,
           error: fail(err, "本地绘图服务探测未能完成。"),
           advice: ["请确认 AstrBot 后端运行正常，且本地生图服务已启动。"],
-        },
-      };
+        };
+      } else {
+        i.localVramNotice[backend] = {ok: false, message: fail(err, "释放显存请求未完成。")};
+      }
     } finally {
-      i.localProbing = {...(i.localProbing || {}), [backend]: false};
-      if (current(ticket, s)) render();
-    }
-  }
-  async function imageLocalFreeVram(s, backend) {
-    const i = s.image;
-    if (!["comfyui", "sd_webui"].includes(backend) || i.localFreeing?.[backend]) return;
-    const body = {backend, ...imageLocalConnection(i.configDraft?.[backend])};
-    const ticket = version;
-    i.localFreeing = {...(i.localFreeing || {}), [backend]: true};
-    render();
-    try {
-      const result = await api("POST", path + "/image/local/free-vram", body, 15000);
-      if (!current(ticket, s)) return;
-      i.localVramNotice = {...(i.localVramNotice || {}), [backend]: result};
-    } catch (err) {
-      if (!current(ticket, s)) return;
-      i.localVramNotice = {
-        ...(i.localVramNotice || {}),
-        [backend]: {ok: false, message: fail(err, "释放显存请求未完成。")},
-      };
-    } finally {
-      i.localFreeing = {...(i.localFreeing || {}), [backend]: false};
-      if (current(ticket, s)) render();
+      if (pending[backend] === request) {
+        delete pending[backend];
+        if (current(ticket, s)) render();
+      }
     }
   }
   function imageWorkflowPending(i) {
@@ -7560,8 +7558,10 @@ window.CompanionModelsPage = (() => {
   async function imageComfyImportWorkflow(s, operation, file) {
     const i = s.image;
     if (!i.configDraft || i.configSaving || i.configLoading || imageWorkflowPending(i)) return;
-    const ticket = version, canApply = workflowStillCurrent(s, operation);
-    i.comfyImporting[operation] = true;
+    const ticket = version, importing = i.comfyImporting;
+    const currentWorkflow = workflowStillCurrent(s, operation);
+    const canApply = () => i.comfyImporting === importing && currentWorkflow();
+    importing[operation] = true;
     render();
     try {
       const source = file ? await file.text() : (i.configText?.["comfy." + operation] || "");
@@ -7591,26 +7591,57 @@ window.CompanionModelsPage = (() => {
       if (!canApply()) return;
       i.comfyImports[operation] = {ok: false, error: fail(err, "工作流读取或解析未完成。")};
     } finally {
-      i.comfyImporting[operation] = false;
+      delete importing[operation];
       if (current(ticket, s)) render();
     }
+  }
+  function imageParseConfigObject(i, name) {
+    try {
+      const parsed = JSON.parse(i.configText[name] || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
+      return parsed;
+    } catch { throw failure("model_image_output_invalid", false, {reason: `${name} 必须是 JSON 对象。`}); }
+  }
+  function imageSdParameters(i, op) {
+    const key = "sd." + op;
+    const edited = i.configDraft.sd_webui.parameters?.[op] || {};
+    if (i.configText[key] === i.configTextBase[key]) return {...edited};
+    const parsed = imageParseConfigObject(i, key);
+    const baseline = i.configBase.sd_webui.parameters?.[op] || {};
+    for (const name of Object.keys(imageSchema?.sd_webui?.fields || {})) {
+      if (Object.hasOwn(edited, name) && edited[name] !== baseline[name]) parsed[name] = edited[name];
+    }
+    if (Object.hasOwn(parsed, "override_settings") && (!parsed.override_settings
+        || typeof parsed.override_settings !== "object" || Array.isArray(parsed.override_settings))) {
+      throw failure("model_image_output_invalid", false, {reason: key + ".override_settings 必须是 JSON 对象。"});
+    }
+    return parsed;
+  }
+  function imageSdEdit(i, op, update) {
+    let params;
+    try { params = imageSdParameters(i, op); }
+    catch (error) {
+      i.configBad = true;
+      i.configNotice = error.reason || "生图参数 JSON 格式不正确。";
+      render();
+      return false;
+    }
+    update(params);
+    i.configDraft.sd_webui.parameters ||= {};
+    i.configDraft.sd_webui.parameters[op] = params;
+    i.configText["sd." + op] = JSON.stringify(params, null, 2);
+    return true;
   }
   function imageSdApplyPreset(s, presetId) {
     const i = s.image;
     const preset = SD_WEBUI_PRESETS.find(item => item.id === presetId);
     if (!preset || !i.configDraft || i.configSaving) return;
-    const op = imageCurrentOperation(i);
-    i.configDraft.sd_webui ||= {};
+    const applied = imageSdEdit(i, imageCurrentOperation(i), params => {
+      Object.assign(params, preset.params);
+      if (preset.id !== "flux") delete params.distilled_cfg_scale;
+    });
+    if (!applied) return;
     i.configDraft.sd_webui.model_family = preset.id;
-    i.configDraft.sd_webui.parameters ||= {};
-    const existing = i.configDraft.sd_webui.parameters[op] && typeof i.configDraft.sd_webui.parameters[op] === "object"
-      ? {...i.configDraft.sd_webui.parameters[op]}
-      : {};
-    const next = {...existing, ...preset.params};
-    if (preset.id !== "flux") delete next.distilled_cfg_scale;
-    i.configDraft.sd_webui.parameters[op] = next;
-    i.configText ||= {};
-    i.configText[`sd.${op}`] = JSON.stringify(next, null, 2);
     i.configBad = false;
     i.configNotice = `已应用「${preset.label}」推荐参数（${preset.summary}），点击保存后生效。`;
     render();
@@ -7673,31 +7704,17 @@ window.CompanionModelsPage = (() => {
         value.comfyui.idle_unload_seconds = Number(rawIdle);
       }
     }
-    const parse = name => {
-      try { const parsed = JSON.parse(i.configText[name] || "{}");
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
-        return parsed;
-      } catch { throw failure("model_image_output_invalid", false, {reason: `${name} 必须是 JSON 对象。`}); }
-    };
+    const parse = name => imageParseConfigObject(i, name);
     const baseText = i.configTextBase || {};
     for (const operation of ["generate", "edit"]) {
       if (i.configText[`sd.${operation}`] !== baseText[`sd.${operation}`]) {
-        const parsed = parse(`sd.${operation}`);
-        const edited = value.sd_webui.parameters?.[operation] || {};
-        const baseline = i.configBase.sd_webui?.parameters?.[operation] || {};
-        for (const name of Object.keys(imageSchema?.sd_webui?.fields || {})) {
-          if (JSON.stringify(edited[name]) !== JSON.stringify(baseline[name]) && Object.hasOwn(edited, name)) {
-            parsed[name] = edited[name];
-          }
-        }
-        if (JSON.stringify(edited.override_settings) !== JSON.stringify(baseline.override_settings)) {
-          if (edited.override_settings && Object.keys(edited.override_settings).length) {
-            parsed.override_settings = edited.override_settings;
-          } else {
-            delete parsed.override_settings;
-          }
-        }
-        value.sd_webui.parameters ||= {}; value.sd_webui.parameters[operation] = parsed;
+        value.sd_webui.parameters ||= {};
+        value.sd_webui.parameters[operation] = imageSdParameters(i, operation);
+      }
+      // The transport expects omitted options for defaults and rejects empty strings.
+      const params = value.sd_webui.parameters?.[operation];
+      for (const name of ["sampler_name", "scheduler", "hr_upscaler"]) {
+        if (params?.[name] === "") delete params[name];
       }
     }
     for (const key of ["generate", "edit", "mask_edit"]) {
@@ -7958,7 +7975,10 @@ window.CompanionModelsPage = (() => {
     const presetButtons = SD_WEBUI_PRESETS.map(p => `<button type="button" class="model-img-preset-card${activeFamily === p.id ? " is-active" : ""}" data-img-sd-preset="${esc(p.id)}"${disabled ? " disabled" : ""}><strong>${esc(p.label)}</strong><small>${esc(p.summary)}</small></button>`).join("");
     const probe = i.localProbes?.sd_webui;
     const models = probe?.ok && Array.isArray(probe.capabilities?.models) ? probe.capabilities.models : [];
-    const curCkpt = config.sd_webui?.parameters?.[op]?.override_settings?.sd_model_checkpoint || "";
+    const sd = config.sd_webui.parameters || {};
+    let params = sd[op];
+    try { params = imageSdParameters(i, op); } catch { /* Retain the draft while JSON is incomplete. */ }
+    const curCkpt = (params?.override_settings ?? sd.override_settings)?.sd_model_checkpoint || "";
     const ckptOptions = models.length ? [
       '<option value="">跟随 WebUI 当前加载底模</option>',
       ...models.map(m => `<option value="${esc(m.title)}"${curCkpt === m.title ? " selected" : ""}>${esc(m.title)}${m.family_hint && m.family_hint !== "auto" ? ` [${esc(m.family_hint)}]` : ""}</option>`),
@@ -8163,6 +8183,9 @@ window.CompanionModelsPage = (() => {
       const keys = t.dataset.imgConfigField.split("."); let target = i.configDraft;
       for (const key of keys.slice(0, -1)) { target[key] ??= {}; target = target[key]; }
       const key = keys.at(-1), value = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? "" : Number(t.value)) : t.value;
+      const localConnection = keys.length === 2 && ["comfyui", "sd_webui"].includes(keys[0])
+        && ["base_url", "api_key", "clear_api_key"].includes(key);
+      if (localConnection && target[key] !== value) imageInvalidateLocalResults(i, keys[0]);
       target[key] = value;
       i.configBad = false; i.configNotice = "";
       const fieldPath = t.dataset.imgConfigField;
@@ -8187,7 +8210,7 @@ window.CompanionModelsPage = (() => {
           kind: key === "download_proxy" ? "proxy" : "key",
         }, { eyeId: key === "api_key" ? pillId : "", inputEl: t });
         imageConfigSaveState(i);
-        if (event.type === "change" && !updated) renderAfterChange();
+        if (event.type === "change" && (localConnection || !updated)) renderAfterChange();
         return;
       }
       if (keys[0] === "endpoints" && key === "base_url") {
@@ -8204,8 +8227,8 @@ window.CompanionModelsPage = (() => {
       i.configText[t.dataset.imgConfigJson] = t.value;
       if (t.dataset.imgConfigJson.startsWith("comfy.")) delete i.comfyImports[t.dataset.imgConfigJson.slice(6)];
       i.configBad = false; i.configNotice = "";
-      if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) { imageConfigSaveState(i); renderAfterChange(); }
-      else imageConfigSaveState(i);
+      imageConfigSaveState(i);
+      if (event.type === "change" && /^(comfy|sd)\./.test(t.dataset.imgConfigJson)) renderAfterChange();
       return;
     }
     // Selects and file inputs also fire input before change. Rebuilding the
@@ -8213,18 +8236,16 @@ window.CompanionModelsPage = (() => {
     if (event.type !== "change") return;
     if (t.matches("[data-img-sd-checkpoint]") && i.configDraft && !i.configSaving) {
       const op = t.dataset.imgSdCheckpoint;
-      i.configDraft.sd_webui ||= {};
-      i.configDraft.sd_webui.parameters ||= {};
-      i.configDraft.sd_webui.parameters[op] ||= {};
-      const params = i.configDraft.sd_webui.parameters[op];
-      if (t.value) {
-        params.override_settings = {...(params.override_settings || {}), sd_model_checkpoint: t.value};
-      } else if (params.override_settings) {
-        const rest = {...params.override_settings};
-        delete rest.sd_model_checkpoint;
-        if (Object.keys(rest).length) params.override_settings = rest;
+      const shared = i.configDraft.sd_webui.parameters?.override_settings;
+      const applied = imageSdEdit(i, op, params => {
+        const overrides = {...(params.override_settings ?? shared)};
+        if (t.value) overrides.sd_model_checkpoint = t.value;
+        else delete overrides.sd_model_checkpoint;
+        // An empty per-operation object suppresses a legacy shared checkpoint.
+        if (shared || Object.keys(overrides).length) params.override_settings = overrides;
         else delete params.override_settings;
-      }
+      });
+      if (!applied) return;
       i.configBad = false; i.configNotice = "";
       render();
       return;
@@ -8322,10 +8343,11 @@ window.CompanionModelsPage = (() => {
         }
         const liveChoices = probedLists[name];
         if (Array.isArray(liveChoices) && liveChoices.length) {
-          const curStr = String(current ?? "");
+          const curStr = String(config.sd_webui.parameters?.[operation]?.[name] ?? "");
+          const shared = config.sd_webui.parameters?.[name];
           const hasCur = curStr && liveChoices.includes(curStr);
           const opts = [
-            '<option value="">按服务端默认</option>',
+            '<option value="">' + (shared ? "沿用共享参数 · " + esc(shared) : "按服务端默认") + '</option>',
             ...liveChoices.map(choice => `<option value="${esc(choice)}"${curStr === choice ? " selected" : ""}>${esc(choice)}</option>`),
             ...(curStr && !hasCur ? [`<option value="${esc(curStr)}" selected>${esc(curStr)}（已填）</option>`] : []),
           ].join("");
@@ -8382,9 +8404,9 @@ window.CompanionModelsPage = (() => {
     const endpointTest = t.closest("[data-img-endpoint-test]");
     if (endpointTest) { void imageEndpointTest(s, endpointTest.dataset.imgEndpointTest); return; }
     const localProbe = t.closest("[data-img-local-probe]");
-    if (localProbe) { void imageLocalProbe(s, localProbe.dataset.imgLocalProbe); return; }
+    if (localProbe) { void imageLocalAction(s, localProbe.dataset.imgLocalProbe, "probe"); return; }
     const localFree = t.closest("[data-img-local-free-vram]");
-    if (localFree) { void imageLocalFreeVram(s, localFree.dataset.imgLocalFreeVram); return; }
+    if (localFree) { void imageLocalAction(s, localFree.dataset.imgLocalFreeVram, "free-vram"); return; }
     const comfyTpl = t.closest("[data-img-comfy-template]");
     if (comfyTpl) { void imageComfyApplyTemplate(s, comfyTpl.dataset.imgComfyOp || imageCurrentOperation(i), comfyTpl.dataset.imgComfyTemplate); return; }
     const comfyImp = t.closest("[data-img-comfy-import]");
