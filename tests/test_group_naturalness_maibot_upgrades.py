@@ -53,9 +53,9 @@ def test_board_94_zero_surprise_defaults_all_new_behavioral_switches_off():
     assert DEFAULT_REPLY_QUOTE_POLICY == "classic"
     assert GROUP_RHYTHM_DEFAULTS["group_auto_quote_policy"] == "smart_pushed"
     assert GROUP_RHYTHM_DEFAULTS["group_zone_c_temporal_elision_enabled"] is False
-    assert GROUP_RHYTHM_DEFAULTS["group_laya_peer_framing_enabled"] is False
+    assert GROUP_RHYTHM_DEFAULTS["group_laya_peer_framing_enabled"] is True
     assert GROUP_RHYTHM_DEFAULTS["group_voluntary_silence_enabled"] is False
-    assert GROUP_RHYTHM_DEFAULTS["group_post_gen_freshness_gate_enabled"] is False
+    assert GROUP_RHYTHM_DEFAULTS["group_post_gen_freshness_gate_enabled"] is True
     assert PASSIVE_CADENCE_DEFAULTS["passive_cadence_opener_diversity_enabled"] is False
 
     # Opt-in values validate cleanly.

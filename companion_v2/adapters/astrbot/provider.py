@@ -8,7 +8,7 @@ The V2 gateway alone owns tool execution, fallback and durable accounting.
 from collections import OrderedDict
 from collections.abc import Mapping
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from inspect import isawaitable, signature
 from logging import DEBUG, getLogger
 import json

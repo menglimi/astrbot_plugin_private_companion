@@ -11626,11 +11626,19 @@ async function openNativeConfig({plugin,path},entry,jump,fallbackLocation=null){
 }
 
 // Presets, typed paths and Dashboard deep links share one registry.
-function searchResultForPath(path){
+function searchResultForPath(path,options={}){
   const key=String(path||'').replace(/^astrbot_plugin_private_companion\./,'');
   if(!CONFIG_PATH_PATTERN.test(key))return null;
+  const preferRoot=typeof options?.preferRoot==='string'?options.preferRoot.trim():'';
   const entries=searchableConfigEntries();
   const candidates=entries.filter(result=>result.schemaPaths?.includes(key));
+  if(preferRoot){
+    const preferred=candidates.find(item=>item.location?.root===preferRoot&&item.entry?.field===key)
+      ||entries.find(item=>item.location?.root===preferRoot&&item.entry?.field===key)
+      ||candidates.find(item=>item.location?.root===preferRoot)
+      ||entries.find(item=>item.location?.root===preferRoot&&item.entry?.aliases?.includes(key));
+    if(preferred)return preferred;
+  }
   /* 优先命中陪伴小屋内原生可视化控件，绝不被同名 installation/nativeConfig 劫持进全局路径引导。 */
   const direct=candidates.find(item=>!item.location?.nativeConfig&&!item.location?.compatibility)
     ||candidates.find(item=>item.location?.nativeConfig?.path===key)
@@ -11659,9 +11667,9 @@ function searchResultForPath(path){
   return aliases.length===1?aliases[0]:null;
 }
 window.CompanionSettings={
-  async openPath(path){
+  async openPath(path,options={}){
     await ensureRouteAssets(['search','shared'],{styles:true});
-    const result=searchResultForPath(path);
+    const result=searchResultForPath(path,options);
     if(result)return openSearchSetting(result);
     toast('当前版本未提供此设置，请核对已安装的功能。');
     return false;

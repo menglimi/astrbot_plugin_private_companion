@@ -1231,16 +1231,24 @@ test("Wave 2 MaiBot upgrades live inside Lingdong hub with opt-in defaults, unli
   assert.equal(api.lookupFieldByPath("qq_emoji_react.max_per_message").natural, 0);
   assert.equal(api.EXPERIENCE_FIELDS.some(x => x.field.includes("voice")), false);
 
-  // L3 safeguard & L4 MC multi-person / LivingMemory links
+  // L3 safeguard & L4 MC multi-person / LivingMemory links (real verified MC paths, zero dead paths)
   assert.ok(api.BUILTIN_SAFEGUARDS.some(s => s.id === "runtime_resilience_and_hygiene"));
   const mcCard = api.ECOSYSTEM_UPGRADE_LINKS.find(c => c.id === "mc");
   for (const p of [
+    "memory_injection.group_multi_peer_cards_enabled",
+    "retrieval_advanced.graph_ppr_hub_debias_enabled",
+    "retrieval_advanced.graph_ppr_synonym_bridges_enabled",
+    "persona_memory.person_card_render_style",
+  ]) {
+    assert.ok(mcCard.items.some(item => item.path === p), `missing MC L4 link ${p}`);
+  }
+  for (const dead of [
     "group_memory.multi_person_cards_enabled",
     "retrieval.ppr_hub_debiasing_enabled",
     "retrieval.synonym_bridge_enabled",
     "retrieval.multimodal_image_embedding_enabled",
   ]) {
-    assert.ok(mcCard.items.some(item => item.path === p), `missing MC L4 link ${p}`);
+    assert.ok(!mcCard.items.some(item => item.path === dead), `dead MC path must be removed: ${dead}`);
   }
 
   // Apply & undo group_participation + reply + qq_pre_reply_reaction.clear_after_reply cleanly

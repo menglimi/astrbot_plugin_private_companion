@@ -9,6 +9,7 @@
     enabled: true,
     show_milestone: true,
     emotional_spill_enabled: false,
+    relationship_slow_burn_enabled: false,
     positive_half_life_minutes: 90,
   });
   const affectErrorLabels = Object.freeze({
@@ -43,7 +44,7 @@
     extra: "其他补充", enabled: "主动联系", automatic_enabled: "后台主动联系",
     quiet_enabled: "私聊免打扰", note: "个人联系偏好", style_prompt: "表达偏好",
     affect_enabled: "互动情绪温度", show_milestone: "关系里程碑徽章",
-    emotional_spill_enabled: "轻柔情绪外溢", positive_half_life_minutes: "情绪自然回落节奏"};
+    emotional_spill_enabled: "轻柔情绪外溢", relationship_slow_burn_enabled: "慢热攻略模式", positive_half_life_minutes: "情绪自然回落节奏"};
   const hint = (text, label = "查看生效范围") => window.CompanionWorkbench.scopeHintMarkup(text, label);
   const isDirty = () => state.dirty.size > 0 || state.contactDirty.size > 0 || state.affectDirty.size > 0;
   const changedFields = () => [
@@ -171,6 +172,7 @@
     const affectShowMilestone = affectCurrentValue("show_milestone");
     const affectSpillEnabled = affectCurrentValue("emotional_spill_enabled");
     const affectHalfLife = affectCurrentValue("positive_half_life_minutes");
+    const affectSlowBurnEnabled = affectCurrentValue("relationship_slow_burn_enabled");
     const affectPanel = state.affectSection ? `<section class="self-affect-settings" aria-label="互动情绪与关系弧光">
       <header class="self-contact-heading"><h4>互动情绪与关系弧光</h4><span>仅作本轮语气底色 · 不影响聊天缓存</span></header>
       <div class="self-affect-summary">
@@ -184,6 +186,7 @@
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="enabled"${affectEnabled ? " checked" : ""} aria-label="开启互动情绪温度"${state.loading || state.busy ? " disabled" : ""}><span><strong>开启互动情绪温度</strong><small>随近期对话温和起伏，道歉哄劝会渐进软化</small></span></label></div>
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="show_milestone"${affectShowMilestone ? " checked" : ""} aria-label="展示关系里程碑徽章"${state.loading || state.busy ? " disabled" : ""}><span><strong>展示关系里程碑</strong><small>记录 9 阶熟稔过程，不锁住任何功能</small></span></label></div>
         <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="emotional_spill_enabled"${affectSpillEnabled ? " checked" : ""} aria-label="轻柔情绪外溢"${state.loading || state.busy ? " disabled" : ""}><span><strong>轻柔情绪外溢</strong><small>默认关闭；受委屈时可在说说或主动消息中含蓄流露小心情</small></span></label></div>
+        <div class="self-contact-switch"><label><input type="checkbox" data-self-affect-field="relationship_slow_burn_enabled"${affectSlowBurnEnabled ? " checked" : ""} aria-label="慢热攻略模式"${state.loading || state.busy ? " disabled" : ""}><span><strong>慢热攻略模式（需手动确认）</strong><small>默认关闭；开启后初期保持克制礼貌与自然试探，随真实互动逐步建立信任与熟稔</small></span></label></div>
         <label class="self-relationship-field self-affect-select"><span>情绪自然回落节奏<small>一段时间不聊后，情绪慢慢回到平稳状态</small></span>
           <select data-self-affect-field="positive_half_life_minutes"${state.loading || state.busy ? " disabled" : ""}>
             <option value="60"${affectHalfLife <= 60 ? " selected" : ""}>1 小时（回落较快）</option>

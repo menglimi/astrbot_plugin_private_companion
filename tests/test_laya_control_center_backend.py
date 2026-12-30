@@ -230,6 +230,7 @@ class LayaRuntimeHostOptionsTests(unittest.IsolatedAsyncioTestCase):
             data["laya_runtime"],
             {
                 "post_reply_sticker_enabled": False,
+                "post_reply_sticker_inline_after_text": False,
                 "post_reply_sticker_min_score": 0.74,
                 "post_reply_sticker_probability": 0.38,
                 "post_reply_sticker_placement_mode": "after_text",
@@ -430,6 +431,8 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                     "enable_p5_b1_recall_gate": None,
                     "summary_worthiness_gate_enabled": None,
                     "temporal_llm_fallback_enabled": None,
+                    "temporal_llm_provider_id": None,
+                    "first_person_verifier_timeout_seconds": None,
                 },
             )
 
@@ -440,6 +443,7 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
             "private_companion_bridge": {"enable_p5_b1_recall_gate": True},
             "memory_summary": {"worthiness_gate_enabled": False},
             "retrieval": {"temporal_llm_fallback_enabled": True},
+            "memory_assertions": {"first_person_verifier_timeout_seconds": 28.0},
         }
         ctx_cfg = NS(
             get_all_stars=lambda: (
@@ -458,6 +462,8 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                 "enable_p5_b1_recall_gate": True,
                 "summary_worthiness_gate_enabled": False,
                 "temporal_llm_fallback_enabled": True,
+                "temporal_llm_provider_id": None,
+                "first_person_verifier_timeout_seconds": 28.0,
             },
         )
 
@@ -497,6 +503,8 @@ class LayaManifestAndModelDecorationTests(unittest.IsolatedAsyncioTestCase):
                 "summary_worthiness_gate_enabled": False,
                 "write_gate_async_timeout_seconds": 4.5,
                 "temporal_llm_fallback_enabled": True,
+                "temporal_llm_provider_id": None,
+                "first_person_verifier_timeout_seconds": 28.0,
             },
         )
 

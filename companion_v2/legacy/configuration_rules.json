@@ -2883,6 +2883,7 @@
     "storage.auto_backup_interval_minutes": 1440,
     "storage.retention_count": 10,
     "storage.retention_days": 90,
+    "storage.sqlite_low_io": false,
     "staging.enabled": false,
     "staging.profile_id": "main",
     "target.platform_id": "default",
@@ -3060,9 +3061,9 @@
     "runtime.group_auto_quote_policy": "smart_pushed",
     "runtime.group_peer_bot_ids": [],
     "runtime.group_zone_c_temporal_elision_enabled": false,
-    "runtime.group_laya_peer_framing_enabled": false,
+    "runtime.group_laya_peer_framing_enabled": true,
     "runtime.group_voluntary_silence_enabled": false,
-    "runtime.group_post_gen_freshness_gate_enabled": false,
+    "runtime.group_post_gen_freshness_gate_enabled": true,
     "runtime.passive_cadence_opener_diversity_enabled": false,
     "runtime.diary_backfill_max_days": 30,
     "runtime.qzone_life_publish_diary_lookback_days": 1,
@@ -3095,6 +3096,7 @@
     "runtime.post_reply_sticker_min_score": 0.74,
     "runtime.post_reply_sticker_probability": 0.38,
     "runtime.post_reply_sticker_placement_mode": "after_text",
+    "runtime.post_reply_sticker_inline_after_text": false,
     "runtime.post_reply_sticker_context_borrow_enabled": false,
     "runtime.post_reply_sticker_aesthetic_gate_enabled": true,
     "runtime.post_reply_sticker_aesthetic_min_alignment": 0.32,
@@ -3149,7 +3151,12 @@
     "private_debounce_semantic.threshold": 0.8,
     "private_debounce_semantic.maximum_wait_ms": 15000,
     "private_debounce_semantic.inference_timeout_ms": 1500,
-    "mobile.allow_prompt_coordinates": false
+    "mobile.allow_prompt_coordinates": false,
+    "self_profile.proactive_enabled": false,
+    "self_profile.allow_avatar": false,
+    "self_profile.allow_signature": false,
+    "self_profile.allow_nickname": false,
+    "self_profile.allow_group_card": false
   },
   "exclusions": [
     {

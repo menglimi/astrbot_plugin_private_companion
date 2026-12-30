@@ -14,7 +14,6 @@ from .group_debounce_settings import (
     DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
     LIMITS as GROUP_DEBOUNCE_LIMITS,
     PRESET_CONFIGS as GROUP_DEBOUNCE_PRESET_CONFIGS,
-    PRESET_MODES as GROUP_DEBOUNCE_PRESET_MODES,
     GroupDebounceSettings,
     infer_preset as infer_group_debounce_preset,
 )
@@ -132,13 +131,13 @@ GROUP_RHYTHM_DEFAULTS = {
     "group_natural_view_without_laya_enabled": False,
     "group_auto_quote_policy": "smart_pushed",
     "group_zone_c_temporal_elision_enabled": False,
-    "group_laya_peer_framing_enabled": False,
-    "group_eavesdrop_non_recipient_framing_enabled": False,
+    "group_laya_peer_framing_enabled": True,
+    "group_eavesdrop_non_recipient_framing_enabled": True,
     "group_voluntary_silence_enabled": False,
-    "group_post_gen_freshness_gate_enabled": False,
+    "group_post_gen_freshness_gate_enabled": True,
 }
 INFLIGHT_BURST_DEFAULTS = {
-    "inflight_same_sender_burst_merge_enabled": False,
+    "inflight_same_sender_burst_merge_enabled": True,
     "inflight_same_sender_burst_window_seconds": 10,
 }
 INFLIGHT_BURST_LIMITS = {
@@ -201,7 +200,7 @@ OUTBOUND_DEFAULTS = {"component_order": "[]", "reply_quote_enabled": False,
                      "reply_quote_skip_chars": 0, "reply_quote_policy": DEFAULT_REPLY_QUOTE_POLICY,
                      "reply_mention_speaker_enabled": False,
                      "private_burst_probabilistic_quote_enabled": False,
-                     "same_target_antirepeat_enabled": False}
+                     "same_target_antirepeat_enabled": True}
 OUTBOUND_LIMITS = {"reply_quote_skip_chars": (0, 120)}
 OUTBOUND_BOOLEAN_FIELDS = ("reply_quote_enabled", "reply_quote_group_enabled",
                            "reply_quote_first_part_only", "reply_mention_speaker_enabled",
