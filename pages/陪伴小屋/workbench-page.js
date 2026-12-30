@@ -277,6 +277,10 @@ window.CompanionWorkbench = (() => {
     life_clock_invalid: "请填写二十四小时制的时刻，形如 23:50 或 00:30。",
     life_sleep_variation_invalid: "入睡浮动需为 0 到 120 分钟之间的整数。",
     life_sleep_window_invalid: "入睡窗口需为 0 到 360 分钟之间的整数。",
+    life_timezone_mode_invalid: "时区模式只能选择跟随用户或按角色所在城市。",
+    life_sleep_rhythm_invalid: "睡前过渡与苏醒缓神时长需为允许范围内的整数分钟。",
+    life_homeostasis_burst_window_invalid: "连发消息归并窗口需为 15 到 300 秒之间的整数。",
+    life_homeostasis_coreg_cap_invalid: "安抚减压每小时上限需为 5 到 35 之间的整数百分比。",
     /* 书架与群聊参与同样经内核渲染。 */
     library_scope_invalid: "书架按角色生效，请选择一个已初始化的私聊对象。",
     library_target_changed: "当前对象或角色绑定已变化，请重新读取。",

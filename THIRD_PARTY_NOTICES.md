@@ -78,3 +78,32 @@ chenx5452321 wrote this file. As long as you retain this notice you
 can do whatever you want with this stuff. If we meet some day, and you think
 this stuff is worth it, you can buy me a beer in return.       chenx5452321
 ```
+
+## 4. Physiological Homeostasis & Circadian Rhythm Acknowledgments (`companion_v2/role_work/life/homeostasis.py`)
+
+- **Arcascope/circadian** (<https://github.com/Arcascope/circadian>, **MIT**):
+  Referenced for Borbely Two-Process sleep/wake homeostatic time constants
+  (`tau_w = 18.2 h`, `tau_s = 4.2 h`) and continuous exponential formulation
+  used in the homeostasis energy reservoir (`compute_borbely_episode_pressure`).
+  Implemented independently in pure Python `math` without `scipy`/`numpy`.
+- **Morephine/feltstate** (<https://github.com/Morephine/feltstate>, **MIT**):
+  Referenced for sampling-frequency-invariant closed-form analytic integration,
+  interval-ownership (`last_arousal`) invariants across quiet spans, and read-only
+  emotional trajectory (`tide`) modulation.
+- **fenghua2006/emotion-engine** (<https://github.com/fenghua2006/emotion-engine>, **MIT**):
+  Referenced for elastic half-life homeostatic relaxation (stronger pull at high
+  deviation, analytically integrated via exact closed-form Riccati ODE in
+  `homeostasis.py`) and pre-computed read-only cross-axis biasing to avoid
+  same-tick feedback oscillation.
+- **CrystalAI** (<https://github.com/igiagkiozis/CrystalAI>, **MIT**) &
+  **big-brain** (<https://github.com/zkat/big-brain>, **Apache-2.0**):
+  Referenced for continuous monotonic Utility AI response curves replacing hard
+  step thresholds.
+- **Published Academic Laws (Independent Mathematical Derivations)**:
+  Borbély (1982) Two-Process sleep regulation; Hursh et al. (2004) SAFTE bimodal
+  24h+12h circadian rhythm; Meijman & Mulder (1998) Effort-Recovery model;
+  McEwen (1998) Allostatic Load (Eustress vs. Distress); Kaplan (1995) Attention
+  Restoration Theory (ART); Butler & Randall (2013) Interpersonal Emotion
+  Co-Regulation. All implementations in `companion_v2/role_work/life/` are
+  original independent pure-Python implementations; zero GPL/AGPL code (such as `FIPS`, `SAFTEr`, or
+  `MaiBot`) is copied or derived.

@@ -445,6 +445,8 @@
       sleepy_minutes: "expert",
       wind_down_minutes: "expert",
       wake_recovery_minutes: "expert",
+      homeostasis_chat_burst_window_seconds: "expert",
+      homeostasis_coregulation_hourly_cap_pct: "expert",
       diary_enabled: "advanced",
       reading_enabled: "advanced",
       enable_rest_reply_simulation: "advanced",

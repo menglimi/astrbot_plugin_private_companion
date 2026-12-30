@@ -1297,6 +1297,10 @@ window.CompanionConfigEditors = (() => {
         rest_reply_awake_grace_minutes: "被唤醒后免重判（分钟）",
         enable_rest_backlog_reply: "记录休息期未回消息",
         rest_backlog_max_messages: "补看消息上限",
+        homeostasis_enabled: "启用双轨生理稳态引擎",
+        homeostasis_bimodal_nap_enabled: "启用双峰昼夜午休节律",
+        homeostasis_chat_burst_window_seconds: "私聊连发气泡合并窗口（秒）",
+        homeostasis_coregulation_hourly_cap_pct: "安抚对话每小时减压上限（%）",
       },
       helps: {
         enabled: "关闭后日记、自动睡眠与阅读例程都不再登记或执行。自动睡眠还需单独开启「按角色作息自动入睡」。",
@@ -1329,6 +1333,10 @@ window.CompanionConfigEditors = (() => {
         rest_reply_awake_grace_minutes: "被叫醒后的这段时间里不再重新判定，避免又被当成在睡。",
         enable_rest_backlog_reply: "开启后会记录休息期间收到的消息，醒来时作为补看材料；不会逐条补发。",
         rest_backlog_max_messages: "补看材料的条数上限，超出只保留最近的几条。",
+        homeostasis_enabled: "开启后将日间充实活跃度与身心应激分离建模，支持散步、休闲、午休、共同活动与安抚对话的多源自然回血；关闭则回退到传统四通道线性负荷。",
+        homeostasis_bimodal_nap_enabled: "结合 24 小时主节律与 12 小时午后困倦谷平滑评估自动午休倾向，避免轻松愉快聊一天却误触发午睡。",
+        homeostasis_chat_burst_window_seconds: "私聊中无回合标识的连续短消息在该秒数间隔内自动折叠为同一逻辑回合，避免高频连发气泡误拉高负荷。默认 90 秒，允许 15–300。",
+        homeostasis_coregulation_hourly_cap_pct: "安抚类对话在任意滑动 60 分钟窗口内最多可缓解的身心应激百分比上限，防止高频安抚消息把高压直接清零。默认 18%，允许 5–35。",
       },
       choices: {timezone_mode: {follow_user: "同频陪伴 · 跟随我的时区", role_city: "独立角色城市 · 按角色当地时区"},
                 rest_sleep_action: {defer_15m: "约 15 分钟后重试", hold_until_wake: "醒后补看并自然回应"},
@@ -1365,6 +1373,21 @@ window.CompanionConfigEditors = (() => {
           badge: "同频暂停生效",
           note: "当前处于「同频陪伴」模式，睡眠作息跟随用户时区；原值已保留，切回「独立角色城市」后自动恢复。",
         },
+        homeostasis_bimodal_nap_enabled: {
+          homeostasis_enabled: false,
+          badge: "稳态总开关已关",
+          note: "双轨生理稳态引擎已关闭，双峰午休节律暂停生效；原值已保留，重新开启后自动恢复。",
+        },
+        homeostasis_chat_burst_window_seconds: {
+          homeostasis_enabled: false,
+          badge: "稳态总开关已关",
+          note: "双轨生理稳态引擎已关闭，私聊连发归并窗口暂停生效；原值已保留，重新开启后自动恢复。",
+        },
+        homeostasis_coregulation_hourly_cap_pct: {
+          homeostasis_enabled: false,
+          badge: "稳态总开关已关",
+          note: "双轨生理稳态引擎已关闭，安抚减压每小时上限暂停生效；原值已保留，重新开启后自动恢复。",
+        },
       },
       searchAliases: {
         timezone_mode: ["时区模式", "同频陪伴", "跟随用户时区", "独立角色城市", "异地时区"],
@@ -1374,6 +1397,10 @@ window.CompanionConfigEditors = (() => {
         wind_down_minutes: ["睡前放松", "入睡前过渡", "准备睡了"],
         wake_recovery_minutes: ["醒后缓神", "刚醒过渡", "睡醒恢复"],
         rest_sleep_action: ["真睡眠", "睡着不回", "睡到醒再补看", "醒后补看", "睡着后延迟回复"],
+        homeostasis_enabled: ["生理稳态", "双轨生理稳态", "双轨负荷", "压力回血", "日间活跃度", "身心应激"],
+        homeostasis_bimodal_nap_enabled: ["双峰午休", "午后困倦", "午睡节律", "昼夜双峰"],
+        homeostasis_chat_burst_window_seconds: ["连发气泡合并", "碎嘴合并", "私聊回合折叠", "气泡窗口"],
+        homeostasis_coregulation_hourly_cap_pct: ["安抚减压上限", "安抚回血上限", "每小时减压上限", "抗刷上限"],
       },
       /* 旧版曾把 llm 写成 model / 模型 / llm_judge；后端写入仍接受这些别名，
          但下拉只保留规范值。先归一草稿，才能通过 valid() 并把规范值写回。 */
@@ -1392,7 +1419,9 @@ window.CompanionConfigEditors = (() => {
               "enable_rest_reply_simulation", "rest_sleep_action", "rest_reply_mode", "rest_reply_probability",
               "rest_reply_llm_threshold", "rest_reply_active_windows",
               "rest_reply_awake_grace_minutes", "enable_rest_backlog_reply",
-              "rest_backlog_max_messages"],
+              "rest_backlog_max_messages",
+              "homeostasis_enabled", "homeostasis_bimodal_nap_enabled",
+              "homeostasis_chat_burst_window_seconds", "homeostasis_coregulation_hourly_cap_pct"],
       /* 例程（日记/睡眠/阅读）与写作偏好、休息判定是三条独立的链：
          总闸关着时例程不登记；写作偏好只影响文本；休息判定只管回复时机。 */
       sections: [
@@ -1410,6 +1439,9 @@ window.CompanionConfigEditors = (() => {
                   "rest_reply_awake_grace_minutes"]},
         {id: "backlog", title: "醒来后的补看材料", help: "只记录休息期间收到的消息作为补看材料，不会逐条补发。",
          fields: ["enable_rest_backlog_reply", "rest_backlog_max_messages"]},
+        {id: "homeostasis", title: "生理稳态与自然恢复", help: "按角色共享生效：把日间充实度与身心应激分离，支持多源自然回血与双峰午休节律。",
+         fields: ["homeostasis_enabled", "homeostasis_bimodal_nap_enabled",
+                  "homeostasis_chat_burst_window_seconds", "homeostasis_coregulation_hourly_cap_pct"]},
       ],
     },
     library: {
@@ -2613,6 +2645,12 @@ window.CompanionConfigEditors = (() => {
         || values.wind_down_minutes < 5 || values.wind_down_minutes > 120)) return "life_sleep_rhythm_invalid";
     if (values.wake_recovery_minutes != null && (!Number.isInteger(values.wake_recovery_minutes)
         || values.wake_recovery_minutes < 5 || values.wake_recovery_minutes > 180)) return "life_sleep_rhythm_invalid";
+    if (values.homeostasis_chat_burst_window_seconds != null && (!Number.isInteger(values.homeostasis_chat_burst_window_seconds)
+        || values.homeostasis_chat_burst_window_seconds < 15 || values.homeostasis_chat_burst_window_seconds > 300))
+      return "life_homeostasis_burst_window_invalid";
+    if (values.homeostasis_coregulation_hourly_cap_pct != null && (!Number.isInteger(values.homeostasis_coregulation_hourly_cap_pct)
+        || values.homeostasis_coregulation_hourly_cap_pct < 5 || values.homeostasis_coregulation_hourly_cap_pct > 35))
+      return "life_homeostasis_coreg_cap_invalid";
     return null;
   }
 
