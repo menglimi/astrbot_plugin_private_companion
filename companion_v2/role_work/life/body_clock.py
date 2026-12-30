@@ -182,17 +182,30 @@ class RoleBodyClock:
         since, until = stamp(now - NAP_CHAT_GRACE), stamp(now)
         if table_exists(self.runtime, "conversation_native_observations"):
             # Seek both time indexes. A delayed segment may have been generated well before it was sent.
-            row = self.runtime.read_one("""
-                WITH recent AS (
+            has_sends = table_exists(self.runtime, "conversation_native_sends")
+            if has_sends:
+                recent_cte = """
                     SELECT observation_id FROM conversation_native_observations
                     WHERE observed_at > ?1 AND observed_at <= ?2
                     UNION
                     SELECT observation_id FROM conversation_native_sends
                     WHERE sent_at > ?1 AND sent_at <= ?2
-                )
+                """
+            else:
+                recent_cte = """
+                    SELECT observation_id FROM conversation_native_observations
+                    WHERE observed_at > ?1 AND observed_at <= ?2
+                """
+            obs_cols = {
+                r["name"]
+                for r in self.runtime.read_all("PRAGMA table_info(conversation_native_observations)", ())
+            }
+            time_expr = "COALESCE(NULLIF(effective_at, ''), observed_at)" if "effective_at" in obs_cols else "observed_at"
+            row = self.runtime.read_one(f"""
+                WITH recent AS ({recent_cte})
                 SELECT 1 FROM conversation_native_observations
                 WHERE observation_id IN (SELECT observation_id FROM recent)
-                  AND effective_at > ?1 AND effective_at <= ?2
+                  AND {time_expr} > ?1 AND {time_expr} <= ?2
                   AND ((kind = 'input' AND delivery_state = 'input_observed')
                     OR (kind = 'assistant' AND delivery_state = 'send_returned'))
                   AND scope_kind = 'private' AND role_binding_key <> ''

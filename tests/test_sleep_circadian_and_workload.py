@@ -522,6 +522,52 @@ class RuntimeQuietGuardrailAndWorkloadIntegrationTests(LifeFixture, unittest.Iso
             self.assertEqual([a.sleep.kind for a in clock.active(ctx, "sleep")], ["nap"])
             self.assertFalse(routine._start_due_nap(self.clock.now()))
 
+    async def test_chat_active_for_nap_handles_missing_native_sends_table(self):
+        """Legacy databases lacking conversation_native_sends must not raise OperationalError."""
+        from companion_v2.conversation.native_observations import NativeConversationObservations
+
+        await self.setup_life()
+        clock = self.app.role_state.body_clock
+        now = datetime(2026, 12, 29, 13, 30, tzinfo=SHANGHAI).astimezone(timezone.utc)
+        self.clock.advance(now - self.clock.now())
+
+        NativeConversationObservations(self.app.messages)
+        old_ts = stamp(now - timedelta(hours=2))
+        with self.runtime.transaction() as conn:
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND sql LIKE '%conversation_native_sends%'"
+            ).fetchall():
+                conn.execute(f'DROP TRIGGER IF EXISTS "{row["name"]}"')
+            conn.execute("DROP TABLE IF EXISTS conversation_native_sends")
+            conn.execute(
+                """INSERT INTO conversation_native_observations
+                   (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
+                    kind, delivery_state, context_json, source_json, content_hash, observed_at)
+                   VALUES ('legacy-old', ?, 'm', 'c', 't-old', 'e-old', 'input', 'input_observed', ?, '{}', 'h', ?)""",
+                (self.task_context.key, encode(self.task_context), old_ts),
+            )
+
+        self.assertFalse(clock.chat_active_for_nap(self.task_context, now=now))
+
+        recent_ts = stamp(now - timedelta(minutes=3))
+        with self.runtime.transaction() as conn:
+            conn.execute(
+                """INSERT INTO conversation_native_observations
+                   (observation_id, context_key, memory_owner, conversation_owner, turn_id, event_id,
+                    kind, delivery_state, context_json, source_json, content_hash, observed_at,
+                    scope_kind, role_binding_key)
+                   VALUES ('legacy-recent', ?, 'm', 'c', 't-new', 'e-new', 'input', 'input_observed', ?, '{}', 'h', ?,
+                           'private', ?)""",
+                (
+                    self.task_context.key,
+                    encode(self.task_context),
+                    recent_ts,
+                    encode(self.task_context.role_binding),
+                ),
+            )
+        self.assertTrue(clock.chat_active_for_nap(self.task_context, now=now))
+        await self.settle()
+
     async def test_runtime_nap_does_not_delay_tonight_and_interrupt_resume_is_bounded(self):
         await self.setup_life()
         await self._enable_calendar()
