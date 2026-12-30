@@ -931,14 +931,29 @@ class ContextProviderEntry:
     owner_extension_id: str = ""
 
 
+_CONTRACT_EXCEPTION_TYPES = (TypeError, AttributeError, NameError)
+_CONTRACT_WARN_INTERVAL_SECONDS = 300.0
+_CONTRACT_WARN_MAX_KEYS = 64
+_CONTRACT_WARN_DETAIL_LIMIT = 160
+
+
 class ContextProviderRegistry:
     """Thread-safe registry for optional dynamic user-side context providers."""
 
-    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        contract_warn_interval_seconds: float = _CONTRACT_WARN_INTERVAL_SECONDS,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+    ):
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, ContextProviderEntry] = {}
         self._cache: dict[tuple, tuple[float, str]] = {}
+        self._contract_warn_interval = max(0.0, float(contract_warn_interval_seconds))
+        self._clock = monotonic_clock
+        self._contract_warns: dict[tuple[str, str], tuple[float, int]] = {}
         self._closed = False
 
     def register(
@@ -998,6 +1013,62 @@ class ContextProviderRegistry:
             for key in tuple(self._cache):
                 if key[0] == provider_id:
                     del self._cache[key]
+            for warn_key in tuple(self._contract_warns):
+                if warn_key[0] == provider_id:
+                    del self._contract_warns[warn_key]
+
+    def _log_provider_exception(self, provider_id: str, hook: str, exc: Exception) -> None:
+        exc_type = type(exc).__name__
+        if isinstance(exc, _CONTRACT_EXCEPTION_TYPES):
+            detail = _clean_text(str(exc), _CONTRACT_WARN_DETAIL_LIMIT)
+            key = (provider_id, exc_type)
+            now = self._clock()
+            emit_warn = False
+            suppressed = 0
+            with self._lock:
+                prev = self._contract_warns.get(key)
+                if prev is None or (now - prev[0]) >= self._contract_warn_interval:
+                    emit_warn = True
+                    suppressed = prev[1] if prev is not None else 0
+                    self._contract_warns[key] = (now, 0)
+                    if len(self._contract_warns) > _CONTRACT_WARN_MAX_KEYS:
+                        oldest = min(self._contract_warns, key=lambda item: self._contract_warns[item][0])
+                        self._contract_warns.pop(oldest, None)
+                else:
+                    self._contract_warns[key] = (prev[0], prev[1] + 1)
+            if emit_warn:
+                suppressed_note = f" (suppressed={suppressed})" if suppressed > 0 else ""
+                if detail:
+                    logger.warning(
+                        "[ExtensionBus] context provider '%s' %s contract error: %s: %s%s",
+                        provider_id,
+                        hook,
+                        exc_type,
+                        detail,
+                        suppressed_note,
+                    )
+                else:
+                    logger.warning(
+                        "[ExtensionBus] context provider '%s' %s contract error: %s%s",
+                        provider_id,
+                        hook,
+                        exc_type,
+                        suppressed_note,
+                    )
+            else:
+                logger.debug(
+                    "[ExtensionBus] context provider '%s' %s skipped: %s%s",
+                    provider_id,
+                    hook,
+                    exc_type,
+                    f": {detail}" if detail else "",
+                )
+            return
+        logger.debug(
+            "[ExtensionBus] context provider '%s' skipped: %s",
+            provider_id,
+            exc_type,
+        )
 
     def _cache_key(self, entry, ctx, scope):
         if not entry.cache_ttl_seconds or not isinstance(ctx, Mapping):
@@ -1135,11 +1206,7 @@ class ContextProviderRegistry:
                         if key:
                             self._remember(entry, key, raw)
             except Exception as exc:
-                logger.debug(
-                    "[ExtensionBus] context provider '%s' skipped: %s",
-                    entry.provider_id,
-                    type(exc).__name__,
-                )
+                self._log_provider_exception(entry.provider_id, "get_context", exc)
                 return entry.provider_id, None, None
 
             visual = None
@@ -1154,7 +1221,8 @@ class ContextProviderRegistry:
                         timeout_seconds=entry.timeout_seconds,
                         **v_kwargs,
                     )
-                except Exception:
+                except Exception as exc:
+                    self._log_provider_exception(entry.provider_id, "get_visual_brief", exc)
                     visual = None
             return entry.provider_id, raw, visual
 
@@ -1238,7 +1306,8 @@ class ContextProviderRegistry:
                 kwargs = _provider_scope_kwargs(cb, scope_str)
                 args = (call_ctx,) if _positional_arity(cb) >= 1 else ()
                 raw = await _invoke_with_timeout(cb, *args, timeout_seconds=entry.timeout_seconds, **kwargs)
-            except Exception:
+            except Exception as exc:
+                self._log_provider_exception(entry.provider_id, "get_visual_brief", exc)
                 return ""
             if raw in (None, "", [], {}):
                 return ""
@@ -1272,7 +1341,8 @@ class ContextProviderRegistry:
                 kwargs = _provider_scope_kwargs(cb, scope_str)
                 args = (call_ctx,) if _positional_arity(cb) >= 1 else ()
                 raw = await _invoke_with_timeout(cb, *args, timeout_seconds=entry.timeout_seconds, **kwargs)
-            except Exception:
+            except Exception as exc:
+                self._log_provider_exception(entry.provider_id, "poll_proactive", exc)
                 return None
             if raw in (None, "", [], {}):
                 return None
@@ -1289,6 +1359,7 @@ class ContextProviderRegistry:
             self._closed = True
             self._entries.clear()
             self._cache.clear()
+            self._contract_warns.clear()
 
 
 @dataclass(frozen=True)

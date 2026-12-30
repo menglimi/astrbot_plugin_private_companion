@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_WINDOWS = 256
 DEFAULT_ALERT_COOLDOWN_SECONDS = 1800.0
+DEFAULT_SUPPRESSED_SUMMARY_EVERY = 4
+DEFAULT_SUPPRESSED_SUMMARY_INTERVAL_SECONDS = 300.0
 _MAX_TRACKED_BLOCKS = 64
 _MAX_ALERT_KEYS_PER_WINDOW = 32
 _MAX_REPORTED_ITEMS = 8
@@ -555,6 +557,7 @@ class _WindowPrefixState:
     tool_fingerprints: tuple[tuple[str, str], ...]
     alerted_signatures: dict[str, float] = field(default_factory=dict)
     suppressed_alerts: int = 0
+    last_summary_at: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1039,11 +1042,15 @@ class KVPrefixDriftGuard:
         *,
         max_windows: int = DEFAULT_MAX_WINDOWS,
         alert_cooldown_seconds: float = DEFAULT_ALERT_COOLDOWN_SECONDS,
+        suppressed_summary_every: int = DEFAULT_SUPPRESSED_SUMMARY_EVERY,
+        suppressed_summary_interval_seconds: float = DEFAULT_SUPPRESSED_SUMMARY_INTERVAL_SECONDS,
         monotonic_clock: Callable[[], float] = time.monotonic,
         guard_logger: logging.Logger | None = None,
     ) -> None:
         self._max_windows = max(1, int(max_windows))
         self._alert_cooldown_seconds = max(0.0, float(alert_cooldown_seconds))
+        self._suppressed_summary_every = max(0, int(suppressed_summary_every))
+        self._suppressed_summary_interval_seconds = max(0.0, float(suppressed_summary_interval_seconds))
         self._clock = monotonic_clock
         self._logger = guard_logger or logger
         self._lock = threading.Lock()
@@ -1055,6 +1062,7 @@ class KVPrefixDriftGuard:
             "rollover_revision": 0,
             "drift": 0,
             "drift_suppressed": 0,
+            "drift_summary_alerts": 0,
             "same_day_revision_rollovers": 0,
             "revision_rollovers_with_prefix_change": 0,
         }
@@ -1252,6 +1260,7 @@ class KVPrefixDriftGuard:
 
         now_mono = self._clock()
         alert_emitted = False
+        summary_emitted = False
         suppressed_before = 0
         prev_sys_hash = prev.system_hash
         prev_tools_hash = prev.tools_hash
@@ -1262,17 +1271,34 @@ class KVPrefixDriftGuard:
             current = self._entries.get(key)
             alerted = dict(current.alerted_signatures) if current is not None else {}
             suppressed_total = current.suppressed_alerts if current is not None else 0
+            last_summary_at = current.last_summary_at if current is not None else 0.0
             last_at = alerted.get(drift_signature)
             if last_at is None or (now_mono - last_at) >= self._alert_cooldown_seconds:
                 alert_emitted = True
                 suppressed_before = suppressed_total
                 suppressed_total = 0
                 alerted[drift_signature] = now_mono
+                last_summary_at = now_mono
                 if len(alerted) > _MAX_ALERT_KEYS_PER_WINDOW:
                     oldest_key = min(alerted, key=alerted.__getitem__)
                     del alerted[oldest_key]
             else:
                 suppressed_total += 1
+                anchor_ts = last_summary_at if last_summary_at > 0.0 else last_at
+                hit_count = (
+                    self._suppressed_summary_every > 0
+                    and suppressed_total >= self._suppressed_summary_every
+                )
+                hit_interval = (
+                    self._suppressed_summary_interval_seconds > 0.0
+                    and suppressed_total >= 2
+                    and (now_mono - anchor_ts) >= self._suppressed_summary_interval_seconds
+                )
+                if hit_count or hit_interval:
+                    summary_emitted = True
+                    suppressed_before = suppressed_total
+                    suppressed_total = 0
+                    last_summary_at = now_mono
 
             updated = _WindowPrefixState(
                 calendar_day=calendar_day,
@@ -1285,14 +1311,17 @@ class KVPrefixDriftGuard:
                 tool_fingerprints=tool_fps,
                 alerted_signatures=alerted,
                 suppressed_alerts=suppressed_total,
+                last_summary_at=last_summary_at,
             )
             self._entries[key] = updated
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_windows:
                 self._entries.popitem(last=False)
             self._counts["drift" if alert_emitted else "drift_suppressed"] += 1
+            if summary_emitted:
+                self._counts["drift_summary_alerts"] += 1
 
-        if alert_emitted:
+        if alert_emitted or summary_emitted:
             details: list[str] = []
             if system_drifted:
                 blocks_text = ",".join(changed_blocks) if changed_blocks else "unknown_block"
@@ -1317,14 +1346,24 @@ class KVPrefixDriftGuard:
                 details.append(" ".join(tool_parts))
             if suppressed_before > 0:
                 details.append(f"suppressed={suppressed_before}")
-            self._logger.warning(
-                "[CompanionV2] KV-Cache 前缀意外跳变 window=%s scope=%s day=%s rev=%s %s",
-                _safe_window_label(window_key),
-                scope_kind,
-                calendar_day,
-                expected_revision_signature[:12],
-                " ".join(details),
-            )
+            if alert_emitted:
+                self._logger.warning(
+                    "[CompanionV2] KV-Cache 前缀意外跳变 window=%s scope=%s day=%s rev=%s %s",
+                    _safe_window_label(window_key),
+                    scope_kind,
+                    calendar_day,
+                    expected_revision_signature[:12],
+                    " ".join(details),
+                )
+            else:
+                self._logger.warning(
+                    "[CompanionV2] KV-Cache 前缀持续振荡汇总 window=%s scope=%s day=%s rev=%s %s",
+                    _safe_window_label(window_key),
+                    scope_kind,
+                    calendar_day,
+                    expected_revision_signature[:12],
+                    " ".join(details),
+                )
 
         return DriftObservation(
             status="drift" if alert_emitted else "drift_suppressed",
@@ -1343,7 +1382,7 @@ class KVPrefixDriftGuard:
             removed_tools=removed_tools,
             modified_tools=modified_tools,
             tools_reordered=tools_reordered,
-            alert_emitted=alert_emitted,
+            alert_emitted=(alert_emitted or summary_emitted),
         )
 
 
