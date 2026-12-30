@@ -843,6 +843,7 @@ class GroupParticipation:
         addressed: bool,
         event_id: str = "",
         closeout=None,
+        is_known_peer_bot: bool = False,
     ):
         """Evaluate ``group_air_guard_mode`` via ``group_high_intensity`` reusing ``GroupSpeechLedger``."""
         air = group_air_settings(settings)
@@ -854,6 +855,25 @@ class GroupParticipation:
             if closeout is not None
             else self.high_intensity_state(context, instruction, at=at, settings=settings)
         )
+        echo_backoff = False
+        echo_breaker = getattr(self.admission, "echo_breaker", None)
+        if echo_breaker is not None and hasattr(context, "scope"):
+            sender_id = str(getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "") or "").strip()
+            extra_peers = ()
+            if isinstance(settings, dict):
+                cfg_peers = settings.get("group_peer_bot_ids")
+                if isinstance(cfg_peers, (list, tuple, set, frozenset)):
+                    extra_peers = tuple(str(x).strip() for x in cfg_peers if str(x).strip())
+            if sender_id:
+                echo_dec = echo_breaker.evaluate(
+                    self.admission._echo_group_key(context),
+                    sender_id,
+                    now=at.timestamp() if hasattr(at, "timestamp") else float(at),
+                    addressed_bot=addressed,
+                    is_known_peer_bot=bool(is_known_peer_bot),
+                    extra_peer_ids=extra_peers,
+                )
+                echo_backoff = echo_dec.action == "backoff"
         if mode == "prompt_hint":
             return group_high_intensity.evaluate_group_air_guard(
                 mode,
@@ -866,6 +886,7 @@ class GroupParticipation:
                     max_bot_replies=air["group_air_guard_max_bot_replies"],
                     owner_key=owner_key(context),
                     event_id=str(event_id or ""),
+                    echo_loop_backoff=echo_backoff,
                 ),
             )
         items, turns = self.admission.native_participation_history(context, instruction, at=at)
@@ -894,6 +915,7 @@ class GroupParticipation:
                 max_bot_replies=air["group_air_guard_max_bot_replies"],
                 owner_key=owner,
                 event_id=str(event_id or ""),
+                echo_loop_backoff=echo_backoff,
             ),
         )
 
@@ -950,7 +972,8 @@ class GroupParticipation:
 
     def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None,
                       reply_ids=(), speaker_name="", speaker_role="", components=None, media_refs=(),
-                      message_id="", persist_records: bool = True):
+                      message_id="", persist_records: bool = True,
+                      peer_bot_ids=(), is_known_peer_bot: bool = False):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -991,7 +1014,9 @@ class GroupParticipation:
             media_refs=media_refs,
             message_id=message_id,
             persist_max_messages=settings.get("group_lurking_persist_max_messages", 700),
-            persist_lurking=persist_records and bool(settings.get("group_lurking_history_enabled", False)),
+            persist_lurking=bool(persist_records) and bool(settings.get("group_lurking_history_enabled", False)),
+            peer_bot_ids=peer_bot_ids,
+            is_known_peer_bot=is_known_peer_bot,
         )
         text = cleaned_text
         if not text:

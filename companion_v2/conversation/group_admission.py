@@ -13,6 +13,7 @@ from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
 from .group_lurking_buffer import DEFAULT_PERSIST_MAX_MESSAGES, GroupLurkingBuffer
 from .group_view_rhythm import GroupRhythmLedger, resolve_talk_value
+from .peer_echo_breaker import PeerEchoLoopBreaker
 from .reply_settings import group_continuation_settings, group_wakeup_settings
 from .reset import batch_current, boundary
 
@@ -78,6 +79,7 @@ class GroupReplyAdmission:
         self._live_core_events = {}
         self._pending_rhythm_wakes = {}
         self.rhythm = GroupRhythmLedger()
+        self.echo_breaker = PeerEchoLoopBreaker()
         self.lurking_buffer = GroupLurkingBuffer(self.runtime)
 
     def note_rhythm_wake(self, context, *, reason: str, at, ttl_seconds: float = 120.0) -> bool:
@@ -117,6 +119,20 @@ class GroupReplyAdmission:
             return ""
         return str(entry.get("reason") or "")
 
+    def _echo_group_key(self, context) -> str:
+        """Canonical group key matching host outbound scope key for unified echo loop tracking."""
+        scope = getattr(context, "scope", None)
+        binding = getattr(context, "role_binding", None)
+        role = getattr(getattr(binding, "role", None), "subject_id", None)
+        if scope and role:
+            identifiers = tuple(
+                getattr(scope, field, None)
+                for field in ("installation_id", "platform", "bot_id", "account_id", "native_scope_id")
+            )
+            revision = getattr(binding, "revision", None)
+            if all(identifiers) and revision is not None:
+                return repr((*identifiers, role, revision))
+        return self._rhythm_key(context)
     def _rhythm_key(self, context) -> str:
         scope = context.scope
         return ":".join((
@@ -157,6 +173,18 @@ class GroupReplyAdmission:
         for rkey in tuple(self._pending_rhythm_wakes):
             if rkey.startswith(prefix):
                 self._pending_rhythm_wakes.pop(rkey, None)
+        echo_breaker = getattr(self, "echo_breaker", None)
+        if echo_breaker is not None and hasattr(echo_breaker, "reset_groups_matching"):
+            route_prefix = repr((
+                str(window.installation_id),
+                str(window.platform),
+                str(window.bot_id),
+                str(window.account_id),
+                str(window.native_scope_id),
+            ))[:-1]
+            echo_breaker.reset_groups_matching(
+                lambda ekey: ekey.startswith(route_prefix) or ekey.startswith(prefix)
+            )
         try:
             self.lurking_buffer.reset_window(window, reset_at=reset_at)
         except Exception:
@@ -263,7 +291,9 @@ class GroupReplyAdmission:
 
     def observe(self, context, *, text, speaker_id, received_at, event_id=None, reply_ids=(),
                 speaker_name="", speaker_role="", components=None, media_refs=(), message_id="",
-                persist_max_messages=None, persist_lurking=False):
+                persist_max_messages=None, persist_lurking=False,
+                mentions=None, reply_to_id="", quoted_sender_id="", quoted_sender_name="", quoted_text="",
+                peer_bot_ids=(), is_known_peer_bot=False):
         reset = boundary(self.runtime, context.scope)
         if reset is not None and stamp(received_at) <= reset["reset_at"]:
             return
@@ -278,12 +308,96 @@ class GroupReplyAdmission:
             item["speaker_name"] = speaker_name
         if event_id is not None:
             item["event_id"] = event_id
-        if item not in self.observations[key]:
-            self.observations[key].append(item)
+        # Preserve lightweight @ and quote attribution in memory observations
+        # so decision models see who addressed or quoted whom.
+        comp_map = components if isinstance(components, dict) else {}
+        comp_reply = comp_map.get("reply") if isinstance(comp_map.get("reply"), dict) else {}
+        eff_reply_id = str(
+            reply_to_id
+            or comp_reply.get("reply_to_message_id")
+            or comp_reply.get("id")
+            or (reply_ids[0] if reply_ids else "")
+            or ""
+        ).strip()[:128]
+        eff_quoted_sid = str(
+            quoted_sender_id
+            or comp_reply.get("quoted_sender_id")
+            or comp_reply.get("sender_id")
+            or ""
+        ).strip()[:128]
+        eff_quoted_name = " ".join(
+            str(
+                quoted_sender_name
+                or comp_reply.get("quoted_sender_name")
+                or comp_reply.get("sender_name")
+                or ""
+            ).split()
+        ).strip()[:48]
+        eff_quoted_text = " ".join(
+            str(
+                quoted_text
+                or comp_reply.get("quoted_text")
+                or comp_reply.get("text")
+                or ""
+            ).split()
+        ).strip()[:80]
+        if eff_reply_id:
+            item["reply_to_id"] = eff_reply_id
+        if eff_quoted_sid:
+            item["quoted_sender_id"] = eff_quoted_sid
+        if eff_quoted_name:
+            item["quoted_sender_name"] = eff_quoted_name
+        if eff_quoted_text:
+            item["quoted_text"] = eff_quoted_text
+        raw_mentions = mentions if mentions is not None else comp_map.get("mentions")
+        if isinstance(raw_mentions, (list, tuple)) and raw_mentions:
+            compact_mentions = []
+            for entry in raw_mentions[:8]:
+                if isinstance(entry, dict):
+                    tid = str(entry.get("target_id") or entry.get("qq") or "").strip()[:64]
+                    name = " ".join(str(entry.get("name") or "").split()).strip().lstrip("@")[:48]
+                    is_self = bool(entry.get("is_self"))
+                    if tid or name or is_self:
+                        compact_mentions.append({"target_id": tid, "name": name, "is_self": is_self})
+                elif isinstance(entry, str) and entry.strip():
+                    compact_mentions.append({"target_id": entry.strip()[:64], "name": "", "is_self": False})
+            if compact_mentions:
+                item["mentions"] = compact_mentions
+        if comp_map.get("mention_all") is True:
+            item["mention_all"] = True
+        queue = self.observations[key]
+        is_duplicate = False
+        for previous in reversed(queue):
+            if previous["speaker_id"] != speaker_id:
+                continue
+            if ((event_id and previous.get("event_id") == event_id)
+                    or (not event_id
+                        and previous.get("received_at") == item["received_at"]
+                        and previous.get("text") == item["text"])):
+                is_duplicate = True
+                break
+        if not is_duplicate:
+            queue.append(item)
             self.rhythm.observe_external_message(
                 self._rhythm_key(context),
                 timestamp=received_at.timestamp(),
             )
+            echo_breaker = getattr(self, "echo_breaker", None)
+            if echo_breaker is not None and hasattr(context, "scope"):
+                bot_acc = str(getattr(context.scope, "account_id", "") or "").strip()
+                inferred_addressed = bool(
+                    any(m.get("is_self") is True for m in item.get("mentions", ()) if isinstance(m, dict))
+                    or (bot_acc and item.get("quoted_sender_id") == bot_acc)
+                )
+                echo_breaker.observe_member_message(
+                    self._echo_group_key(context),
+                    speaker_id,
+                    now=received_at.timestamp(),
+                    addressed_bot=inferred_addressed,
+                    is_known_peer_bot=bool(is_known_peer_bot),
+                    extra_peer_ids=tuple(peer_bot_ids or ()),
+                    event_id=str(event_id or message_id or ""),
+                )
         if persist_lurking:
             try:
                 reply_to = str(reply_ids[0]) if reply_ids else ""
@@ -312,14 +426,55 @@ class GroupReplyAdmission:
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
-                  mentions_all=False, quoted_bot=False, quoted_other=False, has_image=False, persona_name="", event_id=None,
+                  mentions_all=False, quoted_bot=False, quoted_other=False, has_image=False, persona_name="",
+                  event_id=None, message_id=None,
                   continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None,
-                  conservative_without_laya=False, mentioned_other_ids=(), quoted_sender_ids=()):
+                  conservative_without_laya=False, mentioned_other_ids=(), quoted_sender_ids=(),
+                  mentioned_other_names=None, quoted_sender_id="", quoted_sender_name="", quoted_text_preview="",
+                  is_known_peer_bot=False, peer_bot_ids=()):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
+        quoted_own = self._quoted_reply(context, reply_ids, instruction, at)
+        echo_breaker = getattr(self, "echo_breaker", None)
+        if echo_breaker is not None and hasattr(context, "scope"):
+            sender_id = str(getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "") or "").strip()
+            addressed_now = bool(
+                mentioned
+                or (
+                    not mentions_others
+                    and not quoted_other
+                    and (quoted_own or quoted_bot or native_wakeup)
+                )
+            )
+            extra_peer_ids = tuple(peer_bot_ids or ())
+            if isinstance(settings, dict):
+                cfg_peers = settings.get("group_peer_bot_ids")
+                if isinstance(cfg_peers, (list, tuple, set, frozenset)):
+                    extra_peer_ids = (*extra_peer_ids, *(str(x).strip() for x in cfg_peers if str(x).strip()))
+            echo_key = self._echo_group_key(context)
+            echo_now = at.timestamp() if hasattr(at, "timestamp") else float(at)
+            if addressed_now or is_known_peer_bot or echo_breaker.is_known_peer_bot(sender_id, extra_peer_ids=extra_peer_ids):
+                echo_breaker.observe_member_message(
+                    echo_key,
+                    sender_id,
+                    now=echo_now,
+                    addressed_bot=addressed_now,
+                    is_known_peer_bot=bool(is_known_peer_bot),
+                    extra_peer_ids=extra_peer_ids,
+                    event_id=str(event_id or message_id or ""),
+                )
+                echo_decision = echo_breaker.evaluate(
+                    echo_key,
+                    sender_id,
+                    now=echo_now,
+                    addressed_bot=addressed_now,
+                    is_known_peer_bot=bool(is_known_peer_bot),
+                    extra_peer_ids=extra_peer_ids,
+                )
+                if not echo_decision.allow_bypass:
+                    return ""
         if mentioned:
             return "mention"
-        quoted_own = self._quoted_reply(context, reply_ids, instruction, at)
         # When the speaker explicitly @-mentions another member without @-mentioning
         # the bot, quoting an earlier bot message (e.g. discussing an image the bot
         # sent) must not force-wake and hijack the group queue.
@@ -328,7 +483,7 @@ class GroupReplyAdmission:
                 return "quoted_reply"
             if quoted_bot:
                 return "native_quote"
-        if native_wakeup and not quoted_other and not (mentions_others and not mentions_all and (quoted_own or quoted_bot)):
+        if native_wakeup and not quoted_other and not (mentions_others and not mentions_all):
             return "mention_all" if mentions_all else "native_wakeup"
         compact = clean_group_text(text)
         direct = list(wakeup["group_wakeup_direct_words"])
@@ -612,6 +767,13 @@ class GroupReplyAdmission:
                 saved["returned_at"] = stamp(at)
                 saved["send_state"] = _promote_send_state(saved["send_state"], "returned")
                 saved["platform_ids"] = list(dict.fromkeys((*saved["platform_ids"], *platform_ids)))[-MAX_OBSERVATIONS:]
+                echo_breaker = getattr(self, "echo_breaker", None)
+                if first_return and echo_breaker is not None and hasattr(context, "scope"):
+                    echo_breaker.observe_bot_reply(
+                        self._echo_group_key(context),
+                        str(saved.get("speaker_id") or ""),
+                        now=at.timestamp() if hasattr(at, "timestamp") else float(at),
+                    )
                 if isinstance(text, str):
                     clean_sent = clean_group_text(text)
                     if clean_sent:

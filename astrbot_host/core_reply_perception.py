@@ -269,18 +269,35 @@ def _format_group_addressee_framing(prepared: Mapping[str, Any] | None) -> str:
         or ""
     ).strip()[:32] or "群友"
     reason = str(admission.get("reason") or "").strip().lower()
+    quoted_other = bool(trigger.get("quoted_other"))
+    mentions_others = bool(trigger.get("mentions_others"))
+    directly_mentioned = bool(admission.get("mentioned") or trigger.get("mentioned"))
     explicit_at = bool(
-        admission.get("mentioned")
-        or trigger.get("mentioned")
-        or trigger.get("quoted_bot")
-        or trigger.get("native_wakeup")
-        or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        directly_mentioned
+        or (
+            not mentions_others
+            and not quoted_other
+            and (
+                trigger.get("quoted_bot")
+                or trigger.get("native_wakeup")
+                or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+            )
+        )
     )
     if explicit_at:
         return f"[本轮对话指向] TRIGGER_AT | {speaker_label} -> 你（对方直接叫你/回复你，自然接住即可）"
-    if trigger.get("mentions_others"):
-        other_label = str(trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
-        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {other_label}（旁听顺口插话，简短自然，不抢主话头）"
+    if mentions_others:
+        other_names = trigger.get("mentioned_other_names")
+        first_other = ""
+        if isinstance(other_names, Mapping) and other_names:
+            first_other = next((str(v).strip() for v in other_names.values() if str(v).strip()), "")
+        elif isinstance(other_names, (list, tuple)) and other_names:
+            first_other = str(other_names[0] or "").strip()
+        other_label = str(first_other or trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> @{other_label}（对方在@他人聊天，旁听顺口插话，简短自然，不抢主话头）"
+    if quoted_other:
+        q_label = str(trigger.get("quoted_sender_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {q_label} (引用)（对方在引用他人消息聊天，旁听顺口插话，简短自然，不抢主话头）"
     return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> 群（自由顺流搭话，像普通群友一样自然接一句，不端架子）"
 
 

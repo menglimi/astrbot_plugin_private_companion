@@ -2263,6 +2263,20 @@ class MultiHostSession:
                 # explicitly triggered admin turn enters the buffer (strangers
                 # and untriggered messages never reach prepare_group).
                 observe_early = getattr(participation, "observe_early", None)
+                from .core_reply_outbound import (
+                    _event_sender_platform_is_bot,
+                    collect_host_peer_bot_ids,
+                )
+                configured_peer_bot_ids = self._configured_group_peer_bot_ids()
+                sender_platform_is_bot = _event_sender_platform_is_bot(event)
+                own_group_account = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+                native_host_ctx = getattr(self.bridge, "context", None) or getattr(self.application, "context", None)
+                if native_host_ctx is not None and own_group_account:
+                    collect_host_peer_bot_ids(
+                        native_host_ctx,
+                        exclude_self_id=own_group_account,
+                        breaker=getattr(getattr(participation, "admission", None), "echo_breaker", None),
+                    )
                 if callable(observe_early) and (allow_passive_lurking or allow_admin_self_ctx):
                     await _call_observe_early_async(
                         observe_early,
@@ -2278,6 +2292,8 @@ class MultiHostSession:
                         components=lossless_components,
                         message_id=msg_id_str,
                         persist_records=persist_directory,
+                        peer_bot_ids=configured_peer_bot_ids,
+                        is_known_peer_bot=sender_platform_is_bot,
                     )
                 if (allow_passive_lurking and inbound_image_targets
                         and getattr(self.application, "vision_cache", None) is not None):
@@ -2402,6 +2418,8 @@ class MultiHostSession:
                             self.application.reply_settings.snapshot, context.actor, context, self.now(),
                         )
                     settings = {key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()}
+                    if configured_peer_bot_ids:
+                        settings["group_peer_bot_ids"] = list(configured_peer_bot_ids)
                     resolved_talk_value = self._resolve_group_talk_value(settings, reply_snapshot)
                     settings["group_talk_value"] = resolved_talk_value
                     projection = next((persona for persona in self.bridge.groups.personas.values()
@@ -2440,6 +2458,8 @@ class MultiHostSession:
                             event_id=captured.event_id, continuation=cont,
                             merged_event_ids=merged_event_ids,
                             conservative_without_laya=cons_no_laya,
+                            peer_bot_ids=configured_peer_bot_ids,
+                            is_known_peer_bot=sender_platform_is_bot,
                             **group_bundle_kw, **facts,
                         )
                         interj_rt = (
@@ -2519,6 +2539,7 @@ class MultiHostSession:
                                 addressed=addressed,
                                 event_id=captured.event_id,
                                 closeout=closeout_state,
+                                is_known_peer_bot=sender_platform_is_bot,
                             )
                             if not air_dec.allowed:
                                 return closeout_state, "", ("air", local_reason, air_dec), None
@@ -3322,6 +3343,9 @@ class MultiHostSession:
                         captured_outbound_settings["image_position"] = snapshot.values.get(
                             GROUP + ".image_position", "after_text")
                         captured_outbound_settings["group_auto_quote_policy"] = self._resolve_group_auto_quote_policy(snapshot)
+                        outbound_peer_ids = self._configured_group_peer_bot_ids()
+                        if outbound_peer_ids:
+                            captured_outbound_settings["group_peer_bot_ids"] = list(outbound_peer_ids)
                         captured_outbound_settings["rich_send_orchestrator_enabled"] = bool(
                             presentation_settings.get("rich_send_orchestrator_enabled", False)
                         )
@@ -4460,17 +4484,40 @@ class MultiHostSession:
                 val = resolve_talk_value(runtime_cfg.get("group_talk_value"), default=0.0)
         return val
 
+    def _configured_group_peer_bot_ids(self) -> tuple[str, ...]:
+        """Return operator-configured external peer-bot account IDs from runtime config."""
+        runtime_cfg = self._raw_runtime_config()
+        raw = runtime_cfg.get("group_peer_bot_ids") if isinstance(runtime_cfg, Mapping) else None
+        if not isinstance(raw, (list, tuple, set, frozenset)):
+            return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            clean = str(item or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+        return tuple(out)
+
     def _resolve_group_auto_quote_policy(self, snapshot=None):
         from companion_v2.conversation.reply_settings import GROUP, GROUP_AUTO_QUOTE_POLICIES
 
         field = snapshot.fields.get(GROUP + ".group_auto_quote_policy") if snapshot is not None else None
-        policy = str(snapshot.values.get(GROUP + ".group_auto_quote_policy", "auto") if snapshot is not None else "auto").strip().lower()
-        if field is None or not getattr(field, "explicit", False):
+        policy = str(
+            snapshot.values.get(GROUP + ".group_auto_quote_policy", "smart_pushed")
+            if snapshot is not None else "smart_pushed"
+        ).strip().lower()
+        has_override = (
+            self._has_effective_override(field)
+            if hasattr(self, "_has_effective_override")
+            else (field is not None and bool(getattr(field, "explicit", False)))
+        )
+        if not has_override:
             runtime_cfg = self._raw_runtime_config()
             raw_cfg_policy = runtime_cfg.get("group_auto_quote_policy")
             if isinstance(raw_cfg_policy, str) and raw_cfg_policy.strip().lower() in GROUP_AUTO_QUOTE_POLICIES:
                 policy = raw_cfg_policy.strip().lower()
-        return policy if policy in GROUP_AUTO_QUOTE_POLICIES else "auto"
+        return policy if policy in GROUP_AUTO_QUOTE_POLICIES else "smart_pushed"
 
     def _actor_is_core(self, context):
         try:

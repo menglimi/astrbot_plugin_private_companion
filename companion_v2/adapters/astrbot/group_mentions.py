@@ -174,10 +174,10 @@ def group_message_parts(event, account_id, *, native_parts=None):
     return result
 
 
-def current_mention_text(target, event, account_id):
+def current_mention_text(target, event, account_id, *, display_names=None, fallback_name=""):
     if target is not None and str(target).strip() in bot_mention_ids(event, account_id):
         return SELF_MENTION
-    return mention_text(target, account_id)
+    return mention_text(target, account_id, display_names=display_names, fallback_name=fallback_name)
 
 
 def _part_file_name(part) -> str:
@@ -193,7 +193,7 @@ def _part_file_name(part) -> str:
     return ""
 
 
-def group_message_text(event, account_id):
+def group_message_text(event, account_id, *, display_names=None):
     """Text and mentions for the model, folding trusted upstream voice/audio-file transcripts cleanly."""
     stt_text = trusted_record_stt_transcript(event)
     parts = group_message_parts(event, account_id)
@@ -218,7 +218,16 @@ def group_message_text(event, account_id):
                     stt_used = True
                 text.append(piece)
         elif kind in ("At", "at"):
-            text.append(current_mention_text(_get(data, "qq"), event, account_id))
+            inline_name = _get(data, "name", "")
+            text.append(
+                current_mention_text(
+                    _get(data, "qq"),
+                    event,
+                    account_id,
+                    display_names=display_names,
+                    fallback_name=inline_name if isinstance(inline_name, str) else "",
+                )
+            )
         elif kind in ("Face", "Mface", "face", "mface"):
             text.append(format_qq_face_marker(data))
         elif kind in ("Record", "record") and stt_text and not stt_used:

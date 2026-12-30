@@ -49,6 +49,7 @@ class GroupAirGuardInput:
     max_bot_replies: int = 3
     owner_key: str = ""
     event_id: str = ""
+    echo_loop_backoff: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,8 @@ class PromptHintAirGuardPolicy:
     def evaluate(self, snapshot: GroupAirGuardInput) -> GroupAirGuardDecision:
         if not snapshot.reason:
             return GroupAirGuardDecision(allowed=False, reason="no_candidate")
+        if snapshot.echo_loop_backoff:
+            return GroupAirGuardDecision(allowed=False, reason="peer_echo_loop_backoff")
         if snapshot.addressed or allows(snapshot.reason, snapshot.closeout):
             return GroupAirGuardDecision(allowed=True, reason="prompt_hint_allow")
         return GroupAirGuardDecision(allowed=False, reason="high_intensity_closeout")
@@ -136,6 +139,8 @@ class HardDebtAirGuardPolicy:
     def evaluate(self, snapshot: GroupAirGuardInput) -> GroupAirGuardDecision:
         if not snapshot.reason:
             return GroupAirGuardDecision(allowed=False, reason="no_candidate", inspect_probability=0.0)
+        if snapshot.echo_loop_backoff:
+            return GroupAirGuardDecision(allowed=False, reason="peer_echo_loop_backoff", inspect_probability=0.0)
         if snapshot.addressed or snapshot.reason in BYPASS_REASONS:
             return GroupAirGuardDecision(allowed=True, reason="addressed_bypass", inspect_probability=1.0)
         if not allows(snapshot.reason, snapshot.closeout):

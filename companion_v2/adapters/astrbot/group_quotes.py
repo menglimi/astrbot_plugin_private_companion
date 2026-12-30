@@ -11,7 +11,7 @@ from .native import account_number, native_id
 from .quote_content import capture_quote_content
 
 
-def mention_text(value, account, *, bot_ids=()):
+def mention_text(value, account, *, bot_ids=(), display_names=None, fallback_name=""):
     if value == "all":
         return "[提及全体成员]"
     try:
@@ -19,11 +19,28 @@ def mention_text(value, account, *, bot_ids=()):
     except ValueError:
         return "[提及不可用]"
     bot_ids = {str(item) for item in (*bot_ids, account) if item not in (None, "")}
-    return "[提及机器人]" if mentioned in bot_ids else "[提及账号 " + mentioned + "]"
+    if mentioned in bot_ids:
+        return "[提及机器人]"
+    resolved_name = ""
+    if isinstance(display_names, dict) or hasattr(display_names, "get"):
+        try:
+            raw_dn = display_names.get(mentioned)
+        except Exception:
+            raw_dn = ""
+        if isinstance(raw_dn, str) and raw_dn.strip():
+            resolved_name = " ".join(raw_dn.split()).strip().lstrip("@")[:48]
+    if not resolved_name and isinstance(fallback_name, str) and fallback_name.strip():
+        candidate = " ".join(fallback_name.split()).strip().lstrip("@")[:48]
+        if candidate and candidate != mentioned:
+            resolved_name = candidate
+    if resolved_name:
+        tail = mentioned[-4:] if len(mentioned) >= 4 else mentioned
+        return f"@{resolved_name}(*{tail})"
+    return "[提及账号 " + mentioned + "]"
 
 
 async def read_group_quote(locator, *, client, scope, reverse_api_type, image_loader, audio_loader=None,
-                           video_loader=None, intake=ForwardIntakePolicy()):
+                           video_loader=None, intake=ForwardIntakePolicy(), display_names=None):
     try:
         if scope.kind is not ScopeKind.GROUP:
             raise TaskError("host_quote_scope_mismatch", "group history requires its original group route")
@@ -59,7 +76,7 @@ async def read_group_quote(locator, *, client, scope, reverse_api_type, image_lo
         sent_at = at if type(at) is int and 0 < at <= 253402300799 else None
         return await capture_quote_content(locator, sender, sent_at, raw.get("message"),
             current=current, image_loader=image_loader, audio_loader=audio_loader, video_loader=video_loader,
-            mention=lambda value: mention_text(value, scope.account_id), intake=intake)
+            mention=lambda value: mention_text(value, scope.account_id, display_names=display_names), intake=intake)
     except TaskError:
         raise
     except asyncio.TimeoutError:

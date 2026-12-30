@@ -237,6 +237,10 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "群聊自动引用策略", "自动引用", "概率引用", "按楼层距离引用", "距离引用",
         "probabilistic", "group_auto_quote_policy",
     ),
+    "runtime.group_peer_bot_ids": (
+        "同群其他机器人账号列表", "其他机器人", "防互刷", "防死循环", "peer_bot",
+        "group_peer_bot_ids",
+    ),
     "runtime.tool_result_compaction_preset": (
         "工具结果折叠预设", "保守无损", "conservative_lossless", "无损折叠",
         "工具结果折叠", "工具折叠档位", "tool_result_compaction_preset",
@@ -501,6 +505,15 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
             selector="#maintenanceWorkspace",
         ),
         host_hint_override="「工具结果折叠预设档位（含保守无损）」为插件全局上下文压缩配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+    "runtime.group_peer_bot_ids": ConfigSearchMeta(
+        canonical_key="runtime.group_peer_bot_ids",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
+            selector="#decisionReplyWorkspace",
+        ),
+        host_hint_override="同群其他机器人账号列表为插件全局防互刷配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
     ),
     "runtime.post_reply_sticker_enabled": ConfigSearchMeta(
         canonical_key="runtime.post_reply_sticker_enabled",

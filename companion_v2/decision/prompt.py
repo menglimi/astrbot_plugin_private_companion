@@ -728,7 +728,11 @@ def build_state(facts: dict[str, Any], enabled_fields=None) -> str:
     # trusted address facts before identifiers and historical context.
     address = {"scope_kind": facts.get("scope_kind"), "mentioned": facts.get("mentioned", False),
                "native_wakeup": facts.get("native_wakeup", False),
-               "mentions_others": facts.get("mentions_others", False)}
+               "mentions_others": facts.get("mentions_others", False),
+               "quoted_bot_message": facts.get("quoted_bot_message", False),
+               "quoted_other": facts.get("quoted_other", False)}
+    if isinstance(facts.get("explicit_at_targets"), (list, tuple)) and facts["explicit_at_targets"]:
+        address["explicit_at_targets"] = [str(item)[:48] for item in facts["explicit_at_targets"][:4]]
     address_context = ("This is a group chat. The bot is directly mentioned."
                        if facts.get("mentioned") else "This is a group chat. The bot is not directly mentioned.") if facts.get("scope_kind") == "group" else "This is a direct conversation with the bot."
     document = {"current_message": str(facts.get("user_text", ""))[:12000], "address_context": address_context,
@@ -763,12 +767,38 @@ def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None =
         model["assistant_reply_returned"] = facts.get("assistant_reply_returned") is True
     if facts.get("scope_kind") == "group":
         policy = facts.get("group_participation_policy") or {}
-        called_directly = facts.get("candidate_reason") in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        current_sid = str(facts.get("speaker_id") or "").strip()
+        current_speaker = str(
+            facts.get("current_speaker")
+            or facts.get("speaker_display_name")
+            or (f"群友(*{current_sid[-4:]})" if len(current_sid) >= 4 else current_sid)
+            or ""
+        ).strip()[:48]
+        if current_speaker:
+            model["current_speaker"] = current_speaker
+        called_directly = (
+            facts.get("candidate_reason") in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+            and not facts.get("quoted_other")
+            and not (facts.get("mentions_others") and not facts.get("mentioned"))
+        )
         address = ("此消息@了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
                    if facts.get("mentioned") else "此消息明确呼唤了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
                    if called_directly else "此消息没有@机器人，机器人未被点名，群成员之间的交流默认旁听。")
+        other_names = [
+            str(n).strip()[:32]
+            for n in (facts.get("mentioned_other_names") or ())
+            if str(n).strip()
+        ]
         if facts.get("mentions_others"):
-            address += "此消息@了其他群成员。"
+            if other_names:
+                address += f"此消息@了其他群成员（{'、'.join(other_names[:3])}）。"
+            else:
+                address += "此消息@了其他群成员。"
+            if not facts.get("mentioned"):
+                address += "未@机器人，即使句中提到机器人也不要替被@的群友抢答。"
+        if facts.get("quoted_other"):
+            q_who = str(facts.get("quoted_sender_name") or "其他群成员").strip()[:48]
+            address += f"此消息引用了「{q_who}」的历史消息，并非引用机器人。"
         reason = facts.get("candidate_reason")
         if reason in {"active_follow_up", "reply_follow_up"}:
             address += "机器人近期在本群说过话，当前发言者可能不同；须判断本句是否在回应机器人或补充原任务，换话题或只发图片不代表继续求助。"
@@ -778,11 +808,32 @@ def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None =
             elif policy.get("question_enabled") is False:
                 address += "本群未点名答疑关闭。"
         if policy.get("mention_force_reply_enabled") is True and (
-                facts.get("mentioned") or facts.get("native_wakeup") or facts.get("candidate_reason") == "direct_word"):
+                facts.get("mentioned")
+                or (
+                    not facts.get("mentions_others")
+                    and not facts.get("quoted_other")
+                    and (facts.get("native_wakeup") or facts.get("candidate_reason") == "direct_word")
+                )
+        ):
             address = "本群已开启被@强制应答。被明确 @ 或命中唤醒词时，直接回应点名的消息。"
         model["address_context"] = address
         if reason:
             model["candidate_reason"] = str(reason)
+        # Always surface objective speaker/addressee/quote attribution facts.
+        talking_to = str(facts.get("talking_to") or "").strip()[:120]
+        if talking_to:
+            model["talking_to"] = talking_to
+        if isinstance(facts.get("explicit_at_targets"), (list, tuple)) and facts["explicit_at_targets"]:
+            model["explicit_at_targets"] = [str(x)[:48] for x in facts["explicit_at_targets"][:4]]
+            model["bot_explicitly_mentioned"] = bool(facts.get("mentioned"))
+        if facts.get("quoted_other") is True:
+            model["quoted_other"] = True
+        quoted_sender = str(facts.get("quoted_sender_name") or "").strip()[:48]
+        if quoted_sender:
+            model["quoted_sender"] = quoted_sender
+        quoted_preview = str(facts.get("quoted_text_preview") or "").strip()[:120]
+        if quoted_preview:
+            model["quoted_text"] = quoted_preview
         continuation = facts.get("group_continuation")
         if isinstance(continuation, dict):
             model["group_continuation"] = {key: continuation[key] for key in (
@@ -796,38 +847,75 @@ def render_model_state(state: str, *, context_limits: Mapping[str, Any] | None =
             persona_summary = str(facts.get("persona_summary") or "").strip()[:300]
             if persona_summary:
                 model["persona_summary"] = persona_summary
-            talking_to = str(facts.get("talking_to") or "").strip()[:120]
-            if talking_to:
-                model["talking_to"] = talking_to
         reference = facts.get("question_reference") or {}
         if reference:
             model["question_reference"] = f"求助评分 {reference.get('score', 0)}，阈值 {policy.get('question_threshold', 65)}；达到阈值仍非必答。"
         sends = facts.get("recent_bot_send_returns") or []
         if sends:
-            model["recent_bot_send_returns"] = [{"seconds_ago": item["seconds_ago"]}
-                for item in sends[-3:] if item.get("seconds_ago") is not None]
+            rendered_sends = []
+            for item in sends[-3:]:
+                if not isinstance(item, dict) or item.get("seconds_ago") is None:
+                    continue
+                entry = {"seconds_ago": item["seconds_ago"]}
+                addr = str(item.get("addressed_speaker_name") or item.get("addressed_speaker_id") or "").strip()[:48]
+                if addr:
+                    entry["addressed_speaker"] = addr
+                rendered_sends.append(entry)
+            if rendered_sends:
+                model["recent_bot_send_returns"] = rendered_sends
         history = []
-        current_sid = facts.get("speaker_id")
-        for item in facts.get("recent_group_messages") or []:
-            if not isinstance(item, dict):
-                continue
+        raw_current_sid = facts.get("speaker_id")
+        recent_items = [item for item in (facts.get("recent_group_messages") or []) if isinstance(item, dict)]
+        distinct_unnamed_others = {
+            str(item.get("speaker_id") or "").strip()
+            for item in recent_items
+            if not str(item.get("display_name") or "").strip()
+            and item.get("speaker_id") != raw_current_sid
+            and str(item.get("speaker_id") or "").strip()
+        }
+        anon_map: dict[str, str] = {}
+        for item in recent_items:
             dn = str(item.get("display_name") or "").strip()
-            is_current = item.get("speaker_id") == current_sid
+            item_sid = str(item.get("speaker_id") or "").strip()
+            is_current = item.get("speaker_id") == raw_current_sid
             if dn:
                 label = f"{dn}(当前发言者)" if is_current else dn
+            elif is_current:
+                label = "当前发言者"
+            elif len(distinct_unnamed_others) >= 2 and item_sid:
+                if item_sid not in anon_map:
+                    idx = len(anon_map)
+                    letter = chr(ord("A") + idx) if idx < 26 else str(idx + 1)
+                    anon_map[item_sid] = (
+                        f"其他群成员{letter}(*{item_sid[-4:]})"
+                        if len(item_sid) >= 4
+                        else f"其他群成员{letter}"
+                    )
+                label = anon_map[item_sid]
             else:
-                label = "当前发言者" if is_current else "其他群成员"
-            history.append((str(item.get("received_at", "")), label, str(item.get("text", ""))))
+                label = "其他群成员"
+            meta: dict[str, Any] = {}
+            if isinstance(item.get("to"), (list, tuple)) and item["to"]:
+                meta["to"] = [str(x)[:32] for x in item["to"][:3]]
+            if isinstance(item.get("reply_to"), str) and item["reply_to"].strip():
+                meta["reply_to"] = item["reply_to"].strip()[:80]
+            history.append((str(item.get("received_at", "")), label, str(item.get("text", "")), meta))
         for item in facts.get("recent_group_bot_messages") or []:
             if isinstance(item, dict):
-                history.append((str(item.get("returned_at", "")), "机器人", str(item.get("text", ""))))
+                history.append((str(item.get("returned_at", "")), "机器人", str(item.get("text", "")), {}))
         if history:
             history.sort(key=lambda item: item[0])
             group_limit = _ctx_limit_int(context_limits, "group_messages", 18)
             group_chars = _ctx_limit_int(context_limits, "group_msg_chars", 280)
-            model["past_group_context"] = [
-                {"speaker": speaker, "message": text[:group_chars]}
-                for _, speaker, text in history[-group_limit:] if text.strip()]
+            past_items = []
+            for _, speaker, msg_text, meta in history[-group_limit:]:
+                if not msg_text.strip():
+                    continue
+                row = {"speaker": speaker, "message": msg_text[:group_chars]}
+                if meta:
+                    row.update(meta)
+                past_items.append(row)
+            model["past_group_context"] = past_items
     elif facts.get("recent_private_messages"):
         private_limit = _ctx_limit_int(context_limits, "private_messages", 4)
         private_chars = _ctx_limit_int(context_limits, "private_msg_chars", 360)

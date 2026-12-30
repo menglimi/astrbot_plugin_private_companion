@@ -1135,6 +1135,7 @@ class PrivateDebounce:
         if already_expired_batch:
             pending.expired_ready = True
             pending._sticker_clamped_deadline = False
+            pending.settle_override_seconds = 0.0
             clamp_target = prior_deadline if prior_deadline is not None else received
             pending.settle_deadline = (
                 min(pending.settle_deadline, clamp_target)

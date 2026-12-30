@@ -233,24 +233,55 @@ def core_decision_facts(event, prepared, application, *, at, context_limits=None
     has_audio = bool(getattr(native, "audios", ()) or kinds & {"Record", "record", "audio"})
     has_video = bool(getattr(native, "videos", ()) or kinds & {"Video", "video"})
 
+    quoted_other = bool(trigger.get("quoted_other"))
     facts = {
         "scope_kind": prepared.get("channel"),
         "message_kind": "text" if text else "image" if has_image else "audio" if has_audio else "video" if has_video else "text",
         "user_text": text[:12000], "speaker_id": sender, "bot_account_id": account,
         "is_bot_message": bool(account and sender == account),
-        "quoted_bot_message": trigger.get("quoted_bot") is True and not trigger.get("quoted_other"),
-        "mentioned": trigger["mentioned"], "native_wakeup": trigger["native_wakeup"],
-        "mentions_others": trigger["mentions_others"], "has_image": has_image,
+        "quoted_bot_message": trigger.get("quoted_bot") is True and not quoted_other,
+        "quoted_other": quoted_other,
+        "mentioned": trigger["mentioned"],
+        "bot_explicitly_mentioned": bool(trigger["mentioned"]),
+        "native_wakeup": trigger["native_wakeup"],
+        "mentions_others": trigger["mentions_others"],
+        "mentions_all": bool(trigger.get("mentions_all")),
+        "has_image": has_image,
         "has_audio": has_audio, "has_video": has_video,
         "companion_role_id": str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "")),
     }
     if prepared.get("channel") == "group":
+        pres = prepared.get("presentation_settings") if isinstance(prepared.get("presentation_settings"), Mapping) else {}
+        try:
+            from .core_reply_outbound import (
+                _event_sender_platform_is_bot,
+                collect_host_peer_bot_ids,
+                peer_echo_loop_breaker,
+            )
+            breaker = peer_echo_loop_breaker(application, prepared)
+            native_ctx = getattr(application, "context", None)
+            if native_ctx is not None:
+                collect_host_peer_bot_ids(native_ctx, exclude_self_id=account, breaker=breaker)
+            extra_peers = prepared.get("peer_bot_ids") or pres.get("group_peer_bot_ids") or ()
+            if not extra_peers:
+                raw_cfg = getattr(application, "config", None)
+                if isinstance(raw_cfg, Mapping):
+                    rt_cfg = raw_cfg.get("runtime")
+                    if isinstance(rt_cfg, Mapping):
+                        extra_peers = rt_cfg.get("group_peer_bot_ids") or ()
+            if sender and breaker.is_known_peer_bot(
+                sender,
+                extra_peer_ids=extra_peers,
+                platform_is_bot=_event_sender_platform_is_bot(event),
+            ):
+                facts["is_peer_bot"] = True
+        except Exception:
+            pass
         group_admission = prepared.get("group_admission") or {}
         facts["candidate_reason"] = group_admission.get("reason", "")
         if isinstance(group_admission.get("continuation"), dict):
             facts["group_continuation"] = dict(group_admission["continuation"])
         facts["group_participation_policy"] = dict(group_admission.get("participation_policy") or {})
-        pres = prepared.get("presentation_settings") if isinstance(prepared.get("presentation_settings"), Mapping) else {}
         if pres.get("group_laya_peer_framing_enabled") is True:
             facts["group_participation_policy"]["peer_framing_enabled"] = True
         if isinstance(group_admission.get("question_reference"), dict):
@@ -267,24 +298,97 @@ def core_decision_facts(event, prepared, application, *, at, context_limits=None
                         display_names[sender] = live_name[:48]
                 except Exception:
                     pass
+
+        def _label_for_member(member_id: str, fallback: str = "") -> str:
+            mid = str(member_id or "").strip()
+            if mid and mid in display_names:
+                return display_names[mid]
+            if fallback and fallback.strip() and fallback.strip() != mid:
+                return fallback.strip()[:48]
+            if mid and account and mid == account:
+                return "机器人"
+            if len(mid) >= 4:
+                return f"群友(*{mid[-4:]})"
+            return mid or "群友"
+
         sender_name = display_names.get(sender, "")
         if sender_name:
             facts["speaker_display_name"] = sender_name
             if not prepared.get("speaker_display_name"):
                 prepared["speaker_display_name"] = sender_name
-        speaker_label = sender_name or (f"群友(*{sender[-4:]})" if len(sender) >= 4 else sender or "群友")
-        if trigger["mentioned"] or trigger.get("quoted_bot") or trigger["native_wakeup"] or group_admission.get("reason") == "direct_word":
+        speaker_label = _label_for_member(sender, sender_name)
+        facts["current_speaker"] = speaker_label
+
+        # Preserve exact @ targets and quoted sender/text attribution.
+        inline_other_names = trigger.get("mentioned_other_names")
+        inline_other_names = inline_other_names if isinstance(inline_other_names, Mapping) else {}
+        other_ids = tuple(str(x).strip() for x in (trigger.get("mentioned_other_ids") or ()) if str(x).strip())
+        resolved_other_names = [
+            _label_for_member(oid, str(inline_other_names.get(oid) or ""))
+            for oid in other_ids
+        ]
+        if other_ids:
+            facts["mentioned_other_ids"] = list(other_ids)
+            facts["mentioned_other_names"] = resolved_other_names
+        explicit_at_targets: list[str] = []
+        if trigger["mentioned"]:
+            explicit_at_targets.append("你(机器人)")
+        if trigger.get("mentions_all"):
+            explicit_at_targets.append("全体成员")
+        for other_label_item in resolved_other_names:
+            if other_label_item not in explicit_at_targets:
+                explicit_at_targets.append(other_label_item)
+        if explicit_at_targets:
+            facts["explicit_at_targets"] = explicit_at_targets
+
+        quoted_sid = str(
+            trigger.get("quoted_sender_id")
+            or ((trigger.get("quoted_sender_ids") or ("",))[0])
+            or ""
+        ).strip()
+        quoted_raw_name = str(trigger.get("quoted_sender_name") or "").strip()
+        quoted_label = ""
+        if quoted_sid or quoted_raw_name or trigger.get("quoted_bot") or quoted_other:
+            if trigger.get("quoted_bot") and not quoted_other:
+                quoted_label = "你(机器人)"
+            else:
+                quoted_label = _label_for_member(quoted_sid, quoted_raw_name)
+            if quoted_sid:
+                facts["quoted_sender_id"] = quoted_sid
+            if quoted_label:
+                facts["quoted_sender_name"] = quoted_label
+        quoted_preview = str(trigger.get("quoted_text_preview") or "").strip()[:120]
+        if quoted_preview:
+            facts["quoted_text_preview"] = quoted_preview
+
+        # Always compute and surface talking_to with explicit priority:
+        # direct-to-bot > @other > quoted-other > group.
+        directly_to_bot = bool(
+            trigger["mentioned"]
+            or (
+                not trigger["mentions_others"]
+                and not quoted_other
+                and (
+                    trigger.get("quoted_bot")
+                    or trigger["native_wakeup"]
+                    or group_admission.get("reason") == "direct_word"
+                )
+            )
+        )
+        if directly_to_bot:
             computed_talking_to = f"{speaker_label} -> 你"
         elif trigger["mentions_others"]:
-            other_ids = trigger.get("mentioned_other_ids") or ()
-            other_label = display_names.get(str(other_ids[0]), "其他群友") if other_ids else "其他群友"
-            computed_talking_to = f"{speaker_label} -> {other_label}"
+            other_label = resolved_other_names[0] if resolved_other_names else "其他群友"
+            computed_talking_to = f"{speaker_label} -> @{other_label}"
+        elif quoted_other:
+            q_target = quoted_label or "其他群友"
+            computed_talking_to = f"{speaker_label} -> {q_target} (引用)"
         else:
             computed_talking_to = f"{speaker_label} -> 群"
         if not prepared.get("talking_to"):
             prepared["talking_to"] = computed_talking_to
+        facts["talking_to"] = computed_talking_to
         if facts["group_participation_policy"].get("peer_framing_enabled") is True:
-            facts["talking_to"] = computed_talking_to
             persona_raw = str(prepared.get("persona_summary") or prepared.get("instruction") or "").strip()
             if persona_raw:
                 facts["persona_summary"] = " ".join(persona_raw.split())[:300]
@@ -305,11 +409,44 @@ def core_decision_facts(event, prepared, application, *, at, context_limits=None
                 sid = str(item.get("speaker_id") or "").strip()
                 entry = {"speaker_id": item.get("speaker_id"), "text": body,
                          "received_at": item.get("received_at", "")}
-                dn = display_names.get(sid)
+                dn = display_names.get(sid) or str(item.get("speaker_name") or "").strip()
                 if not dn and len(sid) >= 4:
                     dn = f"群友(*{sid[-4:]})"
                 if dn:
                     entry["display_name"] = dn
+                # Preserve historical @target and quote attribution on past messages.
+                item_comp = item.get("components") if isinstance(item.get("components"), Mapping) else {}
+                item_mentions = item.get("mentions") if isinstance(item.get("mentions"), (list, tuple)) else item_comp.get("mentions")
+                if isinstance(item_mentions, (list, tuple)) and item_mentions:
+                    to_labels = []
+                    for m in item_mentions[:4]:
+                        if not isinstance(m, Mapping):
+                            continue
+                        if m.get("is_self") is True:
+                            label = "你(机器人)"
+                        else:
+                            mtid = str(m.get("target_id") or m.get("qq") or "").strip()
+                            mname = str(m.get("name") or "").strip()
+                            label = _label_for_member(mtid, mname)
+                        if label and label not in to_labels:
+                            to_labels.append(label)
+                    if to_labels:
+                        entry["to"] = to_labels
+                comp_reply = item_comp.get("reply") if isinstance(item_comp.get("reply"), Mapping) else {}
+                h_qsid = str(item.get("quoted_sender_id") or comp_reply.get("quoted_sender_id") or "").strip()
+                h_qname = str(item.get("quoted_sender_name") or comp_reply.get("quoted_sender_name") or "").strip()
+                h_qtext = str(item.get("quoted_text") or comp_reply.get("quoted_text") or "").strip()[:60]
+                h_rid = str(item.get("reply_to_id") or comp_reply.get("reply_to_message_id") or "").strip()
+                if h_qsid or h_qname or h_qtext:
+                    q_who = _label_for_member(h_qsid, h_qname) if (h_qsid or h_qname) else ""
+                    if q_who and h_qtext:
+                        entry["reply_to"] = f"{q_who}: {h_qtext}"
+                    elif q_who:
+                        entry["reply_to"] = q_who
+                    else:
+                        entry["reply_to"] = h_qtext
+                elif h_rid:
+                    entry["reply_to_id"] = h_rid
                 recent.append(entry)
                 remaining -= len(body)
                 if remaining <= 0:
@@ -331,10 +468,21 @@ def core_decision_facts(event, prepared, application, *, at, context_limits=None
                         bot_msgs = []
             facts["recent_group_bot_messages"] = bot_msgs[-eff_bot:]
             from companion_v2.conversation.group_observation import parse_moment
-            facts["recent_bot_send_returns"] = [{"addressed_speaker_id": turn.get("speaker_id"),
-                "returned_at": turn.get("returned_at"),
-                "seconds_ago": max(0, round((at - parse_moment(turn["returned_at"])).total_seconds()))}
-                for turn in turns[-3:] if parse_moment(turn.get("returned_at")) is not None]
+            send_returns = []
+            for turn in turns[-3:]:
+                moment = parse_moment(turn.get("returned_at"))
+                if moment is None:
+                    continue
+                addr_sid = str(turn.get("speaker_id") or "").strip()
+                ret_entry = {
+                    "addressed_speaker_id": turn.get("speaker_id"),
+                    "returned_at": turn.get("returned_at"),
+                    "seconds_ago": max(0, round((at - moment).total_seconds())),
+                }
+                if addr_sid:
+                    ret_entry["addressed_speaker_name"] = _label_for_member(addr_sid)
+                send_returns.append(ret_entry)
+            facts["recent_bot_send_returns"] = send_returns
     elif context is not None:
         facts["recent_private_messages"] = _recent_private_messages(
             application, context, prepared.get("event_id") or getattr(native, "event_id", None), at,
@@ -358,10 +506,18 @@ def is_explicit_mention_or_forced(prepared) -> tuple[bool, bool]:
         (isinstance(admission, Mapping) and admission.get("mentioned") is True)
         or (isinstance(trigger, Mapping) and trigger.get("mentioned") is True)
     )
+    mentions_others = isinstance(trigger, Mapping) and trigger.get("mentions_others") is True
+    quoted_other = isinstance(trigger, Mapping) and trigger.get("quoted_other") is True
     forced = policy.get("mention_force_reply_enabled") is True and (
         mentioned
-        or (isinstance(trigger, Mapping) and trigger.get("native_wakeup") is True)
-        or (isinstance(admission, Mapping) and admission.get("reason") == "direct_word")
+        or (
+            not mentions_others
+            and not quoted_other
+            and (
+                (isinstance(trigger, Mapping) and trigger.get("native_wakeup") is True)
+                or (isinstance(admission, Mapping) and admission.get("reason") == "direct_word")
+            )
+        )
     )
     return bool(mentioned or forced or admin_bypass), bool(forced)
 
@@ -528,24 +684,64 @@ def extract_style_laya_decision(laya_decision) -> dict[str, str] | None:
 def build_lightweight_pre_gate_prompt(facts: Mapping) -> str:
     """Build a bounded JSON-only prompt for an optional lightweight LLM group pre-gate."""
     policy = facts.get("group_participation_policy") if isinstance(facts.get("group_participation_policy"), Mapping) else {}
+    current_sid = str(facts.get("speaker_id") or "").strip()
+    anon_labels: dict[str, str] = {}
+
+    def _distinct_anon_label(sid: str) -> str:
+        if not sid:
+            return "群友"
+        cached = anon_labels.get(sid)
+        if cached:
+            return cached
+        idx = len(anon_labels)
+        letter = chr(ord("A") + idx) if idx < 26 else str(idx + 1)
+        label = f"群友{letter}(*{sid[-4:]})" if len(sid) >= 4 else f"群友{letter}"
+        anon_labels[sid] = label
+        return label
+
+    current_speaker = str(
+        facts.get("current_speaker")
+        or facts.get("speaker_display_name")
+        or (_distinct_anon_label(current_sid) if current_sid else "当前发言者")
+    ).strip()
     recent = []
     for item in (facts.get("recent_group_messages") or ())[-12:]:
         if not isinstance(item, Mapping) or not str(item.get("text", "")).strip():
             continue
         dn = str(item.get("display_name") or "").strip()
-        is_current = item.get("speaker_id") == facts.get("speaker_id")
+        item_sid = str(item.get("speaker_id") or "").strip()
+        is_current = bool(item_sid and item_sid == current_sid)
         if dn:
             speaker_label = f"{dn}(当前发言者)" if is_current else dn
+        elif is_current:
+            speaker_label = f"{current_speaker}(当前发言者)" if current_speaker != "当前发言者" else "当前发言者"
         else:
-            speaker_label = "当前发言者" if is_current else "群成员"
-        recent.append({"speaker": speaker_label, "text": str(item.get("text", ""))[:200]})
+            speaker_label = _distinct_anon_label(item_sid)
+        row = {"speaker": speaker_label, "text": str(item.get("text", ""))[:200]}
+        if isinstance(item.get("to"), (list, tuple)) and item["to"]:
+            row["to"] = [str(x)[:32] for x in item["to"][:3]]
+        if isinstance(item.get("reply_to"), str) and item["reply_to"].strip():
+            row["reply_to"] = item["reply_to"].strip()[:80]
+        recent.append(row)
     payload = {
+        "current_speaker": current_speaker,
         "user_text": str(facts.get("user_text", ""))[:1000],
         "candidate_reason": str(facts.get("candidate_reason", "")),
+        "mentioned": bool(facts.get("mentioned")),
+        "mentions_others": bool(facts.get("mentions_others")),
+        "quoted_other": bool(facts.get("quoted_other")),
         "question_enabled": policy.get("question_enabled", True),
         "interjection_enabled": policy.get("interjection_enabled", True),
         "recent_group_messages": recent,
     }
+    if facts.get("talking_to"):
+        payload["talking_to"] = str(facts["talking_to"])[:120]
+    if isinstance(facts.get("explicit_at_targets"), (list, tuple)) and facts["explicit_at_targets"]:
+        payload["explicit_at_targets"] = [str(x)[:32] for x in facts["explicit_at_targets"][:4]]
+    if facts.get("quoted_sender_name"):
+        payload["quoted_sender"] = str(facts["quoted_sender_name"])[:48]
+    if facts.get("quoted_text_preview"):
+        payload["quoted_text"] = str(facts["quoted_text_preview"])[:100]
     return (
         "你是群聊前置准入分类器。只输出一行合法 JSON："
         '{"action":"reply|interject|clarify|wait|silent"}。'
