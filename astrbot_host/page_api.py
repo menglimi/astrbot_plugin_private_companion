@@ -942,6 +942,7 @@ class PageWebAPI:
                 )
                 win_id = str(resolved.get("window_id") or "").strip()
                 ctx_obj = resolved.get("context")
+                missing_reason = "target_not_found" if (raw_role or raw_target or raw_bot) else "no_active_private_context"
 
                 # 1. Custom native provider hook if exposed on application/proactive/controller
                 if has_custom_vitality_hook and ctx_obj is not None:
@@ -977,8 +978,7 @@ class PageWebAPI:
                         multi_host=multi_host,
                     )
                     if v_ctx is None or (raw_bot and v_ctx.scope.bot_id != raw_bot):
-                        reason = "target_not_found" if (raw_role or raw_target) else "no_active_private_context"
-                        return _empty_unified(reason)
+                        return _empty_unified(missing_reason)
                     schedule = getattr(application, "contact_schedule", None)
                     with runtime.read_snapshot():
                         pref_outcome = proactive.preferences.read(v_ctx, observed_at=observed_at)
@@ -1001,8 +1001,7 @@ class PageWebAPI:
 
                 # 3. Fail-closed metadata / SQLite fallback when proactive service is not mounted
                 if not win_id:
-                    reason = "target_not_found" if (raw_role or raw_target) else "no_active_private_context"
-                    return _empty_unified(reason)
+                    return _empty_unified(missing_reason)
                 rt_for_query = resolved.get("runtime") or runtime
                 if rt_for_query is not None and hasattr(rt_for_query, "read_one"):
                     candidate_key = f"proactive.vitality.window.v1:{win_id}"

@@ -778,7 +778,8 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
             await self.delivery_state(app, task.task_id, "delivered")
             self.advance(app, 2)
 
-        await self.contact(app, self.opportunity("budget-check"))
+        last = (await self.contact(app, self.opportunity("budget-check"))).unwrap().task
+        await self.delivery_state(app, last.task_id, "delivered")
         req = self.contact_calls()[-1].original
         dlg_mats = [m for m in req.context.materials if m.purpose == "recent_private_dialogue"]
         bg_mats = [
