@@ -2969,6 +2969,7 @@ window.CompanionExperiencePresets = (() => {
   const ICON_MOON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.9 10.1A5.2 5.2 0 0 1 5.9 3.1a5.4 5.4 0 1 0 7 7Z"/></svg>';
   const ICON_SHIELD = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13 4.3v3.4c0 3-2.1 5.1-5 6.1-2.9-1-5-3.1-5-6.1V4.3L8 2.2Z"/><path d="m5.8 8.1 1.5 1.5 3-3.1"/></svg>';
   const ICON_CHEVRON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8"/></svg>';
+  const ICON_SEARCH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.6"/><path d="m10.7 10.7 3 3"/></svg>';
 
   const STATUS_FILTERS = Object.freeze([
     Object.freeze({ id: "all", label: "全部" }),
@@ -2977,6 +2978,7 @@ window.CompanionExperiencePresets = (() => {
     Object.freeze({ id: "manual", label: "需手动确认" }),
     Object.freeze({ id: "dirty", label: "待保存" }),
   ]);
+  const STATUS_FILTER_LABELS = Object.freeze(Object.fromEntries(STATUS_FILTERS.map(f => [f.id, f.label])));
 
   function statusToneClass(activeId) {
     if (activeId === "natural_upgraded" || activeId === "geek_flagship") return " is-upgraded";
@@ -3064,7 +3066,23 @@ window.CompanionExperiencePresets = (() => {
     };
   }
 
-  function renderCapabilityCard(card, rowByPath, selected, options, shadowKeys, expandedSet) {
+  function canEnableDepRow(depRow, options) {
+    if (!depRow || !depRow.available || depRow.inapplicableInPreset) return false;
+    const depTarget = proposedValue(depRow, options);
+    if (depTarget === undefined || depTarget === depRow.currentValue) return false;
+    return isRowEnabledValue({ ...depRow, currentValue: depTarget });
+  }
+
+  function renderDependencyChip(dep, rowByKey, selected, options, prefix) {
+    const depRow = rowByKey?.get(dep.itemKey) || null;
+    if (depRow) {
+      const canEnable = canEnableDepRow(depRow, options);
+      return `<span class="exp-dep-chip" data-exp-dependency="${esc(dep.itemKey)}" ${selected.has(dep.itemKey) ? "hidden" : ""}><span>${prefix}</span><button type="button" class="qs-exp-link exp-dep-locate" data-exp-dep-locate="${esc(dep.itemKey)}">${esc(dep.label)}</button><button type="button" class="exp-dep-enable-btn" data-exp-dep-enable="${esc(dep.itemKey)}"${canEnable ? "" : " hidden"}>一键勾选总开关</button></span>`;
+    }
+    return `<span data-exp-dependency="${esc(dep.itemKey)}" ${selected.has(dep.itemKey) ? "hidden" : ""}>${prefix}${linkTo(dep.path, dep.label)}</span>`;
+  }
+
+  function renderCapabilityCard(card, rowByPath, selected, options, shadowKeys, expandedSet, rowByKey) {
     const snap = evaluateCardSnapshot(card, rowByPath, selected, options);
     const expanded = expandedSet?.has(card.cardId) || false;
     const primaryBadge = card.riskTier === "manual"
@@ -3088,13 +3106,13 @@ window.CompanionExperiencePresets = (() => {
         : snap.isEnabled ? "已开启" : "未开启";
     const prereqBar = snap.prereqs.length
       ? `<div class="exp-card-prereq" data-exp-card-prereq>${snap.prereqs.map(dep =>
-        `<span data-exp-dependency="${esc(dep.itemKey)}" ${selected.has(dep.itemKey) ? "hidden" : ""}>生效前提：需先开启 ${linkTo(dep.path, dep.label)}</span>`).join(" · ")}</div>`
+        renderDependencyChip(dep, rowByKey, selected, options, "生效前提：需先开启 ")).join("")}</div>`
       : "";
     const layaJump = card.layaHubAnchor
       ? `<div class="exp-card-laya-bar"><button type="button" class="qs-exp-link" data-exp-nav="#manage/decision/laya" data-exp-laya-anchor="${esc(card.layaHubAnchor)}">前往 Laya 控制中心联动查看 ↗</button></div>`
       : "";
     const rowsHtml = snap.all.length
-      ? `<ul class="qs-exp-diff-list">${snap.all.map(row => renderExperienceRow(row, selected, options, shadowKeys)).join("")}</ul>`
+      ? `<ul class="qs-exp-diff-list">${snap.all.map(row => renderExperienceRow(row, selected, options, shadowKeys, rowByKey)).join("")}</ul>`
       : `<p class="exp-card-empty-note">当前场景下该能力保持原配置不变。</p>`;
     return `<article class="exp-card${snap.isDirty ? " is-dirty" : ""}${snap.isManual ? " is-manual" : ""}${snap.isEnabled ? " is-enabled" : ""}${snap.availableRows.length ? "" : " is-unavailable"}"
       data-exp-card-id="${esc(card.cardId)}"
@@ -3167,7 +3185,7 @@ window.CompanionExperiencePresets = (() => {
     return `<button type="button" class="qs-exp-link" data-exp-path="${esc(path)}">${esc(text)}</button>`;
   }
 
-  function renderExperienceRow(row, selected, options, shadowKeys) {
+  function renderExperienceRow(row, selected, options, shadowKeys, rowByKey) {
     const { itemKey, group, field, currentValue, label } = row;
     const target = proposedValue(row, options);
     const active = selected.has(itemKey);
@@ -3185,7 +3203,7 @@ window.CompanionExperiencePresets = (() => {
         : "本窗口有单独设置，优先于角色默认。切到当前会话可查看。"}
       </div>` : "";
     const depends = row.dependencies?.map(dep =>
-      `<span data-exp-dependency="${esc(dep.itemKey)}" ${selected.has(dep.itemKey) ? "hidden" : ""}>生效需要 ${linkTo(dep.path, dep.label)}</span>`).join("") || "";
+      renderDependencyChip(dep, rowByKey, selected, options, "生效需要 ")).join("") || "";
     const effects = row.effects && Object.entries(row.effects);
     const compound = effects?.length ? `<details class="qs-exp-effects"><summary>查看这档涉及的 ${effects.length} 项参数</summary>
       <dl>${effects.map(([key, value]) => `<div><dt>${linkTo(fieldPath(group, key), DEBOUNCE_LABELS[key] || key)}</dt>
@@ -3229,9 +3247,11 @@ window.CompanionExperiencePresets = (() => {
     const activeCategory = state.activeCategory || MENTAL_CATEGORIES[0].id;
     const statusFilter = state.statusFilter || "all";
     const rowByPath = new Map();
+    const rowByKey = new Map();
     for (const row of diff.allRows) {
       rowByPath.set(row.canonicalPath, row);
       if (row.path && !rowByPath.has(row.path)) rowByPath.set(row.path, row);
+      rowByKey.set(row.itemKey, row);
     }
     const editable = diff.allRows.filter(row => row.available && !row.inapplicableInPreset && (row.currentValue !== proposedValue(row, options) || row.choices));
     const core = editable.filter(row => row.defaultChecked);
@@ -3352,14 +3372,16 @@ window.CompanionExperiencePresets = (() => {
             <button type="button" class="qs-exp-group-toggle" data-exp-toggle-group="${esc(key)}">${changeable.length && count === changeable.length ? "取消本类安全项" : "全选本类安全项"}</button>
           </span>
         </div>
-        <div class="exp-card-grid">${catCards.map(c => renderCapabilityCard(c, rowByPath, selected, options, shadowKeys, expandedCards)).join("")}</div>
+        <div class="exp-card-grid">${catCards.map(c => renderCapabilityCard(c, rowByPath, selected, options, shadowKeys, expandedCards, rowByKey)).join("")}</div>
       </section>`;
     }).join("");
 
     const ecosystemPanel = `<section class="exp-cat-panel exp-eco-panel" id="expPanel-ecosystem_shield" role="tabpanel"
       aria-labelledby="expTab-ecosystem_shield" data-exp-cat-panel="ecosystem_shield"${activeCategory !== "ecosystem_shield" ? " hidden" : ""}>
       ${safeguards}
-      <div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="dialog" hidden></div>
+      <div class="exp-cep-slot-wrap" data-exp-cep-wrap>
+        <div class="cep-contrib-slot-host" data-cep-contrib-slot="smart_upgrade" data-cep-slot-variant="dialog" hidden></div>
+      </div>
       ${ecosystem}
       ${links}
     </section>`;
@@ -3369,7 +3391,7 @@ window.CompanionExperiencePresets = (() => {
           <strong data-exp-preserved-list>${esc(diff.preservedRows.map(r => `${r.label}（${r.currentLabel}）`).join("、"))}</strong>
         </div>`;
 
-    return `<form class="qs-exp-dialog-form" data-exp-workbench-form method="dialog" data-exp-active-preset="${esc(preset.id)}">
+    return `<form class="qs-exp-dialog-form" data-exp-workbench-form method="dialog" data-exp-active-preset="${esc(preset.id)}" data-exp-searching="false" data-exp-filtered="false">
       <header class="qs-exp-dialog-head">
         <span class="qs-exp-dialog-mark" aria-hidden="true" data-exp-head-icon>${preset.icon}</span>
         <div class="qs-exp-dialog-head-copy">
@@ -3385,24 +3407,38 @@ window.CompanionExperiencePresets = (() => {
           <button type="button" class="qs-exp-dialog-close" data-exp-close aria-label="关闭弹窗">${ICON_CLOSE}</button>
         </div>
       </header>
+      <div class="qs-exp-dialog-toolbar" data-exp-toolbar>
+        <div class="qs-exp-picker">
+          <div class="qs-exp-search-box">
+            <span class="qs-exp-search-icon" aria-hidden="true">${ICON_SEARCH}</span>
+            <input type="search" data-exp-filter autocomplete="off" placeholder="搜索 50 项灵动能力或配置键（如：短起手 / 主动换头像 / 表情）" aria-label="查找本方案内的设置">
+            <button type="button" class="qs-exp-search-clear" data-exp-clear-query aria-label="清空搜索" hidden>${ICON_CLOSE}</button>
+          </div>
+        </div>
+        <div class="qs-exp-diff-meta" aria-live="polite">
+          <div class="qs-exp-diff-meta-main">
+            <strong data-exp-count>已选 ${selected.size} 项</strong>
+            <span data-exp-stats></span>
+            <span class="qs-exp-core-title" data-exp-tier-summary>${featured ? `推荐升级项 ${core.length} · 可选进阶体验 ${optional.length}` : `可恢复经典项 ${core.length}`}</span>
+          </div>
+          <div class="exp-active-filters" data-exp-active-filters hidden>
+            <span class="exp-active-filter-summary" data-exp-active-filter-summary></span>
+            <button type="button" class="exp-clear-filters-btn" data-exp-clear-filters>× 清空筛选</button>
+          </div>
+        </div>
+      </div>
       <div class="qs-exp-dialog-body">
         <p class="qs-exp-dialog-lead" data-exp-head-summary>${esc(preset.summary)}</p>
         ${scenePillsHtml}
         ${renderScopeBarMarkup(state.routes, state.writeLayer || diff.writeLayer)}
-        <div class="qs-exp-picker">
-          <input type="search" data-exp-filter autocomplete="off" placeholder="搜索 50 项灵动能力或配置键（如：短起手 / 主动换头像 / 表情）" aria-label="查找本方案内的设置">
+        ${categoryTabsHtml}
+        <div class="exp-body-filters-row">
+          ${statusPillsHtml}
           <div class="qs-exp-pick-buttons" role="group" aria-label="批量选择">
             <button type="button" class="qs-exp-link" data-exp-select="recommended">推荐项</button>
             <button type="button" class="qs-exp-link" data-exp-select="all">全选安全项</button>
             <button type="button" class="qs-exp-link" data-exp-select="none">取消全选</button>
           </div>
-        </div>
-        ${categoryTabsHtml}
-        ${statusPillsHtml}
-        <div class="qs-exp-diff-meta" aria-live="polite">
-          <strong data-exp-count>已选 ${selected.size} 项</strong>
-          <span data-exp-stats></span>
-          <span class="qs-exp-core-title" data-exp-tier-summary>${featured ? `推荐升级项 ${core.length} · 可选进阶体验 ${optional.length}` : `可恢复经典项 ${core.length}`}</span>
         </div>
         ${preservedBanner}
         <div class="qs-exp-empty" data-exp-all-matched${!core.length && !selected.size ? "" : " hidden"}><strong>当前已符合所选方案的核心推荐配置（已是当前配置）</strong><span>可切换到各分类按需展开微调，或手动勾选带「需手动确认」标记的高敏能力。</span></div>
@@ -3416,14 +3452,23 @@ window.CompanionExperiencePresets = (() => {
           ${diff.hints.map(hint => `<p class="exp-dialog-hint">${esc(hint)}</p>`).join("")}</details>` : ""}
       </div>
       <footer class="qs-exp-dialog-actions">
-        <div class="qs-exp-feedback">
-          <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
-          <span class="qs-exp-dialog-foot-hint" data-exp-foot-hint>只写入已选项 · 红档需手动确认</span>
+        <div class="exp-outside-bar" data-exp-outside-bar role="region" aria-label="筛选外已选项处理" hidden>
+          <span class="exp-outside-bar-copy" data-exp-outside-copy></span>
+          <div class="exp-outside-bar-actions">
+            <button type="button" class="exp-foot-action-btn is-primary-soft" data-exp-view-selected>清空筛选查看已选</button>
+            <button type="button" class="exp-foot-action-btn" data-exp-keep-visible-only>仅保留当前可见已选</button>
+          </div>
         </div>
-        <div class="qs-exp-dialog-btns">
-          <button type="button" class="button" data-exp-close>取消</button>
-          <button type="button" class="button primary" data-exp-confirm ${selected.size ? "" : "disabled"}>${selected.size
-            ? `确认应用（${selected.size} 项）` : core.length ? "未选择变更项" : "已是当前配置"}</button>
+        <div class="qs-exp-dialog-actions-row">
+          <div class="qs-exp-feedback">
+            <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
+            <span class="qs-exp-dialog-foot-hint" data-exp-foot-hint>只写入已选项 · 红档需手动确认</span>
+          </div>
+          <div class="qs-exp-dialog-btns">
+            <button type="button" class="button" data-exp-close>取消</button>
+            <button type="button" class="button primary" data-exp-confirm ${selected.size ? "" : "disabled"}>${selected.size
+              ? `确认应用（${selected.size} 项）` : core.length ? "未选择变更项" : "已是当前配置"}</button>
+          </div>
         </div>
       </footer>
     </form>`;
@@ -3563,6 +3608,10 @@ window.CompanionExperiencePresets = (() => {
     let activeCategory = MENTAL_CATEGORIES[0].id;
     let statusFilter = "all";
     const expandedCards = new Set();
+    const collapsedCards = new Set();
+    let lastQuery = "";
+    let foldOpenBeforeSearch = null;
+    let currentOutsideCount = 0;
     let retry = false, busy = false;
     if (field) {
       const targetRow = diff.allRows.find(row => matchExperienceRow(row, field));
@@ -3588,6 +3637,17 @@ window.CompanionExperiencePresets = (() => {
         }
         return m;
       };
+      const visibleSafeGroupBoxes = (section, rMap) => {
+        if (!section) return [];
+        return [...section.querySelectorAll("[data-exp-item-check]")].filter(b => {
+          const cardEl = b.closest?.("[data-exp-card-id]");
+          const rowEl = b.closest?.("[data-exp-row]");
+          if (cardEl?.hidden || rowEl?.hidden) return false;
+          const r = rMap.get(b.dataset.expItemCheck);
+          const isManual = Boolean(r && (r.manualOnly || r.riskTier === "manual" || isManualCardPath(r.canonicalPath)));
+          return r && r.available && !r.inapplicableInPreset && !isManual && !b.disabled;
+        });
+      };
       const updateCounts = checked => {
         const applicable = diff.allRows.filter(row => !row.inapplicableInPreset);
         const subset = applicable.filter(visible);
@@ -3595,9 +3655,16 @@ window.CompanionExperiencePresets = (() => {
         const coreAll = editableAll.filter(row => row.defaultChecked);
         const optionalAll = editableAll.filter(row => row.optional);
         const featured = activePreset.id === "natural_upgraded" || activePreset.id === "geek_flagship";
-        const related = filteredKeys ? all("[data-exp-related]:not([hidden])").length : 0;
-        const eco = filteredKeys ? all("[data-exp-eco-item]:not([hidden])").length : 0;
+        const queryActive = Boolean(String(one("[data-exp-filter]")?.value || "").trim());
+        const ecoPanelVisible = Boolean(queryActive && !one('[data-exp-cat-panel="ecosystem_shield"]')?.hidden);
+        const safeguards = ecoPanelVisible ? all("[data-exp-safeguard]:not([hidden])").length : 0;
+        const cepCount = ecoPanelVisible && !one("[data-exp-cep-wrap]")?.hidden
+          ? all('[data-cep-contrib-slot="smart_upgrade"] .cep-v25-card:not([hidden])').length : 0;
+        const related = ecoPanelVisible ? all("[data-exp-related]:not([hidden])").length : 0;
+        const eco = ecoPanelVisible ? all("[data-exp-eco-item]:not([hidden])").length : 0;
         const outside = filteredKeys ? [...checked].filter(key => !filteredKeys.has(key)).length : 0;
+        const inside = Math.max(0, checked.size - outside);
+        currentOutsideCount = outside;
         const sleep = one("[data-exp-sleep]");
         const sleepKey = "life:rest_sleep_action";
         if (sleep) sleep.hidden = !checked.has(sleepKey) || Boolean(filteredKeys && !filteredKeys.has(sleepKey));
@@ -3624,16 +3691,38 @@ window.CompanionExperiencePresets = (() => {
           const matching = subset.filter(row => row.available && row.currentValue === proposedValue(row, choices)).length;
           const blocked = subset.filter(row => !row.available).length;
           const pending = subset.length - matching - blocked;
-          stats.textContent = [filteredKeys ? `找到 ${subset.length + related + eco} 项` : `共 ${subset.length} 项`,
+          const totalFound = subset.length + safeguards + cepCount + related + eco;
+          stats.textContent = [filteredKeys ? `找到 ${totalFound} 项` : `共 ${subset.length} 项`,
             subset.length ? `${pending} 可改` : "", subset.length ? `${matching} 已符合` : "",
-            blocked ? `${blocked} 暂不可用` : "", related ? `${related} 单独配置` : "",
+            blocked ? `${blocked} 暂不可用` : "", safeguards ? `${safeguards} 护航` : "",
+            cepCount ? `${cepCount} 扩展` : "", related ? `${related} 单独配置` : "",
             eco ? `${eco} 跨端指引` : ""].filter(Boolean).join(" · ");
+        }
+        const outsideBar = one("[data-exp-outside-bar]");
+        if (outsideBar) {
+          outsideBar.hidden = outside === 0;
+          if (outside > 0) {
+            const copyEl = outsideBar.querySelector?.("[data-exp-outside-copy]");
+            const viewBtn = outsideBar.querySelector?.("[data-exp-view-selected]");
+            const keepBtn = outsideBar.querySelector?.("[data-exp-keep-visible-only]");
+            if (copyEl) {
+              copyEl.textContent = inside > 0
+                ? `当前可见已选 ${inside} 项，另有 ${outside} 项在筛选外（请先核对或仅保留当前项）`
+                : `另有 ${outside} 项已选在当前筛选外`;
+            }
+            if (viewBtn) viewBtn.textContent = `清空筛选查看已选(${checked.size})`;
+            if (keepBtn) keepBtn.textContent = "仅保留当前可见已选";
+          }
         }
         const button = one("[data-exp-confirm]");
         if (button && !busy) {
-          const hiddenSelection = outside > 0 && outside === checked.size;
+          const hiddenSelection = outside > 0 && inside === 0;
+          const mixedOutside = outside > 0 && inside > 0;
           button.disabled = !checked.size || hiddenSelection;
-          button.textContent = hiddenSelection ? "已选项均在筛选外" : retry ? "重新拉取并重试"
+          if (button.dataset) button.dataset.expReviewNeeded = mixedOutside ? "true" : "";
+          button.textContent = hiddenSelection ? "已选项均在筛选外"
+            : mixedOutside ? `核对全部 ${checked.size} 项`
+            : retry ? "重新拉取并重试"
             : checked.size ? `确认应用（${checked.size} 项）` : coreAll.length ? "未选择变更项" : "已是当前配置";
         }
         const selectAll = one('[data-exp-select="all"]');
@@ -3644,7 +3733,9 @@ window.CompanionExperiencePresets = (() => {
         const hint = one("[data-exp-foot-hint]");
         const global = activeRows().filter(row => row.group.startsWith("host.") || row.group === SEMANTIC || row.group === LAYA_CFG || row.group === CONTACT).length;
         if (hint) {
-          hint.textContent = outside ? `另有 ${outside} 项在筛选外` : global ? `含 ${global} 项全局设置` : "只写入已选项 · 红档需手动确认";
+          hint.textContent = outside
+            ? (inside > 0 ? `可见 ${inside} 项 + 筛选外 ${outside} 项 · 核对后写入` : `另有 ${outside} 项在筛选外`)
+            : global ? `含 ${global} 项全局设置` : "只写入已选项 · 红档需手动确认";
           hint.classList.toggle("is-important", !!(outside || global));
         }
       };
@@ -3670,12 +3761,39 @@ window.CompanionExperiencePresets = (() => {
         const checked = new Set(rows.map(row => row.itemKey));
         const rMap = new Map(diff.allRows.map(r => [r.itemKey, r]));
         const byPath = rowByPathMap();
-        const query = String(one("[data-exp-filter]")?.value || "").toLowerCase().trim();
-        filteredKeys = query ? new Set() : null;
+        const rawQuery = String(one("[data-exp-filter]")?.value || "");
+        const query = rawQuery.toLowerCase().trim();
+        if (query !== lastQuery) {
+          collapsedCards.clear();
+          lastQuery = query;
+        }
+        const hasStatusFilter = statusFilter !== "all";
+        const hasAnyFilter = Boolean(query || hasStatusFilter);
+        filteredKeys = hasAnyFilter ? new Set() : null;
+        const directMatchedRowKeys = new Set();
 
-        // 1. Header & 3 Scene Pills (in-place)
+        // 1. Header, Toolbar & 3 Scene Pills (in-place)
         const formEl = one(".qs-exp-dialog-form");
-        if (formEl?.dataset) formEl.dataset.expActivePreset = activePreset.id;
+        if (formEl?.dataset) {
+          formEl.dataset.expActivePreset = activePreset.id;
+          formEl.dataset.expSearching = query ? "true" : "false";
+          formEl.dataset.expFiltered = hasAnyFilter ? "true" : "false";
+        }
+        const clearQueryBtn = one("[data-exp-clear-query]");
+        if (clearQueryBtn) clearQueryBtn.hidden = !rawQuery;
+        const activeFilterBar = one("[data-exp-active-filters]");
+        if (activeFilterBar) {
+          activeFilterBar.hidden = !hasAnyFilter;
+          if (hasAnyFilter) {
+            const summaryEl = activeFilterBar.querySelector?.("[data-exp-active-filter-summary]");
+            if (summaryEl) {
+              const parts = [];
+              if (query) parts.push(`关键词「${rawQuery.trim()}」`);
+              if (hasStatusFilter) parts.push(`状态「${STATUS_FILTER_LABELS[statusFilter] || statusFilter}」`);
+              summaryEl.textContent = `筛选中：${parts.join(" · ")}`;
+            }
+          }
+        }
         const headIcon = one("[data-exp-head-icon]");
         if (headIcon) headIcon.textContent = activePreset.icon;
         const headTitle = one("[data-exp-head-title]");
@@ -3694,7 +3812,6 @@ window.CompanionExperiencePresets = (() => {
         }
 
         // 2. Patch every row (checkbox, only-button, status, diff text, choice pills, dependencies, shadow check) in-place
-        let rowHits = 0;
         for (const rowEl of all("[data-exp-row]")) {
           const itemKey = rowEl.dataset.expRow;
           const row = rMap.get(itemKey);
@@ -3754,11 +3871,7 @@ window.CompanionExperiencePresets = (() => {
           const info = [row.label, row.path, row.groupLabel, row.before, row.after, row.nextValue,
             ...(row.aliases || []), ...(row.compounds || []).flatMap(k => [k, DEBOUNCE_LABELS[k]])];
           const textMatch = !query || info.join(" ").toLowerCase().includes(query);
-          rowEl.hidden = !textMatch;
-          if (textMatch) {
-            rowHits += 1;
-            filteredKeys?.add(itemKey);
-          }
+          if (query && textMatch) directMatchedRowKeys.add(itemKey);
         }
         for (const box of all("[data-exp-clear-shadow]")) {
           const key = box.dataset.expClearShadow;
@@ -3768,7 +3881,15 @@ window.CompanionExperiencePresets = (() => {
           box.checked = shadowKeys.has(key);
           box.disabled = !checked.has(key) || !rowEditable;
         }
-        for (const node of all("[data-exp-dependency]")) node.hidden = checked.has(node.dataset.expDependency);
+        for (const node of all("[data-exp-dependency]")) {
+          const depKey = node.dataset.expDependency;
+          node.hidden = checked.has(depKey);
+          const enableBtn = node.querySelector?.("[data-exp-dep-enable]");
+          if (enableBtn) {
+            const depRow = rMap.get(depKey);
+            enableBtn.hidden = !canEnableDepRow(depRow, choices);
+          }
+        }
 
         // 3. Patch all 50 Capability Cards, 5 Category Tabs, and 4+1 Status Filter Pills in-place
         const filterTotals = { all: 0, enabled: 0, recommended: 0, manual: 0, dirty: 0 };
@@ -3815,9 +3936,15 @@ window.CompanionExperiencePresets = (() => {
           }
           const cardTextMatch = !query
             || [card.title, card.plainEffect, card.cardId].join(" ").toLowerCase().includes(query)
-            || snap.all.some(r => filteredKeys?.has(r.itemKey));
-          const subHit = Boolean(query && snap.subs.some(r => filteredKeys?.has(r.itemKey)));
-          const expanded = expandedCards.has(card.cardId) || subHit;
+            || snap.all.some(r => directMatchedRowKeys.has(r.itemKey));
+          const statusMatch = statusFilter === "all"
+            || (statusFilter === "enabled" && snap.isEnabled)
+            || (statusFilter === "recommended" && snap.isRecommended)
+            || (statusFilter === "manual" && snap.isManual)
+            || (statusFilter === "dirty" && snap.isDirty);
+          const showCard = cardTextMatch && statusMatch;
+          const subHit = Boolean(query && snap.subs.some(r => directMatchedRowKeys.has(r.itemKey)));
+          const expanded = !collapsedCards.has(card.cardId) && (expandedCards.has(card.cardId) || subHit);
           cardEl.dataset.expanded = expanded ? "true" : "false";
           const toggleBtn = cardEl.querySelector?.("[data-exp-card-toggle]");
           if (toggleBtn) {
@@ -3825,21 +3952,20 @@ window.CompanionExperiencePresets = (() => {
             const lbl = toggleBtn.querySelector?.("[data-exp-drawer-label]");
             if (lbl) lbl.textContent = expanded ? "收起" : (snap.subs.length > 0 ? `微调 ${snap.subs.length} 项` : "查看详情");
           }
-          // When searching, show all rows inside matching card so user can see card context too
-          if (query && cardTextMatch) {
-            for (const rEl of cardEl.querySelectorAll?.("[data-exp-row]") || []) {
-              if (snap.all.some(r => r.itemKey === rEl.dataset.expRow)) {
-                filteredKeys?.add(rEl.dataset.expRow);
-              }
+          cardEl.hidden = !showCard;
+          // Show all rows inside every visible matching card (including master switch context) and highlight direct hits.
+          for (const rEl of cardEl.querySelectorAll?.("[data-exp-row]") || []) {
+            const rKey = rEl.dataset.expRow;
+            const inCard = snap.all.some(r => r.itemKey === rKey);
+            if (showCard && inCard) {
+              rEl.hidden = false;
+              rEl.classList?.toggle?.("is-search-hit", Boolean(query && directMatchedRowKeys.has(rKey)));
+              filteredKeys?.add(rKey);
+            } else {
+              rEl.hidden = !showCard || !inCard;
+              rEl.classList?.remove?.("is-search-hit");
             }
           }
-          const statusMatch = statusFilter === "all"
-            || (statusFilter === "enabled" && snap.isEnabled)
-            || (statusFilter === "recommended" && snap.isRecommended)
-            || (statusFilter === "manual" && snap.isManual)
-            || (statusFilter === "dirty" && snap.isDirty);
-          const showCard = cardTextMatch && statusMatch;
-          cardEl.hidden = !showCard;
           if (showCard) {
             visibleCardsTotal += 1;
             catVisibleCounts.set(card.category, (catVisibleCounts.get(card.category) || 0) + 1);
@@ -3848,12 +3974,20 @@ window.CompanionExperiencePresets = (() => {
         const enabledCounter = one("[data-exp-enabled-counter]");
         if (enabledCounter) enabledCounter.textContent = `已开启 ${filterTotals.enabled} / ${CAPABILITY_CARDS.length} 项能力`;
 
-        // 4. Filter ecosystem & related items in Category 5
-        let ecoHits = 0;
+        // 4. Filter safeguards, CEP v2.5 slot, ecosystem & related folds uniformly in Category 5
+        const safeguardsFold = one('[data-exp-fold="safeguards"]');
+        const ecosystemFold = one('[data-exp-fold="ecosystem"]');
+        const relatedFold = one('[data-exp-fold="related"]');
+        const cepWrap = one("[data-exp-cep-wrap]");
+        const cepSlot = one('[data-cep-contrib-slot="smart_upgrade"]');
+        let relatedHits = 0;
+        let ecoItemHits = 0;
+        let safeguardHits = 0;
+        let cepHits = 0;
         for (const node of all("[data-exp-related]")) {
           const link = node.querySelector("[data-exp-path]");
           node.hidden = Boolean(query && ![link?.dataset?.expPath || "", node.textContent].join(" ").toLowerCase().includes(query));
-          if (!node.hidden) ecoHits += 1;
+          if (!node.hidden) relatedHits += 1;
         }
         for (const node of all("[data-exp-eco-item]")) {
           const pathText = node.dataset.expEcoItem || "";
@@ -3865,18 +3999,64 @@ window.CompanionExperiencePresets = (() => {
             cardEl?.querySelector(".qs-exp-eco-sub")?.textContent || "",
           ].join(" ");
           node.hidden = Boolean(query && ![pathText, keywordsText, cardText, node.textContent].join(" ").toLowerCase().includes(query));
-          if (!node.hidden) ecoHits += 1;
+          if (!node.hidden) ecoItemHits += 1;
         }
         for (const card of all("[data-exp-eco-card]")) {
           card.hidden = Boolean(query && !card.querySelector("[data-exp-eco-item]:not([hidden])"));
         }
         for (const sg of all("[data-exp-safeguard]")) {
           sg.hidden = Boolean(query && !sg.textContent.toLowerCase().includes(query));
-          if (!sg.hidden) ecoHits += 1;
+          if (!sg.hidden) safeguardHits += 1;
         }
-        catVisibleCounts.set("ecosystem_shield", query ? ecoHits : (BUILTIN_SAFEGUARDS.length + ECOSYSTEM_UPGRADE_LINKS.length));
+        const cepCards = cepSlot ? Array.from(cepSlot.querySelectorAll?.(".cep-v25-card") || []) : [];
+        if (query) {
+          if (!foldOpenBeforeSearch) {
+            foldOpenBeforeSearch = {
+              safeguards: Boolean(safeguardsFold?.open),
+              ecosystem: Boolean(ecosystemFold?.open),
+              related: Boolean(relatedFold?.open),
+            };
+          }
+          for (const cepCard of cepCards) {
+            const match = String(cepCard.textContent || "").toLowerCase().includes(query);
+            cepCard.hidden = !match;
+            if (match) cepHits += 1;
+          }
+          if (cepWrap) cepWrap.hidden = cepHits === 0;
+          if (cepSlot?.dataset) cepSlot.dataset.expSearchHidden = cepHits === 0 ? "true" : "";
+          if (safeguardsFold) {
+            safeguardsFold.hidden = safeguardHits === 0;
+            if (safeguardHits > 0) safeguardsFold.open = true;
+          }
+          if (ecosystemFold) {
+            ecosystemFold.hidden = ecoItemHits === 0;
+            if (ecoItemHits > 0) ecosystemFold.open = true;
+          }
+          if (relatedFold) {
+            relatedFold.hidden = relatedHits === 0;
+            if (relatedHits > 0) relatedFold.open = true;
+          }
+        } else {
+          if (foldOpenBeforeSearch) {
+            if (safeguardsFold) safeguardsFold.open = foldOpenBeforeSearch.safeguards;
+            if (ecosystemFold) ecosystemFold.open = foldOpenBeforeSearch.ecosystem;
+            if (relatedFold) relatedFold.open = foldOpenBeforeSearch.related;
+            foldOpenBeforeSearch = null;
+          }
+          if (safeguardsFold) safeguardsFold.hidden = false;
+          if (ecosystemFold) ecosystemFold.hidden = false;
+          if (relatedFold) relatedFold.hidden = false;
+          if (cepWrap) cepWrap.hidden = false;
+          if (cepSlot?.dataset) cepSlot.dataset.expSearchHidden = "";
+          for (const cepCard of cepCards) cepCard.hidden = false;
+        }
+        const ecoHits = hasStatusFilter
+          ? 0
+          : (query ? (safeguardHits + cepHits + ecoItemHits + relatedHits) : (BUILTIN_SAFEGUARDS.length + ECOSYSTEM_UPGRADE_LINKS.length));
+        catVisibleCounts.set("ecosystem_shield", ecoHits);
 
-        // 5. Category Tabs & Panel Visibility (during search show all categories with hits!)
+        // 5. Category Tabs & Panel Visibility (during search or dirty review show all categories with hits!)
+        const showMultiPanels = Boolean(query || statusFilter === "dirty");
         for (const tabBtn of all("[data-exp-cat-tab]")) {
           const cid = tabBtn.dataset.expCatTab;
           const isSel = cid === activeCategory;
@@ -3887,7 +4067,7 @@ window.CompanionExperiencePresets = (() => {
         }
         for (const panel of all("[data-exp-cat-panel]")) {
           const cid = panel.dataset.expCatPanel;
-          if (query) {
+          if (showMultiPanels) {
             panel.hidden = (catVisibleCounts.get(cid) || 0) === 0;
           } else {
             panel.hidden = cid !== activeCategory;
@@ -3905,11 +4085,7 @@ window.CompanionExperiencePresets = (() => {
         for (const group of all("[data-exp-group-section]")) {
           const toggle = group.querySelector("[data-exp-toggle-group]");
           if (!toggle) continue;
-          const boxes = [...group.querySelectorAll("[data-exp-item-check]")].filter(b => {
-            const r = rMap.get(b.dataset.expItemCheck);
-            const isManual = Boolean(r && (r.manualOnly || r.riskTier === "manual" || isManualCardPath(r.canonicalPath)));
-            return r && r.available && !r.inapplicableInPreset && !isManual && !b.disabled;
-          });
+          const boxes = visibleSafeGroupBoxes(group, rMap);
           const tagsWrap = group.querySelector("[data-exp-group-tags]");
           if (tagsWrap) tagsWrap.hidden = boxes.length === 0;
           const cnt = boxes.filter(b => b.checked).length;
@@ -3918,9 +4094,9 @@ window.CompanionExperiencePresets = (() => {
           toggle.textContent = boxes.length && cnt === boxes.length ? "取消本类安全项" : "全选本类安全项";
         }
         const empty = one("[data-exp-no-match]");
-        const currentTabHasContent = query
+        const currentTabHasContent = showMultiPanels
           ? (visibleCardsTotal + ecoHits > 0)
-          : (activeCategory === "ecosystem_shield" || (catVisibleCounts.get(activeCategory) || 0) > 0);
+          : ((activeCategory === "ecosystem_shield" && !hasStatusFilter) || (catVisibleCounts.get(activeCategory) || 0) > 0);
         if (empty) empty.hidden = currentTabHasContent;
         updateCounts(checked);
       };
@@ -3940,31 +4116,70 @@ window.CompanionExperiencePresets = (() => {
         const input = one("[data-exp-filter]");
         if (input) input.value = query;
         patchInPlace();
-        hydrateDynamicSlots(dialog);
+        hydrateDynamicSlots(dialog, {
+          onHydrated: () => {
+            if (dialog.isConnected) patchInPlace();
+          },
+        });
         const body = one(".qs-exp-dialog-body");
         if (body) body.scrollTop = scroll;
       };
 
-      const focusFieldInDialog = rawField => {
-        const row = diff.allRows.find(item => matchExperienceRow(item, rawField));
+      const clearAllFilters = () => {
+        const filterInput = one("[data-exp-filter]");
+        if (filterInput) filterInput.value = "";
+        statusFilter = "all";
+        collapsedCards.clear();
+        if (!retry) setStatus("");
+        patchInPlace();
+        const body = one(".qs-exp-dialog-body");
+        if (body) body.scrollTop = 0;
+      };
+
+      const openSelectedReview = () => {
+        const filterInput = one("[data-exp-filter]");
+        if (filterInput) filterInput.value = "";
+        collapsedCards.clear();
+        statusFilter = "dirty";
+        const byPath = rowByPathMap();
+        const checkedSet = new Set(activeRows().map(r => r.itemKey));
+        const firstDirtyCard = CAPABILITY_CARDS.find(c => evaluateCardSnapshot(c, byPath, checkedSet, choices).isDirty);
+        if (firstDirtyCard) activeCategory = firstDirtyCard.category;
+        patchInPlace();
+        const body = one(".qs-exp-dialog-body");
+        if (body) body.scrollTop = 0;
+        setStatus(`已清空筛选并展示全部 ${checkedSet.size} 项已选设置，核对无误后点击「确认应用」即可保存。`);
+      };
+
+      const focusRowInDialog = (itemKey, { keepFilter = true } = {}) => {
+        const row = diff.allRows.find(item => item.itemKey === itemKey);
         if (!row) return false;
         const cardMeta = CARD_BY_PATH.get(row.canonicalPath) || CARD_BY_PATH.get(row.path);
-        let resetNotice = false;
         if (cardMeta) {
-          activeCategory = cardMeta.categoryId;
+          collapsedCards.delete(cardMeta.cardId);
           expandedCards.add(cardMeta.cardId);
         }
-        const filterInput = one("[data-exp-filter]");
-        if (statusFilter !== "all" || (filterInput && filterInput.value)) {
-          statusFilter = "all";
-          if (filterInput) filterInput.value = "";
-          resetNotice = true;
-        }
         patchInPlace();
+        let node = one(`[data-exp-row="${row.itemKey}"]`);
+        let cardEl = node?.closest?.("[data-exp-card-id]") || null;
+        const panelEl = cardEl?.closest?.("[data-exp-cat-panel]") || null;
+        let resetNotice = false;
+        if (!node || cardEl?.hidden || panelEl?.hidden || !keepFilter) {
+          if (cardMeta) activeCategory = cardMeta.categoryId;
+          const filterInput = one("[data-exp-filter]");
+          if (cardEl?.hidden || !keepFilter) {
+            if (statusFilter !== "all" || (filterInput && filterInput.value)) {
+              statusFilter = "all";
+              if (filterInput) filterInput.value = "";
+              resetNotice = true;
+            }
+          }
+          patchInPlace();
+          node = one(`[data-exp-row="${row.itemKey}"]`);
+          cardEl = node?.closest?.("[data-exp-card-id]") || null;
+        }
         if (resetNotice) setStatus("已切换至「全部」以展示目标设置。");
-        const node = one(`[data-exp-row="${row.itemKey}"]`);
         if (!node) return false;
-        const cardEl = node.closest?.("[data-exp-card-id]") || null;
         if (cardEl?.dataset) cardEl.dataset.expanded = "true";
         const details = node.closest?.("details") || null;
         if (details) details.open = true;
@@ -3985,9 +4200,10 @@ window.CompanionExperiencePresets = (() => {
         for (const evName of ["wheel", "touchstart", "pointerdown"]) {
           body?.addEventListener?.(evName, onUserScroll, { passive: true, once: true });
         }
+        const scrollBehavior = keepFilter && !prefersReducedMotionNow() ? "smooth" : "instant";
         const scrollTarget = () => {
           if (userScrolled || !dialog.open || node.isConnected === false) return;
-          node.scrollIntoView?.({ block: "center", behavior: "instant" });
+          node.scrollIntoView?.({ block: "center", behavior: scrollBehavior });
         };
         scrollTarget();
         node.querySelector?.("input,button")?.focus?.({ preventScroll: true });
@@ -4027,6 +4243,12 @@ window.CompanionExperiencePresets = (() => {
         return true;
       };
 
+      const focusFieldInDialog = rawField => {
+        const row = diff.allRows.find(item => matchExperienceRow(item, rawField));
+        if (!row) return false;
+        return focusRowInDialog(row.itemKey, { keepFilter: false });
+      };
+
       activeWorkbenchController = { dialog, focusField: focusFieldInDialog };
       dialog.className = "qs-exp-dialog";
       dialog.setAttribute("aria-modal", "true");
@@ -4039,6 +4261,7 @@ window.CompanionExperiencePresets = (() => {
         if (!busy) finish({ ok: false, cancelled: true });
       });
       dialog.addEventListener("input", event => {
+        if (busy) return;
         if (event.target.matches?.("[data-exp-filter]")) {
           if (!retry) setStatus("");
           patchInPlace();
@@ -4090,7 +4313,17 @@ window.CompanionExperiencePresets = (() => {
         dialog.setAttribute("aria-busy", String(flag));
         const body = one(".qs-exp-dialog-body");
         if (body) body.inert = flag;
-        for (const button of all("[data-exp-close], [data-exp-confirm]")) button.disabled = flag;
+        const toolbar = one(".qs-exp-dialog-toolbar");
+        if (toolbar) toolbar.inert = flag;
+        const outsideBar = one("[data-exp-outside-bar]");
+        if (outsideBar) outsideBar.inert = flag;
+        for (const button of all("[data-exp-close], [data-exp-restore-recommended], [data-exp-clear-query], [data-exp-clear-filters], [data-exp-view-selected], [data-exp-keep-visible-only]")) {
+          button.disabled = flag;
+        }
+        const filterInput = one("[data-exp-filter]");
+        if (filterInput) filterInput.disabled = flag;
+        const confirmBtn = one("[data-exp-confirm]");
+        if (confirmBtn) confirmBtn.disabled = flag || (!retry && activeRows().length === 0);
       };
       dialog.addEventListener("click", async event => {
         if (busy) return;
@@ -4106,6 +4339,55 @@ window.CompanionExperiencePresets = (() => {
           finish({ ok: false, cancelled: true });
           return;
         }
+        if (closest("[data-exp-clear-query]")) {
+          const filterInput = one("[data-exp-filter]");
+          if (filterInput) filterInput.value = "";
+          collapsedCards.clear();
+          if (!retry) setStatus("");
+          patchInPlace();
+          filterInput?.focus?.({ preventScroll: true });
+          return;
+        }
+        if (closest("[data-exp-clear-filters]")) {
+          clearAllFilters();
+          return;
+        }
+        if (closest("[data-exp-view-selected]")) {
+          openSelectedReview();
+          return;
+        }
+        if (closest("[data-exp-keep-visible-only]")) {
+          if (filteredKeys) {
+            const removed = [...selected].filter(k => !filteredKeys.has(k)).length;
+            selected = new Set([...selected].filter(k => filteredKeys.has(k)));
+            for (const k of [...shadowKeys]) {
+              if (!selected.has(k)) shadowKeys.delete(k);
+            }
+            patchInPlace();
+            setStatus(selected.size > 0
+              ? `已取消筛选外 ${removed} 项，当前仅保留可见已选 ${selected.size} 项。`
+              : `已取消筛选外 ${removed} 项，现可在当前结果中按需勾选。`);
+          }
+          return;
+        }
+        const depLocate = closest("[data-exp-dep-locate]");
+        if (depLocate) {
+          const depKey = depLocate.dataset.expDepLocate;
+          if (depKey) focusRowInDialog(depKey, { keepFilter: true });
+          return;
+        }
+        const depEnable = closest("[data-exp-dep-enable]");
+        if (depEnable) {
+          const depKey = depEnable.dataset.expDepEnable;
+          const depRow = diff.allRows.find(r => r.itemKey === depKey);
+          if (canEnableDepRow(depRow, choices)) {
+            selected.add(depRow.itemKey);
+            patchInPlace();
+            focusRowInDialog(depRow.itemKey, { keepFilter: true });
+            setStatus(`已勾选前提总开关「${depRow.label}」，确认应用后一并保存。`);
+          }
+          return;
+        }
         const scenePill = closest("[data-exp-scene-pill]");
         if (scenePill) {
           const nextId = scenePill.dataset.expScenePill;
@@ -4116,6 +4398,7 @@ window.CompanionExperiencePresets = (() => {
             choices = {};
             shadowKeys.clear();
             selected = defaults();
+            if (statusFilter === "dirty" && selected.size === 0) statusFilter = "all";
             retry = false;
             setStatus(`已切换预览方案至「${activePreset.shortTitle || activePreset.title}」（红档高敏项均未自动勾选）。`);
             patchInPlace();
@@ -4130,6 +4413,10 @@ window.CompanionExperiencePresets = (() => {
             choices = {};
             shadowKeys.clear();
             selected = defaults();
+            statusFilter = "all";
+            collapsedCards.clear();
+            const filterInput = one("[data-exp-filter]");
+            if (filterInput) filterInput.value = "";
             retry = false;
             setStatus("已选中「真人灵魂推荐」安全推荐差异，确认后生效（24 小时内可撤销）。");
             patchInPlace();
@@ -4140,6 +4427,11 @@ window.CompanionExperiencePresets = (() => {
         if (catTab) {
           activeCategory = catTab.dataset.expCatTab;
           patchInPlace();
+          const queryNow = String(one("[data-exp-filter]")?.value || "").trim();
+          if (queryNow || statusFilter === "dirty") {
+            const targetPanel = one(`[data-exp-cat-panel="${activeCategory}"]:not([hidden])`);
+            targetPanel?.scrollIntoView?.({ block: "start", behavior: prefersReducedMotionNow() ? "instant" : "smooth" });
+          }
           return;
         }
         const statusBtn = closest("[data-exp-status-filter]");
@@ -4149,13 +4441,32 @@ window.CompanionExperiencePresets = (() => {
             activeCategory = MENTAL_CATEGORIES[0].id;
           }
           patchInPlace();
+          if (statusFilter !== "all" && statusFilter !== "dirty" && !String(one("[data-exp-filter]")?.value || "").trim()) {
+            const curPanel = one(`[data-exp-cat-panel="${activeCategory}"]`);
+            const hasVisibleInCur = Boolean(curPanel?.querySelector?.("[data-exp-card-id]:not([hidden])"));
+            if (!hasVisibleInCur) {
+              const firstNonEmpty = MENTAL_CATEGORIES.find(c => !c.readonly
+                && Boolean(one(`[data-exp-cat-panel="${c.id}"] [data-exp-card-id]:not([hidden])`)));
+              if (firstNonEmpty) {
+                activeCategory = firstNonEmpty.id;
+                patchInPlace();
+              }
+            }
+          }
           return;
         }
         const cardToggle = closest("[data-exp-card-toggle]");
         if (cardToggle) {
           const cid = cardToggle.dataset.expCardToggle;
-          if (expandedCards.has(cid)) expandedCards.delete(cid);
-          else expandedCards.add(cid);
+          const cardEl = cardToggle.closest?.("[data-exp-card-id]");
+          const isCurrentlyExpanded = cardEl?.dataset?.expanded === "true";
+          if (isCurrentlyExpanded) {
+            expandedCards.delete(cid);
+            collapsedCards.add(cid);
+          } else {
+            collapsedCards.delete(cid);
+            expandedCards.add(cid);
+          }
           patchInPlace();
           return;
         }
@@ -4283,7 +4594,11 @@ window.CompanionExperiencePresets = (() => {
               && !row.manualOnly && row.riskTier !== "manual"
               && !isManualCardPath(row.canonicalPath)
               && row.currentValue !== proposedValue(row, choices)).map(row => row.itemKey) : []);
-          if (mode === "recommended" && one("[data-exp-filter]")) one("[data-exp-filter]").value = "";
+          if (mode === "recommended") {
+            if (one("[data-exp-filter]")) one("[data-exp-filter]").value = "";
+            statusFilter = "all";
+            collapsedCards.clear();
+          }
           patchInPlace();
           one(`[data-exp-select="${mode}"]`)?.focus({ preventScroll: true });
           if (mode === "all") {
@@ -4306,11 +4621,7 @@ window.CompanionExperiencePresets = (() => {
         if (toggle) {
           if (!retry) setStatus("");
           const rMap = new Map(diff.allRows.map(r => [r.itemKey, r]));
-          const boxes = [...toggle.closest("section").querySelectorAll("[data-exp-item-check]")].filter(b => {
-            const r = rMap.get(b.dataset.expItemCheck);
-            const isManual = Boolean(r && (r.manualOnly || r.riskTier === "manual" || isManualCardPath(r.canonicalPath)));
-            return r && r.available && !isManual && !b.disabled;
-          });
+          const boxes = visibleSafeGroupBoxes(toggle.closest("section"), rMap);
           const deselect = boxes.length > 0 && boxes.every(box => box.checked);
           for (const box of boxes) {
             if (deselect) selected.delete(box.dataset.expItemCheck);
@@ -4335,6 +4646,10 @@ window.CompanionExperiencePresets = (() => {
         }
         const confirm = closest("[data-exp-confirm]");
         if (!confirm || confirm.disabled) return;
+        if (currentOutsideCount > 0) {
+          openSelectedReview();
+          return;
+        }
         freeze(true);
         confirm.disabled = true;
         confirm.textContent = "正在保存…";
@@ -4569,12 +4884,15 @@ window.CompanionExperiencePresets = (() => {
   function hydrateDynamicSlots(container, options = {}) {
     if (!container?.querySelectorAll) return;
     if (typeof window === "undefined" || typeof window.CompanionCepSlotRenderer?.mountSlot !== "function") return;
+    const { onHydrated = null, ...slotOptions } = options || {};
     const hosts = container.querySelectorAll('[data-cep-contrib-slot="smart_upgrade"]');
     for (const slotHost of hosts) {
-      void window.CompanionCepSlotRenderer.mountSlot(slotHost, "smart_upgrade", {
+      Promise.resolve(window.CompanionCepSlotRenderer.mountSlot(slotHost, "smart_upgrade", {
         onToast: showGlobalToast,
-        ...options,
-      });
+        ...slotOptions,
+      })).then(() => {
+        if (typeof onHydrated === "function") onHydrated(slotHost);
+      }).catch(() => {});
     }
   }
 

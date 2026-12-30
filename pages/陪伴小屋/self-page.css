@@ -469,6 +469,12 @@
 .role-profile-migration-exclusions[hidden]{display:none}
 .role-profile-migration-dialog .role-profile-draft-actions>span{max-width:44ch;line-height:1.45}
 
+@media(max-width:860px),(pointer:coarse){
+  .role-profile-draft-dialog{width:calc(100vw - max(var(--sp-4),env(safe-area-inset-left,0px) + var(--sp-2)) - max(var(--sp-4),env(safe-area-inset-right,0px) + var(--sp-2)));max-height:calc(94dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .role-profile-draft-shell,
+  .role-profile-migration-dialog .role-profile-draft-shell{max-height:calc(94dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .role-profile-draft-head button,.role-profile-draft-actions .button{min-height:44px;min-width:44px}
+}
 @media(max-width:650px){
   .role-profile-draft-dialog{width:calc(100vw - 16px);max-height:96dvh;overflow-y:auto;border-radius:var(--r-sm)}
   .role-profile-draft-shell{max-height:none}

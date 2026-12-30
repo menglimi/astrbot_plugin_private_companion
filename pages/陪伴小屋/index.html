@@ -138,10 +138,10 @@
       document.head.appendChild(preload);
     })();
   </script>
-  <link rel="stylesheet" href="home-bundle.css?v=0a61988708e7a3e0" data-home-style>
+  <link rel="stylesheet" href="home-bundle.css?v=1ea92a02bb2152a1" data-home-style>
   <!-- 子页样式（含 console / workbench / 各专题页与字段对齐表）：保持静态 href 供宿主改写 asset_token，
        首次离开首页或打开需要子页样式的弹层时按原始级联顺序挂入 <head> 并等待 onload。 -->
-  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=e1bb6941a96cdce6"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
+  <template data-subpage-style="subpages"><link rel="stylesheet" href="subpages-bundle.css?v=e60bfd28aedb0f53"><link rel="stylesheet" href="qzone-images.css?v=9aba5513c594"><link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d"></template>
   <!-- 首屏核心脚本：仅保留陪伴小屋首页、外壳导航、3D 入场与右栏必需模块。 -->
     <script defer src="assets/lucide.min.js"></script>
     <script defer src="theme.js?v=b50c870894ef"></script>
@@ -160,7 +160,7 @@
     <script defer src="brand-icon.js?v=edcfdefc2898"></script>
     <script defer src="config-tiers.js?v=48583202a0b9"></script>
     <!-- 惰性路由分包：静态 src 留在 inert template 中供宿主改写 asset_token，按路由依赖 DAG 按需加载。 -->
-    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=a070e8f28d51"></script><script src="search-engine.js?v=d657f48883de"></script><script src="cep-slot-renderer.js?v=a54ab044a153"></script><script src="experience-presets.js?v=5d51a32539ef"></script><script src="preset-diff-undo.js?v=b98391405838"></script></template>
+    <template data-route-bundle="search"><script src="search-catalog.generated.js?v=a070e8f28d51"></script><script src="search-engine.js?v=d657f48883de"></script><script src="cep-slot-renderer.js?v=a54ab044a153"></script><script src="experience-presets.js?v=62b3f8fbd73b"></script><script src="preset-diff-undo.js?v=b98391405838"></script></template>
     <!-- 外壳先挂载，独立管理模块按路由惰性加载并在就绪后补绘。 -->
     <script defer src="app.js?v=3b9fbf1437db"></script>
     <script defer src="role-card.js?v=6ac4f8b991b2"></script>
@@ -219,12 +219,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=3d0103540a1e"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=a7b70df647ca"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=747120656d31"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=4708e416cac7"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=9dce3bf5eb6e"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=a2147d4fc562"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=c572579f1a01"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=17a9e5ffc8d0"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=0d7f614eb3f2"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=9a71a651bdfb"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=419832b19372"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=af5af94cddf4"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

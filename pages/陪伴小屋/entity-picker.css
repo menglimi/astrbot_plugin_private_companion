@@ -227,6 +227,8 @@
 
 .ep-dialog::backdrop {
   background: var(--scrim);
+  touch-action: none;
+  overscroll-behavior: none;
   opacity: 0;
   transition: opacity var(--motion-dur-exit, 140ms) var(--motion-ease-in, ease-in),
     display var(--motion-dur-exit, 140ms) allow-discrete,
@@ -695,6 +697,37 @@
   line-height: 1;
 }
 
+/* ===== Tablet & Touch Elevation (<= 860px or coarse pointer) ===== */
+@media (max-width: 860px), (pointer: coarse) {
+  .ep-dialog {
+    width: min(480px, calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2))));
+    max-width: calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2)));
+    max-height: calc(88dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+
+  .ep-dialog[data-ep-searchable="true"] {
+    height: min(76dvh, 720px);
+    min-height: min(62dvh, 460px);
+  }
+
+  .ep-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .ep-search-clear {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 var(--sp-3);
+  }
+
+  .ep-option {
+    min-height: 48px;
+  }
+}
+
 /* ===== Mobile Bottom Sheet (<= 760px) ===== */
 @media (max-width: 760px) {
   .ep-trigger,
@@ -722,7 +755,7 @@
     inset: auto 0 0 0;
     width: 100%;
     max-width: 100%;
-    max-height: min(84dvh, 640px);
+    max-height: 88dvh;
     margin: 0;
     border-left: 0;
     border-right: 0;
@@ -746,7 +779,7 @@
   }
 
   .ep-dialog[data-ep-searchable="true"] {
-    height: min(72dvh, 540px);
+    height: 76dvh;
     min-height: min(62dvh, 460px);
   }
 
