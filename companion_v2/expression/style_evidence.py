@@ -335,6 +335,24 @@ class ExpressionSampleCatalog:
             raise TaskError("expression_sample_changed", "original conversation sample changed")
         return event, record.payload
 
+    @staticmethod
+    def _is_bot_self_event(event, original, context) -> bool:
+        """Hard anti-self-learning filter: strip bot's own utterances from inbound samples."""
+        if getattr(getattr(original, "actor", None), "subject", None) is not None:
+            if original.actor.subject.kind is not SubjectKind.HUMAN:
+                return True
+        sender_id = str(getattr(getattr(event, "principal", None), "native_account_id", "") or "").strip()
+        if not sender_id:
+            return False
+        own_ids = {
+            str(getattr(context.scope, "account_id", "") or "").strip(),
+            str(getattr(context.scope, "bot_id", "") or "").strip(),
+            str(getattr(original.scope, "account_id", "") or "").strip(),
+            str(getattr(original.scope, "bot_id", "") or "").strip(),
+        }
+        own_ids.discard("")
+        return sender_id in own_ids
+
     def _collect_inputs(self, context, opened_at, at, *, sample_limit, sample_chars, member_ids=None,
                         review_enabled=None, top_level_text_only=True):
         rows = self._input_rows(context, opened_at, at, limit=512)
@@ -344,6 +362,14 @@ class ExpressionSampleCatalog:
             try:
                 event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
             except TaskError:
+                continue
+            original = row.get("_parsed_context") if isinstance(row, dict) else None
+            if original is None:
+                try:
+                    original = TaskContext.restore(json.loads(row["context_json"]))
+                except (TypeError, ValueError, KeyError):
+                    continue
+            if self._is_bot_self_event(event, original, context):
                 continue
             if member_ids is not None and event.principal.native_account_id not in member_ids:
                 continue
@@ -373,6 +399,84 @@ class ExpressionSampleCatalog:
         samples.sort(key=lambda item: (stamp(item.received_at), item.handle), reverse=True)
         return tuple(samples[:sample_limit])
 
+    def verify_input_handles(self, context, handles, at, *, window_hours, sample_chars,
+                             member_ids=None, top_level_text_only=True):
+        """Batch-verify multiple ``input:*`` handles in a single bounded scan with early exit."""
+        target_handles = {str(h) for h in handles if isinstance(h, str) and h}
+        if not target_handles:
+            return {}
+        self._authorize(context, at)
+        opened_at = at - timedelta(hours=window_hours)
+        found = {}
+        remaining = set(target_handles)
+        with self.runtime.read_snapshot():
+            self._owner().authorize(context, at)
+            from .legacy_import import samples as legacy_samples
+            for sample in legacy_samples(self.runtime, context, opened_at=opened_at, closed_at=at):
+                if sample.handle not in remaining:
+                    continue
+                remaining.discard(sample.handle)
+                if member_ids is None or sample.sender_id in member_ids:
+                    found[sample.handle] = StyleSample(
+                        sample.handle, _trim(sample.text, sample_chars), sample.sender_id,
+                        sample.received_at, sample.input_sequence, sample.content_hash,
+                    )
+                if not remaining:
+                    return found
+
+            rows = self._input_rows(context, opened_at, at, limit=512)
+            authorized_keys = set()
+            for row in rows:
+                if not remaining:
+                    break
+                reported = row["sample_handle"] if "sample_handle" in row.keys() else None
+                if reported is not None and reported not in remaining:
+                    continue
+                try:
+                    event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
+                except TaskError:
+                    continue
+                handle = self.input_handle(event)
+                if handle not in remaining:
+                    continue
+                remaining.discard(handle)
+                original = row.get("_parsed_context") if isinstance(row, dict) else None
+                if original is None:
+                    try:
+                        original = TaskContext.restore(json.loads(row["context_json"]))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                if self._is_bot_self_event(event, original, context):
+                    continue
+                if member_ids is not None and event.principal.native_account_id not in member_ids:
+                    continue
+                content_hash = digest(raw_text)
+                text = canonicalize_expression_sample_text(
+                    raw_text,
+                    top_level_text_only=top_level_text_only,
+                    sample_chars=sample_chars,
+                )
+                if not text:
+                    continue
+                found[handle] = StyleSample(
+                    handle, text, event.principal.native_account_id,
+                    event.received_at, row["input_sequence"], content_hash,
+                )
+        return found
+
+    def verify_input_handle(self, context, handle, at, *, window_hours, sample_chars,
+                            member_ids=None, top_level_text_only=True):
+        """Point-verify a single ``input:*`` handle without re-reading all 512 messages."""
+        return self.verify_input_handles(
+            context,
+            (handle,),
+            at,
+            window_hours=window_hours,
+            sample_chars=sample_chars,
+            member_ids=member_ids,
+            top_level_text_only=top_level_text_only,
+        ).get(handle)
+
     def _rows(self, context, opened_at, at, *, scope_kind, sample_limit):
         # This query is retained for already-created role-reply evidence.
         actor_clause, actor_values = "", ()
@@ -395,9 +499,14 @@ class ExpressionSampleCatalog:
              context.scope.bot_id, context.scope.account_id, *actor_values, sample_limit))
 
     def collect(self, context, at, *, window_hours=None, sample_limit=DEFAULT_SAMPLE_LIMIT,
-                sample_chars=DEFAULT_SAMPLE_CHARS, source_kind=REPLY_SAMPLE_SOURCE, member_ids=None,
+                sample_chars=DEFAULT_SAMPLE_CHARS, source_kind=INPUT_SAMPLE_SOURCE, member_ids=None,
                 review_enabled=None, top_level_text_only=True):
-        """Read one bounded set and recheck each item's original governed source."""
+        """Read one bounded set and recheck each item's original governed source.
+
+        Defaults strictly to ``INPUT_SAMPLE_SOURCE`` (inbound human utterances) so
+        callers can never accidentally train on the bot's own ``confirmed_reply``
+        history and enter a self-learning echo loop.
+        """
         scope_kind = self._authorize(context, at)
         window = self.window if window_hours is None else timedelta(hours=window_hours)
         if (type(sample_limit) is not int or not 1 <= sample_limit <= MAX_SAMPLE_LIMIT

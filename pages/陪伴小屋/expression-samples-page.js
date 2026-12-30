@@ -29,8 +29,9 @@ window.CompanionExpressionSamplesPage = (() => {
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   let root, apiBase = "", scopeKey = "", sources = [], getSourcesFn = null, rowsBySource = {}, ticket = 0, readTicket = 0, timer;
   let items = [], counts = {}, runtime = {}, filter = "all", reviewEnabled = false;
-  let busy = false, refreshing = false, refreshedAt = "", writing = false, loaded = false, available = false, notice = "", error = false;
+  let busy = false, bgPolling = false, refreshing = false, refreshedAt = "", writing = false, loaded = false, available = false, notice = "", error = false;
   let readIssues = [];
+  let lastRenderSig = "";
   let autoLoader = null, appendError = false;
   function destroyAutoLoader() {
     try { autoLoader?.destroy?.(); } catch (_) {}
@@ -134,8 +135,14 @@ window.CompanionExpressionSamplesPage = (() => {
       const previous=unique.get(key);
       if(!previous)unique.set(key,item);
       else {
-        const preferred=item.state!=="pending"&&previous.state==="pending"?item:previous;
-        const fallback=preferred===item?previous:item;
+        const preferred = (item.state !== "pending" && previous.state === "pending")
+          ? item
+          : (previous.state !== "pending" && item.state === "pending")
+            ? previous
+            : (!previous.view_token && item.view_token)
+              ? item
+              : previous;
+        const fallback = preferred === item ? previous : item;
         unique.set(key,{...fallback,...preferred,actions:preferred.actions||fallback.actions,
           view_token:preferred.view_token||fallback.view_token});
       }
@@ -265,15 +272,34 @@ window.CompanionExpressionSamplesPage = (() => {
                  view_token，所以筛选页签下的列表必须与筛选一致——状态变了的
                  条目离开列表，而不是留着旧 token 让下一次操作必然失败；
                  读取失败的来源保留旧行。 */
+  function samplesViewSignature() {
+    try {
+      return JSON.stringify([
+        filter,
+        reviewEnabled,
+        loaded,
+        available,
+        notice,
+        error,
+        refreshedAt,
+        counts,
+        runtime,
+        readIssues,
+        items.map(it => [it._key, it.state, it.eligible, it.view_token, it.decided_at, it.text]),
+      ]);
+    } catch (_) {
+      return "";
+    }
+  }
   async function read(current = ticket, options = {}) {
     const mode = options.mode || "refresh";
     const append = mode === "append", merge = mode === "merge", keepNotice = options.keepNotice === true;
     const manual = options.manual === true;
-    if (!mounted(current) || writing || busy) return;
+    if (!mounted(current) || writing || busy || (merge && bgPolling)) return;
     if (mode === "refresh") syncSources();
     if (!sources.length) {
-      busy = false; refreshing = false; items = []; project();
-      notice = "没有可读取的表达素材。"; error = true; render();
+      busy = false; bgPolling = false; refreshing = false; items = []; project();
+      notice = "没有可读取的表达素材。"; error = true; lastRenderSig = samplesViewSignature(); render();
       return;
     }
     clearTimeout(timer);
@@ -284,7 +310,12 @@ window.CompanionExpressionSamplesPage = (() => {
         pages:Math.max(1,Number(rowsBySource[source.key]?.pages||1))}));
     if (manual) { notice = ""; error = false; appendError = false; }
     else if (append || mode === "refresh") { appendError = false; }
-    busy = true; refreshing = mode === "refresh"; render();
+    // Background 4s merge poll stays silent: NEVER flip foreground busy=true or dim/disable buttons.
+    if (merge) {
+      bgPolling = true;
+    } else {
+      busy = true; refreshing = mode === "refresh"; render();
+    }
     const results=await Promise.allSettled(pending.map(async ({source,after_id,pages})=>{
       const rounds = append || merge ? 1 : pages;
       const rows=[]; let runtimeData=null, countsData=null, reviewEnabled=false, cursor=after_id;
@@ -365,7 +396,7 @@ window.CompanionExpressionSamplesPage = (() => {
        底部读者的阅读位置就没法补偿了）。 */
     if(stale){
       notice="素材已更新，已重新读取。";error=false;
-      busy=false;refreshing=false;render();
+      busy=false;bgPolling=false;refreshing=false;lastRenderSig=samplesViewSignature();render();
       await read(current,{keepNotice:true});
       return;
     }
@@ -390,41 +421,109 @@ window.CompanionExpressionSamplesPage = (() => {
     if (manual && failedCount === 0) refreshedAt = formatClock();
     if(finishedRunning)sources.forEach(source=>updated(current,source));
     if (!mounted(current) || request !== readTicket) return;
-    busy = false; refreshing = false; render(); poll(current);
+    busy = false; bgPolling = false; refreshing = false;
+    const nextSig = samplesViewSignature();
+    if (!merge || !nextSig || nextSig !== lastRenderSig) {
+      lastRenderSig = nextSig;
+      render();
+    }
+    poll(current);
   }
-  /* 操作回执先落到本地行上：列表里那一条立刻变成新状态，不必等一次整表重读。
-     后端在决定后会换掉这一行的 view_token，所以旧 token 立刻作废：随后的原地
-     重读会给出新的，重读还没回来之前按钮保持禁用，避免拿旧 token 再发一次。 */
-  function applyDecision(item, action) {
-    if (!item) return;
-    item.state = action === "approve" ? "approved" : "rejected";
-    item.actions = action === "approve" ? ["reject"] : ["approve"];
-    item.eligible = action === "approve";
-    item.decided_at = new Date().toISOString();
-    item.view_token = "";
+  /* 乐观增量更新：跨全部来源就地同步同 handle 素材状态、计数与新 view_token，告别全源 GET 扇出与兄弟源回弹。 */
+  function applyDecision(item, action, responseData = null) {
+    if (!item) return false;
+    const primarySourceKey = item._source?.key;
+    const targetHandle = String(item.handle || "");
+    const nextState = responseData?.state || (action === "approve" ? "approved" : "rejected");
+    const nextToken = typeof responseData?.view_token === "string" && responseData.view_token ? responseData.view_token : "";
+    const nextEligible = typeof responseData?.eligible === "boolean" ? responseData.eligible : (nextState === "approved");
+    const nextActions = Array.isArray(responseData?.actions)
+      ? responseData.actions
+      : (nextState === "approved" ? ["reject"] : ["approve"]);
+    const decidedAt = new Date().toISOString();
+    const replayed = Boolean(responseData?.replayed);
+    const matchesRow = row =>
+      row._key === item._key || (targetHandle && String(row.handle || "") === targetHandle);
+
+    let matchedAny = false;
+    for (const [srcKey, sourceRow] of Object.entries(rowsBySource)) {
+      if (!sourceRow || !Array.isArray(sourceRow.items)) continue;
+      const matched = sourceRow.items.find(matchesRow);
+      if (!matched) continue;
+      matchedAny = true;
+      const isPrimary = srcKey === primarySourceKey;
+      const prevState = matched.state;
+      const prevEligible = Boolean(matched.eligible);
+      if (filter !== "all" && nextState !== filter) {
+        sourceRow.items = sourceRow.items.filter(row => !matchesRow(row));
+      } else {
+        sourceRow.items = sourceRow.items.map(row => {
+          if (!matchesRow(row)) return row;
+          return {
+            ...row,
+            state: nextState,
+            actions: nextActions,
+            eligible: nextEligible,
+            decided_at: decidedAt,
+            view_token: isPrimary ? nextToken : "",
+          };
+        });
+      }
+      if (!replayed && sourceRow.counts && prevState !== nextState) {
+        sourceRow.counts[prevState] = Math.max(0, (Number(sourceRow.counts[prevState]) || 0) - 1);
+        sourceRow.counts[nextState] = (Number(sourceRow.counts[nextState]) || 0) + 1;
+      }
+      if (!replayed && sourceRow.runtime) {
+        if (isPrimary && typeof responseData?.eligible_samples === "number" && Number.isFinite(responseData.eligible_samples)) {
+          sourceRow.runtime.eligible_samples = Math.max(0, responseData.eligible_samples);
+        } else if (nextEligible !== prevEligible) {
+          sourceRow.runtime.eligible_samples = Math.max(
+            0,
+            (Number(sourceRow.runtime.eligible_samples) || 0) + (nextEligible ? 1 : -1),
+          );
+        }
+      }
+    }
+    if (!matchedAny) {
+      item.state = nextState;
+      item.actions = nextActions;
+      item.eligible = nextEligible;
+      item.decided_at = decidedAt;
+      item.view_token = nextToken;
+    }
+    project();
+    const stillVisible = filter === "all" || nextState === filter;
+    return stillVisible && !nextToken;
   }
   async function command(key, action) {
     const item = items.find(item => item._key === key);
     if (!item?.view_token || !item.actions?.includes(action) || busy || writing) return;
     const current = ticket;
+    readTicket += 1;
+    bgPolling = false;
     writing = true; notice = ""; error = false; clearTimeout(timer); render();
+    let needsRefresh = false;
     try {
-      await api("POST", item._source.apiBase + "/style/samples/command", {handle:item.handle, action, view_token:item.view_token,
+      const responseData = await api("POST", item._source.apiBase + "/style/samples/command", {handle:item.handle, action, view_token:item.view_token,
         operation_key:`sample-${action}-${Date.now()}-${Math.random().toString(36).slice(2,10)}`});
       if (!mounted(current)) return;
-      applyDecision(item, action);
+      needsRefresh = applyDecision(item, action, responseData);
       notice = action === "approve" ? "素材已允许学习。" : "素材已排除，相关规则已停止应用。";
-      updated(current,item._source);
+      updated(current, item._source);
     } catch (problem) {
       if (!mounted(current)) return;
       notice = message(problem?.code); error = true;
+      needsRefresh = true;
     }
     if (!mounted(current)) return;
     writing = false;
-    /* 原地重读已加载的窗口：换新 view_token、跟随后端的 state，
-       既不丢分页，也不移动用户的滚动位置。失败时同样要重读，否则手里的
-       view_token 一直是旧的，用户再点一次还是同样的错。 */
-    await read(current, {mode:"refresh", keepNotice:true});
+    if (needsRefresh) {
+      await read(current, {mode:"refresh", keepNotice:true});
+    } else {
+      lastRenderSig = samplesViewSignature();
+      render();
+      poll(current);
+    }
   }
   async function learn() {
     if (!canLearn()) return;
@@ -474,9 +573,9 @@ window.CompanionExpressionSamplesPage = (() => {
     destroyAutoLoader(); appendError = false;
     ticket++; readTicket++; clearTimeout(timer); root?.removeEventListener("click", click);
     window.removeEventListener?.("companion-workbench-saved", saved);
-    root = null; apiBase = ""; scopeKey = ""; sources = []; getSourcesFn = null; rowsBySource = {}; busy = false; refreshing = false; refreshedAt = ""; writing = false;
-    loaded = false; available = false; notice = ""; error = false; readIssues = [];
+    root = null; apiBase = ""; scopeKey = ""; sources = []; getSourcesFn = null; rowsBySource = {}; busy = false; bgPolling = false; refreshing = false; refreshedAt = ""; writing = false;
+    loaded = false; available = false; notice = ""; error = false; readIssues = []; lastRenderSig = "";
   }
-  return {mount, unmount, get state() {return {items, counts, runtime, busy, writing, scopeKey, sources,
+  return {mount, unmount, get state() {return {items, counts, runtime, busy: busy || bgPolling, writing, scopeKey, sources,
     loaded, available, notice, error, readIssues};}};
 })();

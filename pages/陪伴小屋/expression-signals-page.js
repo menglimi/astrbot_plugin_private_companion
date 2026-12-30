@@ -805,29 +805,152 @@ window.CompanionExpressionSignalsPage = (() => {
     syncAutoLoader(visible.length, activeTotal, remainingCount);
     { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
-  /* 动作成功后就地把这条从它所在的状态页里摘掉：动作本身已经把它移出这个状态桶了。
-     随后的 refresh 会原地更新其余已加载的页，不会把列表打回第一页。 */
-  function applyDecision(item) {
-    const page = pages[item._source?.key]?.[item._state];
-    if (page) page.items = page.items.filter(row => row._key !== item._key);
-    items = items.filter(row => row._key !== item._key);
-    if (selectedExportIds.has(item._key)) {
-      const kept = new Set(selectedExportIds);
-      kept.delete(item._key);
-      selectedExportIds = kept;
+  /* 乐观增量更新：动作成功后跨所有来源就地迁移或移出同 signal_id 副本并同步计数与容量，告别每次点击全源扇出 GET 刷新。 */
+  function applyDecision(item, responseData = null) {
+    const primarySourceKey = item._source?.key;
+    const targetSignalId = String(item.signal_id || "");
+    const prevState = item._state;
+    const nextState = typeof responseData?.state === "string" && responseData.state ? responseData.state : "";
+    const wasActive = prevState === "pending" || prevState === "adopted";
+    const nowActive = nextState === "pending" || nextState === "adopted";
+    const replayed = Boolean(responseData?.replayed);
+    let capacityTouched = false;
+    let rotatedTouched = false;
+    const keptSelection = new Set(selectedExportIds);
+    let selectionChanged = false;
+
+    const matchedEntries = [];
+    for (const [srcKey, stateMap] of Object.entries(pages)) {
+      const bucket = stateMap?.[prevState];
+      if (!bucket || !Array.isArray(bucket.items)) continue;
+      const matched = bucket.items.find(row =>
+        row._key === item._key || (targetSignalId && String(row.signal_id || "") === targetSignalId)
+      );
+      if (matched) matchedEntries.push([srcKey, stateMap, bucket, matched]);
     }
-    if (confirming === item._key) confirming = null;
+    if (!matchedEntries.length && primarySourceKey) {
+      matchedEntries.push([primarySourceKey, pages[primarySourceKey] || {}, null, item]);
+    }
+
+    for (const [srcKey, stateMap, bucket, matched] of matchedEntries) {
+      const isPrimary = srcKey === primarySourceKey;
+      if (bucket) {
+        bucket.items = bucket.items.filter(row =>
+          row._key !== matched._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)
+        );
+      }
+      const nextBucket = nextState && nextState !== prevState ? stateMap?.[nextState] : null;
+      const staysInView = Boolean(nextBucket) || (Boolean(nextState) && nextState === prevState) || stateFilter === "all";
+      const isRotated = matched.unavailable_reason === "expression_rule_window_rotated"
+        || matched.unavailable_reason === "window_rotated";
+      const hasReason = Boolean(matched.unavailable_reason);
+      const wasUsable = wasActive && !isRotated && matched.injectable !== false;
+      const nowUsable = nowActive && !isRotated && !hasReason;
+      const nextCanPin = nextState === "adopted" && !hasReason;
+      if (nextBucket) {
+        const nextToken = isPrimary && typeof responseData?.view_token === "string" && responseData.view_token
+          ? responseData.view_token : matched.view_token;
+        const defaultActions = nextState === "adopted"
+          ? (nextCanPin ? ["retire", "pin"] : ["retire"])
+          : nextState === "pending" ? ["adopt", "reject"]
+          : nextState === "retired" ? ["restore"]
+          : nextState === "rejected" ? ["reconsider"] : [];
+        const moved = {
+          ...matched,
+          state: nextState,
+          _state: nextState,
+          injectable: nowUsable,
+          can_pin: nextCanPin,
+          pinned: nextState === "adopted" ? Boolean(matched.pinned) : false,
+          ...(nextState === "adopted" ? {auto_retired: false, retire_reason: ""} : {}),
+          decided_at: new Date().toISOString(),
+          view_token: nextToken,
+          actions: (isPrimary && Array.isArray(responseData?.actions)) ? responseData.actions : defaultActions,
+        };
+        nextBucket.items = [moved, ...nextBucket.items.filter(row =>
+          row._key !== matched._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)
+        )];
+      }
+      if (keptSelection.has(matched._key) && !staysInView) {
+        keptSelection.delete(matched._key);
+        selectionChanged = true;
+      }
+      if (confirming === matched._key) confirming = null;
+      if (!replayed && srcKey && countsBySource[srcKey]) {
+        const prevCounted = !wasActive || wasUsable;
+        const nextCounted = Boolean(nextState) && (!nowActive || nowUsable);
+        const delta = isPrimary && responseData?.counts_delta && typeof responseData.counts_delta === "object"
+          ? responseData.counts_delta : null;
+        if (delta && Object.keys(delta).length) {
+          for (const [bucketName, diff] of Object.entries(delta)) {
+            const numericDiff = Number(diff || 0);
+            if (!numericDiff) continue;
+            if (bucketName === prevState && numericDiff < 0 && !prevCounted) continue;
+            if (bucketName === nextState && numericDiff > 0 && !nextCounted) continue;
+            countsBySource[srcKey][bucketName] = Math.max(0, (Number(countsBySource[srcKey][bucketName]) || 0) + numericDiff);
+          }
+        } else {
+          if (prevCounted) {
+            countsBySource[srcKey][prevState] = Math.max(0, (Number(countsBySource[srcKey][prevState]) || 0) - 1);
+          }
+          if (nextCounted && nextState !== prevState) {
+            countsBySource[srcKey][nextState] = (Number(countsBySource[srcKey][nextState]) || 0) + 1;
+          }
+        }
+      }
+      if (!replayed && srcKey && kindCountsBySource[srcKey] && !staysInView) {
+        const k = (isPrimary && responseData?.kind) || kindOf(matched);
+        if (k === "style" || k === "grammar") {
+          kindCountsBySource[srcKey][k] = Math.max(0, (Number(kindCountsBySource[srcKey][k]) || 0) - 1);
+        }
+      }
+      const leavingCounts = wasUsable && !nowActive;
+      const enteringCounts = !wasActive && nowUsable;
+      if (srcKey && capacityBySource[srcKey] && nextState && !replayed && (leavingCounts || enteringCounts)) {
+        capacityBySource[srcKey].active = Math.max(
+          0,
+          (Number(capacityBySource[srcKey].active) || 0) + (enteringCounts ? 1 : -1),
+        );
+        capacityTouched = true;
+      }
+      if (srcKey && nextState && !replayed && isRotated && wasActive && !nowActive && Number.isInteger(rotatedBySource[srcKey])) {
+        rotatedBySource[srcKey] = Math.max(0, rotatedBySource[srcKey] - 1);
+        rotatedTouched = true;
+      }
+    }
+    if (selectionChanged) selectedExportIds = keptSelection;
+    if (capacityTouched) {
+      const caps = Object.values(capacityBySource);
+      capacity = caps.length ? {
+        active: caps.reduce((sum, c) => sum + (Number(c.active) || 0), 0),
+        limit: caps.reduce((sum, c) => sum + (Number(c.limit) || 0), 0),
+      } : capacity;
+    }
+    if (rotatedTouched) rotatedRules = rotatedRuleCount();
+    rebuildItems();
   }
-  function applyPinToggle(item, nextPinned) {
-    const page = pages[item._source?.key]?.[item._state];
-    const patch = row => {
-      if (row._key !== item._key) return row;
-      const nextActions = Array.isArray(row.actions)
-        ? row.actions.filter(name => name !== "pin" && name !== "unpin").concat(nextPinned ? "unpin" : "pin")
-        : [nextPinned ? "unpin" : "pin"];
-      return {...row, pinned: nextPinned, actions: nextActions};
-    };
-    if (page) page.items = page.items.map(patch);
+  function applyPinToggle(item, nextPinned, nextViewToken = null) {
+    const primarySourceKey = item._source?.key;
+    const targetSignalId = String(item.signal_id || "");
+    for (const [srcKey, stateMap] of Object.entries(pages)) {
+      const page = stateMap?.[item._state];
+      if (!page || !Array.isArray(page.items)) continue;
+      const isPrimary = srcKey === primarySourceKey;
+      page.items = page.items.map(row => {
+        if (row._key !== item._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)) {
+          return row;
+        }
+        const nextActions = Array.isArray(row.actions)
+          ? row.actions.filter(name => name !== "pin" && name !== "unpin").concat(nextPinned ? "unpin" : "pin")
+          : [nextPinned ? "unpin" : "pin"];
+        return {
+          ...row,
+          pinned: nextPinned,
+          actions: nextActions,
+          ...(isPrimary && nextViewToken ? {view_token: nextViewToken} : {}),
+        };
+      });
+    }
     rebuildItems();
   }
   async function command(id, action) {
@@ -836,7 +959,7 @@ window.CompanionExpressionSignalsPage = (() => {
     const current = mountTicket;
     const request = ++readTicket;
     busy = true; writing = true; notice = ""; error = false; render();
-    let resultNotice = "", resultError = false, responseData = null;
+    let resultNotice = "", resultError = false, resultCode = "", responseData = null;
     try {
       responseData = await api("POST", item._source.apiBase + "/style/command", {
         signal_id: item.signal_id, action, view_token: item.view_token, operation_key: operationKey(action),
@@ -846,7 +969,8 @@ window.CompanionExpressionSignalsPage = (() => {
           : action === "adopt" ? "规则已采纳并启用。" : action === "reject" ? "候选已拒绝。"
             : action === "retire" ? "规则已停用。" : action === "reconsider" ? "已放回待审队列。" : "规则已恢复启用。";
     } catch (problem) {
-      resultNotice = ERRORS[errorCode(problem?.code)] || "操作结果未确认，请重新读取。";
+      resultCode = errorCode(problem?.code);
+      resultNotice = ERRORS[resultCode] || "操作结果未确认，请重新读取。";
       resultError = true;
     }
     if (!mounted(current) || request !== readTicket) return;
@@ -854,15 +978,21 @@ window.CompanionExpressionSignalsPage = (() => {
     if (!resultError) {
       if (action === "pin" || action === "unpin") {
         const nextPinned = typeof responseData?.pinned === "boolean" ? responseData.pinned : action === "pin";
-        applyPinToggle(item, nextPinned);
+        applyPinToggle(item, nextPinned, responseData?.view_token || null);
       } else {
-        applyDecision(item);
+        applyDecision(item, responseData);
       }
+      notice = resultNotice; error = false;
+      if (resultNotice) window.CompanionToast?.(resultNotice);
+      render();
+      return;
     }
-    const refreshed = await read(current, "refresh");
-    if (!mounted(current)) return;
-    if (refreshed) { notice = resultNotice; error = resultError; }
-    if (!resultError && resultNotice) window.CompanionToast?.(resultNotice);
+    // Refresh on stale-token or concurrent decision conflicts; normal clicks emit 0 GET fanout.
+    if (resultCode === "expression_view_stale" || resultCode === "expression_decided") {
+      await read(current, "refresh");
+      if (!mounted(current)) return;
+    }
+    notice = resultNotice; error = true;
     render();
   }
   async function cleanupUnavailable() {

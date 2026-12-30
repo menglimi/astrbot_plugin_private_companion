@@ -11,13 +11,20 @@ from companion_v2.conversation.recall_management import RecallManagement
 from companion_v2.conversation.reply_management import ReplyManagement
 from companion_v2.execution.models import TaskError
 from companion_v2.expression.style_management import ExpressionStyleManagement
+try:
+    from companion_v2.foundation.async_work import run_sqlite_work_shielded
+except ImportError:
+    async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+        return await asyncio.to_thread(fn, *args, **kwargs)
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.storage.runtime import StorageOpenError
 from .management_identity import dashboard_operator
 
 
 PREFIX = "/astrbot_plugin_private_companion/reply"
-READ_ONLY_STYLE_METHODS = frozenset({"list", "list_samples", "export_pack", "preview_import", "preview_dedupe"})
+READ_ONLY_STYLE_METHODS = frozenset({
+    "list", "list_samples", "list_prereview_audit", "export_pack", "preview_import", "preview_dedupe",
+})
 
 
 class ReplyWebAPI:
@@ -37,6 +44,8 @@ class ReplyWebAPI:
                 (PREFIX + "/style/revise", self.style_revise, ["POST"], "Edit a learned expression rule"),
                 (PREFIX + "/style/samples", self.style_samples, ["GET"], "Review original expression samples"),
                 (PREFIX + "/style/samples/command", self.style_sample_command, ["POST"], "Decide an expression sample"),
+                (PREFIX + "/style/samples/command/batch", self.style_sample_command_batch, ["POST"],
+                 "Decide multiple expression samples in one transaction"),
                 (PREFIX + "/style/learn", self.style_learn, ["POST"], "Learn from this window's eligible samples"),
                 (PREFIX + "/style/export", self.style_export, ["POST"], "Export adopted expression rules"),
                 (PREFIX + "/style/import/preview", self.style_import_preview, ["POST"],
@@ -45,6 +54,12 @@ class ReplyWebAPI:
                  "Import expression rules into the review queue"),
                 (PREFIX + "/style/command", self.style_command, ["POST"],
                  "Decide a learned expression signal"),
+                (PREFIX + "/style/command/batch", self.style_command_batch, ["POST"],
+                 "Decide multiple learned expression signals in one transaction"),
+                (PREFIX + "/style/prereview/audit", self.style_prereview_audit, ["GET"],
+                 "List 7-day expression prereview audit log"),
+                (PREFIX + "/style/prereview/rollback", self.style_prereview_rollback, ["POST"],
+                 "Roll back recent expression prereview or batch decisions within 7 days"),
                 (PREFIX + "/style/cleanup", self.style_cleanup, ["POST"],
                  "Reject pending expression candidates whose evidence is gone"),
                 (PREFIX + "/style/dedupe", self.style_dedupe, ["POST"],
@@ -269,7 +284,7 @@ class ReplyWebAPI:
                                 return manager.prepare_learn(
                                     operator=operator, context=session.profile.target, **arguments)
 
-                            prepared = await asyncio.to_thread(prepare_learn)
+                            prepared = await run_sqlite_work_shielded(prepare_learn)
                             if prepared.failure is not None:
                                 return outcome_response(prepared)
                             payload = prepared.unwrap()
@@ -277,7 +292,7 @@ class ReplyWebAPI:
                                 return outcome_response(Outcome.success(payload["result"]))
                             result = session.application.expression_style.launch_prepared(*payload["launch"])
                             return outcome_response(Outcome.success(result))
-                        return outcome_response(await asyncio.to_thread(execute_mutation))
+                        return outcome_response(await run_sqlite_work_shielded(execute_mutation))
 
                 def execute_read():
                     operator = dashboard_operator(runtime, username, at=observed_at)
@@ -285,7 +300,7 @@ class ReplyWebAPI:
                     return getattr(manager, method)(
                         operator=operator, context=session.profile.target, **arguments)
 
-                return outcome_response(await asyncio.to_thread(execute_read))
+                return outcome_response(await run_sqlite_work_shielded(execute_read))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:
@@ -325,6 +340,33 @@ class ReplyWebAPI:
         except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
             return outcome_response(Outcome.failed("expression_command_invalid", "invalid UTF-8 style decision"))
         return await self._style(data, "command")
+
+    async def style_command_batch(self):
+        return await self._sample_action({"items", "operation_key"}, "batch_command", max_bytes=300000)
+
+    async def style_prereview_audit(self):
+        from .web_api import outcome_response
+        query = request.query
+        try:
+            if set(query.keys()) - {"days"} or any(len(query.getlist(key)) != 1 for key in query.keys()):
+                raise ValueError
+            return await self._style({"days": int(query.get("days", "7"))}, "list_prereview_audit")
+        except (ValueError, TypeError):
+            return outcome_response(Outcome.failed("expression_query_invalid", "invalid prereview audit query"))
+
+    async def style_prereview_rollback(self):
+        from .web_api import outcome_response
+        try:
+            raw = await request.body()
+            if len(raw) > 65536 or request.query:
+                raise ValueError
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=self._unique_json_pairs,
+                              parse_constant=self._reject_nonfinite_json)
+            if type(data) is not dict or not {"operation_key"} <= set(data) or set(data) - {"operation_key", "audit_ids"}:
+                raise ValueError
+            return await self._style(data, "rollback_prereview_audit")
+        except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
+            return outcome_response(Outcome.failed("expression_command_invalid", "invalid prereview rollback action"))
 
     async def style_cleanup(self):
         return await self._sample_action({"operation_key"}, "cleanup_unreadable")
@@ -378,6 +420,9 @@ class ReplyWebAPI:
 
     async def style_sample_command(self):
         return await self._sample_action({"handle", "action", "view_token", "operation_key"}, "sample_command")
+
+    async def style_sample_command_batch(self):
+        return await self._sample_action({"items", "operation_key"}, "sample_batch_command", max_bytes=200000)
 
     async def style_learn(self):
         return await self._sample_action(set(), "learn")
