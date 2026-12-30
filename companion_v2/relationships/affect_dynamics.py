@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import re
 from typing import Any, Mapping
 
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
@@ -84,6 +85,36 @@ MAX_AFFINITY_SCORE = 1200.0
 
 STATE_KEY_PREFIX = "relationship.affect.state.v1:"
 SETTINGS_KEY_PREFIX = "relationship.affect.settings.v1:"
+
+# 5 orthogonal continuous micro-emotion axes [0.0, 1.0] (never mutually exclusive)
+MICRO_EMOTION_AXES: tuple[str, ...] = (
+    "warmth",
+    "playfulness",
+    "mild_friction",
+    "guarded_bashful",
+    "expectation_tension",
+)
+MICRO_EMOTION_HALF_LIFE_MINUTES: dict[str, float] = {
+    "warmth": 90.0,
+    "playfulness": 25.0,
+    "mild_friction": 35.0,
+    "guarded_bashful": 40.0,
+    "expectation_tension": 30.0,
+}
+MAX_PIGGYBACK_AXIS_DELTA = 0.35
+MIN_EXPECTATION_TTL_MINUTES = 20
+MAX_EXPECTATION_TTL_MINUTES = 45
+MAX_EXPECTATION_CUE_CHARS = 120
+PREV_EXPECTATION_OUTCOMES = frozenset({"met", "playful_deflect", "missed", "none"})
+RELATIONSHIP_AXIS_NAMES: tuple[str, ...] = ("familiarity", "trust", "resonance")
+MAX_RELATIONSHIP_AXIS_VALUE = 100.0
+MAX_RELATIONSHIP_MILESTONES = 8
+MAX_MILESTONE_SUMMARY_CHARS = 120
+SLOW_BURN_DAILY_CAPS: dict[str, float] = {
+    "familiarity": 8.0,
+    "trust": 3.5,
+    "resonance": 2.0,
+}
 
 # 9 read-only milestone stages: (stage_id, title, min_affinity, gentle_tone_hint)
 MILESTONE_STAGES: tuple[tuple[str, str, int, str], ...] = (
@@ -148,6 +179,206 @@ def _positive_tier_index(level: float) -> int:
     return 5
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True)
+class MicroEmotionVector:
+    """Five orthogonal continuous micro-emotions in [0.0, 1.0] allowing mixed states."""
+
+    warmth: float = 0.0
+    playfulness: float = 0.0
+    mild_friction: float = 0.0
+    guarded_bashful: float = 0.0
+    expectation_tension: float = 0.0
+
+    def __post_init__(self) -> None:
+        for axis in MICRO_EMOTION_AXES:
+            val = _safe_float(getattr(self, axis), 0.0)
+            object.__setattr__(self, axis, _round4(_clamp(val, 0.0, 1.0)))
+
+    @property
+    def is_mixed(self) -> bool:
+        has_warm_or_play = self.warmth >= 0.25 or self.playfulness >= 0.25
+        has_tension = self.mild_friction >= 0.25 or self.guarded_bashful >= 0.25
+        return has_warm_or_play and has_tension
+
+    def active_axes(self, threshold: float = 0.20) -> tuple[str, ...]:
+        return tuple(axis for axis in MICRO_EMOTION_AXES if getattr(self, axis) >= threshold)
+
+    def to_dict(self) -> dict[str, float]:
+        return {axis: getattr(self, axis) for axis in MICRO_EMOTION_AXES}
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None) -> "MicroEmotionVector":
+        if not isinstance(raw, Mapping):
+            return cls()
+        return cls(**{axis: _safe_float(raw.get(axis, 0.0), 0.0) for axis in MICRO_EMOTION_AXES})
+
+
+@dataclass(frozen=True)
+class ActiveExpectation:
+    """Single-slot short-lived interpersonal micro-expectation (TTL 20-45 minutes)."""
+
+    cue: str
+    created_at: datetime
+    ttl_minutes: int = 30
+
+    def __post_init__(self) -> None:
+        cleaned = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(self.cue or "")).strip()[:MAX_EXPECTATION_CUE_CHARS]
+        if not cleaned:
+            raise ValueError("active expectation cue must be non-empty")
+        object.__setattr__(self, "cue", cleaned)
+        object.__setattr__(self, "created_at", normalize_utc(self.created_at, field="created_at"))
+        ttl = int(self.ttl_minutes)
+        object.__setattr__(
+            self,
+            "ttl_minutes",
+            max(MIN_EXPECTATION_TTL_MINUTES, min(MAX_EXPECTATION_TTL_MINUTES, ttl)),
+        )
+
+    def is_expired(self, at: datetime) -> bool:
+        now = normalize_utc(at, field="at")
+        return now >= self.created_at + timedelta(minutes=self.ttl_minutes)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cue": self.cue,
+            "created_at": stamp(self.created_at),
+            "ttl_minutes": self.ttl_minutes,
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None) -> "ActiveExpectation | None":
+        if not isinstance(raw, Mapping):
+            return None
+        cue = str(raw.get("cue") or "").strip()
+        created_raw = raw.get("created_at")
+        if not cue or not isinstance(created_raw, str) or not created_raw.strip():
+            return None
+        try:
+            created = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        ttl_raw = raw.get("ttl_minutes", raw.get("ttl_min", 30))
+        try:
+            ttl = int(ttl_raw)
+        except (TypeError, ValueError):
+            ttl = 30
+        return cls(cue=cue, created_at=created, ttl_minutes=ttl)
+
+
+@dataclass(frozen=True)
+class RelationshipAxes:
+    """Three orthogonal long-term relationship axes in [0.0, 100.0]."""
+
+    familiarity: float = 0.0
+    trust: float = 0.0
+    resonance: float = 0.0
+
+    def __post_init__(self) -> None:
+        for axis in RELATIONSHIP_AXIS_NAMES:
+            val = _safe_float(getattr(self, axis), 0.0)
+            object.__setattr__(self, axis, _round4(_clamp(val, 0.0, MAX_RELATIONSHIP_AXIS_VALUE)))
+
+    def to_dict(self) -> dict[str, float]:
+        return {axis: getattr(self, axis) for axis in RELATIONSHIP_AXIS_NAMES}
+
+    @classmethod
+    def from_legacy_affinity(cls, affinity_score: float) -> "RelationshipAxes":
+        ratio = _clamp(_safe_float(affinity_score, 0.0) / MAX_AFFINITY_SCORE, 0.0, 1.0)
+        return cls(
+            familiarity=_round4(min(MAX_RELATIONSHIP_AXIS_VALUE, ratio * 115.0)),
+            trust=_round4(ratio * 100.0),
+            resonance=_round4(ratio * 90.0),
+        )
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Mapping[str, Any] | None,
+        *,
+        legacy_affinity: float = 0.0,
+    ) -> "RelationshipAxes":
+        if not isinstance(raw, Mapping):
+            return cls.from_legacy_affinity(legacy_affinity) if legacy_affinity > 0.0 else cls()
+        return cls(**{axis: _safe_float(raw.get(axis, 0.0), 0.0) for axis in RELATIONSHIP_AXIS_NAMES})
+
+
+@dataclass(frozen=True)
+class MilestoneLedgerEntry:
+    """Immutable narrative anchor celebrating a genuine relationship turning point."""
+
+    milestone_id: str
+    summary: str
+    axis: str = "resonance"
+    unlocked_at: datetime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def __post_init__(self) -> None:
+        mid = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(self.milestone_id or "")).strip()[:64]
+        summary = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(self.summary or "")).strip()[:MAX_MILESTONE_SUMMARY_CHARS]
+        if not mid or not summary:
+            raise ValueError("milestone_id and summary must be non-empty")
+        axis = str(self.axis or "resonance").strip().lower()
+        if axis not in RELATIONSHIP_AXIS_NAMES:
+            axis = "resonance"
+        object.__setattr__(self, "milestone_id", mid)
+        object.__setattr__(self, "summary", summary)
+        object.__setattr__(self, "axis", axis)
+        object.__setattr__(self, "unlocked_at", normalize_utc(self.unlocked_at, field="unlocked_at"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "milestone_id": self.milestone_id,
+            "summary": self.summary,
+            "axis": self.axis,
+            "unlocked_at": stamp(self.unlocked_at),
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None) -> "MilestoneLedgerEntry | None":
+        if not isinstance(raw, Mapping):
+            return None
+        mid = str(raw.get("milestone_id") or "").strip()
+        summary = str(raw.get("summary") or "").strip()
+        ts_raw = raw.get("unlocked_at")
+        if not mid or not summary or not isinstance(ts_raw, str):
+            return None
+        try:
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return cls(milestone_id=mid, summary=summary, axis=str(raw.get("axis") or "resonance"), unlocked_at=ts)
+
+
+@dataclass(frozen=True)
+class PiggybackAppraisal:
+    """Compact ~25-token structured JSON piggyback update from an existing LLM turn."""
+
+    appraisal_delta: Mapping[str, float]
+    expectation_cue: str = ""
+    expectation_ttl_minutes: int = 30
+    prev_expectation_outcome: str = "none"
+    milestone_summary: str = ""
+    milestone_axis: str = "resonance"
+
+
 @dataclass(frozen=True)
 class AffectSettings:
     """Configurable per-(role, user) settings for interaction affect dynamics."""
@@ -158,6 +389,7 @@ class AffectSettings:
     show_milestone: bool = True
     emotional_spill_enabled: bool = False
     emotional_spill_cooldown_minutes: int = DEFAULT_SPILL_COOLDOWN_MINUTES
+    relationship_slow_burn_enabled: bool = False
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -166,6 +398,8 @@ class AffectSettings:
             raise ValueError("show_milestone must be boolean")
         if type(self.emotional_spill_enabled) is not bool:
             raise ValueError("emotional_spill_enabled must be boolean")
+        if type(self.relationship_slow_burn_enabled) is not bool:
+            raise ValueError("relationship_slow_burn_enabled must be boolean")
         for attr in ("positive_half_life_minutes", "negative_half_life_minutes"):
             raw = getattr(self, attr)
             if type(raw) not in (int, float) or not math.isfinite(raw):
@@ -204,6 +438,7 @@ class AffectSettings:
             show_milestone=raw.get("show_milestone", True),
             emotional_spill_enabled=raw.get("emotional_spill_enabled", False),
             emotional_spill_cooldown_minutes=cooldown,
+            relationship_slow_burn_enabled=raw.get("relationship_slow_burn_enabled", False),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -214,6 +449,7 @@ class AffectSettings:
             "show_milestone": self.show_milestone,
             "emotional_spill_enabled": self.emotional_spill_enabled,
             "emotional_spill_cooldown_minutes": self.emotional_spill_cooldown_minutes,
+            "relationship_slow_burn_enabled": self.relationship_slow_burn_enabled,
         }
 
 
@@ -238,7 +474,7 @@ class InteractionSignal:
 
 @dataclass(frozen=True)
 class InteractionDynamics:
-    """Bounded per-(role, user) transient affect state plus cumulative affinity."""
+    """Bounded per-(role, user) transient affect state plus 5-axis micro-emotions & 3-axis relationship."""
 
     role_id: str
     user_key: str
@@ -250,6 +486,12 @@ class InteractionDynamics:
     recent_repair_turns: int = 0
     updated_at: datetime | None = None
     last_spill_at: datetime | None = None
+    micro_emotions: MicroEmotionVector = MicroEmotionVector()
+    active_expectation: ActiveExpectation | None = None
+    relationship_axes: RelationshipAxes = RelationshipAxes()
+    milestones: tuple[MilestoneLedgerEntry, ...] = ()
+    daily_gain_date: str = ""
+    daily_axis_gains: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.role_id, str) or not self.role_id.strip():
@@ -266,6 +508,22 @@ class InteractionDynamics:
             object.__setattr__(self, "updated_at", normalize_utc(self.updated_at, field="updated_at"))
         if self.last_spill_at is not None:
             object.__setattr__(self, "last_spill_at", normalize_utc(self.last_spill_at, field="last_spill_at"))
+        if not isinstance(self.micro_emotions, MicroEmotionVector):
+            object.__setattr__(self, "micro_emotions", MicroEmotionVector.from_mapping(self.micro_emotions))
+        if not isinstance(self.relationship_axes, RelationshipAxes):
+            object.__setattr__(self, "relationship_axes", RelationshipAxes.from_mapping(self.relationship_axes))
+        object.__setattr__(self, "milestones", tuple(self.milestones[:MAX_RELATIONSHIP_MILESTONES]))
+        object.__setattr__(self, "daily_gain_date", str(self.daily_gain_date or "")[:16])
+        if isinstance(self.daily_axis_gains, Mapping):
+            gains = tuple(
+                (k, _round4(max(0.0, float(v))))
+                for k, v in sorted(self.daily_axis_gains.items())
+                if k in RELATIONSHIP_AXIS_NAMES
+            )
+            object.__setattr__(self, "daily_axis_gains", gains)
+
+    def daily_gain_map(self) -> dict[str, float]:
+        return {k: float(v) for k, v in self.daily_axis_gains if k in RELATIONSHIP_AXIS_NAMES}
 
     @property
     def positive_tier_index(self) -> int:
@@ -305,6 +563,12 @@ class InteractionDynamics:
             "recent_repair_turns": self.recent_repair_turns,
             "updated_at": stamp(self.updated_at) if self.updated_at is not None else None,
             "last_spill_at": stamp(self.last_spill_at) if self.last_spill_at is not None else None,
+            "micro_emotions": self.micro_emotions.to_dict(),
+            "active_expectation": self.active_expectation.to_dict() if self.active_expectation is not None else None,
+            "relationship_axes": self.relationship_axes.to_dict(),
+            "milestones": [m.to_dict() for m in self.milestones],
+            "daily_gain_date": self.daily_gain_date,
+            "daily_axis_gains": self.daily_gain_map(),
         }
 
     @classmethod
@@ -325,17 +589,42 @@ class InteractionDynamics:
                 last_spill_at = datetime.fromisoformat(spill_raw.replace("Z", "+00:00"))
             except ValueError:
                 last_spill_at = None
+        affinity = _safe_float(raw.get("affinity_score", 0.0), 0.0)
+        raw_milestones = raw.get("milestones")
+        parsed_milestones: list[MilestoneLedgerEntry] = []
+        if isinstance(raw_milestones, list):
+            for item in raw_milestones[:MAX_RELATIONSHIP_MILESTONES]:
+                parsed = MilestoneLedgerEntry.from_mapping(item)
+                if parsed is not None:
+                    parsed_milestones.append(parsed)
+        raw_daily = raw.get("daily_axis_gains")
+        daily_gains: tuple[tuple[str, float], ...] = ()
+        if isinstance(raw_daily, Mapping):
+            daily_gains = tuple(
+                (k, _round4(max(0.0, _safe_float(v, 0.0))))
+                for k, v in sorted(raw_daily.items())
+                if k in RELATIONSHIP_AXIS_NAMES
+            )
         return cls(
             role_id=str(raw.get("role_id") or role_id),
             user_key=str(raw.get("user_key") or user_key),
-            positive_level=float(raw.get("positive_level", 0.0) or 0.0),
-            avoidant_level=float(raw.get("avoidant_level", 0.0) or 0.0),
-            hurt_level=float(raw.get("hurt_level", 0.0) or 0.0),
-            affinity_score=float(raw.get("affinity_score", 0.0) or 0.0),
-            turn_count=int(raw.get("turn_count", 0) or 0),
-            recent_repair_turns=int(raw.get("recent_repair_turns", 0) or 0),
+            positive_level=_safe_float(raw.get("positive_level", 0.0), 0.0),
+            avoidant_level=_safe_float(raw.get("avoidant_level", 0.0), 0.0),
+            hurt_level=_safe_float(raw.get("hurt_level", 0.0), 0.0),
+            affinity_score=affinity,
+            turn_count=max(0, _safe_int(raw.get("turn_count", 0), 0)),
+            recent_repair_turns=max(0, _safe_int(raw.get("recent_repair_turns", 0), 0)),
             updated_at=updated_at,
             last_spill_at=last_spill_at,
+            micro_emotions=MicroEmotionVector.from_mapping(raw.get("micro_emotions")),
+            active_expectation=ActiveExpectation.from_mapping(raw.get("active_expectation")),
+            relationship_axes=RelationshipAxes.from_mapping(
+                raw.get("relationship_axes"),
+                legacy_affinity=affinity,
+            ),
+            milestones=tuple(parsed_milestones),
+            daily_gain_date=str(raw.get("daily_gain_date") or ""),
+            daily_axis_gains=daily_gains,
         )
 
 
@@ -508,6 +797,18 @@ def decay_dynamics(
 
     decayed_hurt = _decay(state.hurt_level, neg_factor)
     decayed_avoidant = _decay(state.avoidant_level, neg_factor)
+    decayed_micro_kwargs: dict[str, float] = {}
+    for axis in MICRO_EMOTION_AXES:
+        hl = MICRO_EMOTION_HALF_LIFE_MINUTES[axis]
+        axis_factor = 0.5 ** (elapsed_minutes / hl)
+        decayed_micro_kwargs[axis] = _decay(getattr(state.micro_emotions, axis), axis_factor)
+    next_expectation = state.active_expectation
+    if next_expectation is not None and next_expectation.is_expired(now):
+        next_expectation = None
+        decayed_micro_kwargs["expectation_tension"] = _decay(
+            decayed_micro_kwargs["expectation_tension"],
+            0.5,
+        )
     return replace(
         state,
         positive_level=_decay(state.positive_level, pos_factor),
@@ -515,6 +816,8 @@ def decay_dynamics(
         hurt_level=decayed_hurt,
         recent_repair_turns=state.recent_repair_turns if (decayed_hurt > 0 or decayed_avoidant > 0) else 0,
         updated_at=now,
+        micro_emotions=MicroEmotionVector(**decayed_micro_kwargs),
+        active_expectation=next_expectation,
     )
 
 
@@ -630,6 +933,44 @@ def apply_interaction_turn(
     if next_hurt == 0.0 and next_av == 0.0:
         repair_turns = 0
 
+    # Synchronize orthogonal 5-axis micro-emotions without letting mild friction erase warmth.
+    m = decayed.micro_emotions
+    mw = m.warmth
+    mp = m.playfulness
+    mf = m.mild_friction
+    mg = m.guarded_bashful
+    me = m.expectation_tension
+    if is_apology or is_comfort:
+        mw = min(1.0, mw + 0.16 * min(scale, 1.0))
+        mf = max(0.0, mf * (1.0 - factor))
+        mg = max(0.0, mg * 0.85)
+    elif signal.kind == "hurt":
+        mf = min(1.0, mf + 0.25 * min(scale, 1.0))
+        mg = min(1.0, mg + 0.20 * min(scale, 1.0))
+        # Preserve warm undercurrent unless hurt escalates deeply
+        mw = max(0.0, mw - 0.10 * min(scale, 1.0))
+    elif signal.kind == "avoidant":
+        mf = min(1.0, mf + 0.18 * min(scale, 1.0))
+        mg = min(1.0, mg + 0.18 * min(scale, 1.0))
+    elif signal.kind == "lively":
+        mp = min(1.0, mp + 0.22 * min(scale, 1.0))
+        mw = min(1.0, mw + 0.10 * min(scale, 1.0))
+    elif signal.kind in ("warm", "close", "affectionate"):
+        mw = min(1.0, mw + 0.18 * min(scale, 1.0))
+        if cfg.relationship_slow_burn_enabled and decayed.relationship_axes.trust < 35.0:
+            mg = min(1.0, mg + 0.12 * min(scale, 1.0))
+    elif signal.kind == "relaxed":
+        mw = min(1.0, mw + 0.10 * min(scale, 1.0))
+        mf = max(0.0, mf - 0.06)
+
+    next_axes, next_day, next_daily_gains = _advance_relationship_axes(
+        decayed,
+        signal=signal,
+        is_repair=(is_apology or is_comfort),
+        at=now,
+        settings=cfg,
+    )
+
     return InteractionDynamics(
         role_id=state.role_id,
         user_key=state.user_key,
@@ -641,7 +982,270 @@ def apply_interaction_turn(
         recent_repair_turns=repair_turns,
         updated_at=now,
         last_spill_at=state.last_spill_at,
+        micro_emotions=MicroEmotionVector(
+            warmth=mw,
+            playfulness=mp,
+            mild_friction=mf,
+            guarded_bashful=mg,
+            expectation_tension=me,
+        ),
+        active_expectation=decayed.active_expectation,
+        relationship_axes=next_axes,
+        milestones=decayed.milestones,
+        daily_gain_date=next_day,
+        daily_axis_gains=next_daily_gains,
     )
+
+
+def _apply_relationship_axis_deltas(
+    state: InteractionDynamics,
+    raw_deltas: Mapping[str, float],
+    *,
+    at: datetime,
+    settings: AffectSettings,
+) -> tuple[RelationshipAxes, str, tuple[tuple[str, float], ...]]:
+    """Apply positive axis deltas honoring optional slow-burn daily caps and saturation."""
+    today = at.date().isoformat()
+    daily_used = state.daily_gain_map() if state.daily_gain_date == today else {
+        axis: 0.0 for axis in RELATIONSHIP_AXIS_NAMES
+    }
+    updated_vals = state.relationship_axes.to_dict()
+    for axis in RELATIONSHIP_AXIS_NAMES:
+        gain = max(0.0, _safe_float(raw_deltas.get(axis, 0.0), 0.0))
+        if gain <= 0.0:
+            continue
+        if settings.relationship_slow_burn_enabled:
+            cap = SLOW_BURN_DAILY_CAPS[axis]
+            used = daily_used.get(axis, 0.0)
+            remaining = max(0.0, cap - used)
+            if remaining <= 0.0:
+                gain = 0.0
+            else:
+                # Diminishing returns as today's cap fills up so spamming casual chat cannot speedrun trust/resonance.
+                saturation = 1.0 / (1.0 + (used / max(0.5, cap * 0.45)))
+                gain = min(remaining, gain * saturation)
+        updated_vals[axis] = _round4(min(MAX_RELATIONSHIP_AXIS_VALUE, updated_vals[axis] + gain))
+        daily_used[axis] = _round4(daily_used.get(axis, 0.0) + gain)
+    gains_tuple = tuple((k, daily_used[k]) for k in RELATIONSHIP_AXIS_NAMES)
+    return RelationshipAxes(**updated_vals), today, gains_tuple
+
+
+def _advance_relationship_axes(
+    state: InteractionDynamics,
+    *,
+    signal: InteractionSignal,
+    is_repair: bool,
+    at: datetime,
+    settings: AffectSettings,
+) -> tuple[RelationshipAxes, str, tuple[tuple[str, float], ...]]:
+    """Advance 3 orthogonal relationship axes with optional slow-burn daily caps & diminishing returns."""
+    raw_deltas = {"familiarity": 0.6, "trust": 0.0, "resonance": 0.0}
+    if is_repair:
+        raw_deltas = {"familiarity": 0.6, "trust": 1.1, "resonance": 0.9}
+    elif signal.kind in ("warm", "close", "affectionate"):
+        raw_deltas = {"familiarity": 1.1, "trust": 0.85, "resonance": 0.75}
+    elif signal.kind in ("lively", "relaxed"):
+        raw_deltas = {"familiarity": 1.0, "trust": 0.45, "resonance": 0.35}
+    elif signal.kind in ("hurt", "avoidant"):
+        raw_deltas = {"familiarity": 0.15, "trust": 0.0, "resonance": 0.0}
+    return _apply_relationship_axis_deltas(state, raw_deltas, at=at, settings=settings)
+
+
+def slow_burn_guarded_floor(
+    state: InteractionDynamics,
+    settings: AffectSettings | None = None,
+) -> float:
+    """Dynamic baseline guardedness for slow-burn mode that relaxes as trust/resonance/milestones grow."""
+    cfg = settings or AffectSettings()
+    if not cfg.relationship_slow_burn_enabled:
+        return 0.0
+    axes = state.relationship_axes
+    progress = _clamp(
+        (axes.trust * 0.45 + axes.resonance * 0.40 + len(state.milestones) * 4.5) / 60.0,
+        0.0,
+        1.0,
+    )
+    return _round4(max(0.0, 0.38 * (1.0 - progress)))
+
+
+def parse_piggyback_appraisal(raw: Mapping[str, Any] | str | None) -> PiggybackAppraisal | None:
+    """Parse ~25-token structured JSON piggyback update (zero extra LLM calls, zero wordlists)."""
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            raw = json.loads(stripped)
+        except ValueError:
+            return None
+    if not isinstance(raw, Mapping):
+        return None
+    raw_delta = raw.get("appraisal_delta")
+    cleaned_delta: dict[str, float] = {}
+    if isinstance(raw_delta, Mapping):
+        for axis in MICRO_EMOTION_AXES:
+            val = raw_delta.get(axis)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                clamped = _round4(_clamp(float(val), -MAX_PIGGYBACK_AXIS_DELTA, MAX_PIGGYBACK_AXIS_DELTA))
+                if clamped != 0.0:
+                    cleaned_delta[axis] = clamped
+
+    exp_cue = ""
+    exp_ttl = 30
+    raw_exp = raw.get("expectation")
+    if isinstance(raw_exp, Mapping):
+        exp_cue = str(raw_exp.get("cue") or "").strip()[:MAX_EXPECTATION_CUE_CHARS]
+        try:
+            exp_ttl = int(raw_exp.get("ttl_min", raw_exp.get("ttl_minutes", 30)))
+        except (TypeError, ValueError):
+            exp_ttl = 30
+        exp_ttl = max(MIN_EXPECTATION_TTL_MINUTES, min(MAX_EXPECTATION_TTL_MINUTES, exp_ttl))
+
+    outcome = str(raw.get("prev_expectation_outcome") or "none").strip().lower()
+    if outcome not in PREV_EXPECTATION_OUTCOMES:
+        outcome = "none"
+
+    ms_summary = ""
+    ms_axis = "resonance"
+    raw_ms = raw.get("milestone_event")
+    if isinstance(raw_ms, str):
+        ms_summary = raw_ms.strip()[:MAX_MILESTONE_SUMMARY_CHARS]
+    elif isinstance(raw_ms, Mapping):
+        ms_summary = str(raw_ms.get("summary") or "").strip()[:MAX_MILESTONE_SUMMARY_CHARS]
+        cand_axis = str(raw_ms.get("axis") or "resonance").strip().lower()
+        if cand_axis in RELATIONSHIP_AXIS_NAMES:
+            ms_axis = cand_axis
+
+    if not cleaned_delta and not exp_cue and outcome == "none" and not ms_summary:
+        return None
+    return PiggybackAppraisal(
+        appraisal_delta=cleaned_delta,
+        expectation_cue=exp_cue,
+        expectation_ttl_minutes=exp_ttl,
+        prev_expectation_outcome=outcome,
+        milestone_summary=ms_summary,
+        milestone_axis=ms_axis,
+    )
+
+
+def apply_piggyback_appraisal(
+    state: InteractionDynamics,
+    raw_appraisal: PiggybackAppraisal | Mapping[str, Any] | str | None,
+    *,
+    at: datetime,
+    settings: AffectSettings | None = None,
+) -> InteractionDynamics:
+    """Apply zero-extra-call JSON piggyback appraisal, single-slot ActiveExpectation, and milestones."""
+    cfg = settings or AffectSettings()
+    now = normalize_utc(at, field="at")
+    decayed = decay_dynamics(state, at=now, settings=cfg)
+    appraisal = (
+        raw_appraisal
+        if isinstance(raw_appraisal, PiggybackAppraisal)
+        else parse_piggyback_appraisal(raw_appraisal)
+    )
+    if appraisal is None:
+        return decayed
+
+    vec = decayed.micro_emotions.to_dict()
+    for axis, delta in appraisal.appraisal_delta.items():
+        if axis in vec:
+            vec[axis] = _round4(_clamp(vec[axis] + float(delta), 0.0, 1.0))
+
+    next_axes = decayed.relationship_axes
+    next_gain_date = decayed.daily_gain_date
+    next_daily_gains = decayed.daily_axis_gains
+    next_expectation = decayed.active_expectation
+    if next_expectation is not None and appraisal.prev_expectation_outcome != "none":
+        if appraisal.prev_expectation_outcome == "met":
+            vec["warmth"] = _round4(min(1.0, vec["warmth"] + 0.18))
+            vec["expectation_tension"] = _round4(max(0.0, vec["expectation_tension"] - 0.30))
+            next_axes, next_gain_date, next_daily_gains = _apply_relationship_axis_deltas(
+                decayed,
+                {"resonance": 0.65},
+                at=now,
+                settings=cfg,
+            )
+        elif appraisal.prev_expectation_outcome == "playful_deflect":
+            vec["playfulness"] = _round4(min(1.0, vec["playfulness"] + 0.16))
+            vec["warmth"] = _round4(min(1.0, vec["warmth"] + 0.08))
+            vec["expectation_tension"] = _round4(max(0.0, vec["expectation_tension"] - 0.22))
+        elif appraisal.prev_expectation_outcome == "missed":
+            vec["mild_friction"] = _round4(min(1.0, vec["mild_friction"] + 0.12))
+            vec["expectation_tension"] = _round4(max(0.0, vec["expectation_tension"] - 0.25))
+        next_expectation = None
+
+    if appraisal.expectation_cue:
+        next_expectation = ActiveExpectation(
+            cue=appraisal.expectation_cue,
+            created_at=now,
+            ttl_minutes=appraisal.expectation_ttl_minutes,
+        )
+        vec["expectation_tension"] = _round4(max(vec["expectation_tension"], 0.32))
+
+    milestones = list(decayed.milestones)
+    if appraisal.milestone_summary and len(milestones) < MAX_RELATIONSHIP_MILESTONES:
+        if not any(m.summary == appraisal.milestone_summary for m in milestones):
+            mid = "ms-" + digest([state.role_id, state.user_key, appraisal.milestone_summary])[:12]
+            milestones.append(
+                MilestoneLedgerEntry(
+                    milestone_id=mid,
+                    summary=appraisal.milestone_summary,
+                    axis=appraisal.milestone_axis,
+                    unlocked_at=now,
+                )
+            )
+
+    return replace(
+        decayed,
+        updated_at=now,
+        micro_emotions=MicroEmotionVector(**vec),
+        active_expectation=next_expectation,
+        relationship_axes=next_axes,
+        milestones=tuple(milestones[:MAX_RELATIONSHIP_MILESTONES]),
+        daily_gain_date=next_gain_date,
+        daily_axis_gains=next_daily_gains,
+    )
+
+
+def project_affect_zone_c_hint(
+    state: InteractionDynamics,
+    *,
+    at: datetime,
+    settings: AffectSettings | None = None,
+) -> str:
+    """Project orthogonal 5-axis micro-emotions & slow-burn boundary into Zone C prose (never Zone A)."""
+    cfg = settings or AffectSettings()
+    if not cfg.enabled:
+        return ""
+    decayed = decay_dynamics(state, at=at, settings=cfg)
+    m = decayed.micro_emotions
+    effective_guarded = max(m.guarded_bashful, slow_burn_guarded_floor(decayed, cfg))
+    clauses: list[str] = []
+
+    if m.warmth >= 0.40 and m.mild_friction >= 0.28 and m.playfulness >= 0.30:
+        clauses.append(
+            "此刻心里对对方带着点轻嗔或小不耐烦，但底色仍是熟稔亲昵和想反将一军的玩心；不必非黑即白，情绪可以自然交织出半嗔半笑或嘴硬的分寸。"
+        )
+    elif m.warmth >= 0.40 and m.mild_friction >= 0.28:
+        clauses.append(
+            "心里一边有点小小的别扭或不顺心，一边又依然在意对方，语气里可以带点又好气又放不下的真实层次。"
+        )
+    elif m.warmth >= 0.45 and effective_guarded >= 0.35:
+        clauses.append(
+            "心里其实是受用且想靠近的，但一时有点拉不下脸或不太好意思直说，流露出微妙的克制与口是心非。"
+        )
+    elif m.playfulness >= 0.45 and m.mild_friction < 0.28:
+        clauses.append("此刻兴致轻快、带着点想轻轻逗一逗对方的玩心，接话松弛自然。")
+    elif m.mild_friction >= 0.40 and m.warmth < 0.30:
+        clauses.append("心里还存着一点淡淡的别扭或小不耐，不用刻意讨好，按真实脾气留一点余地即可。")
+    elif cfg.relationship_slow_burn_enabled and effective_guarded >= 0.25:
+        clauses.append("彼此还在慢慢熟络的阶段，保持自然礼貌与一点慢热分寸，不急着过度热络。")
+
+    if decayed.active_expectation is not None and m.expectation_tension >= 0.20:
+        clauses.append(f"心里还悄悄留着一点小期待（{decayed.active_expectation.cue}），留意对方是否自然接住。")
+
+    return "".join(clauses)
 
 
 def project_relationship_milestone(state: InteractionDynamics) -> RelationshipMilestone:
@@ -729,8 +1333,13 @@ class AffectDynamicsStore:
     def _settings_key(self, role_id: str, user_key: str, *, bot_id: str = "") -> str:
         return SETTINGS_KEY_PREFIX + self._pair_digest(role_id, user_key, bot_id=bot_id)
 
-    def _read_json(self, key: str) -> dict[str, Any] | None:
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+    def _read_json(self, key: str, *, connection=None) -> dict[str, Any] | None:
+        sql = "SELECT value FROM runtime_metadata WHERE key = ?"
+        row = (
+            connection.execute(sql, (key,)).fetchone()
+            if connection is not None
+            else self.runtime.read_one(sql, (key,))
+        )
         if row is None:
             return None
         try:
@@ -739,14 +1348,17 @@ class AffectDynamicsStore:
             return None
         return loaded if isinstance(loaded, dict) else None
 
-    def _write_json(self, key: str, payload: Mapping[str, Any]) -> None:
+    def _write_json(self, key: str, payload: Mapping[str, Any], *, connection=None) -> None:
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        with self.runtime.transaction() as connection:
-            connection.execute(
-                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, encoded),
-            )
+        sql = (
+            "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        if connection is not None:
+            connection.execute(sql, (key, encoded))
+            return
+        with self.runtime.transaction() as active:
+            active.execute(sql, (key, encoded))
 
     def read_settings_with_revision(
         self,
@@ -754,8 +1366,9 @@ class AffectDynamicsStore:
         user_key: str,
         *,
         bot_id: str = "",
+        connection=None,
     ) -> tuple[AffectSettings, int]:
-        raw = self._read_json(self._settings_key(role_id, user_key, bot_id=bot_id))
+        raw = self._read_json(self._settings_key(role_id, user_key, bot_id=bot_id), connection=connection)
         if raw is None:
             return AffectSettings(), 0
         rev_raw = raw.get("_revision", 0)
@@ -765,8 +1378,8 @@ class AffectDynamicsStore:
         except ValueError:
             return AffectSettings(), revision
 
-    def read_settings(self, role_id: str, user_key: str, *, bot_id: str = "") -> AffectSettings:
-        settings, _ = self.read_settings_with_revision(role_id, user_key, bot_id=bot_id)
+    def read_settings(self, role_id: str, user_key: str, *, bot_id: str = "", connection=None) -> AffectSettings:
+        settings, _ = self.read_settings_with_revision(role_id, user_key, bot_id=bot_id, connection=connection)
         return settings
 
     def write_settings(
@@ -777,8 +1390,10 @@ class AffectDynamicsStore:
         *,
         bot_id: str = "",
     ) -> AffectSettings:
-        with self.runtime.transaction():
-            current_settings, current_rev = self.read_settings_with_revision(role_id, user_key, bot_id=bot_id)
+        with self.runtime.transaction() as connection:
+            current_settings, current_rev = self.read_settings_with_revision(
+                role_id, user_key, bot_id=bot_id, connection=connection,
+            )
             if isinstance(changes, AffectSettings):
                 validated = changes
             elif isinstance(changes, Mapping):
@@ -787,15 +1402,17 @@ class AffectDynamicsStore:
             else:
                 raise ValueError("affect settings changes must be a mapping or AffectSettings")
             payload = {**validated.to_dict(), "_revision": current_rev + 1}
-            self._write_json(self._settings_key(role_id, user_key, bot_id=bot_id), payload)
+            self._write_json(self._settings_key(role_id, user_key, bot_id=bot_id), payload, connection=connection)
             return validated
 
     def bump_settings_revision(self, role_id: str, user_key: str, *, bot_id: str = "") -> int:
-        with self.runtime.transaction():
-            current_settings, current_rev = self.read_settings_with_revision(role_id, user_key, bot_id=bot_id)
+        with self.runtime.transaction() as connection:
+            current_settings, current_rev = self.read_settings_with_revision(
+                role_id, user_key, bot_id=bot_id, connection=connection,
+            )
             next_rev = current_rev + 1
             payload = {**current_settings.to_dict(), "_revision": next_rev}
-            self._write_json(self._settings_key(role_id, user_key, bot_id=bot_id), payload)
+            self._write_json(self._settings_key(role_id, user_key, bot_id=bot_id), payload, connection=connection)
             return next_rev
 
     def read_state(
@@ -805,20 +1422,25 @@ class AffectDynamicsStore:
         *,
         bot_id: str = "",
         at: datetime | None = None,
+        connection=None,
     ) -> InteractionDynamics:
-        raw = self._read_json(self._state_key(role_id, user_key, bot_id=bot_id))
+        raw = self._read_json(self._state_key(role_id, user_key, bot_id=bot_id), connection=connection)
         state = (
             InteractionDynamics.from_dict(raw, role_id=role_id, user_key=user_key)
             if raw is not None
             else InteractionDynamics(role_id=role_id, user_key=user_key)
         )
         if at is not None:
-            settings = self.read_settings(role_id, user_key, bot_id=bot_id)
+            settings = self.read_settings(role_id, user_key, bot_id=bot_id, connection=connection)
             return decay_dynamics(state, at=at, settings=settings)
         return state
 
-    def save_state(self, state: InteractionDynamics, *, bot_id: str = "") -> InteractionDynamics:
-        self._write_json(self._state_key(state.role_id, state.user_key, bot_id=bot_id), state.to_dict())
+    def save_state(self, state: InteractionDynamics, *, bot_id: str = "", connection=None) -> InteractionDynamics:
+        self._write_json(
+            self._state_key(state.role_id, state.user_key, bot_id=bot_id),
+            state.to_dict(),
+            connection=connection,
+        )
         return state
 
     def record_turn(
@@ -837,6 +1459,7 @@ class AffectDynamicsStore:
         platform: str = "",
         scope: str = "private",
         session_id: str = "",
+        piggyback: PiggybackAppraisal | Mapping[str, Any] | str | None = None,
     ) -> tuple[InteractionDynamics, InteractionSignal]:
         resolved = (
             signal
@@ -849,15 +1472,18 @@ class AffectDynamicsStore:
                 query_vector=query_vector,
             )
         )
-        with self.runtime.transaction():
-            settings = self.read_settings(role_id, user_key, bot_id=bot_id)
-            current = self.read_state(role_id, user_key, bot_id=bot_id)
+        at = normalize_utc(at, field="at")
+        with self.runtime.transaction() as connection:
+            settings = self.read_settings(role_id, user_key, bot_id=bot_id, connection=connection)
+            current = self.read_state(role_id, user_key, bot_id=bot_id, connection=connection)
             if not settings.enabled:
                 return decay_dynamics(current, at=at, settings=settings), resolved
             if current.updated_at is not None:
                 at = max(at, current.updated_at)
             updated = apply_interaction_turn(current, resolved, at=at, settings=settings)
-            self.save_state(updated, bot_id=bot_id)
+            if piggyback is not None:
+                updated = apply_piggyback_appraisal(updated, piggyback, at=at, settings=settings)
+            self.save_state(updated, bot_id=bot_id, connection=connection)
         if resolved.kind != "neutral" or updated.turn_count != current.turn_count:
             try:
                 from .emotion_event_bridge import (
@@ -881,6 +1507,27 @@ class AffectDynamicsStore:
                 pass
         return updated, resolved
 
+    def apply_piggyback(
+        self,
+        role_id: str,
+        user_key: str,
+        raw_appraisal: PiggybackAppraisal | Mapping[str, Any] | str | None,
+        *,
+        at: datetime,
+        bot_id: str = "",
+    ) -> InteractionDynamics:
+        at = normalize_utc(at, field="at")
+        with self.runtime.transaction() as connection:
+            settings = self.read_settings(role_id, user_key, bot_id=bot_id, connection=connection)
+            current = self.read_state(role_id, user_key, bot_id=bot_id, connection=connection)
+            if not settings.enabled:
+                return decay_dynamics(current, at=at, settings=settings)
+            if current.updated_at is not None:
+                at = max(at, current.updated_at)
+            updated = apply_piggyback_appraisal(current, raw_appraisal, at=at, settings=settings)
+            self.save_state(updated, bot_id=bot_id, connection=connection)
+            return updated
+
     def reset_state(
         self,
         role_id: str,
@@ -890,20 +1537,26 @@ class AffectDynamicsStore:
         bot_id: str = "",
         keep_affinity: bool = True,
     ) -> InteractionDynamics:
-        current = self.read_state(role_id, user_key, bot_id=bot_id)
-        reset = InteractionDynamics(
-            role_id=role_id,
-            user_key=user_key,
-            positive_level=0.0,
-            avoidant_level=0.0,
-            hurt_level=0.0,
-            affinity_score=current.affinity_score if keep_affinity else 0.0,
-            turn_count=current.turn_count if keep_affinity else 0,
-            recent_repair_turns=0,
-            updated_at=normalize_utc(at, field="at"),
-            last_spill_at=current.last_spill_at,
-        )
-        return self.save_state(reset, bot_id=bot_id)
+        now = normalize_utc(at, field="at")
+        with self.runtime.transaction() as connection:
+            current = self.read_state(role_id, user_key, bot_id=bot_id, connection=connection)
+            reset = InteractionDynamics(
+                role_id=role_id,
+                user_key=user_key,
+                positive_level=0.0,
+                avoidant_level=0.0,
+                hurt_level=0.0,
+                affinity_score=current.affinity_score if keep_affinity else 0.0,
+                turn_count=current.turn_count if keep_affinity else 0,
+                recent_repair_turns=0,
+                updated_at=now,
+                last_spill_at=current.last_spill_at,
+                relationship_axes=current.relationship_axes if keep_affinity else RelationshipAxes(),
+                milestones=current.milestones if keep_affinity else (),
+                daily_gain_date=current.daily_gain_date if keep_affinity else "",
+                daily_axis_gains=current.daily_axis_gains if keep_affinity else (),
+            )
+            return self.save_state(reset, bot_id=bot_id, connection=connection)
 
     def mark_spill_emitted(
         self,
@@ -914,9 +1567,10 @@ class AffectDynamicsStore:
         bot_id: str = "",
     ) -> InteractionDynamics:
         now = normalize_utc(at, field="at")
-        current = self.read_state(role_id, user_key, bot_id=bot_id, at=now)
-        updated = replace(current, last_spill_at=now)
-        return self.save_state(updated, bot_id=bot_id)
+        with self.runtime.transaction() as connection:
+            current = self.read_state(role_id, user_key, bot_id=bot_id, at=now, connection=connection)
+            updated = replace(current, last_spill_at=now)
+            return self.save_state(updated, bot_id=bot_id, connection=connection)
 
 
 def pair_from_context(context) -> tuple[str, str, str] | None:
@@ -955,6 +1609,7 @@ __all__ = [
     "AFFECT_LABELS",
     "AFFECT_LABEL_ZH",
     "APOLOGY_REPAIR_FACTOR",
+    "ActiveExpectation",
     "AffectDynamicsStore",
     "AffectSettings",
     "COMBINED_REPAIR_FACTOR",
@@ -968,20 +1623,34 @@ __all__ = [
     "InteractionSignal",
     "MAX_AFFINITY_SCORE",
     "MAX_HALF_LIFE_MINUTES",
+    "MAX_PIGGYBACK_AXIS_DELTA",
+    "MAX_RELATIONSHIP_MILESTONES",
     "MAX_STEP_PER_TURN",
+    "MICRO_EMOTION_AXES",
+    "MICRO_EMOTION_HALF_LIFE_MINUTES",
     "MILESTONE_STAGES",
     "MIN_HALF_LIFE_MINUTES",
+    "MicroEmotionVector",
+    "MilestoneLedgerEntry",
     "NEGATIVE_MAX",
     "NEGATIVE_TIERS",
     "POSITIVE_MAX",
     "POSITIVE_TIERS",
+    "PiggybackAppraisal",
+    "RELATIONSHIP_AXIS_NAMES",
+    "RelationshipAxes",
     "RelationshipMilestone",
     "SIGNAL_KINDS",
+    "SLOW_BURN_DAILY_CAPS",
     "apply_interaction_turn",
+    "apply_piggyback_appraisal",
     "classify_interaction_signal",
     "decay_dynamics",
     "emotional_spill_context_for",
     "evaluate_emotional_spill",
     "pair_from_context",
+    "parse_piggyback_appraisal",
+    "project_affect_zone_c_hint",
     "project_relationship_milestone",
+    "slow_burn_guarded_floor",
 ]
