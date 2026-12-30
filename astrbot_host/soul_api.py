@@ -26,6 +26,7 @@ from typing import Any
 from astrbot.api.web import request
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError, digest, require
+from companion_v2.foundation.async_work import run_sqlite_work_shielded
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.role_work.soul_presets import SoulPresetService
@@ -276,7 +277,7 @@ class SoulWebAPI:
     async def _authenticate(self):
         """Strictly authenticate FIRST (off event loop) before touching body, authority, or DB."""
         username = current_request_username(request)
-        return await asyncio.to_thread(
+        return await run_sqlite_work_shielded(
             require_controller_management_operator,
             self.controller,
             username,
@@ -592,7 +593,7 @@ class SoulWebAPI:
                     needs_refresh=needs_refresh,
                 )
 
-            payload = await asyncio.to_thread(_read)
+            payload = await run_sqlite_work_shielded(_read)
             return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -749,7 +750,7 @@ class SoulWebAPI:
                         replayed=False if operation_key else None,
                     )
 
-            payload = await asyncio.to_thread(_write)
+            payload = await run_sqlite_work_shielded(_write)
             return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -815,7 +816,7 @@ class SoulWebAPI:
                 application, context, store, owner_key, effective_role_id, persona_text,
                 llm_caller, now, stored, revision, profile_enabled, cfg_rev,
                 live_token, compiled_card,
-            ) = await asyncio.to_thread(_prepare)
+            ) = await run_sqlite_work_shielded(_prepare)
 
             if stored is not None and stored.manual_override_lock and not force:
                 return outcome_response(
@@ -883,7 +884,7 @@ class SoulWebAPI:
                         needs_refresh=False,
                     )
 
-            payload = await asyncio.to_thread(_commit)
+            payload = await run_sqlite_work_shielded(_commit)
             return outcome_response(Outcome.success(payload))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -904,7 +905,7 @@ class SoulWebAPI:
                 service = SoulPresetService(application)
                 return service.status(context, operator=operator)
 
-            result = await asyncio.to_thread(_read)
+            result = await run_sqlite_work_shielded(_read)
             return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -930,7 +931,7 @@ class SoulWebAPI:
                 service = SoulPresetService(application)
                 return service.preview(context, preset_id, operator=operator)
 
-            result = await asyncio.to_thread(_preview)
+            result = await run_sqlite_work_shielded(_preview)
             return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -964,7 +965,7 @@ class SoulWebAPI:
                     expected_edit_token=expected_edit_token,
                 )
 
-            result = await asyncio.to_thread(_apply)
+            result = await run_sqlite_work_shielded(_apply)
             return outcome_response(Outcome.success(result))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

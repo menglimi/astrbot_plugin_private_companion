@@ -802,13 +802,16 @@ class RoleLifeManagement:
         return None
 
     async def command(self, operator, data):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         try:
-            access = self.authorize(operator)
             action, key = data["action"], data["operation_key"]
             if type(key) is not str or not key.strip() or len(key) > 128:
                 raise ValueError("stable operation key required")
             if action == "configure":
-                return Outcome.success(self.configure(operator, data))
+                def _configure_sync():
+                    self.authorize(operator)
+                    return Outcome.success(self.configure(operator, data))
+                return await run_sqlite_work_shielded(_configure_sync)
             identifier, revision = data.get("activity_id", "life"), data.get("expected_revision", 0)
             if type(revision) is not int or revision < 0:
                 raise ValueError("original revision required")
@@ -817,13 +820,19 @@ class RoleLifeManagement:
                 journal_target = JournalContext(JournalKey(self.owner, JournalKind(data["kind"]), data["local_date"]),
                     self.context.scope, data.get("timezone", "Asia/Shanghai"))
                 identifier = digest(journal_target.key)
-            if data.get("view_token") != self.token(operator, access, identifier, revision):
-                raise TaskError("life_view_stale", "refresh before applying this change")
+
+            def _authorize_and_check_sync():
+                access = self.authorize(operator)
+                if data.get("view_token") != self.token(operator, access, identifier, revision):
+                    raise TaskError("life_view_stale", "refresh before applying this change")
+                return access
+
+            access = await run_sqlite_work_shielded(_authorize_and_check_sync)
             op_id = self.operation_id("life-command-", operator, key)
             if action in ("diary", "dream", "derive", "backfill", "retry"):
                 await self.life.preflight()
                 if self.life.settings is None:
-                    self.life.refresh()
+                    await run_sqlite_work_shielded(self.life.refresh)
                 effective_action = action
                 if action == "retry":
                     retry_kind = str(data.get("kind") or "").strip().lower()
@@ -852,152 +861,180 @@ class RoleLifeManagement:
                     if retry_of is None:
                         zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
                         day = raw_local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
-                        retry_of = self._latest_abandoned_unknown_operation(JournalKind.DIARY, day)
+                        retry_of = await run_sqlite_work_shielded(
+                            self._latest_abandoned_unknown_operation, JournalKind.DIARY, day,
+                        )
                     result = await self.life.diary(local_date=raw_local_date, retry_of=retry_of,
                                                    request_id=key, regenerate=True)
                 elif effective_action == "dream":
-                    activity = self._activity(identifier)
-                    if activity.work.kind != "sleep" or activity.state is not State.COMPLETED or activity.revision != revision:
-                        raise TaskError("life_sleep_invalid", "select the unchanged completed sleep")
-                    retry_of = data.get("retry_of")
-                    if retry_of is None:
-                        zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
-                        day = activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat()
-                        retry_of = self._latest_abandoned_unknown_operation(JournalKind.DREAM, day)
+                    def _prepare_dream_sync():
+                        act = self._activity(identifier)
+                        if act.work.kind != "sleep" or act.state is not State.COMPLETED or act.revision != revision:
+                            raise TaskError("life_sleep_invalid", "select the unchanged completed sleep")
+                        r_of = data.get("retry_of")
+                        if r_of is None:
+                            zone = (self.life.settings or {}).get("timezone") or "Asia/Shanghai"
+                            day = act.updated_at.astimezone(ZoneInfo(zone)).date().isoformat()
+                            r_of = self._latest_abandoned_unknown_operation(JournalKind.DREAM, day)
+                        return act, r_of
+
+                    activity, retry_of = await run_sqlite_work_shielded(_prepare_dream_sync)
                     result = await self.life.dream(activity, retry_of=retry_of, request_id=key)
                 else:
-                    entry = self.app.role_journal.get(journal_target.key)
-                    if entry.draft.context.scope != self.context.scope or entry.reference.revision != revision:
-                        raise TaskError("journal_revision_conflict", "journal changed")
+                    def _prepare_derive_sync():
+                        ent = self.app.role_journal.get(journal_target.key)
+                        if ent.draft.context.scope != self.context.scope or ent.reference.revision != revision:
+                            raise TaskError("journal_revision_conflict", "journal changed")
+                        return ent
+
+                    entry = await run_sqlite_work_shielded(_prepare_derive_sync)
                     result = await self.life.derive(entry.draft.context, self.life.event("derive", "独立提取私人书写索引。"), automatic=False)
                     result = result or Outcome.success({"state": "already_derived"})
                 self.life.results[op_id] = result
                 return result
             if action in ("sleep", "read", "wake"):
                 await self.life.preflight()
-                self.authorize(operator)
-            operation = OperationRef(op_id, "role.life.management", self.context.scope, VersionRef(op_id, 1), op_id)
-            with self.runtime.transaction():
-                reserved = require(self.operations.reserve(operation, parameter_hash=digest(data), observed_at=self.app.now()))
-                if reserved.replayed:
-                    return Outcome.success({"operation_id": op_id, "state": reserved.state.value, "replayed": True})
-                result = {}
-                if action == "add_text":
-                    result = self._add_text(data, op_id)
-                elif action == "sleep":
-                    self.life.refresh()
-                    a = self.life.start_sleep(op_id, data["minutes"], sleep_kind="manual")
-                    result = {"activity_id": a.activity_id}
-                elif action == "read":
-                    a = self.life.start_reading(identifier, expected_revision=revision, request_id=op_id)
-                    result = {"activity_id": a.activity_id}
-                elif action == "wake":
-                    a = self.life.wake(identifier, expected_revision=revision, operation_id=op_id + ":wake")
-                    result = {"activity_id": a.activity_id}
-                elif action in ("cancel", "withdraw"):
-                    a = self._activity(identifier, current=False)
-                    if a.revision != revision:
-                        raise TaskError("life_revision_conflict", "activity changed")
-                    if action == "withdraw":
-                        if a.work.source is None:
-                            raise ValueError("only original reading text can be withdrawn")
-                        row = self.runtime.read_one("SELECT governance_revision FROM sources WHERE source_id = ?", (a.work.source.source_id,))
-                        require(self.app.role_journal.sources.revoke(a.work.source,
-                            expected_governance_revision=row["governance_revision"], observed_at=self.app.now()))
-                        for related in self._activities():
-                            if (related.activity_id != identifier and related.work.source == a.work.source
-                                    and related.state not in (State.COMPLETED, State.CANCELLED)):
-                                self.app.role_life.transition_activity(related.activity_id, owner=self.owner,
-                                    expected_revision=related.revision, state=State.CANCELLED,
-                                    operation_id=op_id + ":" + digest(related.activity_id), observed_at=self.app.now())
-                                self.app.life_runtime.cancel_activity(related.activity_id)
-                    if a.state not in (State.COMPLETED, State.CANCELLED):
-                        if action == "cancel" and a.work.kind == "sleep":
-                            self.app.role_state.body_clock.finish(self.context, a, operation_id=op_id + ":cancel",
-                                observed_at=self.app.now(), checkpoint="睡眠被手动结束并保留实际睡眠时长",
-                                state=State.CANCELLED)
+
+            def _execute_mutation_sync():
+                if action in ("sleep", "read", "wake"):
+                    self.authorize(operator)
+                operation = OperationRef(op_id, "role.life.management", self.context.scope, VersionRef(op_id, 1), op_id)
+                launches = []
+                cancellations = []
+                with self.runtime.transaction():
+                    reserved = require(self.operations.reserve(operation, parameter_hash=digest(data), observed_at=self.app.now()))
+                    if reserved.replayed:
+                        return Outcome.success({"operation_id": op_id, "state": reserved.state.value, "replayed": True}), [], []
+                    res = {}
+                    if action == "add_text":
+                        res = self._add_text(data, op_id)
+                    elif action == "sleep":
+                        self.life.refresh()
+                        a = self.life.start_sleep(op_id, data["minutes"], sleep_kind="manual")
+                        res = {"activity_id": a.activity_id}
+                    elif action == "read":
+                        a = self.life.prepare_reading(identifier, expected_revision=revision, request_id=op_id)
+                        launches.append((identifier, a))
+                        res = {"activity_id": a.activity_id}
+                    elif action == "wake":
+                        a = self.life.wake(identifier, expected_revision=revision, operation_id=op_id + ":wake")
+                        res = {"activity_id": a.activity_id}
+                    elif action in ("cancel", "withdraw"):
+                        a = self._activity(identifier, current=False)
+                        if a.revision != revision:
+                            raise TaskError("life_revision_conflict", "activity changed")
+                        if action == "withdraw":
+                            if a.work.source is None:
+                                raise ValueError("only original reading text can be withdrawn")
+                            row = self.runtime.read_one("SELECT governance_revision FROM sources WHERE source_id = ?", (a.work.source.source_id,))
+                            require(self.app.role_journal.sources.revoke(a.work.source,
+                                expected_governance_revision=row["governance_revision"], observed_at=self.app.now()))
+                            for related in self._activities():
+                                if (related.activity_id != identifier and related.work.source == a.work.source
+                                        and related.state not in (State.COMPLETED, State.CANCELLED)):
+                                    self.app.role_life.transition_activity(related.activity_id, owner=self.owner,
+                                        expected_revision=related.revision, state=State.CANCELLED,
+                                        operation_id=op_id + ":" + digest(related.activity_id), observed_at=self.app.now())
+                                    cancellations.append(related.activity_id)
+                        if a.state not in (State.COMPLETED, State.CANCELLED):
+                            if action == "cancel" and a.work.kind == "sleep":
+                                self.app.role_state.body_clock.finish(self.context, a, operation_id=op_id + ":cancel",
+                                    observed_at=self.app.now(), checkpoint="睡眠被手动结束并保留实际睡眠时长",
+                                    state=State.CANCELLED)
+                            else:
+                                self.app.role_life.transition_activity(identifier, owner=self.owner, expected_revision=revision,
+                                    state=State.CANCELLED, operation_id=op_id + ":cancel", observed_at=self.app.now())
+                        cancellations.append(identifier)
+                    elif action == "remove":
+                        a = self._activity(identifier, current=False)
+                        if a.revision != revision:
+                            raise TaskError("life_revision_conflict", "activity changed")
+                        if a.work.kind != "reading" or a.state not in (State.COMPLETED, State.CANCELLED):
+                            raise TaskError("life_activity_not_removable",
+                                            "only completed or cancelled reading records can be removed")
+                        source = a.work.source
+                        if source is not None:
+                            row = self.runtime.read_one("SELECT governance_revision FROM sources WHERE source_id = ?",
+                                                        (source.source_id,))
+                            if row is not None:
+                                try:
+                                    self.app.role_journal.sources.revoke(
+                                        source, expected_governance_revision=row["governance_revision"],
+                                        observed_at=self.app.now())
+                                except TaskError:
+                                    # An already-revoked original still lets the test card go.
+                                    pass
+                            for related in self._activities():
+                                if (related.activity_id != identifier and related.work.source == source
+                                        and related.state not in (State.COMPLETED, State.CANCELLED)):
+                                    self.app.role_life.transition_activity(
+                                        related.activity_id, owner=self.owner, expected_revision=related.revision,
+                                        state=State.CANCELLED,
+                                        operation_id=op_id + ":" + digest(related.activity_id),
+                                        observed_at=self.app.now())
+                                    cancellations.append(related.activity_id)
+                        self.app.role_life.delete_activity(identifier, owner=self.owner)
+                        res = {"removed": identifier}
+                    elif action == "abandon_unknown_trigger":
+                        target_op_id = data.get("operation_id")
+                        if type(target_op_id) is not str or not target_op_id.strip() or len(target_op_id) > 256:
+                            raise ValueError("abandon_unknown_trigger requires a valid operation_id")
+                        trigger_target = self._resolve_trigger_target(target_op_id.strip(), data)
+                        abandoned = self.app.journal_triggers.abandon_unknown(
+                            self.context,
+                            trigger_target,
+                            target_op_id.strip(),
+                            operator_id=operator.subject.subject_id,
+                            now=self.app.now(),
+                            authorize_actor=False,
+                        )
+                        res = {
+                            "abandoned_operation_id": abandoned["operation_id"],
+                            "state": abandoned["state"],
+                            "retryable": abandoned["retryable"],
+                            "already_abandoned": abandoned["already_abandoned"],
+                            "preserved_model_calls": abandoned["preserved_model_calls"],
+                        }
+                    elif action == "realign_journal_dependencies":
+                        receipt = self.app.role_journal.realign_journal_dependencies(
+                            journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,
+                            expected_revision=revision, dependency_token=data["dependency_token"],
+                            operation_id=op_id + ":realign", observed_at=self.app.now(),
+                        )
+                        res = {"revision": receipt.head.revision, "action": receipt.action}
+                    elif action in ("edit", "delete", "restore"):
+                        old = self._journal(journal_target.key, operator, access)
+                        if old is None or old["revision"] != revision:
+                            raise TaskError("journal_revision_conflict", "journal changed or belongs to another scope")
+                        if action == "delete":
+                            self.app.role_journal.delete(journal_target, expected_revision=revision, operation_id=op_id + ":journal")
                         else:
-                            self.app.role_life.transition_activity(identifier, owner=self.owner, expected_revision=revision,
-                                state=State.CANCELLED, operation_id=op_id + ":cancel", observed_at=self.app.now())
-                    self.app.life_runtime.cancel_activity(identifier)
-                elif action == "remove":
-                    a = self._activity(identifier, current=False)
-                    if a.revision != revision:
-                        raise TaskError("life_revision_conflict", "activity changed")
-                    if a.work.kind != "reading" or a.state not in (State.COMPLETED, State.CANCELLED):
-                        raise TaskError("life_activity_not_removable",
-                                        "only completed or cancelled reading records can be removed")
-                    source = a.work.source
-                    if source is not None:
-                        row = self.runtime.read_one("SELECT governance_revision FROM sources WHERE source_id = ?",
-                                                    (source.source_id,))
-                        if row is not None:
-                            try:
-                                self.app.role_journal.sources.revoke(
-                                    source, expected_governance_revision=row["governance_revision"],
-                                    observed_at=self.app.now())
-                            except TaskError:
-                                # An already-revoked original still lets the test card go.
-                                pass
-                        for related in self._activities():
-                            if (related.activity_id != identifier and related.work.source == source
-                                    and related.state not in (State.COMPLETED, State.CANCELLED)):
-                                self.app.role_life.transition_activity(
-                                    related.activity_id, owner=self.owner, expected_revision=related.revision,
-                                    state=State.CANCELLED,
-                                    operation_id=op_id + ":" + digest(related.activity_id),
-                                    observed_at=self.app.now())
-                                self.app.life_runtime.cancel_activity(related.activity_id)
-                    self.app.role_life.delete_activity(identifier, owner=self.owner)
-                    result = {"removed": identifier}
-                elif action == "abandon_unknown_trigger":
-                    target_op_id = data.get("operation_id")
-                    if type(target_op_id) is not str or not target_op_id.strip() or len(target_op_id) > 256:
-                        raise ValueError("abandon_unknown_trigger requires a valid operation_id")
-                    trigger_target = self._resolve_trigger_target(target_op_id.strip(), data)
-                    abandoned = self.app.journal_triggers.abandon_unknown(
-                        self.context,
-                        trigger_target,
-                        target_op_id.strip(),
-                        operator_id=operator.subject.subject_id,
-                        now=self.app.now(),
-                        authorize_actor=False,
-                    )
-                    result = {
-                        "abandoned_operation_id": abandoned["operation_id"],
-                        "state": abandoned["state"],
-                        "retryable": abandoned["retryable"],
-                        "already_abandoned": abandoned["already_abandoned"],
-                        "preserved_model_calls": abandoned["preserved_model_calls"],
-                    }
-                elif action == "realign_journal_dependencies":
-                    receipt = self.app.role_journal.realign_journal_dependencies(
-                        journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,
-                        expected_revision=revision, dependency_token=data["dependency_token"],
-                        operation_id=op_id + ":realign", observed_at=self.app.now(),
-                    )
-                    result = {"revision": receipt.head.revision, "action": receipt.action}
-                elif action in ("edit", "delete", "restore"):
-                    old = self._journal(journal_target.key, operator, access)
-                    if old is None or old["revision"] != revision:
-                        raise TaskError("journal_revision_conflict", "journal changed or belongs to another scope")
-                    if action == "delete":
-                        self.app.role_journal.delete(journal_target, expected_revision=revision, operation_id=op_id + ":journal")
+                            if action == "edit":
+                                original = self.app.role_journal.get(journal_target.key).draft
+                                draft = replace(original, body=data["body"], afterglow=data.get("afterglow", original.afterglow),
+                                                origin=JournalOrigin.MANUAL)
+                            else:
+                                draft = JournalDraft(journal_target, body=data["body"], afterglow=data.get("afterglow", ""),
+                                    origin=JournalOrigin.MANUAL,
+                                    recall=DreamRecall(data.get("recall", "fragments")) if journal_target.key.kind is JournalKind.DREAM else None)
+                            method = self.app.role_journal.restore if action == "restore" else self.app.role_journal.save
+                            method(draft, expected_revision=revision, operation_id=op_id + ":journal")
                     else:
-                        if action == "edit":
-                            original = self.app.role_journal.get(journal_target.key).draft
-                            draft = replace(original, body=data["body"], afterglow=data.get("afterglow", original.afterglow),
-                                            origin=JournalOrigin.MANUAL)
-                        else:
-                            draft = JournalDraft(journal_target, body=data["body"], afterglow=data.get("afterglow", ""),
-                                origin=JournalOrigin.MANUAL,
-                                recall=DreamRecall(data.get("recall", "fragments")) if journal_target.key.kind is JournalKind.DREAM else None)
-                        method = self.app.role_journal.restore if action == "restore" else self.app.role_journal.save
-                        method(draft, expected_revision=revision, operation_id=op_id + ":journal")
-                else:
-                    raise ValueError("unknown life action")
-                require(self.operations.transition(op_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.app.now()))
+                        raise ValueError("unknown life action")
+                    require(self.operations.transition(op_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=self.app.now()))
+                return res, launches, cancellations
+
+            mutation_result, pending_launches, pending_cancellations = await run_sqlite_work_shielded(
+                _execute_mutation_sync,
+            )
+            if isinstance(mutation_result, Outcome):
+                return mutation_result
+            for cancel_id in pending_cancellations:
+                self.app.life_runtime.cancel_activity(cancel_id)
+            for launch_id, saved_activity in pending_launches:
+                self.life.launch(launch_id, lambda act=saved_activity: self.life._read(act))
+            result = mutation_result
             self.app.notify()
             return Outcome.success({"operation_id": op_id, **result})
         except TaskError as error:

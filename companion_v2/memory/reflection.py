@@ -271,48 +271,63 @@ class MemoryReflection:
         return True
 
     async def run(self, context, batch_id):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         try:
             if self._closed or self.runner is None:
                 raise TaskError("memory_reflection_closed", "reflection is not available")
             if self._require_running:
                 self._require_running()
-            row = recovery.reconcile_prepared(self, context, batch_id)
-            if row["state"] == "selecting":
-                row = self.selection.advance(context, row)
+
+            def _prepare_or_submit_sync():
+                row = recovery.reconcile_prepared(self, context, batch_id)
                 if row["state"] == "selecting":
-                    return self.status(context, batch_id)
-            if row["state"] in ("received", "modelled"):
-                recovery.ensure_checkpoint_stopped(self, row)
-            if row["state"] in ("complete", "empty"):
-                recovery.finish_parent(self, context, batch_id)
-                return Outcome.success(self.status(context, batch_id).unwrap())
-            if row["state"] == "received":
-                recovery.consume(self, context, batch_id)
+                    row = self.selection.advance(context, row)
+                    if row["state"] == "selecting":
+                        return ("return", self.status(context, batch_id))
+                if row["state"] in ("received", "modelled"):
+                    recovery.ensure_checkpoint_stopped(self, row)
+                if row["state"] in ("complete", "empty"):
+                    recovery.finish_parent(self, context, batch_id)
+                    return ("return", Outcome.success(self.status(context, batch_id).unwrap()))
+                if row["state"] == "received":
+                    recovery.consume(self, context, batch_id)
+                    return ("after_run", None)
+                if row["state"] == "modelled":
+                    result = self.apply(context, batch_id)
+                    if not result.is_success:
+                        recovery.quarantine_stale(self, context, batch_id, result.failure.code)
+                        return ("return", result)
+                    return ("after_run", None)
+                if row["state"] == "running":
+                    return ("return", Outcome.failed("memory_reflection_uncertain",
+                                                     "the original model attempt must be reconciled; it is not replayed"))
+                if row["state"] in ("failed", "partial"):
+                    return ("continue_repair", None)
+                if KIND not in self.gateway.router.profiles:
+                    raise TaskError("model_task_unregistered", "host has not configured memory reflection")
+                timeout_seconds = self._task_timeout(context) if row["task_id"] is None else 0
+                with self.runtime.transaction() as connection:
+                    self._validate_inputs(context, row)
+                    tid = row["task_id"] or "memory-extract-task-" + digest(batch_id)
+                    connection.execute("UPDATE memory_reflections SET task_id = ? WHERE batch_id = ?", (tid, batch_id))
+                    now = self.tasks.now()
+                    if row["task_id"] is None:
+                        require(self.tasks.submit(TaskSpec(tid, context, KIND, batch_id, batch_id,
+                            now, now + timedelta(seconds=timeout_seconds))))
+                return ("submit", tid)
+
+            step, payload = await run_sqlite_work_shielded(_prepare_or_submit_sync)
+            if step == "return":
+                return payload
+            if step == "after_run":
                 return await self._after_run(context, batch_id)
-            if row["state"] == "modelled":
-                result = self.apply(context, batch_id)
-                if not result.is_success:
-                    recovery.quarantine_stale(self, context, batch_id, result.failure.code)
-                    return result
-                return await self._after_run(context, batch_id)
-            if row["state"] == "running":
-                return Outcome.failed("memory_reflection_uncertain", "the original model attempt must be reconciled; it is not replayed")
-            if row["state"] in ("failed", "partial"):
+            if step == "continue_repair":
                 continuation = await self._continue_repair(context, batch_id)
                 if continuation is not None:
-                    return self.status(context, batch_id) if continuation.is_success else continuation
+                    return await run_sqlite_work_shielded(self.status, context, batch_id) if continuation.is_success else continuation
                 return Outcome.failed("memory_reflection_failed", "the known failed attempt needs an explicit retry request")
-            if KIND not in self.gateway.router.profiles:
-                raise TaskError("model_task_unregistered", "host has not configured memory reflection")
-            timeout_seconds = self._task_timeout(context) if row["task_id"] is None else 0
-            with self.runtime.transaction() as connection:
-                self._validate_inputs(context, row)
-                task_id = row["task_id"] or "memory-extract-task-" + digest(batch_id)
-                connection.execute("UPDATE memory_reflections SET task_id = ? WHERE batch_id = ?", (task_id, batch_id))
-                now = self.tasks.now()
-                if row["task_id"] is None:
-                    require(self.tasks.submit(TaskSpec(task_id, context, KIND, batch_id, batch_id,
-                        now, now + timedelta(seconds=timeout_seconds))))
+
+            task_id = payload
             invocation = asyncio.current_task()
             self._invocations.add(invocation)
             try:
@@ -330,7 +345,7 @@ class MemoryReflection:
                                       "the reflection attempt was not admitted")
             return await self._after_run(context, batch_id)
         except TaskError as error:
-            recovery.quarantine_stale(self, context, batch_id, error.code)
+            await run_sqlite_work_shielded(recovery.quarantine_stale, self, context, batch_id, error.code)
             return Outcome.failed(error.code, str(error))
 
     def _request(self, context, row, manifest):
@@ -436,64 +451,94 @@ class MemoryReflection:
                              response_format=mode, response_schema_json=encode(schema))
 
     async def _generate(self, run):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         context, batch_id = run.task.spec.context, run.task.spec.request_ref
-        row = self._row(context, batch_id)
-        manifest = self._validate_inputs(context, row)
-        completion = None
-        try:
+
+        def _prepare_request_sync():
+            row = self._row(context, batch_id)
+            manifest = self._validate_inputs(context, row)
             with self.runtime.transaction() as connection:
-                request = self._request(context, row, manifest)
+                req = self._request(context, row, manifest)
                 connection.execute("UPDATE memory_reflections SET state = 'running' WHERE batch_id = ? AND state = 'prepared'", (batch_id,))
+            return req
+
+        completion = None
+        captured = False
+        try:
+            request = await run_sqlite_work_shielded(_prepare_request_sync)
             completion = await self.gateway.generate(run, request)
-            recovery.capture(self, run, completion)
-            recovery.consume(self, context, batch_id)
+
+            def _capture_and_consume_sync():
+                nonlocal captured
+                recovery.capture(self, run, completion)
+                captured = True
+                recovery.consume(self, context, batch_id)
+
+            await run_sqlite_work_shielded(_capture_and_consume_sync)
             return TaskResult("succeeded", effect="committed", result_ref=batch_id, receipt_ref=batch_id, operation_id=batch_id)
         except BaseException as error:
-            if completion is not None:
-                self.gateway.ledger.discard(completion.call_id)
-                # A captured return is recoverable without calling the model.
-                # An interrupted provider with no return remains unknown.
-                with self.runtime.transaction() as connection:
-                    connection.execute("UPDATE memory_reflections SET state = 'failed', updated_at = ? WHERE batch_id = ? AND state = 'running'",
-                                       (stamp(self.tasks.now()), batch_id))
-            elif isinstance(error, (Exception, asyncio.CancelledError)):
-                # A preparation failure or confirmed non-dispatch is known. A
-                # dispatched call without a return must keep its unknown state.
-                calls = self.runtime.read_all("SELECT state FROM model_calls WHERE task_id = ?", (run.task.task_id,))
-                if not calls or all(call["state"] in ("not_started", "discarded") for call in calls):
+            def _handle_failure_sync(caught_error: BaseException) -> None:
+                if completion is not None and not captured:
+                    self.gateway.ledger.discard(completion.call_id)
+                    # A captured return is recoverable without calling the model.
+                    # An interrupted provider with no return remains unknown.
                     with self.runtime.transaction() as connection:
-                        code = error.code if isinstance(error, TaskError) else "memory_request_preparation_failed"
-                        connection.execute("UPDATE memory_reflections SET state = 'failed', result_json = ?, updated_at = ? WHERE batch_id = ? AND state IN ('prepared', 'running')",
-                            (encode({"summary": None, "issues": [{"code": code, "path": "$"}]}), stamp(self.tasks.now()), batch_id))
+                        connection.execute("UPDATE memory_reflections SET state = 'failed', updated_at = ? WHERE batch_id = ? AND state = 'running'",
+                                           (stamp(self.tasks.now()), batch_id))
+                elif completion is None and isinstance(caught_error, (Exception, asyncio.CancelledError)):
+                    # A preparation failure or confirmed non-dispatch is known. A
+                    # dispatched call without a return must keep its unknown state.
+                    calls = self.runtime.read_all("SELECT state FROM model_calls WHERE task_id = ?", (run.task.task_id,))
+                    if not calls or all(call["state"] in ("not_started", "discarded") for call in calls):
+                        with self.runtime.transaction() as connection:
+                            code = caught_error.code if isinstance(caught_error, TaskError) else "memory_request_preparation_failed"
+                            connection.execute("UPDATE memory_reflections SET state = 'failed', result_json = ?, updated_at = ? WHERE batch_id = ? AND state IN ('prepared', 'running')",
+                                (encode({"summary": None, "issues": [{"code": code, "path": "$"}]}), stamp(self.tasks.now()), batch_id))
+
+            await run_sqlite_work_shielded(_handle_failure_sync, error)
             raise
 
     async def _after_run(self, context, batch_id):
-        row = recovery.reconcile_prepared(self, context, batch_id)
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        row = await run_sqlite_work_shielded(recovery.reconcile_prepared, self, context, batch_id)
         if row["state"] in ("failed", "partial"):
             continuation = await self._continue_repair(context, batch_id)
             if continuation is not None and not continuation.is_success:
                 return continuation
-        recovery.finish_parent(self, context, batch_id)
-        return self.status(context, batch_id)
+
+        def _finish_and_status_sync():
+            recovery.finish_parent(self, context, batch_id)
+            return self.status(context, batch_id)
+
+        return await run_sqlite_work_shielded(_finish_and_status_sync)
 
     async def _continue_repair(self, context, batch_id):
-        leaf_id = self._repair_chain(context, batch_id)[-1]
-        leaf = self._row(context, leaf_id)
-        if leaf["state"] == "running":
-            return Outcome.failed("memory_reflection_uncertain", "the linked model attempt still needs reconciliation")
-        if leaf["state"] in ("failed", "partial"):
-            depth = json.loads(leaf["manifest_json"]).get("repair_depth", 0)
-            if depth >= MAX_AUTO_REPAIRS or not recovery.repair_allowed(leaf):
-                return None
-            if self.memory.settings and not self.memory.settings.read(context)[0]["memory.reflection_auto_repair"]:
-                return None
-            prepared = self.retry(context, leaf_id, request_id="auto-repair:" + leaf_id)
-            if not prepared.is_success:
-                return prepared
-            leaf_id = prepared.unwrap()["batch_id"]
-        elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
-            return None
-        return await self.run(context, leaf_id)
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+
+        def _prepare_repair_sync():
+            leaf_id = self._repair_chain(context, batch_id)[-1]
+            leaf = self._row(context, leaf_id)
+            if leaf["state"] == "running":
+                return ("outcome", Outcome.failed("memory_reflection_uncertain",
+                                                  "the linked model attempt still needs reconciliation"))
+            if leaf["state"] in ("failed", "partial"):
+                depth = json.loads(leaf["manifest_json"]).get("repair_depth", 0)
+                if depth >= MAX_AUTO_REPAIRS or not recovery.repair_allowed(leaf):
+                    return ("outcome", None)
+                if self.memory.settings and not self.memory.settings.read(context)[0]["memory.reflection_auto_repair"]:
+                    return ("outcome", None)
+                prepared = self.retry(context, leaf_id, request_id="auto-repair:" + leaf_id)
+                if not prepared.is_success:
+                    return ("outcome", prepared)
+                leaf_id = prepared.unwrap()["batch_id"]
+            elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
+                return ("outcome", None)
+            return ("run", leaf_id)
+
+        mode, payload = await run_sqlite_work_shielded(_prepare_repair_sync)
+        if mode == "outcome":
+            return payload
+        return await self.run(context, payload)
 
     @outcome
     def retry(self, context, batch_id, *, request_id):
