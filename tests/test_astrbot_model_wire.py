@@ -160,6 +160,43 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
         payload, _ = self.native.provider.client.state.calls[-1]
         self.assertEqual(payload["temperature"], 0.0)
 
+    def test_background_temperature_lock_separates_creative_from_objective_formats(self):
+        creative_formats = (
+            "journal",
+            "proactive_contact",
+            "proactive_plan",
+            "poke_reply",
+            "content_authoring",
+            "role_reading",
+            "role_expression_learning",
+            "role_state",
+            "role_growth_progress",
+        )
+        objective_formats = (
+            "memory_reflection",
+            "calendar_planning",
+            "phone_action",
+            "image_review",
+            "role_expression_review",
+            "journal_selection",
+            "journal_derivatives",
+            "role_self_review",
+            "journal_self_review",
+            "screen_interpretation",
+        )
+        unlocked = self.make_model(background_temperature_locked=False, conversation_temperature=0.8)
+        locked = self.make_model(background_temperature_locked=True, conversation_temperature=0.8)
+
+        for fmt in ("conversation", "proactive_prose"):
+            self.assertEqual(unlocked._request_temperature(fmt), 0.8)
+            self.assertEqual(locked._request_temperature(fmt), 0.8)
+        for fmt in creative_formats:
+            self.assertIsNone(unlocked._request_temperature(fmt), fmt)
+            self.assertIsNone(locked._request_temperature(fmt), f"creative {fmt} must never lock to 0.0")
+        for fmt in objective_formats:
+            self.assertIsNone(unlocked._request_temperature(fmt), fmt)
+            self.assertEqual(locked._request_temperature(fmt), 0.0, f"objective {fmt} should lock to 0.0 when enabled")
+
     async def test_conversation_inherits_the_provider_default_temperature(self):
         envelope = await self.envelope()
 
