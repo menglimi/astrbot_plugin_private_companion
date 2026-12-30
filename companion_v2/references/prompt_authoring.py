@@ -916,6 +916,9 @@ def build_deterministic_daily_outfit_tags(
 
     appearance_tags = extract_appearance_tags(persona, role, max_tags=14 if has_identity_reference else 20)
     subject = _infer_subject_tag(role, appearance_tags)
+    character_tag = str(role.get("character_tag") or "").strip()[:120]
+    if not character_tag:
+        character_tag = extract_persona_character_tag(persona)
 
     # Collect garment tags from outfit_prompt -> suggested_garment -> preferences -> role.clothing
     garment_sources: list[str] = []
@@ -959,7 +962,8 @@ def build_deterministic_daily_outfit_tags(
     scene_tags = _structured_scene_tags_from_agenda(agenda)
     weather_tags = _weather_tags(weather)
 
-    tags: list[str] = [subject, "solo", "full body", "standing", "looking at viewer"]
+    tags: list[str] = [character_tag] if character_tag else []
+    tags.extend((subject, "solo", "full body", "standing", "looking at viewer"))
     # When identity reference exists, keep core appearance anchors concise to avoid fighting reference.
     tags.extend(appearance_tags[:8] if has_identity_reference else appearance_tags[:16])
     tags.extend(garment_tags[:14])

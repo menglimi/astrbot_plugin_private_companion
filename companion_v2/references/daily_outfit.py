@@ -38,7 +38,7 @@ from .photo_wardrobe_resolver import (
     resolve_outfit_for_context,
     summarize_sleep_context,
 )
-from .prompt_authoring import author_daily_outfit_prompt
+from .prompt_authoring import author_daily_outfit_prompt, extract_persona_character_tag
 
 
 KIND = "role.daily_outfit"
@@ -552,6 +552,10 @@ class DailyOutfitPhotos:
         binding = self.app.state_maintenance.bindings.get(context.key)
         persona = binding[1] if binding is not None and binding[0] == context else await self.port.outfit_persona(context)
         if persona:
+            # The explicit character tag lives past the 3,200-char preview; keep it for the deterministic fallback.
+            character_tag = extract_persona_character_tag(persona)
+            if character_tag:
+                role["character_tag"] = character_tag
             role["persona"] = persona[:3200]
         weather = None
         if settings["planning_weather_enabled"] and self.weather_port is not None:
