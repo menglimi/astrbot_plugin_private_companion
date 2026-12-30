@@ -1191,6 +1191,15 @@ class LocalModelGateway:
                                 if not mid and pid:
                                     mid = pid
                                 orig_req = getattr(provider_envelope, "original", None)
+                                raw_pck_sent = getattr(resp, "prompt_cache_key_sent", None)
+                                prompt_cache_key_present = (
+                                    raw_pck_sent
+                                    if type(raw_pck_sent) is bool
+                                    else bool(
+                                        getattr(provider_envelope, "cache_key", None)
+                                        or getattr(orig_req, "prefix_cache_key", "")
+                                    )
+                                )
                                 record_directory_event(
                                     data_root,
                                     usage=getattr(resp, "usage", None),
@@ -1199,10 +1208,7 @@ class LocalModelGateway:
                                     provider_id=pid,
                                     model_id=mid,
                                     task_kind=raw_kind,
-                                    prompt_cache_key_present=bool(
-                                        getattr(provider_envelope, "cache_key", None)
-                                        or getattr(orig_req, "prefix_cache_key", "")
-                                    ),
+                                    prompt_cache_key_present=prompt_cache_key_present,
                                     latency_ms=int(round(elapsed_ms)),
                                     status="ok" if (not discarded and getattr(resp, "status", "") == "generated") else "error",
                                     timestamp=settled_at,
