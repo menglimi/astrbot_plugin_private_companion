@@ -525,20 +525,28 @@ class GD2TimeoutFloorFallbackAndPortTests(unittest.IsolatedAsyncioTestCase):
     async def test_astrbot_gemini_decision_provider_and_qzone_afterglow_prescreen_cep_honors_6_5s_floor(self) -> None:
         from pathlib import Path
         from tempfile import TemporaryDirectory
+        from importlib.util import find_spec
         from types import SimpleNamespace as NS
         from unittest.mock import AsyncMock, patch
 
-        from astrbot.core.provider.sources.gemini_decision_source import GeminiDecisionProvider
         from astrbot_host.cep_capabilities_bridge import CepCapabilitiesBridge
         from companion_v2.decision.port import LayaDecisionPort
         from companion_v2.decision.store import resolve_effective_timeout_mode
         from companion_v2.proactive.persona_judge import _resolve_prescreen_wait_budget
         from companion_v2.qzone.hybrid_gate import QzoneHybridGate
 
-        gd_provider = GeminiDecisionProvider(
-            {"id": "gd_relay", "type": "gemini_decision", "model": "gd2-relay-fast", "key": "test-key"},
-            {},
-        )
+        gd_config = {"id": "gd_relay", "type": "gemini_decision", "model": "gd2-relay-fast", "key": "test-key"}
+        # Exercise the real provider when the host bundles it.
+        if find_spec("astrbot.core.provider.sources.gemini_decision_source") is not None:
+            from astrbot.core.provider.sources.gemini_decision_source import GeminiDecisionProvider
+
+            gd_provider = GeminiDecisionProvider(gd_config, {})
+        else:
+            gd_provider = NS(
+                provider_config=gd_config,
+                model=gd_config["model"],
+                meta=lambda: NS(id=gd_config["id"], type=gd_config["type"]),
+            )
         sysone_provider = NS(
             provider_config={"id": "sysone_jev", "type": "system_one", "model": "jev-latest"},
             model="jev-latest",

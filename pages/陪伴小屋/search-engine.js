@@ -3090,7 +3090,7 @@
         sectionTitle: "模型温度",
         field: "background_temperature_locked",
         label: "后台任务温度锁 0（background_temperature_locked）",
-        help: "记忆总结、角色状态、日程规划与 JSON 抽取等结构化后台请求固定发送 temperature=0，降低格式解析失败率。",
+        help: "开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。",
         aliases: ["后台温度锁0", "后台任务温度锁 0", "后台温度锁定", "temperature=0", "background_temperature_locked", "model.background_temperature_locked"],
         location: {
           next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",

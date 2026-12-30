@@ -702,7 +702,13 @@ class LayaMediaAndTemporalCriteriaTests(unittest.TestCase):
     def test_media_request_criteria_covers_visual_show_and_preserves_banter_and_code_inspection(self):
         questions = compose_turn_intent_questions(scope_kind="group")
         media_q = questions["media_request"]
-        self.assertEqual(set(media_q["criteria"]), set(MEDIA_REQUEST_CHOICES))
+        self.assertEqual(set(media_q["criteria"]), (set(MEDIA_REQUEST_CHOICES) - {"text_only"}) | {"opt_out"})
+        opt_out = parse_turn_intent_bundle(
+            {"answers": {"media_request": {"type": "choice", "choice": "opt_out"}}},
+            asked_questions=questions,
+            scope_kind="group",
+        )
+        self.assertEqual(opt_out.media_request, "text_only")
 
         image_gen_criterion = media_q["criteria"]["image_gen"]
         none_criterion = media_q["criteria"]["none"]

@@ -150,7 +150,7 @@ _CORE_QUESTIONS: dict[str, dict[str, Any]] = {
             "口头打趣（如“有高马尾摸吗？”）、查看文字（如“看看这段代码”）、无图指代的“继续/好啊/可以”及非唱歌惯用语选 none。"
         ),
         "criteria": {
-            "none": "普通聊天、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
+            "none": "普通聊天、“有高马尾摸吗”等打趣、“看看这段代码”等文字请求、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
             # Laya encodes the label too. "text_only" attracts ordinary text inputs.
             "opt_out": "不方便听语音，只发文字，打字就好，不要语音。",
             "voice": "想听声音、用语音说给我听、读出来、ASMR、耳语哄睡。",

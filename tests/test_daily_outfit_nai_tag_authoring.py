@@ -1113,8 +1113,8 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(profile.mode, "natural")
             self.assertEqual(profile.backend, "comfyui")
 
-        # 3. ProactiveImages.generate() on tag-based ComfyUI (ANIMA) converts Chinese pure room/still-life
-        # prompt to pure English Danbooru tags with `no humans` and passes `subject_mode='scene_only'`,
+        # 3. With no authoring model, a tag-based checkpoint needs concrete scene tags.
+        # It must forward only English tags with no humans and subject_mode='scene_only',
         # AND apply_prompts() NEVER forces character text2img_fixed_prompt!
         scene_cn = "夜晚的小房间一角，桌上斜放着画板与铅笔，台灯发出暖光，窗外有夜色"
         tag_calls = []
@@ -1149,7 +1149,15 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
             generate_role_image=_fake_comfy_gen,
         )
-        await proactive_tag.generate(fake_run, "contact-comfy-tag", scene_cn, "h-tag", diagnostic=False)
+        skipped, _ = await proactive_tag.generate(
+            fake_run, "contact-no-tags", scene_cn, "h-no-tags", diagnostic=False, visual_worthy=True
+        )
+        self.assertEqual(skipped["code"], "proactive_image_no_visual_subject")
+        self.assertEqual(tag_calls, [])
+        tagged_scene = scene_cn + ", desk, drawing board, pencil, warm light"
+        await proactive_tag.generate(
+            fake_run, "contact-comfy-tag", tagged_scene, "h-tag", diagnostic=False, visual_worthy=True
+        )
         self.assertEqual(len(tag_calls), 1)
         sent_tag = tag_calls[0]["prompt"]
         self.assertFalse(_CJK_RE.search(sent_tag), f"Chinese leaked to ComfyUI ANIMA: {sent_tag!r}")
@@ -1200,7 +1208,9 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
             generate_role_image=_fake_flux_gen,
         )
-        await proactive_nat.generate(fake_run, "contact-comfy-flux", scene_cn, "h-flux", diagnostic=False)
+        await proactive_nat.generate(
+            fake_run, "contact-comfy-flux", scene_cn, "h-flux", diagnostic=False, visual_worthy=True
+        )
         self.assertEqual(len(natural_calls), 1)
         self.assertEqual(natural_calls[0]["prompt"], scene_cn)
         self.assertEqual(natural_calls[0]["subject_mode"], "scene_only")

@@ -3109,7 +3109,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
           data-global-default-field="background_temperature_locked" aria-label="后台任务温度锁 0"
           ${lockedOn ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label>
-          <span class="model-cap">后台任务温度锁 0 <em>记忆总结、角色状态、日程规划、JSON 抽取这类结构化请求固定发送 temperature=0，减少格式抖动导致的解析失败。默认关闭。</em></span></div>
+          <span class="model-cap">后台任务温度锁 0 <em>开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。默认关闭。</em></span></div>
         <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
           data-conversation-temperature-switch aria-label="启用对话温度"
           ${temperatureDraft(value) === null ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
@@ -11673,7 +11673,7 @@ window.CompanionModelsPage = (() => {
       sectionTitle: "模型温度",
       field: "background_temperature_locked",
       label: "后台任务温度锁 0（background_temperature_locked）",
-      help: "记忆总结、角色状态、日程规划与 JSON 抽取等结构化后台请求固定发送 temperature=0，降低格式解析失败率。",
+      help: "开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。",
       aliases: [
         "后台温度锁0", "后台任务温度锁 0", "后台温度锁定", "temperature=0", "background_temperature_locked", "model.background_temperature_locked",
       ],

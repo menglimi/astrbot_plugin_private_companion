@@ -570,7 +570,7 @@
       },
       "background_temperature_locked": {
         "description": "后台任务温度锁 0",
-        "hint": "默认关闭：非对话请求也不写 temperature，完全听 Provider 默认。开启后，记忆总结、角色状态、日程规划这类请求固定 temperature=0，换取解析稳定性。",
+        "hint": "默认关闭。开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。",
         "type": "bool",
         "default": false
       },

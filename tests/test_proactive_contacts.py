@@ -83,7 +83,7 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_relationship_candidate_is_the_only_saved_and_prompted_origin(self):
         app = await self.enabled()
-        self.settings(app, {"chat.enabled": True, "care.enabled": True}).unwrap()
+        self.settings(app, {"automatic_enabled": True, "chat.enabled": True, "care.enabled": True}).unwrap()
         opportunity = self.opportunity("mixed-chat-relationship-candidates")
         role_instruction = "這是原角色人格，保持自然。"
         intents = (
@@ -132,7 +132,9 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = segmented
 
         task = (await self.contact(app)).unwrap().task
-        await self.until(lambda: len(self.sent) == 2)
+        await self.until(
+            lambda: [row["state"] for row in app.proactive._delivery_rows(task.task_id)] == ["delivered", "delivered"]
+        )
 
         self.assertIn(marker, self.called[0].original.user_instruction)
         self.assertEqual([message.text for message in self.sent], ["第一句。", "第二句。"])

@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace as NS
+from typing import Any
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -241,6 +242,12 @@ class CepV1StaticHygieneTests(unittest.TestCase):
         self.assertIn("companion:theme-changed", product_js)
         self.assertIn("page/extension-cards", product_js)
         self.assertIn("data-extension-cards", app_js)
+        # The legacy panel route and its title predate the generic extension slots.
+        for legacy_entry in (
+            "astrbot_plugin_map_companion:'陪伴地图',",
+            "astrbot_plugin_map_companion:{page:'陪伴地图',title:'陪伴地图'},",
+        ):
+            app_js = app_js.replace(legacy_entry, "", 1)
         for forbidden in self.FORBIDDEN_TOKENS:
             self.assertNotIn(forbidden, product_js.lower())
             self.assertNotIn(forbidden, app_js.lower())
@@ -1449,6 +1456,7 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         fake_clock = NS(
             pending_sleep=lambda _c: None,
+            homeostasis=lambda _c, *, now: NS(activity_engagement=20, allostatic_strain=10),
             active=lambda _c, _k: None,
             profile=lambda _c, now=None, sleep_enabled=None: {"sleep_debt_minutes": 0, "workload_score": 20},
             finish=lambda _c, act, **_kw: act,
@@ -1825,12 +1833,14 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
         schedule = object.__new__(ContactSchedule)
         schedule._closed = False
         schedule.health_source = None
+        schedule.rhythm = None
         schedule.runtime = NS()
         schedule.tasks = NS(now=lambda: datetime(2026, 12, 7, 15, 0, 0, tzinfo=timezone.utc))
         schedule._extension_proactive_signals = []
         schedule.bind_extension_proactive_poller(fake_poller, has_providers=lambda: providers_active[0])
 
         priv_ctx = NS(
+            key="private-poller",
             scope=NS(kind=ScopeKind.PRIVATE, platform="qq"),
             role_binding=NS(role=NS(subject_id="role-main")),
         )

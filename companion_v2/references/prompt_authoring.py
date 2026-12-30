@@ -1096,6 +1096,8 @@ def build_deterministic_scene_tags(
             extra.extend(tag for tag in appearance if tag.casefold() not in existing_lower)
             if extra:
                 return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
+        elif not _NON_CHARACTER_SCENE_RE.search(existing) and not _CHARACTER_HINT_RE.search(existing):
+            return _join_tags_bounded(["no humans", *_split_tag_candidates(existing)], max_chars=max_chars)
         return existing
 
     # Extract any valid English fragments (semantic scene/garment tags come from
