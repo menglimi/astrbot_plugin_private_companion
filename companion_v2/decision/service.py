@@ -1918,11 +1918,18 @@ class LayaDecisionService:
                 options["allow_partial"] = True
             request = classify(state, questions, **options)
             if question_plan and explicit_timeout is not None:
+                from .store import resolve_effective_timeout_mode
+
                 parent_t = coerce_positive_timeout(target_values.get("timeout_seconds")) or explicit_timeout
+                timeout_mode = resolve_effective_timeout_mode(
+                    target_values,
+                    capability_tier=str(getattr(client, "capability_tier", "") or ""),
+                    astrbot_context=getattr(self, "astrbot_context", None),
+                )
                 effective_outer = resolve_effective_timeout(
                     parent_t,
                     explicit_timeout,
-                    mode=str(target_values.get("mode") or ""),
+                    mode=timeout_mode,
                 )
                 try:
                     # Leave headroom above effective_outer so inner LayaDecisionClient._invoke

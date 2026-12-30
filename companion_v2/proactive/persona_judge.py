@@ -1,6 +1,7 @@
 """Persona review of a sealed draft, with one optional wording correction."""
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import json
@@ -102,17 +103,30 @@ def _normalize_quality_score_1_to_5(raw_score: float, *, probs: dict | None = No
 
 
 def _resolve_prescreen_wait_budget(laya_service, timeout_seconds: float) -> float:
+    from companion_v2.decision.store import resolve_decision_wait_budget
+
     base = max(0.2, float(timeout_seconds))
-    store = getattr(laya_service, "store", None)
+    service = laya_service
+    resolve_fn = getattr(service, "_resolve_service", None)
+    if callable(resolve_fn):
+        try:
+            unwrapped = resolve_fn()
+            if unwrapped is not None:
+                service = unwrapped
+        except Exception:
+            pass
+    store = getattr(service, "store", None)
     raw_fn = getattr(store, "raw", None)
     if callable(raw_fn):
         try:
             cfg = raw_fn()
-            if isinstance(cfg, dict):
-                parent = float(cfg.get("timeout_seconds") or base)
-                mode = str(cfg.get("mode") or "")
-                eff = resolve_effective_timeout(parent, base, mode=mode)
-                return max(base, eff) + 0.5
+            if isinstance(cfg, Mapping):
+                return resolve_decision_wait_budget(
+                    cfg,
+                    base,
+                    astrbot_context=getattr(service, "astrbot_context", None),
+                    margin=0.5,
+                )
         except Exception:
             pass
     return base + 0.25
