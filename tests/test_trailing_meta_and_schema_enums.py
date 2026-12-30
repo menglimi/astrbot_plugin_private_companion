@@ -663,10 +663,11 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIs(staged["visual_scene_worthy"], True)
         self.assertIs(staged["voice_worthy"], True)
 
-        # Authoritative visual_scene_worthy=False overrides heuristic visual keywords ("晚霞").
+        # Authoritative visual_scene_worthy=False overrides image_prompt without keyword regexes.
         self.assertFalse(is_proactive_visual_scene_worthy("提醒你看窗边晚霞", visual_scene_worthy=False))
         self.assertTrue(is_proactive_visual_scene_worthy("想给你看个小东西", visual_scene_worthy=True))
-        self.assertTrue(is_proactive_visual_scene_worthy("窗边晚霞真美", visual_scene_worthy=None))
+        self.assertFalse(is_proactive_visual_scene_worthy("窗边晚霞真美", visual_scene_worthy=None))
+        self.assertTrue(is_proactive_visual_scene_worthy("窗边晚霞真美", image_prompt="warm sunset light by window"))
 
         # Validation rejects invalid enum values and truthy/non-empty media hints on skip.
         for bad in (

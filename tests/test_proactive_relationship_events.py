@@ -386,7 +386,13 @@ class FollowupContactEventTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         batch = host.receive(self.event("followup-new-input", text="我回来继续聊了。")).unwrap()
         await self.done(app, batch)
         self.clock.advance(timedelta(minutes=1))
-        self.assertIsNone(app.contact_schedule._plan(self._latest_row(app, context), self.clock.now()))
+        at = self.clock.now()
+        event = app.contact_schedule._origin(context, batch, at)[2]
+        interaction = app.background_history.interaction(context, at)
+        self.assertIsNone(app.contact_schedule._followup_candidate(
+            context, event, interaction, self.preferences(app, context, at), at))
+        plan = app.contact_schedule._plan(self._latest_row(app, context), at)
+        self.assertTrue(plan is None or "followup_event" not in plan[4])
         self.assertEqual(len(self.contacts(app)), 1)
 
 

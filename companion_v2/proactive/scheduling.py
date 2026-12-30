@@ -5,7 +5,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
+import logging
 import math
+
+_log = logging.getLogger(__name__)
 
 from companion_v2.agenda.models import AgendaError, AgendaTarget
 from companion_v2.agenda.service import (
@@ -45,8 +48,14 @@ from .balance_events import BalanceContactEvents
 from .news_events import NewsContactEvents
 from .outfit_events import OutfitContactEvents
 from .screen_events import ScreenContactEvents
-from .afterglow import analyze_persona_proactive_profile
-from .relationship_events import RelationshipContactEvents
+from .afterglow import (
+    AFTERGLOW_STAGE1_INSTRUCTION,
+    AFTERGLOW_STAGE2_INSTRUCTION,
+    AfterglowStateStore,
+    analyze_persona_proactive_profile,
+    reset_boundary_at,
+)
+from .relationship_events import RELATIONSHIP_SIGNAL_TTL, RelationshipContactEvents
 from .wake_events import WakeContactEvents
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 from .persona_judge import KIND as JUDGE_KIND
@@ -168,6 +177,7 @@ class ContactSchedule:
         self._extension_proactive_signals = []
         self._extension_proactive_consumed_ids = {}
         self._extension_poll_cursor = 0
+        self._afterglow_classifiers = {}
 
     def bind_connection_gate(self, available):
         """Pause outbound planning for unavailable accounts without retiring a window."""
@@ -975,6 +985,7 @@ class ContactSchedule:
                          "reminiscence_event", "date_event",
                          "meal_event", "weather_event", "weather_change_event", "official_alert_event",
                          "balance_event", "news_event", "screen_event", "greeting_event", "burst_event",
+                         "micro_continuation_event",
                          "relationship_event", "followup_event", "open_loop_event", "morning_event",
                          "health_event", "reality_location_event"}
         rhythm_event_markers = event_markers - {"relationship_event"}
@@ -1033,7 +1044,8 @@ class ContactSchedule:
                 if group_opening.blocks(at):
                     raise TaskError("contact_conversation_active", "cross-platform conversation activity is still within the quiet period")
         interaction = None
-        if ("greeting_event" in origin or "burst_event" in origin or "followup_event" in origin
+        if ("greeting_event" in origin or "burst_event" in origin or "micro_continuation_event" in origin
+                or "followup_event" in origin
                 or "morning_event" in origin or is_promised_callback
                 or not rhythm_event_markers.intersection(origin)):
             if self.contacts.history is None:
@@ -1048,7 +1060,10 @@ class ContactSchedule:
                     context, at, action=GROUP, exclude_contact_id=exclude_contact_id,
                 )
         if is_promised_callback:
-            if preferences.unanswered_paused(interaction["contacts_since_last_input"]):
+            unanswered_rounds = int(
+                interaction.get("unanswered_rounds_since_last_input", interaction["contacts_since_last_input"])
+            )
+            if preferences.unanswered_paused(unanswered_rounds):
                 raise TaskError("contact_unanswered_paused", "promised callback is paused until the next user input")
             if (linked_group is not None or len(suppression_peers) > 1) and interaction.get("last_input_at") is not None:
                 try:
@@ -1062,12 +1077,30 @@ class ContactSchedule:
                     )
         if "greeting_event" in origin:
             self.greeting_events.validate(context, origin["greeting_event"], at, interaction=interaction)
+        from .afterglow import dedupe_contexts
+        peer_contexts = (
+            dedupe_contexts(suppression_peers, context)
+            if (linked_group is not None or len(suppression_peers) > 1)
+            else (context,)
+        )
+        peer_origin_keys = tuple(sorted({c.key for c in peer_contexts if getattr(c, "key", None)})) or (context.key,)
         if "burst_event" in origin:
             if not self.rhythm.validate_burst(context, preferences, origin["burst_event"], at,
-                    interaction=interaction, exclude_contact_id=exclude_contact_id):
+                    interaction=interaction, exclude_contact_id=exclude_contact_id,
+                    origin_keys=peer_origin_keys, member_contexts=peer_contexts):
                 raise TaskError("contact_burst_changed", "original burst round changed after selection")
+        if "micro_continuation_event" in origin:
+            if not self.rhythm.validate_micro_continuation(
+                context, preferences, origin["micro_continuation_event"], at,
+                interaction=interaction, exclude_contact_id=exclude_contact_id,
+                origin_keys=peer_origin_keys, member_contexts=peer_contexts,
+            ):
+                raise TaskError("contact_micro_continuation_changed", "original micro-continuation corridor changed after selection")
         if not rhythm_event_markers.intersection(origin):
-            if preferences.unanswered_paused(interaction["contacts_since_last_input"]):
+            unanswered_rounds = int(
+                interaction.get("unanswered_rounds_since_last_input", interaction["contacts_since_last_input"])
+            )
+            if preferences.unanswered_paused(unanswered_rounds):
                 raise TaskError("contact_unanswered_paused", "ordinary contact is paused until the next user input")
         if "activity_event" in origin:
             if self.events is None:
@@ -1116,7 +1149,10 @@ class ContactSchedule:
         if "relationship_event" in origin:
             self.relationship_events.validate(context, event, origin["relationship_event"], at)
         if "followup_event" in origin:
-            self._validate_followup(context, event, origin["followup_event"], preferences, at, interaction)
+            self._validate_followup(
+                context, event, origin["followup_event"], preferences, at, interaction,
+                group_contexts=peer_contexts,
+            )
         if "morning_event" in origin:
             if self.wake_events is None:
                 raise TaskError("contact_morning_unavailable", "the morning chain is not assembled")
@@ -1229,13 +1265,31 @@ class ContactSchedule:
         )
         if blocked:
             return None
+        # Time-of-day budget reservoir: routine role events (calendar transitions,
+        # outfit, activity, journal, growth) must obey the same reservoir as _plan() so
+        # morning role events never drain the evening golden pool (Tier-1 calendar reminders
+        # above remain exempt).
+        if linked_group is not None:
+            res_ok, _ = self.contacts.budget.group_reservoir_allows(group_contexts, preferences, at)
+        else:
+            res_ok, _ = self.contacts.budget.reservoir_allows(context, preferences, at)
+        if not res_ok:
+            return None
+        role_peer_keys = (
+            tuple(sorted({c.key for c in suppression_peers if getattr(c, "key", None)}))
+            if (linked_group is not None or len(suppression_peers) > 1)
+            else None
+        )
         for marker, attribute in ROLE_EVENT_PRODUCERS.items():
             producer = getattr(self, attribute)
             if producer is None:
                 continue
-            select = producer.select_transitions if marker == "calendar_event" else producer.select
-            candidate, more = select(context, preferences, at)
-            if marker != "calendar_event":
+            if marker == "calendar_event":
+                candidate, more = producer.select_transitions(
+                    context, preferences, at, origin_keys=role_peer_keys,
+                )
+            else:
+                candidate, more = producer.select(context, preferences, at)
                 candidate = self._share_candidate(context, preferences, candidate)
             if candidate is not None:
                 opportunity, intents, evidence = candidate
@@ -1378,25 +1432,43 @@ class ContactSchedule:
                         next_at=first,
                     )
                     return None
+        budget_exhausted_error = None
         if linked_group is not None:
             interaction = coordinator.group_interaction(
                 context, suppression_peers, at=at, history=self.contacts.history, action=GROUP,
             )
-            self.contacts.budget.group_contacts(group_contexts, preferences, at)
             last_contact = coordinator.group_last_contact(group_contexts, rhythm=self.rhythm)
+            try:
+                self.contacts.budget.group_contacts(group_contexts, preferences, at)
+            except TaskError as err:
+                if err.code != "contact_delivery_budget":
+                    raise
+                budget_exhausted_error = err
         elif has_xplat_peers:
             interaction = coordinator.group_interaction(
                 context, suppression_peers, at=at, history=self.contacts.history, action=GROUP,
             )
-            self.contacts.budget.contacts(context, preferences, at)
             last_contact = self.rhythm.last_contact(context)
+            try:
+                self.contacts.budget.contacts(context, preferences, at)
+            except TaskError as err:
+                if err.code != "contact_delivery_budget":
+                    raise
+                budget_exhausted_error = err
         else:
             interaction = self.contacts.history.interaction(context, at, action=GROUP)
-            self.contacts.budget.contacts(context, preferences, at)
             last_contact = self.rhythm.last_contact(context)
-        unanswered = interaction["contacts_since_last_input"]
+            try:
+                self.contacts.budget.contacts(context, preferences, at)
+            except TaskError as err:
+                if err.code != "contact_delivery_budget":
+                    raise
+                budget_exhausted_error = err
+        unanswered = int(
+            interaction.get("unanswered_rounds_since_last_input", interaction["contacts_since_last_input"])
+        )
 
-        def _attempt_blocking(cooldown, *, include_skips=False):
+        def _attempt_blocking(cooldown, *, include_skips=False, skip_cooldown=None):
             if linked_group is not None or has_xplat_peers:
                 return coordinator.group_recent_attempt_blocking(
                     suppression_peers,
@@ -1404,14 +1476,34 @@ class ContactSchedule:
                     cooldown=cooldown,
                     check_fn=self._recent_attempt_blocking,
                     include_skips=include_skips,
+                    skip_cooldown=skip_cooldown,
                 )
-            return self._recent_attempt_blocking(context, at, cooldown, include_skips=include_skips)
+            return self._recent_attempt_blocking(
+                context, at, cooldown, include_skips=include_skips, skip_cooldown=skip_cooldown,
+            )
         # A burst continuation is timed from its own round, not from the ordinary
         # slot grid, so the coarse interval gate does not consume its slot. The
         # gate keeps its original meaning: one admitted attempt per base interval,
         # with the unanswered slowdown reserved for the ordinary slot pacing.
-        burst = self.rhythm.burst_slot(context, preferences, at, interaction=interaction,
-                                       last_contact=last_contact)
+        from .afterglow import dedupe_contexts
+        plan_group_contexts = (
+            dedupe_contexts(suppression_peers, context)
+            if (linked_group is not None or has_xplat_peers)
+            else (context,)
+        )
+        plan_peer_keys = (
+            tuple(sorted({c.key for c in plan_group_contexts if getattr(c, "key", None)}))
+            if len(plan_group_contexts) > 1
+            else None
+        )
+        burst = self.rhythm.burst_slot(
+            context, preferences, at, interaction=interaction,
+            last_contact=last_contact, group_contexts=plan_group_contexts,
+        )
+        if budget_exhausted_error is not None and burst is None:
+            raise budget_exhausted_error
+        # Compute stable slot opening & morning-adjusted hourly curve once so both the
+        # final-round burst continuation and ordinary openings obey identical hour gating.
         base_interval = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
         interval_sec = self.rhythm.interval_seconds(preferences, unanswered=unanswered)
         soul_enabled_fn = getattr(self.contacts, "is_soul_profile_enabled", None)
@@ -1436,9 +1528,6 @@ class ContactSchedule:
             interval_sec = max(60, round(interval_sec * cadence_mult))
         interval = timedelta(seconds=interval_sec)
         opened = first + ((at - first) // interval) * interval
-        # All discretionary openings share the stable conversation slot. News
-        # polling can mint a fresh opportunity on every tick; using that timestamp
-        # would keep re-rolling the curve until even a sleeping hour admits it.
         morning_curve = None
         if self.wake_events is not None:
             morning_curve = self.wake_events.adjusted_curve(
@@ -1446,6 +1535,54 @@ class ContactSchedule:
                 hour_activity_curve(preferences.values["proactive_hour_activity_curve"]))
         hour_allowed = self.rhythm.hour_allows(context, preferences, opened, observed_at=at,
                                                 curve=morning_curve)
+
+        if budget_exhausted_error is not None:
+            # The N-th (final) round of the day may still complete its own burst
+            # bubbles because burst continuations share the round's already-counted
+            # origin_contact_id; all non-burst openings remain strictly blocked.
+            if burst is None:
+                raise budget_exhausted_error
+            burst_round_root = self.contacts._resolve_burst_round_origin_id(burst.origin_contact_id)
+            if linked_group is not None:
+                self.contacts.budget.group_contacts(
+                    group_contexts, preferences, at, exclude_round_id=burst_round_root,
+                )
+            else:
+                self.contacts.budget.contacts(
+                    context, preferences, at, exclude_round_id=burst_round_root,
+                )
+            if self._appointment_silence(context, preferences, at) or preferences.unanswered_paused(unanswered):
+                raise budget_exhausted_error
+            if self.rhythm.closing_hold(preferences, at, interaction=interaction, last_contact=last_contact) is not None:
+                raise budget_exhausted_error
+            chat_reason = preferences.reason("chat")
+            if chat_reason or not hour_allowed:
+                raise budget_exhausted_error
+            opportunity = Opportunity(
+                "burst-" + digest([context.key, stamp(burst.opened_at), burst.index]),
+                context.scope, burst.opened_at, burst.expires_at,
+            )
+            task_id = self.contacts.task_id(context, opportunity)
+            if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
+                    or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+                raise budget_exhausted_error
+            thought = Thought(
+                "conversation-burst-" + digest([burst.origin_contact_id, burst.index]),
+                opportunity, ThoughtKind.CONVERSATION,
+                f"这是同一阵念头里的第{burst.index + 1}条短消息，顺着上一句没说完的余韵自然补充一个具体细节或换个轻巧角度，不要重复上一条，说完即止。",
+                EvidenceSnapshot(context.scope, at, (event.source,)), 1.0,
+            )
+            return (
+                context, opportunity, (ContactIntent("chat", thought),), batch["role_instruction"],
+                {**origin, "burst_event": burst.document()},
+            )
+        micro_cont = (
+            None if burst is not None
+            else self.rhythm.micro_continuation_slot(
+                context, preferences, at, interaction=interaction, last_contact=last_contact,
+                group_contexts=plan_group_contexts,
+            )
+        )
         # Tier 1: user-mandated / critical alerts (explicit calendar reminders
         # and official high-severity alerts) bypass soft-social spam valves.
         if self.calendar_events is not None:
@@ -1487,6 +1624,33 @@ class ContactSchedule:
         if closing_hold is not None:
             self._note_window(context, row, at, "rhythm", "skipped", "closing_silence", next_at=closing_hold)
             return None
+        # Check two-stage emotional afterglow BEFORE ambient/ordinary openings so neither
+        # Stage 1's 12-20m silence nor Stage 2's +25-45m wait is stolen by ordinary slots.
+        afterglow_status, afterglow_payload = self._inspect_afterglow_stage(
+            context, event, interaction, preferences, at,
+            role_instruction=batch["role_instruction"],
+            group_contexts=plan_group_contexts,
+        )
+        if afterglow_status == "pending":
+            self._note_window(
+                context, row, at, "rhythm", "skipped", "afterglow_stage_pending",
+                next_at=afterglow_payload,
+            )
+            return None
+        if afterglow_status == "ready":
+            opportunity, intents, marker = afterglow_payload
+            from .service import cross_trigger_cooldown
+
+            ag_cooldown = cross_trigger_cooldown(
+                preferences, {"afterglow_stage": marker["afterglow_stage"]},
+            )
+            if _attempt_blocking(ag_cooldown):
+                self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+                return None
+            return context, opportunity, intents, batch["role_instruction"], {
+                **origin,
+                "followup_event": marker,
+            }
         soft_event_blocked = _attempt_blocking(min(base_interval, SOFT_EVENT_MIN_GAP))
         if soft_event_blocked:
             if self.wake_events is not None:
@@ -1503,10 +1667,31 @@ class ContactSchedule:
                             context.scope, at, (event.source,)))) for intent in intents)
                         return context, opportunity, intents, batch["role_instruction"], {
                             **origin, "morning_event": marker}
-            if burst is None:
+            if burst is None and micro_cont is None:
                 self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
                 return None
+        _reservoir_cached = None
+
+        def _check_reservoir():
+            nonlocal _reservoir_cached
+            if _reservoir_cached is None:
+                if linked_group is not None:
+                    _reservoir_cached = self.contacts.budget.group_reservoir_allows(
+                        group_contexts, preferences, at,
+                    )
+                else:
+                    _reservoir_cached = self.contacts.budget.reservoir_allows(
+                        context, preferences, at,
+                    )
+            return _reservoir_cached
+
+        # Time-of-day budget reservoir: ambient/routine events check the
+        # reservoir here, but we do NOT return early before cooldown/slot pacing
+        # checks below so cooldown diagnostics are never masked by reservoir status.
+        ambient_reservoir_ok = False
         if not soft_event_blocked:
+            ambient_reservoir_ok, _ = _check_reservoir()
+        if not soft_event_blocked and ambient_reservoir_ok:
             if self.wake_events is not None:
                 candidate = self.wake_events.select(context, preferences, at, source=event.source,
                                                      interaction=interaction)
@@ -1539,6 +1724,16 @@ class ContactSchedule:
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, at, (event.source,)))) for intent in intents)
                 return context, opportunity, intents, batch["role_instruction"], {**origin, "greeting_event": marker}
+            # Elevate unanswered afterglow follow-up ABOVE routine calendar transitions,
+            # activity/journal/growth shares, weather, and news so follow-up windows are
+            # never starved by scheduled role_plan noise.
+            candidate = self._followup_candidate(
+                context, event, interaction, preferences, at,
+                role_instruction=batch["role_instruction"],
+            ) if hour_allowed else None
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
             if hour_allowed:
                 candidate = self.health_events.select(context, preferences, at)
                 if candidate is not None:
@@ -1580,7 +1775,9 @@ class ContactSchedule:
                     self._note_window(context, row, at, "sources", "pending", "growth_source_pending")
                     return None
             if hour_allowed and self.calendar_events is not None:
-                candidate, more = self.calendar_events.select_transitions(context, preferences, at)
+                candidate, more = self.calendar_events.select_transitions(
+                    context, preferences, at, origin_keys=plan_peer_keys,
+                )
                 if candidate is not None:
                     opportunity, intents, marker = candidate
                     if marker.get("purpose") == "life":
@@ -1629,13 +1826,6 @@ class ContactSchedule:
                 if candidate is not None:
                     opportunity, marker = candidate
                     return context, opportunity, (), batch["role_instruction"], {**origin, "weather_change_pending": marker}
-            candidate = self._followup_candidate(
-                context, event, interaction, preferences, at,
-                role_instruction=batch["role_instruction"],
-            ) if hour_allowed else None
-            if candidate is not None:
-                opportunity, intents, marker = candidate
-                return context, opportunity, intents, batch["role_instruction"], {**origin, "followup_event": marker}
             candidate = (
                 self._open_loop_candidate(context, event, preferences, at, include_promised=False)
                 if hour_allowed else None
@@ -1653,7 +1843,7 @@ class ContactSchedule:
                 if more:
                     self._note_window(context, row, at, "sources", "pending", "reminiscence_source_pending")
                     return None
-        if burst is None and _attempt_blocking(base_interval):
+        if burst is None and micro_cont is None and _attempt_blocking(base_interval):
             self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
             return None
         chat_reason = preferences.reason("chat")
@@ -1671,11 +1861,38 @@ class ContactSchedule:
                 EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
             return (context, opportunity, (ContactIntent("chat", thought),), batch["role_instruction"],
                     {**origin, "burst_event": burst.document()})
-        # A skipped draft did not contact the recipient. Pace all model attempts
-        # by the base interval, and reserve the unanswered slowdown for attempts
-        # that may actually send. Otherwise a skip near the next slot can consume
-        # that slot's entire short window without any message having left.
-        if (_attempt_blocking(base_interval, include_skips=True)
+        if micro_cont is not None and not chat_reason and hour_allowed:
+            reservoir_ok, reservoir_snap = _check_reservoir()
+            if not reservoir_ok:
+                self._note_window(
+                    context, row, at, "rhythm", "skipped", "time_window_reservoir_reserved",
+                    next_at=reservoir_snap.next_window_at,
+                )
+                return None
+            opportunity = Opportunity(
+                "micro-cont-" + digest([context.key, stamp(micro_cont.opened_at), micro_cont.origin_contact_id]),
+                context.scope, micro_cont.opened_at, micro_cont.expires_at,
+            )
+            task_id = self.contacts.task_id(context, opportunity)
+            if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
+                    or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+                self._note_window(context, row, at, "rhythm", "skipped", "slot_already_processed", purpose="chat")
+                return None
+            thought = Thought(
+                "conversation-micro-cont-" + digest([micro_cont.origin_contact_id, micro_cont.gap_seconds]),
+                opportunity, ThoughtKind.CONVERSATION,
+                "【8–22分钟微续念】隔了十来分钟，顺着刚才自述的念头或手边画面自然补一句后劲、轻飘飘的小反转或补充感想，不重复上一条，短巧说完即止。",
+                EvidenceSnapshot(context.scope, at, (event.source,)), 1.0,
+            )
+            return (
+                context, opportunity, (ContactIntent("chat", thought),), batch["role_instruction"],
+                {**origin, "micro_continuation_event": micro_cont.document()},
+            )
+        # A skipped draft did not contact the recipient. Pace skips by the capped
+        # skip cooldown (<= 10m) rather than locking out an entire 24-60m base
+        # interval, and reserve the unanswered slowdown for delivered contacts.
+        skip_cooldown = timedelta(seconds=self.rhythm.skip_cooldown_seconds(preferences))
+        if (_attempt_blocking(base_interval, include_skips=True, skip_cooldown=skip_cooldown)
                 or _attempt_blocking(interval)):
             self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
             return None
@@ -1688,6 +1905,13 @@ class ContactSchedule:
             self._note_window(context, row, at, "rhythm", "skipped", "activity_curve_skipped",
                               purpose="chat", next_at=opened + interval)
             return None
+        reservoir_ok, reservoir_snap = _check_reservoir()
+        if not reservoir_ok:
+            self._note_window(
+                context, row, at, "rhythm", "skipped", "time_window_reservoir_reserved",
+                next_at=reservoir_snap.next_window_at,
+            )
+            return None
         opportunity = Opportunity("automatic-" + digest([context.key, stamp(opened)]), context.scope, opened, expires)
         task_id = self.contacts.task_id(context, opportunity)
         if self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,)) or self.runtime.read_one(
@@ -1697,7 +1921,7 @@ class ContactSchedule:
         relationship_candidate = self.relationship_events.prompt_candidates(
             context, preferences, event, at, opportunity=opportunity,
             last_input_at=interaction["last_input_at"], chat_available=chat_reason is None,
-            unanswered=unanswered)
+            unanswered=unanswered, group_contexts=plan_group_contexts)
         candidates = []
         if chat_reason is None:
             thought = Thought("conversation-check-in", opportunity, ThoughtKind.CONVERSATION,
@@ -2111,22 +2335,149 @@ class ContactSchedule:
                 or digest(batch["role_instruction"]) != receipt["role_hash"]):
             raise TaskError("contact_conversation_changed", "diagnostic contact lost its original conversation or persona")
 
-    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction="", soul_card=None):
-        if (context.scope.kind.value != "private" or preferences.reason("followup")
-                or interaction is None or self.contacts.history is None):
-            return None
-        # Persona-adaptive unanswered afterglow: allow at most 1 soft follow-up
-        # per unanswered silence streak (_cancel_on_inbound enforced below); cool
-        # / reserved personas stay quietly restrained instead of chasing.
-        if interaction.get("contacts_since_last_input", 0) > 1:
-            return None
+    def _resolve_afterglow_profile(self, context, role_instruction="", *, soul_card=None):
+        resolver = getattr(self.contacts, "resolve_proactive_persona_profile", None)
+        if callable(resolver):
+            profile, _card = resolver(context, role_instruction, soul_card=soul_card)
+            return profile
         if soul_card is None and role_instruction:
             from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
             soul_card = SoulCardCache(self.runtime).get(
                 persona_fingerprint(role_instruction),
                 owner_key=context.role_binding.role.subject_id,
             )
-        profile = analyze_persona_proactive_profile(role_instruction, soul_card=soul_card)
+        return analyze_persona_proactive_profile(role_instruction, soul_card=soul_card)
+
+    def resolve_linked_group_contexts(self, context):
+        """Read-only public helper returning ``(coordinator, member_contexts)`` for linked accounts."""
+        coord = self._linked_coordinator_instance()
+        active_group = coord.active_group(context)
+        if active_group is None:
+            return None, (context,)
+        known = self._known_linked_contexts()
+        resolved = coord.resolve_member_contexts(context, active_group, known_contexts=known)
+        members = tuple(ctx for _, ctx in resolved)
+        if len(members) > 1:
+            return coord, members
+        return None, (context,)
+
+    def _inspect_afterglow_stage(
+        self,
+        context,
+        event,
+        interaction,
+        preferences,
+        at,
+        *,
+        role_instruction="",
+        soul_card=None,
+        group_contexts=None,
+    ):
+        """Inspect two-stage emotional afterglow state.
+
+        Returns one of:
+        - ``("none", None)`` when no live, eligible, unprocessed afterglow exists;
+        - ``("pending", opened_at)`` while waiting for Stage 1 (12-20m) or Stage 2 (+25-45m)
+          to open, so ordinary/ambient slots stay quarantined during the emotional pause;
+        - ``("ready", (opportunity, intents, marker))`` once inside ``[opened, expires)``.
+        """
+        if (context.scope.kind.value != "private" or preferences.reason("followup")
+                or interaction is None):
+            return "none", None
+        from .afterglow import dedupe_contexts
+
+        store = AfterglowStateStore(self.runtime)
+        member_contexts = dedupe_contexts(group_contexts, context)
+        resolved = store.live_for_group(
+            member_contexts, at=at, last_input_at=interaction.get("last_input_at"), clear_dead=True,
+        )
+        if resolved is None:
+            return "none", None
+        owner_key, state = resolved
+        profile = self._resolve_afterglow_profile(context, role_instruction, soul_card=soul_card)
+        if not profile.allows_unanswered_afterglow:
+            return "none", None
+        opened = datetime.fromisoformat(state.opened_at)
+        expires = datetime.fromisoformat(state.expires_at)
+        # Bind Opportunity ID to owner_key (not leader context.key) and check all
+        # group members' deterministic task_ids so failover never re-fires a handled stage.
+        opp_id = f"afterglow-s{state.stage}-" + digest([owner_key, state.anchor_id, state.stage])
+        for check_ctx in member_contexts:
+            check_scope = getattr(check_ctx, "scope", None)
+            if check_scope is None:
+                continue
+            check_opp = Opportunity(opp_id, check_scope, opened, expires)
+            check_tid = self.contacts.task_id(check_ctx, check_opp)
+            if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (check_tid,))
+                    or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (check_tid,))):
+                return "none", None
+        if at < opened:
+            return "pending", opened
+        opportunity = Opportunity(opp_id, context.scope, opened, expires)
+        marker = {
+            "mode": "two_stage_afterglow",
+            "afterglow": True,
+            "afterglow_stage": state.stage,
+            "afterglow_signal": state.signal,
+            "afterglow_owner_key": owner_key,
+            "anchor_kind": state.anchor_kind,
+            "anchor_id": state.anchor_id,
+            "anchor_at": state.anchor_at,
+            "anchor_excerpt": state.anchor_excerpt,
+            "opened_at": state.opened_at,
+            "expires_at": state.expires_at,
+            "persona_style": profile.style,
+            "suggest_pre_poke": bool(state.stage == 2 and profile.prefers_pre_poke),
+        }
+        excerpt_note = f"（刚才未尽的话头/语境：「{state.anchor_excerpt}」）" if state.anchor_excerpt else ""
+        if state.stage == 1:
+            thought_summary = AFTERGLOW_STAGE1_INSTRUCTION + excerpt_note
+        else:
+            thought_summary = AFTERGLOW_STAGE2_INSTRUCTION + excerpt_note
+        thought = Thought(
+            f"afterglow-s{state.stage}-thought-" + digest(marker),
+            opportunity,
+            ThoughtKind.CONVERSATION,
+            thought_summary,
+            EvidenceSnapshot(context.scope, at, (event.source,)),
+            1.0,
+        )
+        return "ready", (opportunity, (ContactIntent("followup", thought),), marker)
+
+    def _afterglow_stage_candidate(
+        self,
+        context,
+        event,
+        interaction,
+        preferences,
+        at,
+        *,
+        role_instruction="",
+        soul_card=None,
+        group_contexts=None,
+    ):
+        """Pure-domain two-stage emotional afterglow selector (Stage 1 knock -> Stage 2 callback)."""
+        status, payload = self._inspect_afterglow_stage(
+            context, event, interaction, preferences, at,
+            role_instruction=role_instruction,
+            soul_card=soul_card,
+            group_contexts=group_contexts,
+        )
+        return payload if status == "ready" else None
+
+    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction="", soul_card=None):
+        if (context.scope.kind.value != "private" or preferences.reason("followup")
+                or interaction is None or self.contacts.history is None):
+            return None
+        # Persona-adaptive unanswered afterglow: allow at most 1 classic soft follow-up
+        # per unanswered round streak (two-stage emotional afterglow is handled above);
+        # cool / reserved personas stay quietly restrained instead of chasing.
+        unanswered_rounds = int(
+            interaction.get("unanswered_rounds_since_last_input", interaction.get("contacts_since_last_input", 0))
+        )
+        if unanswered_rounds > 1:
+            return None
+        profile = self._resolve_afterglow_profile(context, role_instruction, soul_card=soul_card)
         if not profile.allows_unanswered_afterglow:
             return None
         row = self.runtime.read_one("""SELECT d.*, c.contact_id, c.record_json
@@ -2150,13 +2501,14 @@ class ContactSchedule:
         if (not interaction or interaction.get("last_input_at") is None
                 or datetime.fromisoformat(interaction["last_input_at"]) > delivered):
             return None
-        opened = delivered + timedelta(minutes=preferences.values["contact_followup_after_minutes"])
+        after_minutes = self.rhythm.followup_after_minutes(preferences)
+        cooldown_minutes = self.rhythm.followup_cooldown_minutes(preferences)
+        opened = delivered + timedelta(minutes=after_minutes)
         if at < opened:
             return None
         latest_followup = self.runtime.read_one("""SELECT MAX(created_at) FROM proactive_contacts
             WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'followup'""", (context.key,))[0]
-        if latest_followup and at < datetime.fromisoformat(latest_followup) + timedelta(
-                minutes=preferences.values["contact_followup_cooldown_minutes"]):
+        if latest_followup and at < datetime.fromisoformat(latest_followup) + timedelta(minutes=cooldown_minutes):
             return None
         reference = self.contacts.history.reference(row)
         snapshot = {"version": HISTORY_VERSION, "context_key": context.key, "references": [reference]}
@@ -2196,7 +2548,53 @@ class ContactSchedule:
             thought_summary, EvidenceSnapshot(context.scope, at, (event.source,)), 1.0)
         return opportunity, (ContactIntent("followup", thought),), marker
 
-    def _validate_followup(self, context, event, marker, preferences, at, interaction):
+    def _validate_followup(self, context, event, marker, preferences, at, interaction, *, group_contexts=None):
+        if type(marker) is dict and marker.get("mode") == "two_stage_afterglow":
+            required = {"mode", "afterglow", "afterglow_stage", "afterglow_signal",
+                        "anchor_kind", "anchor_id", "anchor_at", "opened_at", "expires_at"}
+            if not required.issubset(marker) or marker.get("afterglow_stage") not in (1, 2):
+                raise TaskError("contact_followup_invalid", "two-stage afterglow marker is invalid")
+            try:
+                anchor_at = datetime.fromisoformat(marker["anchor_at"])
+                opened = datetime.fromisoformat(marker["opened_at"])
+                expires = datetime.fromisoformat(marker["expires_at"])
+            except (TypeError, ValueError) as err:
+                raise TaskError("contact_followup_invalid", "two-stage afterglow timestamps are invalid") from err
+            if (interaction and interaction.get("last_input_at") is not None
+                    and datetime.fromisoformat(interaction["last_input_at"]) > anchor_at):
+                raise TaskError("contact_followup_superseded", "a new user input superseded the afterglow follow-up")
+            from .afterglow import dedupe_contexts
+
+            owner_key = str(marker.get("afterglow_owner_key") or "").strip() or context.key
+            active_group = dedupe_contexts(group_contexts, context)
+            owner_ctx = next(
+                (ctx for ctx in active_group if getattr(ctx, "key", None) == owner_key),
+                None,
+            )
+            if owner_ctx is None:
+                raise TaskError(
+                    "contact_followup_changed",
+                    "afterglow owner is no longer in the active linked group",
+                )
+            for check_ctx in dedupe_contexts((owner_ctx, context), context):
+                reset_at = reset_boundary_at(self.runtime, check_ctx.scope)
+                reset_dt = None
+                if reset_at is not None:
+                    try:
+                        reset_dt = datetime.fromisoformat(reset_at)
+                    except ValueError:
+                        reset_dt = None
+                if reset_dt is not None and reset_dt >= anchor_at:
+                    raise TaskError("contact_followup_superseded", "conversation reset superseded the afterglow follow-up")
+            live_state = AfterglowStateStore(self.runtime).get(owner_key)
+            if (live_state is None
+                    or live_state.stage != marker.get("afterglow_stage")
+                    or live_state.anchor_id != marker.get("anchor_id")):
+                raise TaskError("contact_followup_changed", "the two-stage afterglow state was cleared or replaced")
+            if at < opened or at >= expires:
+                raise TaskError("contact_followup_changed", "the two-stage afterglow window changed")
+            preferences.require_contact("followup")
+            return
         base_keys = {"contact_id", "delivery_id", "delivered_at", "purpose", "expires_at"}
         optional_keys = {"afterglow", "persona_style", "suggest_pre_poke"}
         if (type(marker) is not dict or not base_keys.issubset(marker)
@@ -2220,7 +2618,8 @@ class ContactSchedule:
         if (not interaction or interaction.get("last_input_at") is None
                 or datetime.fromisoformat(interaction["last_input_at"]) > delivered):
             raise TaskError("contact_followup_superseded", "a new user input superseded the original follow-up")
-        opened = delivered + timedelta(minutes=preferences.values["contact_followup_after_minutes"])
+        after_minutes = self.rhythm.followup_after_minutes(preferences)
+        opened = delivered + timedelta(minutes=after_minutes)
         expires = opened + SLOT_WINDOW
         expected_base = {
             "contact_id": row["contact_id"], "delivery_id": row["delivery_id"],
@@ -2356,7 +2755,10 @@ class ContactSchedule:
                         purpose="followup", next_at=group_input_at + PROMISED_CALLBACK_MIN_QUIET,
                     )
                 return None
-        if preferences.unanswered_paused(interaction["contacts_since_last_input"]):
+        unanswered_rounds = int(
+            interaction.get("unanswered_rounds_since_last_input", interaction["contacts_since_last_input"])
+        )
+        if preferences.unanswered_paused(unanswered_rounds):
             if note_on_miss:
                 self._note_window(context, row, at, "rhythm", "skipped", "unanswered_pause", purpose="followup")
             return None
@@ -2534,19 +2936,21 @@ class ContactSchedule:
             raise TaskError("contact_open_loop_expired", "the original open-loop opportunity has expired")
         preferences.require_contact("followup")
 
-    def _recent_attempt_blocking(self, context, at, cooldown, *, include_skips=False):
+    def _recent_attempt_blocking(self, context, at, cooldown, *, include_skips=False, skip_cooldown=None):
         """True if a recent contact task or confirmed delivery ran inside ``cooldown``.
 
         When ``include_skips`` is False, a model ``skip`` retires only its own
-        opportunity ID. Ordinary slots check all attempts at the base interval,
-        then use the longer unanswered interval only for non-skipped attempts.
-        This avoids both immediate fallback after a skip and treating silence
-        from an unsent draft as another unanswered contact.
+        opportunity ID. Ordinary slots pace clean skips with ``skip_cooldown``
+        (capped at 10m) and use the longer unanswered interval only for delivered
+        contacts.
         """
         contacts = getattr(self, "contacts", None)
         delegate = getattr(contacts, "recent_contact_cooldown_blocking", None)
         if callable(delegate):
-            return delegate(context, at, cooldown, include_skips=include_skips)
+            try:
+                return delegate(context, at, cooldown, include_skips=include_skips, skip_cooldown=skip_cooldown)
+            except TypeError:
+                return delegate(context, at, cooldown, include_skips=include_skips)
         cutoff = stamp(at - cooldown)
         if include_skips:
             latest = cached_read(
@@ -2672,10 +3076,15 @@ class ContactSchedule:
         if result.is_success:
             task = getattr(result.value, "task", None)
             task_state = getattr(task, "state", "accepted")
+            failure_code = getattr(result.value, "failure_code", None)
             outcome = {"created": "queued", "retry_scheduled": "queued",
                        "admitted": "running"}.get(task_state, task_state)
             stage = "task_execution"
-            reason_code = "contact_task_" + str(task_state)
+            reason_code = (
+                str(failure_code)
+                if task_state == "failed" and isinstance(failure_code, str) and failure_code
+                else "contact_task_" + str(task_state)
+            )
         else:
             outcome = "failed"
             stage = failure_stage
@@ -3187,6 +3596,162 @@ class ContactSchedule:
     def _reap_completed_workers(self):
         reap_done_workers(self._workers, label="proactive_contact_worker")
         reap_done_workers(self._judges, label="proactive_contact_judge")
+        classifiers = getattr(self, "_afterglow_classifiers", None)
+        if isinstance(classifiers, dict):
+            reap_done_workers(classifiers, label="proactive_afterglow_classifier")
+
+    @staticmethod
+    def _row_field(row, key, default=None):
+        """Read ``key`` from either a ``dict``/``Mapping`` or a ``sqlite3.Row``."""
+        if row is None:
+            return default
+        if isinstance(row, Mapping):
+            return row.get(key, default)
+        keys = row.keys() if hasattr(row, "keys") else ()
+        return row[key] if key in keys else default
+
+    def _extract_unclassified_turn_sync(self, row, at):
+        """Read-only extraction of an unclassified completed private turn for JEV observation."""
+        import sqlite3
+        from companion_v2.storage.runtime import StorageOpenError
+
+        if (
+            self._closed
+            or row is None
+            or not hasattr(row, "keys")
+            or self._row_field(row, "reminder_voice_row") is not None
+            or self._row_field(row, "role_event_only")
+            or not self._conversation_ready(row, at)
+        ):
+            return None
+        try:
+            context = self._row_context(row)
+        except (StorageOpenError, sqlite3.Error):
+            raise
+        except (TaskError, KeyError, TypeError, ValueError):
+            return None
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        turn_id = self._row_field(row, "batch_id") or self._row_field(row, "turn_id")
+        if not isinstance(turn_id, str) or not turn_id:
+            return None
+        pref_result = self._planning_preferences(context, at, None)
+        if pref_result.failure is not None:
+            return None
+        prefs = pref_result.value
+        if (
+            prefs.master_disabled()
+            or prefs.automatic_reason()
+            or prefs.values.get("proactive_intensity_preset") == "off"
+        ):
+            return None
+        if prefs.reason("followup") and prefs.reason("play") and prefs.reason("repair"):
+            return None
+        previous = AfterglowStateStore(self.runtime).last_classified_turn(context.key)
+        if previous is not None and previous[0] == turn_id:
+            return None
+        if (
+            self.contacts._resolve_cadence_laya_service(context) is None
+            and self.contacts._resolve_cadence_decision_provider() is None
+        ):
+            return None
+        try:
+            _origin, _batch, event = self._origin(context, turn_id, at, check_foreground=False)
+        except (StorageOpenError, sqlite3.Error):
+            raise
+        except (TaskError, KeyError, TypeError, ValueError):
+            return None
+        user_text = ""
+        try:
+            source = self.messages._read_source(event.source, context, event.capability, at)
+            if isinstance(source.payload, str):
+                user_text = source.payload[:512]
+        except (StorageOpenError, sqlite3.Error):
+            raise
+        except (TaskError, KeyError, TypeError, ValueError):
+            # Defer rather than feeding an incomplete half-turn into JEV and caching "none".
+            return None
+        assistant_text = ""
+        completed_at = event.received_at
+        if self.contacts.history is not None:
+            try:
+                latest_rep = self.contacts.history.latest_reply(
+                    context, at, within_minutes=120, action=GROUP,
+                )
+            except (StorageOpenError, sqlite3.Error):
+                raise
+            except (TaskError, KeyError, TypeError, ValueError):
+                return None
+            if isinstance(latest_rep, Mapping):
+                rep_dt = None
+                raw_del = latest_rep.get("delivered_at")
+                if isinstance(raw_del, str) and raw_del:
+                    try:
+                        rep_dt = datetime.fromisoformat(raw_del)
+                    except ValueError:
+                        rep_dt = None
+                if rep_dt is None or rep_dt >= event.received_at:
+                    assistant_text = str(latest_rep.get("text") or "")[:512]
+                    if rep_dt is not None:
+                        completed_at = rep_dt
+        # Skip historical turns older than the signal TTL or superseded by /reset
+        # so upgrades/restarts never flood JEV with days-old conversations.
+        if at - completed_at > RELATIONSHIP_SIGNAL_TTL:
+            return None
+        reset_at = reset_boundary_at(self.runtime, context.scope)
+        if reset_at is not None:
+            try:
+                if datetime.fromisoformat(reset_at) >= completed_at:
+                    return None
+            except ValueError:
+                pass
+        if not user_text and not assistant_text:
+            return None
+        return (context, turn_id, user_text, assistant_text, event.scoped_key, completed_at)
+
+    async def observe_completed_turns_async(self, rows, now, *, wait: bool = False):
+        """Run non-blocking JEV afterglow & relationship-anchor classification for completed turns."""
+        import sqlite3
+        from companion_v2.storage.runtime import StorageOpenError
+
+        if self._closed or not rows:
+            return
+        classifiers = getattr(self, "_afterglow_classifiers", None)
+        if classifiers is None:
+            classifiers = {}
+            self._afterglow_classifiers = classifiers
+        spawned = []
+        for row in rows:
+            if self._closed:
+                break
+            if self._row_field(row, "reminder_voice_row") or self._row_field(row, "role_event_only"):
+                continue
+            origin_key = self._row_field(row, "origin_key")
+            if origin_key and origin_key in classifiers and not classifiers[origin_key].done():
+                continue
+            try:
+                extracted = await asyncio.to_thread(self._extract_unclassified_turn_sync, row, now)
+            except (StorageOpenError, sqlite3.Error) as err:
+                _log.warning("Afterglow turn extraction deferred due to storage error: %s", type(err).__name__)
+                break
+            if extracted is None:
+                continue
+            ctx, turn_id, user_text, assistant_text, event_key, completed_at = extracted
+            task = asyncio.create_task(
+                self.contacts.observe_foreground_turn(
+                    ctx,
+                    turn_id=turn_id,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    completed_at=completed_at,
+                    event_key=event_key,
+                ),
+                name="companion:afterglow-classify:" + ctx.key,
+            )
+            classifiers[ctx.key] = task
+            spawned.append(task)
+        if wait and spawned:
+            await asyncio.gather(*spawned, return_exceptions=True)
 
     def _read_maintenance_preferences(self, contexts, at):
         ready = []
@@ -3533,6 +4098,8 @@ class ContactSchedule:
             if prepared is None or self._closed:
                 return
             now, rows, available, legacy_count, native_count = prepared
+            if rows and not self._closed:
+                await self.observe_completed_turns_async(rows, now, wait=False)
             exhausted = True
             preference_cache = {context: Outcome.success(prefs) for context, prefs in source_prefs}
             for row in rows:
@@ -3641,6 +4208,8 @@ class ContactSchedule:
             worker.cancel()
         for worker in tuple(self._judges.values()):
             worker.cancel()
+        for worker in tuple(getattr(self, "_afterglow_classifiers", {}).values()):
+            worker.cancel()
         if close_sources:
             self._close_sources()
 
@@ -3663,10 +4232,11 @@ class ContactSchedule:
         exploration = getattr(self, "exploration", None)
         if exploration is not None and hasattr(exploration, "aclose"):
             await exploration.aclose()
-        workers = tuple(self._workers.values()) + tuple(self._judges.values())
+        classifiers = getattr(self, "_afterglow_classifiers", None) or {}
+        workers = tuple(self._workers.values()) + tuple(self._judges.values()) + tuple(classifiers.values())
         if workers:
             await asyncio.wait(workers, timeout=0.25)
-        for table in (self._workers, self._judges):
+        for table in (self._workers, self._judges, classifiers):
             for key, worker in tuple(table.items()):
                 if worker.done():
                     if not worker.cancelled():

@@ -55,12 +55,37 @@ CURVE_FLOOR, CURVE_CEILING = 0.05, 2.0
 # configured interval and idle gate, bounds the burst round length and offers a
 # body-length hint; it never widens an allowance, a right or a delivery rule.
 INTENSITY_PRESETS = MappingProxyType({
-    "off": {"interval_factor": 1.0, "idle_factor": 1.0, "burst_messages": 0, "body_chars": 0},
-    "custom": {"interval_factor": 1.0, "idle_factor": 1.0, "burst_messages": 0, "body_chars": 0},
-    "balanced": {"interval_factor": 0.8, "idle_factor": 0.7, "burst_messages": 2, "body_chars": 300},
-    "high_private": {"interval_factor": 0.5, "idle_factor": 0.35, "burst_messages": 3, "body_chars": 300},
-    "high_group": {"interval_factor": 0.9, "idle_factor": 0.8, "burst_messages": 2, "body_chars": 240},
-    "live": {"interval_factor": 0.2, "idle_factor": 0.1, "burst_messages": 3, "body_chars": 400}})
+    "off": {
+        "interval_factor": 1.0, "idle_factor": 1.0, "burst_messages": 0, "body_chars": 0,
+        "unanswered_slowdown_start": 0, "unanswered_max_mult": 0.0, "closing_threshold": 0,
+        "followup_factor": 1.0, "followup_cooldown_factor": 1.0,
+    },
+    "custom": {
+        "interval_factor": 1.0, "idle_factor": 1.0, "burst_messages": 0, "body_chars": 0,
+        "unanswered_slowdown_start": 0, "unanswered_max_mult": 0.0, "closing_threshold": 0,
+        "followup_factor": 1.0, "followup_cooldown_factor": 1.0,
+    },
+    "balanced": {
+        "interval_factor": 0.8, "idle_factor": 0.7, "burst_messages": 2, "body_chars": 300,
+        "unanswered_slowdown_start": 0, "unanswered_max_mult": 0.0, "closing_threshold": 0,
+        "followup_factor": 0.85, "followup_cooldown_factor": 0.75,
+    },
+    "high_private": {
+        "interval_factor": 0.5, "idle_factor": 0.35, "burst_messages": 3, "body_chars": 300,
+        "unanswered_slowdown_start": 3, "unanswered_max_mult": 1.45, "closing_threshold": 5,
+        "followup_factor": 0.45, "followup_cooldown_factor": 0.35,
+    },
+    "high_group": {
+        "interval_factor": 0.9, "idle_factor": 0.8, "burst_messages": 2, "body_chars": 240,
+        "unanswered_slowdown_start": 0, "unanswered_max_mult": 0.0, "closing_threshold": 0,
+        "followup_factor": 1.0, "followup_cooldown_factor": 1.0,
+    },
+    "live": {
+        "interval_factor": 0.2, "idle_factor": 0.1, "burst_messages": 3, "body_chars": 400,
+        "unanswered_slowdown_start": 6, "unanswered_max_mult": 1.15, "closing_threshold": 6,
+        "followup_factor": 0.4, "followup_cooldown_factor": 0.3,
+    },
+})
 INTENSITY_ALIASES = MappingProxyType({
     "": "custom", "manual": "custom", "none": "custom", "default": "custom", "standard": "balanced",
     "active": "high_private", "private": "high_private", "group": "high_group",

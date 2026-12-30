@@ -461,7 +461,7 @@ class PersonaJudgeMultiHeadPrescreenTests(unittest.IsolatedAsyncioTestCase):
         v_bimodal = await prescreen_proactive_draft(entry, laya_service=svc_bimodal, threshold=70)
         self.assertFalse(v_bimodal.resolved)
 
-        # 3) High-probability duplicate noul short-circuits immediate drop!
+        # 3) High-probability duplicate noul escalates as soft signal (never unilateral hard drop)!
         svc_dup = _RecordingGD2Service(
             answer_builder=lambda q, _i: {
                 "proactive_judge_triage": {"type": "choice", "choice": "send", "answer_confidence": 0.80},
@@ -471,10 +471,11 @@ class PersonaJudgeMultiHeadPrescreenTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         v_dup = await prescreen_proactive_draft(entry, laya_service=svc_dup, threshold=70)
-        self.assertTrue(v_dup.resolved)
+        self.assertFalse(v_dup.resolved)
         self.assertEqual(v_dup.triage, "drop")
+        self.assertAlmostEqual(v_dup.is_duplicate_prob, 0.94, places=2)
 
-        # 4) Bad timing noul (0.05) short-circuits immediate drop!
+        # 4) Bad timing noul (0.05) escalates as soft signal (never unilateral hard drop)!
         svc_timing = _RecordingGD2Service(
             answer_builder=lambda q, _i: {
                 "proactive_judge_triage": {"type": "choice", "choice": "needs_rewrite", "answer_confidence": 0.70},
@@ -482,8 +483,9 @@ class PersonaJudgeMultiHeadPrescreenTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         v_timing = await prescreen_proactive_draft(entry, laya_service=svc_timing, threshold=70)
-        self.assertTrue(v_timing.resolved)
+        self.assertFalse(v_timing.resolved)
         self.assertEqual(v_timing.triage, "drop")
+        self.assertAlmostEqual(v_timing.timing_ok_prob, 0.05, places=2)
 
         # 5) Legacy text-only jev-latest returning only proactive_judge_triage still works cleanly!
         svc_legacy = _RecordingGD2Service(

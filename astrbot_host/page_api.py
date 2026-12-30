@@ -36,6 +36,7 @@ from .display_names import display_names
 from .group_remarks import GroupRemarks
 from .identity_derivation import resolve_role_profile_name, role_display_name
 from .optional_modules import CottageModules
+from .proactive_vitality_api import ProactiveVitalityAPI
 from .search_catalog import build_search_catalog
 from .settings import HostControlError
 
@@ -243,6 +244,8 @@ class PageWebAPI:
                  "Read registered optional UI extension cards"),
                 (PREFIX + "/page/world-globe", self.world_globe, ["GET"],
                  "Read sanitized read-only telemetry for the Cottage 3D world globe"),
+                (PREFIX + "/page/proactive-vitality", self.proactive_vitality, ["GET"],
+                 "Read proactive budget reservoir, cooldown, afterglow and vitality telemetry"),
                 (PREFIX + "/page/display-preferences", self.display_preferences, ["GET"],
                  "Read this Dashboard account's Companion display preferences"),
                 (PREFIX + "/page/display-preferences", self.save_display_preferences, ["POST"],
@@ -275,6 +278,9 @@ class PageWebAPI:
                  "Download a Cottage animation export"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
+
+    async def proactive_vitality(self):
+        return await ProactiveVitalityAPI(self.controller).proactive_vitality()
 
     async def extension_cards(self):
         """Return read-only registered UI extension cards (empty list when none registered)."""

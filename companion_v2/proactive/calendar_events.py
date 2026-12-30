@@ -15,6 +15,7 @@ from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.privacy import redact_public_text
 
+from .budget import local_day_start
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 
@@ -26,6 +27,18 @@ POST_COMMITMENT_DELAY = timedelta(minutes=5)
 POST_COMMITMENT_WINDOW = timedelta(minutes=60)
 ROLE_PLAN_FINISH_WINDOW = timedelta(minutes=45)
 ROLE_PLAN_MIN_DURATION = 15
+# Cap routine role_plan completion shares so calendar transitions never monopolize
+# daily proactive slots (Tier-1 human-accepted reminders and post-commitment
+# afterglow remain completely exempt).
+ROLE_PLAN_DAILY_SHARE_RATIO = 0.25
+ROLE_PLAN_DAILY_CAP_MAX = 4
+ROLE_PLAN_MIN_SPACING = timedelta(hours=3)
+
+
+def role_plan_daily_cap(max_contacts_24h: int) -> int:
+    """Bounded daily share allowance for routine ``role_plan_finished`` contacts."""
+    quota = max(1, int(max_contacts_24h or 1))
+    return max(1, min(ROLE_PLAN_DAILY_CAP_MAX, int(quota * ROLE_PLAN_DAILY_SHARE_RATIO)))
 
 
 class CalendarContactEvents:
@@ -216,6 +229,42 @@ class CalendarContactEvents:
         return self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (identifier,)) or self.runtime.read_one(
             "SELECT 1 FROM proactive_contacts WHERE task_id = ?", (identifier,))
 
+    def _role_plan_finished_budget_allows(self, context, preferences, at, *, origin_keys=None) -> bool:
+        """Prevent routine ``role_plan_finished`` transitions from monopolizing daily slots."""
+        tz_name = preferences.values.get("quiet_timezone", "UTC")
+        day_start = stamp(local_day_start(at, tz_name))
+        cap = role_plan_daily_cap(preferences.values.get("max_contacts_24h", 6))
+        keys = tuple(sorted({str(k) for k in (origin_keys or (context.key,)) if k})) or (context.key,)
+        total_cnt = 0
+        latest_raw = ""
+        for okey in keys:
+            row = self.runtime.read_one(
+                """SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at
+                   FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND created_at >= ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND json_extract(record_json, '$.decision') = 'send'
+                     AND json_extract(record_json, '$.automatic_origin.calendar_event.phase') = 'role_plan_finished'""",
+                (okey, day_start),
+            )
+            if row is None:
+                continue
+            total_cnt += int(row["cnt"] or 0)
+            cand_latest = row["latest_at"]
+            if isinstance(cand_latest, str) and cand_latest and cand_latest > latest_raw:
+                latest_raw = cand_latest
+        if total_cnt >= cap:
+            return False
+        if latest_raw:
+            try:
+                latest_dt = datetime.fromisoformat(latest_raw)
+                if at < latest_dt + ROLE_PLAN_MIN_SPACING:
+                    return False
+            except ValueError:
+                pass
+        return True
+
     def select(self, context, preferences, at):
         """Scan one calendar page for approaching commitments; durable task IDs prevent repeats."""
         token = preferences.snapshot.resolution_token
@@ -282,7 +331,7 @@ class CalendarContactEvents:
         self._scans[context.key] = (token, next_cursor, at if more else at + POLL_INTERVAL)
         return None, more
 
-    def select_transitions(self, context, preferences, at, *, purpose=None):
+    def select_transitions(self, context, preferences, at, *, purpose=None, origin_keys=None):
         """Scan one calendar page for post-commitment afterglow or concluded role plans."""
         scan_key = context.key + ":transitions"
         token = preferences.snapshot.resolution_token
@@ -297,7 +346,11 @@ class CalendarContactEvents:
         if ready_at > at:
             return None, False
         followup_ok = (purpose in (None, "followup")) and not preferences.reason("followup")
-        life_ok = (purpose in (None, "life")) and not preferences.reason("life")
+        life_ok = (
+            (purpose in (None, "life"))
+            and not preferences.reason("life")
+            and self._role_plan_finished_budget_allows(context, preferences, at, origin_keys=origin_keys)
+        )
         if not followup_ok and not life_ok:
             self._scans[scan_key] = (token, "", at + POLL_INTERVAL)
             return None, False
