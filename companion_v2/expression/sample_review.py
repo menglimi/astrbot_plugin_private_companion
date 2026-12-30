@@ -34,9 +34,10 @@ class ExpressionSampleReviewStore:
         except (ValueError, TypeError, KeyError):
             raise TaskError("expression_sample_review_invalid", "stored sample decision is invalid") from None
 
-    def read(self, context, handle):
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
-                                    (self.key(context, handle),))
+    def read(self, context, handle, *, connection=None):
+        sql = "SELECT value FROM runtime_metadata WHERE key = ?"
+        params = (self.key(context, handle),)
+        row = connection.execute(sql, params).fetchone() if connection is not None else self.runtime.read_one(sql, params)
         if row is None:
             return None
         return self.parse_raw_value(row["value"], handle)

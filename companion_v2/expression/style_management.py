@@ -150,6 +150,10 @@ class ExpressionStyleManagement:
         from .sample_management import ExpressionSampleManagement
         return ExpressionSampleManagement(self).command(**arguments)
 
+    def sample_batch_command(self, **arguments):
+        from .sample_management import ExpressionSampleManagement
+        return ExpressionSampleManagement(self).batch_command(**arguments)
+
     def learn(self, **arguments):
         from .sample_management import ExpressionSampleManagement
         return ExpressionSampleManagement(self).learn(**arguments)
@@ -536,6 +540,31 @@ class ExpressionStyleManagement:
             retire_reason = retire_meta.get("reason") or (
                 "capacity_auto_evict" if row["state"] == "retired" and row["decided_by"] == style_eviction.AUTO_EVICT_ACTOR else None
             )
+            from types import SimpleNamespace as _SimpleNamespace
+            from .prereview import classify_candidate_tier
+            prereview_tier = None
+            prereview_reason = None
+            if row["state"] == "pending" and visible and unavailable is None:
+                try:
+                    raw_handles = json.loads(row["evidence_json"])
+                    if not isinstance(raw_handles, list):
+                        raw_handles = []
+                except (TypeError, ValueError):
+                    raw_handles = []
+                tier_eval = classify_candidate_tier(
+                    _SimpleNamespace(
+                        dimension=row["dimension"],
+                        confidence=row["confidence"],
+                        evidence_handles=tuple(raw_handles),
+                        applicability=applicability,
+                        expression=detail["form"] if detail else None,
+                        proposal=row["proposal"],
+                        is_persona_roleplay_echo=False,
+                    ),
+                    source_kind=source_kind,
+                )
+                prereview_tier = tier_eval.tier
+                prereview_reason = tier_eval.reason
             items.append({"signal_id": row["signal_id"], "run_id": row["run_id"],
                 "dimension": row["dimension"], "source_kind": source_kind,
                 "applicability": applicability,
@@ -551,6 +580,7 @@ class ExpressionStyleManagement:
                 "evidence_snapshot": bool(snapshot),
                 "evidence_reset_at": reset_at if unavailable is None else None,
                 "confidence": row["confidence"], "state": row["state"],
+                "prereview_tier": prereview_tier, "prereview_reason": prereview_reason,
                 "pinned": pinned, "can_pin": can_pin,
                 "auto_retired": auto_retired, "retire_reason": retire_reason,
                 "created_at": row["created_at"], "decided_at": row["decided_at"],
@@ -899,6 +929,8 @@ class ExpressionStyleManagement:
             owner, policy_revision = self._authorize(operator, context, at)
             keys = self._family(context)
             row = self._row(signal_id, owner, context, keys=keys)
+            row_detail = rule_details.read_many(self.runtime, [signal_id]).get(signal_id)
+            row_kind = _row_kind(row, row_detail)
             decision_key = digest([operator.subject, context.key, operation_key, signal_id, action])
             if action in ("pin", "unpin"):
                 if row["state"] != "adopted":
@@ -908,12 +940,20 @@ class ExpressionStyleManagement:
                 if (existing_pin is not None
                         and existing_pin.get("operation_key") == decision_key
                         and existing_pin.get("pinned") is desired_pin):
-                    return {"signal_id": signal_id, "state": "adopted", "pinned": desired_pin, "replayed": True}
-                if type(view_token) is not str or view_token != self._token(operator, context, row, policy_revision):
+                    next_pins = {signal_id: existing_pin}
+                    return {
+                        "signal_id": signal_id, "state": "adopted", "previous_state": "adopted",
+                        "dimension": row["dimension"], "kind": row_kind,
+                        "pinned": desired_pin, "replayed": True, "counts_delta": {},
+                        "view_token": self._token(operator, context, row, policy_revision, pins=next_pins),
+                    }
+                if type(view_token) is not str or view_token != self._token(
+                    operator, context, row, policy_revision, pins={signal_id: existing_pin},
+                ):
                     raise TaskError("expression_view_stale", "refresh the style signal before deciding")
                 if desired_pin:
                     self._basis(row, owner, context, at)
-                style_eviction.set_pin(
+                pin_doc = style_eviction.set_pin(
                     self.runtime,
                     signal_id,
                     pinned=desired_pin,
@@ -922,10 +962,22 @@ class ExpressionStyleManagement:
                     operation_key=decision_key,
                     connection=connection,
                 )
+                next_pins = {signal_id: pin_doc}
+                next_token = self._token(operator, context, row, policy_revision, pins=next_pins)
                 self.app.notify()
-                return {"signal_id": signal_id, "state": "adopted", "pinned": desired_pin, "replayed": False}
+                return {
+                    "signal_id": signal_id, "state": "adopted", "previous_state": "adopted",
+                    "dimension": row["dimension"], "kind": row_kind,
+                    "pinned": desired_pin, "replayed": False, "counts_delta": {},
+                    "view_token": next_token,
+                }
             if row["decision_key"] == decision_key and row["state"] == self._target(action):
-                return {"signal_id": signal_id, "state": row["state"], "replayed": True}
+                return {
+                    "signal_id": signal_id, "state": row["state"], "previous_state": row["state"],
+                    "dimension": row["dimension"], "kind": row_kind,
+                    "replayed": True, "counts_delta": {},
+                    "view_token": self._token(operator, context, row, policy_revision),
+                }
             if type(view_token) is not str or view_token != self._token(operator, context, row, policy_revision):
                 raise TaskError("expression_view_stale", "refresh the style signal before deciding")
             allowed = {
@@ -941,29 +993,534 @@ class ExpressionStyleManagement:
             if action in ("adopt", "restore", "reconsider"):
                 self._basis(row, owner, context, at)
             if action in ("restore", "reconsider"):
-                # The active-rule budget belongs to the family, exactly as the
-                # review page counts it: restoring a rule stored in an earlier
-                # window of the same group cannot exceed the configured limit.
-                # A rule this window cannot inject must not hold a slot either.
                 active = active_rule_count(self.runtime, context, digest(owner), keys,
                                            samples=self.samples, at=at, connection=connection)
                 if active >= read_settings(self.runtime, context).active_signal_limit:
                     raise TaskError("expression_capacity_reached", "retire an unused rule before restoring another")
-            # Decide the stored row in the window it belongs to; a group rule
-            # learned in an earlier window keeps its own scope and evidence.
+            previous_state = row["state"]
+            target_state = self._target(action)
+            decided_at_str = stamp(at)
+            was_usable = True
+            if previous_state in ("pending", "adopted") and target_state in ("retired", "rejected"):
+                run_row = connection.execute(
+                    """SELECT sample_json FROM expression_style_runs
+                    WHERE run_id = ? AND owner_key = ? AND scope_key = ?""",
+                    (row["run_id"], digest(owner), row["scope_key"]),
+                ).fetchone()
+                if run_row is None:
+                    was_usable = False
+                else:
+                    was_usable = row_usable(
+                        context,
+                        {**dict(row), "sample_json": run_row["sample_json"]},
+                        samples=self.samples,
+                        at=at,
+                        family_keys=frozenset(keys),
+                    )
             changed = connection.execute("""UPDATE expression_style_signals
                 SET state = ?, decided_at = ?, decided_by = ?, decision_key = ?
                 WHERE signal_id = ? AND owner_key = ? AND scope_key = ? AND state = ?""",
-                (self._target(action), stamp(at), operator.subject.subject_id, decision_key,
-                 signal_id, digest(owner), row["scope_key"], row["state"]))
+                (target_state, decided_at_str, operator.subject.subject_id, decision_key,
+                 signal_id, digest(owner), row["scope_key"], previous_state))
             if changed.rowcount != 1:
                 raise TaskError("expression_decided", "style signal changed during decision")
             if action == "retire":
                 style_eviction.clear_pin(self.runtime, signal_id, connection=connection)
             elif action == "restore":
                 style_eviction.clear_retire_reason(self.runtime, signal_id, connection=connection)
+            updated_row = {
+                **dict(row),
+                "state": target_state,
+                "decided_at": decided_at_str,
+                "decided_by": operator.subject.subject_id,
+                "decision_key": decision_key,
+            }
+            next_token = self._token(operator, context, updated_row, policy_revision, pins={})
             self.app.notify()
-            return {"signal_id": signal_id, "state": self._target(action), "replayed": False}
+            counts_delta = {}
+            if previous_state != target_state:
+                if previous_state not in ("pending", "adopted") or was_usable:
+                    counts_delta[previous_state] = -1
+                if target_state not in ("pending", "adopted") or was_usable:
+                    counts_delta[target_state] = 1
+            return {
+                "signal_id": signal_id,
+                "state": target_state,
+                "previous_state": previous_state,
+                "dimension": row["dimension"],
+                "kind": row_kind,
+                "replayed": False,
+                "counts_delta": counts_delta,
+                "view_token": next_token,
+            }
+
+    @outcome
+    def batch_command(self, *, operator, context, items, operation_key):
+        """Decide up to 100 expression signals atomically inside a single SQLite transaction."""
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise TaskError("expression_command_invalid", "select between 1 and 100 style signals")
+        self.management._validate_operation_key(operation_key)
+        valid_actions = {"adopt", "reject", "retire", "restore", "reconsider", "pin", "unpin"}
+        normalized = []
+        seen_ids = set()
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise TaskError("expression_command_invalid", "invalid batch style item")
+            sig_id = entry.get("signal_id")
+            action = entry.get("action")
+            view_token = entry.get("view_token")
+            if (type(sig_id) is not str or not sig_id.strip() or len(sig_id) > 512
+                    or action not in valid_actions
+                    or type(view_token) is not str or not view_token or sig_id in seen_ids):
+                raise TaskError("expression_command_invalid", "invalid batch style item")
+            seen_ids.add(sig_id)
+            normalized.append((sig_id, action, view_token))
+
+        from .prereview import PrereviewAuditLog
+        audit_log = PrereviewAuditLog(self.runtime)
+        at = self.management.ledger.now()
+        decided_at_str = stamp(at)
+        allowed_map = {
+            "pending": {"adopt", "reject"},
+            "adopted": {"retire"},
+            "retired": {"restore"},
+            "rejected": {"reconsider"},
+        }
+        results = []
+        counts_delta = {}
+        changed_any = False
+        all_ids = [sid for sid, _, _ in normalized]
+        # Phase 1: pre-verify evidence, usability, and rule_details under read_snapshot so BEGIN IMMEDIATE stays short.
+        prechecked_basis: dict[str, tuple[str, str, str | None]] = {}
+        prechecked_usable: dict[str, bool] = {}
+        with self.runtime.read_snapshot():
+            snap_owner, _ = self._authorize(operator, context, at)
+            snap_owner_key = digest(snap_owner)
+            snap_keys = self._family(context)
+            snap_key_set = frozenset(snap_keys)
+            details_map = rule_details.read_many(self.runtime, all_ids)
+            snap_rows = []
+            if snap_keys and all_ids:
+                s_ph = ",".join("?" for _ in snap_keys)
+                i_ph = ",".join("?" for _ in all_ids)
+                snap_rows = self.runtime.read_all(
+                    f"""SELECT * FROM expression_style_signals
+                    WHERE owner_key = ? AND scope_key IN ({s_ph}) AND signal_id IN ({i_ph})""",
+                    (snap_owner_key, *snap_keys, *all_ids),
+                )
+            snap_runs = self._page_runs(snap_rows, snap_owner_key) if snap_rows else {}
+            for s_row in snap_rows:
+                s_run = snap_runs.get((s_row["run_id"], s_row["scope_key"]))
+                if s_run is None:
+                    prechecked_usable[s_row["signal_id"]] = False
+                else:
+                    prechecked_usable[s_row["signal_id"]] = row_usable(
+                        context,
+                        {**dict(s_row), "sample_json": s_run["sample_json"]},
+                        samples=self.samples,
+                        at=at,
+                        family_keys=snap_key_set,
+                    )
+            for signal_id, action, _ in normalized:
+                if action not in ("adopt", "restore", "reconsider", "pin") or signal_id in prechecked_basis:
+                    continue
+                try:
+                    snap_row = self._row(signal_id, snap_owner, context, keys=snap_keys)
+                except TaskError:
+                    continue
+                try:
+                    self._basis(snap_row, snap_owner, context, at)
+                    basis_err = None
+                except TaskError as err:
+                    basis_err = err.code
+                prechecked_basis[signal_id] = (
+                    str(snap_row["run_id"]),
+                    str(snap_row["evidence_json"]),
+                    basis_err,
+                )
+
+        def _verify_basis_cached(row_obj, owner_obj):
+            cached = prechecked_basis.get(row_obj["signal_id"])
+            if (
+                cached is not None
+                and cached[0] == str(row_obj["run_id"])
+                and cached[1] == str(row_obj["evidence_json"])
+            ):
+                if cached[2] is not None:
+                    raise TaskError(cached[2], "evidence unavailable")
+                return
+            self._basis(row_obj, owner_obj, context, at)
+
+        active_states = frozenset({"pending", "adopted"})
+        pending_audits_by_scope: dict[str, list[dict]] = {}
+        with self.runtime.transaction() as connection:
+            owner, policy_revision = self._authorize(operator, context, at)
+            owner_key = digest(owner)
+            keys = self._family(context)
+            limit_cap = read_settings(self.runtime, context).active_signal_limit
+            active_count = None
+            rows_by_id = {}
+            if keys and all_ids:
+                scope_ph = ",".join("?" for _ in keys)
+                id_ph = ",".join("?" for _ in all_ids)
+                for fetched in connection.execute(
+                    f"""SELECT * FROM expression_style_signals
+                    WHERE owner_key = ? AND scope_key IN ({scope_ph}) AND signal_id IN ({id_ph})
+                    ORDER BY created_at DESC, signal_id DESC""",
+                    (owner_key, *keys, *all_ids),
+                ).fetchall():
+                    rows_by_id.setdefault(fetched["signal_id"], fetched)
+            pins_map = style_eviction.pin_records(self.runtime, all_ids, connection=connection)
+            for idx, (signal_id, action, view_token) in enumerate(normalized):
+                row = rows_by_id.get(signal_id)
+                if row is None:
+                    results.append({"signal_id": signal_id, "ok": False, "code": "expression_signal_unavailable"})
+                    continue
+                row_kind = _row_kind(row, details_map.get(signal_id))
+                item_op_key = f"{operation_key}:{idx}"
+                decision_key = digest([operator.subject, context.key, item_op_key, signal_id, action])
+                if action in ("pin", "unpin"):
+                    if row["state"] != "adopted":
+                        results.append({"signal_id": signal_id, "ok": False, "code": "expression_command_invalid"})
+                        continue
+                    desired_pin = action == "pin"
+                    existing_pin = pins_map.get(signal_id)
+                    if (existing_pin is not None
+                            and existing_pin.get("operation_key") == decision_key
+                            and existing_pin.get("pinned") is desired_pin):
+                        results.append({
+                            "signal_id": signal_id, "ok": True, "state": "adopted", "previous_state": "adopted",
+                            "dimension": row["dimension"], "kind": row_kind, "pinned": desired_pin, "replayed": True,
+                            "view_token": self._token(operator, context, row, policy_revision, pins=pins_map),
+                        })
+                        continue
+                    if view_token != self._token(operator, context, row, policy_revision, pins=pins_map):
+                        results.append({"signal_id": signal_id, "ok": False, "code": "expression_view_stale"})
+                        continue
+                    if desired_pin:
+                        try:
+                            _verify_basis_cached(row, owner)
+                        except TaskError as err:
+                            results.append({"signal_id": signal_id, "ok": False, "code": err.code})
+                            continue
+                    pin_doc = style_eviction.set_pin(
+                        self.runtime, signal_id, pinned=desired_pin, at=at,
+                        actor=operator.subject.subject_id, operation_key=decision_key, connection=connection,
+                    )
+                    pins_map[signal_id] = pin_doc
+                    changed_any = True
+                    results.append({
+                        "signal_id": signal_id, "ok": True, "state": "adopted", "previous_state": "adopted",
+                        "dimension": row["dimension"], "kind": row_kind, "pinned": desired_pin, "replayed": False,
+                        "view_token": self._token(operator, context, row, policy_revision, pins=pins_map),
+                    })
+                    continue
+                target_state = self._target(action)
+                if row["decision_key"] == decision_key and row["state"] == target_state:
+                    results.append({
+                        "signal_id": signal_id, "ok": True, "state": row["state"], "previous_state": row["state"],
+                        "dimension": row["dimension"], "kind": row_kind, "replayed": True,
+                        "view_token": self._token(operator, context, row, policy_revision, pins=pins_map),
+                    })
+                    continue
+                if view_token != self._token(operator, context, row, policy_revision, pins=pins_map):
+                    results.append({"signal_id": signal_id, "ok": False, "code": "expression_view_stale"})
+                    continue
+                if action not in allowed_map.get(row["state"], set()):
+                    code = "expression_decided" if row["state"] == "rejected" else "expression_command_invalid"
+                    results.append({"signal_id": signal_id, "ok": False, "code": code})
+                    continue
+                if action in ("adopt", "restore", "reconsider"):
+                    try:
+                        _verify_basis_cached(row, owner)
+                    except TaskError as err:
+                        results.append({"signal_id": signal_id, "ok": False, "code": err.code})
+                        continue
+                previous_state = row["state"]
+                was_active = previous_state in active_states
+                will_active = target_state in active_states
+                if not was_active and will_active:
+                    if active_count is None:
+                        active_count = active_rule_count(
+                            self.runtime, context, owner_key, keys,
+                            samples=self.samples, at=at, connection=connection,
+                        )
+                    if active_count >= limit_cap:
+                        results.append({"signal_id": signal_id, "ok": False, "code": "expression_capacity_reached"})
+                        continue
+                changed = connection.execute("""UPDATE expression_style_signals
+                    SET state = ?, decided_at = ?, decided_by = ?, decision_key = ?
+                    WHERE signal_id = ? AND owner_key = ? AND scope_key = ? AND state = ?""",
+                    (target_state, decided_at_str, operator.subject.subject_id, decision_key,
+                     signal_id, owner_key, row["scope_key"], previous_state))
+                if changed.rowcount != 1:
+                    results.append({"signal_id": signal_id, "ok": False, "code": "expression_decided"})
+                    continue
+                if action == "retire":
+                    style_eviction.clear_pin(self.runtime, signal_id, connection=connection)
+                    pins_map.pop(signal_id, None)
+                elif action == "restore":
+                    style_eviction.clear_retire_reason(self.runtime, signal_id, connection=connection)
+                if active_count is not None:
+                    if not was_active and will_active:
+                        active_count += 1
+                    elif was_active and not will_active:
+                        # A retired/rejected rule may have been rotated/uninjectable and never counted
+                        # in active_rule_count; invalidate cache so any later revival reads true count.
+                        active_count = None
+                if previous_state != target_state:
+                    row_was_usable = prechecked_usable.get(signal_id, True)
+                    if previous_state not in active_states or row_was_usable:
+                        counts_delta[previous_state] = counts_delta.get(previous_state, 0) - 1
+                    if target_state not in active_states or row_was_usable:
+                        counts_delta[target_state] = counts_delta.get(target_state, 0) + 1
+                pending_audits_by_scope.setdefault(row["scope_key"], []).append({
+                    "signal_id": signal_id,
+                    "previous_state": previous_state,
+                    "next_state": target_state,
+                    "tier": "batch",
+                    "actor": operator.subject.subject_id,
+                    "reason": f"batch_{action}",
+                    "summary": row["proposal"],
+                })
+                updated_row = {
+                    **dict(row),
+                    "state": target_state,
+                    "decided_at": decided_at_str,
+                    "decided_by": operator.subject.subject_id,
+                    "decision_key": decision_key,
+                }
+                changed_any = True
+                results.append({
+                    "signal_id": signal_id, "ok": True, "state": target_state,
+                    "previous_state": previous_state, "dimension": row["dimension"], "kind": row_kind,
+                    "replayed": False, "view_token": self._token(operator, context, updated_row, policy_revision, pins=pins_map),
+                })
+            if pending_audits_by_scope:
+                audit_log.record_many(owner_key, pending_audits_by_scope, at=at, connection=connection)
+        if changed_any:
+            self.app.notify()
+        succeeded = sum(1 for item in results if item.get("ok"))
+        return {
+            "results": results,
+            "succeeded": succeeded,
+            "failed": len(results) - succeeded,
+            "counts_delta": counts_delta,
+        }
+
+    @outcome
+    def list_prereview_audit(self, *, operator, context, days=7):
+        """List recent 7-day auto-adopt / auto-filter / batch expression review audit records."""
+        if type(days) is not int or not 1 <= days <= 7:
+            raise TaskError("expression_query_invalid", "audit window must be 1 to 7 days")
+        from .prereview import PrereviewAuditLog
+        at = self.management.ledger.now()
+        with self.runtime.read_snapshot():
+            owner, _ = self._authorize(operator, context, at)
+            owner_key = digest(owner)
+            keys = self._family(context)
+            entries = PrereviewAuditLog(self.runtime).list_recent(owner_key, keys, at=at, days=days)
+        return {"entries": entries, "days": days, "rollbackable_count": sum(
+            1 for item in entries
+            if not item.get("rolled_back")
+            and item.get("previous_state") in ("pending", "adopted", "retired", "rejected")
+            and item.get("previous_state") != item.get("next_state")
+        )}
+
+    @outcome
+    def rollback_prereview_audit(self, *, operator, context, audit_ids=None, operation_key=""):
+        """One-click rollback of auto-adopted or batch-decided rules within the 7-day audit window."""
+        self.management._validate_operation_key(operation_key)
+        if audit_ids is not None:
+            if (not isinstance(audit_ids, list) or not audit_ids or len(audit_ids) > 200
+                    or any(type(aid) is not str or not aid.strip() or len(aid) > 128 for aid in audit_ids)):
+                raise TaskError("expression_command_invalid", "invalid audit_ids selection")
+        from .prereview import PrereviewAuditLog
+        audit_log = PrereviewAuditLog(self.runtime)
+        at = self.management.ledger.now()
+        rolled_at = stamp(at)
+        valid_states = {"pending", "adopted", "retired", "rejected"}
+        op_receipt_key = "expression.prereview_rollback.op.v1:" + digest([
+            operator.subject,
+            context.key,
+            operation_key,
+            sorted(set(audit_ids)) if audit_ids is not None else "all",
+        ])
+        restored = []
+        skipped = []
+        # Phase 1: pre-verify evidence outside BEGIN IMMEDIATE write lock under read_snapshot.
+        rb_prechecked: dict[tuple[str, str], tuple[str, str, bool]] = {}
+        with self.runtime.read_snapshot():
+            snap_owner, _ = self._authorize(operator, context, at)
+            snap_owner_key = digest(snap_owner)
+            snap_keys = self._family(context)
+            snap_recent = audit_log.list_recent(snap_owner_key, snap_keys, at=at, days=7)
+            snap_selected = set(audit_ids) if audit_ids is not None else {
+                item["audit_id"] for item in snap_recent if not item.get("rolled_back")
+            }
+            for item in snap_recent:
+                if item.get("audit_id") not in snap_selected or item.get("rolled_back"):
+                    continue
+                prev_s = item.get("previous_state")
+                next_s = item.get("next_state")
+                if not (prev_s == "adopted" or (prev_s == "pending" and next_s != "adopted")):
+                    continue
+                sig_k = (str(item.get("signal_id") or ""), str(item.get("scope_key") or ""))
+                if sig_k in rb_prechecked:
+                    continue
+                snap_row = self.runtime.read_one(
+                    """SELECT * FROM expression_style_signals
+                    WHERE signal_id = ? AND owner_key = ? AND scope_key = ?""",
+                    (sig_k[0], snap_owner_key, sig_k[1]),
+                )
+                if snap_row is None:
+                    continue
+                try:
+                    self._basis(snap_row, snap_owner, context, at)
+                    ok_basis = True
+                except TaskError:
+                    ok_basis = False
+                rb_prechecked[sig_k] = (
+                    str(snap_row["run_id"]),
+                    str(snap_row["evidence_json"]),
+                    ok_basis,
+                )
+
+        active_states = frozenset({"pending", "adopted"})
+        with self.runtime.transaction() as connection:
+            owner, _ = self._authorize(operator, context, at)
+            existing_receipt = connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (op_receipt_key,),
+            ).fetchone()
+            if existing_receipt is not None:
+                try:
+                    loaded = json.loads(existing_receipt["value"])
+                    if isinstance(loaded, dict) and "restored" in loaded and "skipped" in loaded:
+                        return {**loaded, "replayed": True}
+                except (TypeError, ValueError):
+                    pass
+            owner_key = digest(owner)
+            keys = self._family(context)
+            limit_cap = read_settings(self.runtime, context).active_signal_limit
+            active_count = None
+            recent = audit_log.list_recent(owner_key, keys, at=at, days=7, connection=connection)
+            selected_ids = set(audit_ids) if audit_ids is not None else {
+                item["audit_id"] for item in recent if not item.get("rolled_back")
+            }
+            seen_ids = set()
+            rolled_ids = set()
+            for item in recent:
+                aid = item.get("audit_id")
+                if aid not in selected_ids:
+                    continue
+                seen_ids.add(aid)
+                if item.get("rolled_back"):
+                    skipped.append({"audit_id": aid, "reason": "already_rolled_back"})
+                    continue
+                prev_state = item.get("previous_state")
+                next_state = item.get("next_state")
+                sig_id = item.get("signal_id")
+                scope_key = item.get("scope_key")
+                if prev_state not in valid_states or prev_state == next_state:
+                    skipped.append({"audit_id": aid, "reason": "non_restorable"})
+                    continue
+                row = connection.execute(
+                    """SELECT * FROM expression_style_signals
+                    WHERE signal_id = ? AND owner_key = ? AND scope_key = ?""",
+                    (sig_id, owner_key, scope_key),
+                ).fetchone()
+                if row is None or row["state"] != next_state:
+                    skipped.append({"audit_id": aid, "reason": "state_diverged"})
+                    continue
+                # Only require re-verifying original evidence on promotion/revival paths;
+                # downgrading an active rule (adopted -> pending) must always remain available.
+                if prev_state == "adopted" or (prev_state == "pending" and next_state != "adopted"):
+                    cached_b = rb_prechecked.get((str(sig_id), str(scope_key)))
+                    if (
+                        cached_b is not None
+                        and cached_b[0] == str(row["run_id"])
+                        and cached_b[1] == str(row["evidence_json"])
+                    ):
+                        if not cached_b[2]:
+                            skipped.append({"audit_id": aid, "reason": "evidence_unavailable"})
+                            continue
+                    else:
+                        try:
+                            self._basis(row, owner, context, at)
+                        except TaskError:
+                            skipped.append({"audit_id": aid, "reason": "evidence_unavailable"})
+                            continue
+                was_active = next_state in active_states
+                will_active = prev_state in active_states
+                if not was_active and will_active:
+                    if active_count is None:
+                        active_count = active_rule_count(
+                            self.runtime, context, owner_key, keys,
+                            samples=self.samples, at=at, connection=connection,
+                        )
+                    if active_count >= limit_cap:
+                        skipped.append({"audit_id": aid, "reason": "expression_capacity_reached"})
+                        continue
+                decision_key = digest([operator.subject, context.key, operation_key, aid, "rollback"])
+                changed = connection.execute(
+                    """UPDATE expression_style_signals
+                    SET state = ?, decided_at = ?, decided_by = ?, decision_key = ?
+                    WHERE signal_id = ? AND owner_key = ? AND scope_key = ? AND state = ?""",
+                    (
+                        prev_state,
+                        rolled_at if prev_state != "pending" else None,
+                        f"rollback:{operator.subject.subject_id}" if prev_state != "pending" else None,
+                        decision_key if prev_state != "pending" else None,
+                        sig_id,
+                        owner_key,
+                        scope_key,
+                        next_state,
+                    ),
+                )
+                if changed.rowcount == 1:
+                    if next_state == "adopted" and prev_state != "adopted":
+                        style_eviction.clear_pin(self.runtime, sig_id, connection=connection)
+                    elif prev_state == "adopted":
+                        style_eviction.clear_retire_reason(self.runtime, sig_id, connection=connection)
+                    if active_count is not None:
+                        if not was_active and will_active:
+                            active_count += 1
+                        elif was_active and not will_active:
+                            # Leaving active state may involve a rotated/uninjectable rule;
+                            # re-query exact active_rule_count before any subsequent revival.
+                            active_count = None
+                    rolled_ids.add(aid)
+                    restored.append({"audit_id": aid, "signal_id": sig_id, "restored_state": prev_state})
+                else:
+                    skipped.append({"audit_id": aid, "reason": "state_diverged"})
+            if audit_ids is not None:
+                for aid in audit_ids:
+                    if aid not in seen_ids:
+                        skipped.append({"audit_id": aid, "reason": "not_found_or_expired"})
+            if rolled_ids:
+                audit_log.mark_rolled_back(
+                    owner_key, keys, rolled_ids, at=at, actor=operator.subject.subject_id, connection=connection,
+                )
+            receipt = {"restored": restored, "restored_count": len(restored), "skipped": skipped}
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (op_receipt_key, encode(receipt)),
+            )
+            connection.execute(
+                """DELETE FROM runtime_metadata
+                WHERE key LIKE 'expression.prereview_rollback.op.v1:%'
+                  AND rowid NOT IN (
+                      SELECT rowid FROM runtime_metadata
+                      WHERE key LIKE 'expression.prereview_rollback.op.v1:%'
+                      ORDER BY rowid DESC
+                      LIMIT 100
+                  )"""
+            )
+        if restored:
+            self.app.notify()
+        return {**receipt, "replayed": False}
 
     def _share_preview(self, *, operator, context, owner, policy_revision, pack, at):
         owner_key = digest(owner)
