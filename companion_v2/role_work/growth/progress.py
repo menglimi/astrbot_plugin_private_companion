@@ -382,7 +382,8 @@ class GrowthProgressService:
             material = {"completed_receipt": job["receipt"], "active_growth_targets": job["targets"]}
             prompt = PROMPT
             trigger_ref = job["operation_id"]
-        skills, _ = skill_settings(self.runtime, context)
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        skills, _ = await run_sqlite_work_shielded(skill_settings, self.runtime, context)
         if skills:
             prompt += ("\n角色自定义技能域：" + "、".join(skills)
                        + "。进展说明优先结合匹配的技能域表述；未匹配时保持原判。")

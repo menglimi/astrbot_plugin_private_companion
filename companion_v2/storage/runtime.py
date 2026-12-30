@@ -1057,6 +1057,7 @@ class StorageRuntime:
             connection = self._connection
             if connection is not None and not connection.in_transaction:
                 connection.execute(f"PRAGMA synchronous = {profile.effective_synchronous()}")
+                connection.execute(f"PRAGMA busy_timeout = {int(profile.busy_timeout_ms)}")
                 connection.execute(f"PRAGMA journal_size_limit = {int(profile.journal_size_limit)}")
                 connection.execute(f"PRAGMA cache_size = -{int(profile.cache_size_kib)}")
                 connection.execute(f"PRAGMA mmap_size = {int(profile.mmap_size)}")
@@ -1905,12 +1906,14 @@ class StorageRuntime:
             created: sqlite3.Connection | None = None
             try:
                 created = sqlite3.connect(
-                    str(self._database_path), timeout=5.0, isolation_level=None,
+                    str(self._database_path),
+                    timeout=max(5.0, int(create_profile.busy_timeout_ms) / 1000.0),
+                    isolation_level=None,
                     check_same_thread=False)
                 created.row_factory = sqlite3.Row
                 created.execute("PRAGMA foreign_keys = ON")
                 created.execute(f"PRAGMA synchronous = {create_profile.effective_synchronous()}")
-                created.execute("PRAGMA busy_timeout = 5000")
+                created.execute(f"PRAGMA busy_timeout = {int(create_profile.busy_timeout_ms)}")
                 created.execute("PRAGMA wal_autocheckpoint = 0")
                 created.execute("PRAGMA query_only = ON")
                 created.execute(
@@ -2008,12 +2011,12 @@ class StorageRuntime:
         if acquired is None:
             acquired = finished
         diagnostic = self._current_snapshot_diagnostic()
-        if diagnostic is not None:
+        if isinstance(diagnostic, dict) and "read_count" in diagnostic:
             duration = (fetched if fetched is not None else finished) - acquired
             diagnostic["read_count"] += 1
-            diagnostic["read_seconds"] += duration
-            diagnostic["read_wait_seconds"] += acquired - started
-            if duration > diagnostic["max_read_seconds"]:
+            diagnostic["read_seconds"] = diagnostic.get("read_seconds", 0.0) + duration
+            diagnostic["read_wait_seconds"] = diagnostic.get("read_wait_seconds", 0.0) + (acquired - started)
+            if duration > diagnostic.get("max_read_seconds", 0.0):
                 diagnostic["max_read_seconds"] = duration
                 diagnostic["max_read_statement"] = statement
             if finished - started >= self.SLOW_OPERATION_SECONDS:
@@ -2077,7 +2080,7 @@ class StorageRuntime:
             is_new_db = not self._database_path.exists() or self._database_path.stat().st_size == 0
             connection = sqlite3.connect(
                 str(self._database_path),
-                timeout=5.0,
+                timeout=max(5.0, int(self._tuning_profile.busy_timeout_ms) / 1000.0),
                 isolation_level=None,
                 check_same_thread=False,
                 cached_statements=self.WRITER_CACHED_STATEMENTS,
@@ -2101,7 +2104,7 @@ class StorageRuntime:
                 requested_mode=self._tuning_profile.effective_journal_mode(),
             )
             connection.execute(f"PRAGMA synchronous = {self._tuning_profile.effective_synchronous()}")
-            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute(f"PRAGMA busy_timeout = {int(self._tuning_profile.busy_timeout_ms)}")
             connection.execute("PRAGMA wal_autocheckpoint = 0")
             connection.execute(f"PRAGMA journal_size_limit = {int(self._tuning_profile.journal_size_limit)}")
             # Scale cache_size and mmap_size to host RAM so low-memory VPS hosts stay

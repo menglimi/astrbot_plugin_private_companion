@@ -2136,9 +2136,12 @@ class MultiHostSession:
                         return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                 if parsed_forwards is not None:
                     from companion_v2.conversation.reply_settings import GROUP
+                    from companion_v2.foundation.async_work import run_sqlite_work_shielded
                     try:
-                        reply_snapshot = self.application.reply_settings.snapshot(
-                            context.actor, context, self.now())
+                        reply_snapshot = await run_sqlite_work_shielded(
+                            self.application.reply_settings.snapshot,
+                            context.actor, context, self.now(),
+                        )
                         forward_adaptation_enabled = (
                             reply_snapshot.values.get(GROUP + ".forward_message_adaptation_enabled", True)
                             is not False
@@ -2326,50 +2329,68 @@ class MultiHostSession:
                     settings["group_talk_value"] = resolved_talk_value
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
+                    from companion_v2.foundation.async_work import run_sqlite_work_shielded
                     from .core_reply_decision import group_admission_pre_gate_active
-                    laya_active = bool(
-                        (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
-                        or group_admission_pre_gate_active(self.application, context)
-                    )
-                    conservative_no_laya = not laya_active
-                    try:
-                        continuation = participation.admission.continuation_status(context, captured.instruction,
-                            captured.at, settings=settings, event_id=captured.event_id,
-                            conservative_without_laya=conservative_no_laya)
-                    except Exception as error:
-                        raise TaskError("group_continuation_unavailable",
-                                        "automatic group follow-up policy could not be verified") from error
                     group_bundle_kw = (
                         {"turn_intent_bundle": existing_event_bundle}
                         if existing_event_bundle is not None else {}
                     )
-                    reason = participation.admission.candidate(context, text=captured.text,
-                        instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
-                        persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
-                        continuation=continuation, merged_event_ids=merged_event_ids,
-                        conservative_without_laya=conservative_no_laya,
-                        **group_bundle_kw, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings
                     wakeup = group_wakeup_settings(settings)
                     semantic_review = None
-                    question = None
-                    interjection_runtime = (
-                        participation.interjection_runtime_policy(
-                            context, values=values, settings=settings, at=captured.at,
+
+                    def _evaluate_group_admission_sync():
+                        laya_active = bool(
+                            (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
+                            or group_admission_pre_gate_active(self.application, context)
                         )
-                        if hasattr(participation, "interjection_runtime_policy")
-                        else {}
+                        cons_no_laya = not laya_active
+                        try:
+                            cont = participation.admission.continuation_status(
+                                context, captured.instruction, captured.at, settings=settings,
+                                event_id=captured.event_id, conservative_without_laya=cons_no_laya,
+                            )
+                        except Exception as error:
+                            raise TaskError(
+                                "group_continuation_unavailable",
+                                "automatic group follow-up policy could not be verified",
+                            ) from error
+                        cand_reason = participation.admission.candidate(
+                            context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                            settings=settings, participation=values,
+                            persona_name=projection.persona_id if projection is not None else "",
+                            event_id=captured.event_id, continuation=cont,
+                            merged_event_ids=merged_event_ids,
+                            conservative_without_laya=cons_no_laya,
+                            **group_bundle_kw, **facts,
+                        )
+                        interj_rt = (
+                            participation.interjection_runtime_policy(
+                                context, values=values, settings=settings, at=captured.at,
+                            )
+                            if hasattr(participation, "interjection_runtime_policy")
+                            else {}
+                        )
+                        q_ref = None
+                        if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
+                                and cand_reason in ("", "question") and not cont["limit_reached"]
+                                and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))
+                                and wakeup["group_wakeup_question_enabled"]):
+                            q_ref = participation.admission.question_reference(
+                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
+                                **group_bundle_kw,
+                            )
+                        return cont, cand_reason, interj_rt, q_ref, cons_no_laya
+
+                    continuation, reason, interjection_runtime, question, conservative_no_laya = await run_sqlite_work_shielded(
+                        _evaluate_group_admission_sync,
                     )
                     if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
                             and reason in ("", "question") and not continuation["limit_reached"]
                             and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))):
                         threshold = wakeup["group_wakeup_question_threshold"]
-                        if wakeup["group_wakeup_question_enabled"]:
-                            question = participation.admission.question_reference(
-                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
-                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
-                                **group_bundle_kw)
                         score = question["score"] if question else 0
                         near_threshold = (max(1, threshold - 20) <= score
                                           and (score <= threshold or (question or {}).get("source") == "structure"))
@@ -2402,53 +2423,69 @@ class MultiHostSession:
                     courtesy_turn.unsolicited = reason in {"question", "interest", "natural_view", "interjection"}
                     if reason and hold_reason(event):
                         return Outcome.success({"admitted": False, "reason": hold_reason(event)})
-                    closeout = participation.high_intensity_state(
-                        context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
                     addressed = facts["mentioned"] or facts["native_wakeup"] or reason in group_high_intensity.BYPASS_REASONS
-                    if reason and not addressed:
-                        air_decision = participation.evaluate_air_guard(
-                            context,
-                            captured.instruction,
-                            at=captured.at,
-                            settings=settings,
-                            reason=reason,
-                            addressed=addressed,
-                            event_id=captured.event_id,
-                            closeout=closeout,
+
+                    def _evaluate_group_guards_sync():
+                        local_reason = reason
+                        closeout_state = participation.high_intensity_state(
+                            context, captured.instruction, at=captured.at, settings=settings,
                         )
-                        if not air_decision.allowed:
-                            logger.info(
-                                "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
-                                reason, air_decision.reason, air_decision.debt_turns,
-                                air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                        if local_reason and not addressed:
+                            air_dec = participation.evaluate_air_guard(
+                                context,
+                                captured.instruction,
+                                at=captured.at,
+                                settings=settings,
+                                reason=local_reason,
+                                addressed=addressed,
+                                event_id=captured.event_id,
+                                closeout=closeout_state,
                             )
-                            reason = ""
-                    if reason:
-                        gate_air = participation.air_settings(settings)
-                        # Issue #836: an explicit mention or host wakeup is the
-                        # member addressing the bot directly; the air-guard
-                        # budget exists to damp autonomous chatter, so never let
-                        # its window cap or budget silently drop these.
-                        if gate_air["group_high_intensity_enabled"] and not addressed:
-                            from companion_v2.conversation import group_topic_gate
-                            reply_ids = facts.get("reply_ids") or ()
-                            reply_to_id = str(reply_ids[0]) if reply_ids else ""
-                            allowed, gate = group_topic_gate.decide(
-                                self.runtime, context, event_id=captured.event_id, reason=reason,
-                                text=captured.text, at=captured.at, enabled=True,
-                                window_seconds=gate_air["group_air_guard_window_seconds"],
-                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
-                                reply_to_id=reply_to_id,
-                                commit=False)
-                            if not allowed:
-                                logger.info(
-                                    "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "
-                                    "score=%s pending=%s replies=%s",
-                                    reason, gate.get("decision"), gate.get("score"),
-                                    gate.get("pending"), gate.get("replies"))
-                                reason = ""
+                            if not air_dec.allowed:
+                                return closeout_state, "", ("air", local_reason, air_dec), None
+                        if local_reason:
+                            gate_air = participation.air_settings(settings)
+                            # Issue #836: an explicit mention or host wakeup is the
+                            # member addressing the bot directly; the air-guard
+                            # budget exists to damp autonomous chatter, so never let
+                            # its window cap or budget silently drop these.
+                            if gate_air["group_high_intensity_enabled"] and not addressed:
+                                from companion_v2.conversation import group_topic_gate
+                                reply_ids = facts.get("reply_ids") or ()
+                                reply_to_id = str(reply_ids[0]) if reply_ids else ""
+                                allowed_g, gate_info = group_topic_gate.decide(
+                                    self.runtime, context, event_id=captured.event_id, reason=local_reason,
+                                    text=captured.text, at=captured.at, enabled=True,
+                                    window_seconds=gate_air["group_air_guard_window_seconds"],
+                                    max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
+                                    reply_to_id=reply_to_id,
+                                    commit=False,
+                                )
+                                if not allowed_g:
+                                    return closeout_state, "", None, (local_reason, gate_info)
+                        return closeout_state, local_reason, None, None
+
+                    closeout, next_reason, air_skip_log, topic_skip_log = await run_sqlite_work_shielded(
+                        _evaluate_group_guards_sync,
+                    )
+                    if air_skip_log is not None:
+                        _, skipped_reason, air_decision = air_skip_log
+                        logger.info(
+                            "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
+                            skipped_reason, air_decision.reason, air_decision.debt_turns,
+                            air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                        )
+                    if topic_skip_log is not None:
+                        skipped_reason, gate = topic_skip_log
+                        logger.info(
+                            "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "
+                            "score=%s pending=%s replies=%s",
+                            skipped_reason, gate.get("decision"), gate.get("score"),
+                            gate.get("pending"), gate.get("replies"),
+                        )
+                    reason = next_reason
                     repeat_runtime = getattr(self, "group_repeat_runtime", None)
                     if (
                         repeat_runtime is not None

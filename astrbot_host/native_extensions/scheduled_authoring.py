@@ -386,12 +386,11 @@ class ScheduledAuthoring:
         )
 
     async def run(self, life, window):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         await life.preflight()
         context = life.context
         at = self.app.now()
         key = self.key(context, window)
-        if not self.ready(context, window):
-            return None
 
         def validate():
             life.authorize()
@@ -407,10 +406,17 @@ class ScheduledAuthoring:
                 raise TaskError("life_sleeping", "the role is sleeping")
             return require_window(self.app.calendar, context, window, self.app.now())
 
-        validate()
-        port = self.admit(context, "list")
+        def _ready_validate_admit_sync():
+            if not self.ready(context, window):
+                return None
+            validate()
+            return self.admit(context, "list")
+
+        port = await run_sqlite_work_shielded(_ready_validate_admit_sync)
+        if port is None:
+            return None
         path = port.service.repository.path
-        works = await asyncio.to_thread(catalogue, path, self.consumer.access, context)
+        works = await run_sqlite_work_shielded(catalogue, path, self.consumer.access, context)
         current = [item for item in works if item["needs_writing"]]
         title = window["title"]
         intended = [
@@ -463,7 +469,9 @@ class ScheduledAuthoring:
                         "content_candidate_conflict",
                         "the latest candidate needs manual review",
                     )
-        authoring_settings = effective_settings(self.runtime, context)
+        authoring_settings = await run_sqlite_work_shielded(
+            effective_settings, self.runtime, context
+        )
         direction = normalize_direction_prompt(authoring_settings.direction_prompt)
         brief_lines = [
             "按当前角色的日程进行一次私人创作。写具体的作品正文。",
@@ -507,26 +515,32 @@ class ScheduledAuthoring:
         # The durable claim precedes any model call. A restart may leave a missed
         # slot, but it cannot write the same calendar occurrence twice; bounded
         # retries only reopen explicitly retryable transient failures.
-        with self.runtime.transaction() as connection:
-            existing = connection.execute(
-                "SELECT value FROM runtime_metadata WHERE key=?",
-                (key,),
-            ).fetchone()
-            if existing is None:
-                attempts = 1
-                connection.execute(
-                    "INSERT INTO runtime_metadata(key,value) VALUES (?,?)",
-                    (key, encode({"state": "running", "at": stamp(at), "attempts": attempts})),
-                )
-            else:
+        def _claim_slot_sync():
+            with self.runtime.transaction() as connection:
+                existing = connection.execute(
+                    "SELECT value FROM runtime_metadata WHERE key=?",
+                    (key,),
+                ).fetchone()
+                if existing is None:
+                    claimed_attempts = 1
+                    connection.execute(
+                        "INSERT INTO runtime_metadata(key,value) VALUES (?,?)",
+                        (key, encode({"state": "running", "at": stamp(at), "attempts": claimed_attempts})),
+                    )
+                    return claimed_attempts
                 meta = self._parse_metadata(existing["value"])
                 if not self._can_retry_metadata(meta, at):
                     return None
-                attempts = int(meta.get("attempts") or 1) + 1
+                claimed_attempts = int(meta.get("attempts") or 1) + 1
                 connection.execute(
                     "UPDATE runtime_metadata SET value=? WHERE key=?",
-                    (encode({"state": "running", "at": stamp(at), "attempts": attempts}), key),
+                    (encode({"state": "running", "at": stamp(at), "attempts": claimed_attempts}), key),
                 )
+                return claimed_attempts
+
+        attempts = await run_sqlite_work_shielded(_claim_slot_sync)
+        if attempts is None:
+            return None
         try:
             version = (
                 (
@@ -554,82 +568,88 @@ class ScheduledAuthoring:
                 work_type=work["work_type"] if work else "",
             )
             await life.preflight()
-            record = validate()
-            if record["revision"] != window["revision"]:
-                raise TaskError(
-                    "life_schedule_changed",
-                    "the original plan changed while the model was writing",
-                )
-            if work:
-                latest = next(
-                    (
-                        item
-                        for item in catalogue(path, self.consumer.access, context)
-                        if item["work_id"] == work["work_id"]
-                    ),
-                    None,
-                )
-                if latest is None or (
-                    latest["head_version"],
-                    latest["candidate_version"],
-                ) != (work["head_version"], work["candidate_version"]):
+            def _persist_draft_sync():
+                record = validate()
+                if record["revision"] != window["revision"]:
                     raise TaskError(
-                        "content_candidate_conflict",
-                        "another revision arrived during writing",
+                        "life_schedule_changed",
+                        "the original plan changed while the model was writing",
                     )
-            finished = output.finished
-            if work and type(work["target_chars"]) is int:
-                finished = (
-                    finished
-                    and sum(len(c.text) for c in chapters) + len(output.body)
-                    >= work["target_chars"]
-                )
-            parameters = {
-                "window": window["id"],
-                "sequence": window["sequence"],
-                "finished": finished,
-                "scheduled_serial": not finished,
-            }
-            source_docs = []
-            for item in record["sources"]:
-                reference = self.consumer.access.reference(item, context)
-                source_docs.append(JsonObject.capture(document(reference)))
-            if work and base is not head:
-                for item in base["sources"]:
-                    source_docs.append(JsonObject.capture(item))
-            if work:
-                arguments = {
-                    "work_id": work["work_id"],
-                    "base_revision": work["revision"],
-                    "base_version": work["head_version"],
-                    "chapters": chapters
-                    + (
-                        Chapter(
-                            "continuation-" + digest(key)[:24], output.body, "续写"
+                if work:
+                    latest = next(
+                        (
+                            item
+                            for item in catalogue(path, self.consumer.access, context)
+                            if item["work_id"] == work["work_id"]
                         ),
-                    ),
+                        None,
+                    )
+                    if latest is None or (
+                        latest["head_version"],
+                        latest["candidate_version"],
+                    ) != (work["head_version"], work["candidate_version"]):
+                        raise TaskError(
+                            "content_candidate_conflict",
+                            "another revision arrived during writing",
+                        )
+                finished = output.finished
+                if work and type(work["target_chars"]) is int:
+                    finished = (
+                        finished
+                        and sum(len(c.text) for c in chapters) + len(output.body)
+                        >= work["target_chars"]
+                    )
+                parameters = {
+                    "window": window["id"],
+                    "sequence": window["sequence"],
+                    "finished": finished,
+                    "scheduled_serial": not finished,
                 }
-            else:
-                title = output.title[:200]
-                arguments = {
-                    "title": title,
-                    "work_type": output.work_type[:80],
-                    "chapters": (Chapter("chapter-1", output.body, title),),
-                }
-            receipt = self.operation(
-                context,
-                action,
-                key,
-                parameters,
-                validate_write,
-                sources=tuple(source_docs),
-                **arguments,
+                source_docs = []
+                for item in record["sources"]:
+                    reference = self.consumer.access.reference(item, context)
+                    source_docs.append(JsonObject.capture(document(reference)))
+                if work and base is not head:
+                    for item in base["sources"]:
+                        source_docs.append(JsonObject.capture(item))
+                if work:
+                    arguments = {
+                        "work_id": work["work_id"],
+                        "base_revision": work["revision"],
+                        "base_version": work["head_version"],
+                        "chapters": chapters
+                        + (
+                            Chapter(
+                                "continuation-" + digest(key)[:24], output.body, "续写"
+                            ),
+                        ),
+                    }
+                else:
+                    title = output.title[:200]
+                    arguments = {
+                        "title": title,
+                        "work_type": output.work_type[:80],
+                        "chapters": (Chapter("chapter-1", output.body, title),),
+                    }
+                receipt = self.operation(
+                    context,
+                    action,
+                    key,
+                    parameters,
+                    validate_write,
+                    sources=tuple(source_docs),
+                    **arguments,
+                )
+                written_chapters = arguments["chapters"]
+                basis_hash = content_digest(content_manuscript(written_chapters))
+                work_title = work["title"] if work else arguments["title"]
+                work_type = work["work_type"] if work else arguments["work_type"]
+                head_version = receipt.version_id if action == "create" else work["head_version"]
+                return receipt, basis_hash, work_title, work_type, head_version
+
+            receipt, basis_hash, work_title, work_type, head_version = await run_sqlite_work_shielded(
+                _persist_draft_sync
             )
-            written_chapters = arguments["chapters"]
-            basis_hash = content_digest(content_manuscript(written_chapters))
-            work_title = work["title"] if work else arguments["title"]
-            work_type = work["work_type"] if work else arguments["work_type"]
-            head_version = receipt.version_id if action == "create" else work["head_version"]
             cover_association = await self._maybe_attach_cover(
                 context,
                 work_id=receipt.work_id,
@@ -661,36 +681,39 @@ class ScheduledAuthoring:
                 "at": finished_at,
             }
             self._warn_blocked(context, "run", result["code"], window=window)
-        last_written_at = result["at"] if result["state"] == "written" else None
-        if last_written_at is None:
-            try:
-                previous_status = self.last_run_status(context)
-            except Exception:  # noqa: BLE001 - best-effort preservation of prior written timestamp
-                previous_status = None
-            if isinstance(previous_status, dict):
-                last_written_at = previous_status.get("last_written_at") or (
-                    previous_status.get("at") if previous_status.get("state") == "written" else None
+        def _finalize_slot_sync():
+            last_written_at = result["at"] if result["state"] == "written" else None
+            if last_written_at is None:
+                try:
+                    previous_status = self.last_run_status(context)
+                except Exception:  # noqa: BLE001 - best-effort preservation of prior written timestamp
+                    previous_status = None
+                if isinstance(previous_status, dict):
+                    last_written_at = previous_status.get("last_written_at") or (
+                        previous_status.get("at") if previous_status.get("state") == "written" else None
+                    )
+            summary = {
+                "state": result["state"],
+                "code": result.get("code"),
+                "work_id": result.get("work_id"),
+                "window_title": str(window.get("title") or "")[:120],
+                "attempts": attempts,
+                "retryable": result["state"] == "failed" and self.is_retryable_failure(result.get("code")) and attempts < self.MAX_SLOT_ATTEMPTS,
+                "at": result["at"],
+            }
+            if last_written_at:
+                summary["last_written_at"] = last_written_at
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    "UPDATE runtime_metadata SET value=? WHERE key=?", (encode(result), key)
                 )
-        summary = {
-            "state": result["state"],
-            "code": result.get("code"),
-            "work_id": result.get("work_id"),
-            "window_title": str(window.get("title") or "")[:120],
-            "attempts": attempts,
-            "retryable": result["state"] == "failed" and self.is_retryable_failure(result.get("code")) and attempts < self.MAX_SLOT_ATTEMPTS,
-            "at": result["at"],
-        }
-        if last_written_at:
-            summary["last_written_at"] = last_written_at
-        with self.runtime.transaction() as connection:
-            connection.execute(
-                "UPDATE runtime_metadata SET value=? WHERE key=?", (encode(result), key)
-            )
-            connection.execute(
-                "INSERT INTO runtime_metadata(key,value) VALUES (?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (self.status_key(context), encode(summary)),
-            )
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key,value) VALUES (?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (self.status_key(context), encode(summary)),
+                )
+
+        await run_sqlite_work_shielded(_finalize_slot_sync)
         if result["state"] == "failed":
             return Outcome.failed(
                 result["code"], "the calendar writing slot did not save a version"

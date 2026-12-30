@@ -257,38 +257,49 @@ class MemorySchedule:
             worker.add_done_callback(lambda done: self.notify())
 
     async def _run(self, row, now):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         context = TaskContext.restore(json.loads(row["context_json"]))
         try:
-            self.reflection.memory.writer.access.check(context, "memory.reflect")
-            if self._paused_for_delegation(context):
-                return {"state": "skipped", "code": "memory_reflection_paused_when_delegated"}
-            settings = json.loads(row["settings_json"])
-            batch_id = row["pending_batch"]
-            if batch_id is None:
-                prepared = require(self.reflection.prepare(context,
-                    request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=now,
-                    role_instruction=settings["role_instruction"], schedule_ref={"schedule_id": row["schedule_id"], "revision": row["revision"]}))
-                batch_id = prepared["batch_id"]
-                with self.runtime.transaction() as connection:
-                    connection.execute("UPDATE memory_schedules SET pending_batch = ? WHERE schedule_id = ? AND revision = ?",
-                                       (batch_id, row["schedule_id"], row["revision"]))
+            def _prepare_batch_sync():
+                self.reflection.memory.writer.access.check(context, "memory.reflect")
+                if self._paused_for_delegation(context):
+                    return None, {"state": "skipped", "code": "memory_reflection_paused_when_delegated"}
+                settings = json.loads(row["settings_json"])
+                bid = row["pending_batch"]
+                if bid is None:
+                    prepared = require(self.reflection.prepare(context,
+                        request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=now,
+                        role_instruction=settings["role_instruction"], schedule_ref={"schedule_id": row["schedule_id"], "revision": row["revision"]}))
+                    bid = prepared["batch_id"]
+                    with self.runtime.transaction() as connection:
+                        connection.execute("UPDATE memory_schedules SET pending_batch = ? WHERE schedule_id = ? AND revision = ?",
+                                           (bid, row["schedule_id"], row["revision"]))
+                return bid, None
+
+            batch_id, early_result = await run_sqlite_work_shielded(_prepare_batch_sync)
+            if early_result is not None:
+                return early_result
             outcome = await self.reflection.run(context, batch_id)
             if not outcome.is_success:
                 code = outcome.failure.code
-                if code in RETRYABLE:
-                    with self.runtime.transaction() as connection:
-                        connection.execute("""UPDATE memory_schedules SET next_at = ?
-                            WHERE schedule_id = ? AND revision = ? AND pending_batch = ? AND enabled = 1""",
-                            (stamp(now + timedelta(seconds=5)), row["schedule_id"], row["revision"], batch_id))
-                else:
-                    # Unresolved batches keep their reservations. Let a new
-                    # batch work through any independent sources in the window.
-                    result = require(self.reflection.status(context, batch_id))
-                    if result["state"] in ("running", "failed", "partial"):
-                        self._detach_failed_window(row, batch_id, now)
+
+                def _handle_failure_sync():
+                    if code in RETRYABLE:
+                        with self.runtime.transaction() as connection:
+                            connection.execute("""UPDATE memory_schedules SET next_at = ?
+                                WHERE schedule_id = ? AND revision = ? AND pending_batch = ? AND enabled = 1""",
+                                (stamp(now + timedelta(seconds=5)), row["schedule_id"], row["revision"], batch_id))
+                    else:
+                        # Unresolved batches keep their reservations. Let a new
+                        # batch work through any independent sources in the window.
+                        result = require(self.reflection.status(context, batch_id))
+                        if result["state"] in ("running", "failed", "partial"):
+                            self._detach_failed_window(row, batch_id, now)
+
+                await run_sqlite_work_shielded(_handle_failure_sync)
                 return {"state": "blocked", "code": code, "batch_id": batch_id}
             result = outcome.unwrap()
-            self._settle(row, batch_id, result, now)
+            await run_sqlite_work_shielded(self._settle, row, batch_id, result, now)
             return result
         except TaskError as error:
             return {"state": "blocked", "code": error.code}
