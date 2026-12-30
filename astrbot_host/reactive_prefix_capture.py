@@ -42,9 +42,17 @@ _EPHEMERAL_CONTEXT_BLOCK_RE = re.compile(
 def _is_temp_item(item: Any) -> bool:
     """True when an AstrBot message or content part is marked temporary/ephemeral."""
     if isinstance(item, Mapping):
-        return bool(item.get("_no_save") or item.get("_temp") or item.get("is_temp"))
+        return bool(
+            item.get("_no_save")
+            or item.get("_is_begin_dialog")
+            or item.get("_synthetic_source") == "begin_dialogs"
+            or item.get("_temp")
+            or item.get("is_temp")
+        )
     return bool(
         getattr(item, "_no_save", False)
+        or getattr(item, "_is_begin_dialog", False)
+        or getattr(item, "_synthetic_source", None) == "begin_dialogs"
         or getattr(item, "_temp", False)
         or getattr(item, "is_temp", False)
     )
@@ -151,9 +159,22 @@ def _extract_history_turns(
     contexts = getattr(req, "contexts", None)
     if not contexts or not isinstance(contexts, (list, tuple)):
         return ()
+    from companion_v2.conversation.begin_dialogs_isolation import (
+        is_begin_dialogs_boundary_message,
+        strip_synthetic_begin_dialogs,
+    )
+
+    filtered_contexts = strip_synthetic_begin_dialogs(
+        contexts,
+        known_examples=begin_dialogs,
+    )
     extracted: list[tuple[str, str]] = []
-    for msg in contexts:
-        if _is_temp_item(msg):
+    prev_msg: Any = None
+    for msg in filtered_contexts:
+        is_temp = _is_temp_item(msg)
+        is_boundary = is_begin_dialogs_boundary_message(msg, prev_message=prev_msg)
+        prev_msg = msg
+        if is_temp or is_boundary:
             continue
         role = _message_role(msg)
         if role not in ("user", "assistant"):
@@ -342,6 +363,23 @@ def capture_foreground_reactive_prefix(
                 resolved_provider_id = _provider_id_from_object(sync_resolver(umo=umo))
             except Exception:
                 resolved_provider_id = ""
+    if prompt_cache_key and resolved_provider_id:
+        ctx_obj = prepared.get("context")
+        role_ref = getattr(getattr(ctx_obj, "role_binding", None), "role", None)
+        role_subj = str(
+            getattr(role_ref, "subject_id", None)
+            or getattr(role_ref, "role_id", None)
+            or prepared.get("role_id")
+            or ""
+        ).strip()
+        if role_subj:
+            from companion_v2.role_work.background_prefix import record_foreground_sticky_cache_key
+            record_foreground_sticky_cache_key(
+                role_subj,
+                resolved_provider_id,
+                prompt_cache_key,
+                is_explicit=prompt_cache_key_explicit,
+            )
     return {
         "system_prompt": system_prompt,
         "role_instruction": role_instruction,

@@ -198,6 +198,27 @@ class MultiHostSettings:
             data["common"]["forward_intake"].pop("parse_nested")
         if not self.common.budget_soft.enabled:
             data["common"].pop("budget_soft")  # A disabled daily soft ceiling is not an identity pin.
+        compaction_dict = data["common"].get("compaction")
+        if isinstance(compaction_dict, dict):
+            tr_dict = compaction_dict.get("tool_result")
+            if isinstance(tr_dict, dict):
+                # Late-added epoch fields: preserve installation fingerprints for
+                # existing configs with disabled tool condensation or default thresholds.
+                from companion_v2.conversation.wire_epoch_compaction import (
+                    DEFAULT_TOOL_EPOCH_MIN_CHARS,
+                    DEFAULT_TOOL_EPOCH_MIN_ITEMS,
+                )
+                if not tr_dict.get("enabled"):
+                    tr_dict.pop("epoch_batch_min_chars", None)
+                    tr_dict.pop("epoch_batch_min_items", None)
+                else:
+                    th_chars = tr_dict.get("threshold_chars", 2000)
+                    default_chars = DEFAULT_TOOL_EPOCH_MIN_CHARS if (isinstance(th_chars, int) and th_chars >= 2000) else 0
+                    default_items = DEFAULT_TOOL_EPOCH_MIN_ITEMS if (isinstance(th_chars, int) and th_chars >= 2000) else 0
+                    if tr_dict.get("epoch_batch_min_chars") in (default_chars, DEFAULT_TOOL_EPOCH_MIN_CHARS):
+                        tr_dict.pop("epoch_batch_min_chars", None)
+                    if tr_dict.get("epoch_batch_min_items") in (default_items, DEFAULT_TOOL_EPOCH_MIN_ITEMS):
+                        tr_dict.pop("epoch_batch_min_items", None)
         data["common"].pop("voice_reply_enabled")  # Delivery presentation can change without re-pinning identity.
         data["common"].pop("voice_reply_policy")
         data["common"].pop("voice_singsing_enabled")

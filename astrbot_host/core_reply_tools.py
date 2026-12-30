@@ -2889,8 +2889,34 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
         if "qzone" in prompt_families:
-            from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
-            if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
+            from companion_v2.qzone.topic_prompt import (
+                CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE,
+                DEFERRED_CONVERSATION_GUIDANCE as QZONE_DEFERRED_GUIDANCE,
+            )
+            _mounted_for_qzone = getattr(getattr(req, "func_tool", None), "tools", ())
+            _deferred_mode = (
+                _field(session.prepared, "tool_schema_mode", None) == "deferred_tool_search"
+                or getattr(req, "tool_schema_mode", None) == "deferred_tool_search"
+                or any(getattr(tool, "name", "") == "astrbot_tool_search" for tool in _mounted_for_qzone)
+            )
+            if not _deferred_mode:
+                _ctx_cfg_fn = getattr(getattr(session, "native_context", None), "get_config", None)
+                if callable(_ctx_cfg_fn):
+                    try:
+                        _umo = getattr(event, "unified_msg_origin", None)
+                        _host_cfg = _ctx_cfg_fn(_umo) if _umo else _ctx_cfg_fn()
+                        _ps = _host_cfg.get("provider_settings") if isinstance(_host_cfg, Mapping) else None
+                        if isinstance(_ps, Mapping) and _ps.get("tool_schema_mode") == "deferred_tool_search":
+                            _deferred_mode = True
+                    except Exception:
+                        pass
+            if _deferred_mode:
+                if (
+                    QZONE_DEFERRED_GUIDANCE not in req.system_prompt
+                    and QZONE_CONVERSATION_GUIDANCE not in req.system_prompt
+                ):
+                    req.system_prompt += "\n\n" + QZONE_DEFERRED_GUIDANCE
+            elif QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))

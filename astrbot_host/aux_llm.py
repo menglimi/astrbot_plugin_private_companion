@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import inspect
+import threading
 import time
 from typing import Any
 
@@ -76,6 +77,54 @@ def configured_thinking_output_cap(*, controller: Any = None, config: Any = None
     )
 
 
+# Per-(provider_id, model_id) downgrade map for reasoning_effort compatibility:
+#   "low" -> provider rejected "minimal", try "low" next
+#   None  -> provider rejected "low" / reasoning_effort entirely, omit kwarg
+_REASONING_EFFORT_DOWNGRADE_CACHE: dict[tuple[str, str], str | None] = {}
+# Backwards-compatible alias cleared by tests.
+_UNSUPPORTED_MINIMAL_EFFORT_KEYS = _REASONING_EFFORT_DOWNGRADE_CACHE
+_EFFORT_FALLBACK_LOCK = threading.Lock()
+
+
+def _provider_model_key(provider: Any, model_name: str = "") -> tuple[str, str]:
+    prov_cfg = getattr(provider, "provider_config", None)
+    pid = str(prov_cfg.get("id", "") if isinstance(prov_cfg, Mapping) else "").strip()
+    mid = str(
+        model_name
+        or (provider.get_model() if callable(getattr(provider, "get_model", None)) else "")
+        or (prov_cfg.get("model", "") if isinstance(prov_cfg, Mapping) else "")
+        or ""
+    ).strip()
+    return pid, mid
+
+
+def _is_reasoning_effort_rejected_error(error: BaseException) -> bool:
+    status = getattr(error, "status_code", None) or getattr(error, "status", None)
+    msg = str(error or "").lower()
+    has_effort_term = any(
+        tok in msg for tok in ("reasoning_effort", "reasoning effort", "reasoning", "effort", "thinking", "minimal")
+    )
+    if not has_effort_term:
+        return False
+    if status in (400, 422):
+        return True
+    return any(
+        tok in msg
+        for tok in (
+            "400",
+            "422",
+            "invalid",
+            "unsupported",
+            "not supported",
+            "unknown",
+            "allowed",
+            "unrecognized",
+            "literal_error",
+            "enum",
+        )
+    )
+
+
 async def safe_aux_text_chat(
     provider: Any,
     *,
@@ -110,9 +159,21 @@ async def safe_aux_text_chat(
     )
     merged_kwargs = dict(kwargs)
     injected_effort = False
+    pm_key = _provider_model_key(provider, model_name)
+    cacheable_pm_key = pm_key != ("", "")
     if "reasoning_effort" in effort_kwargs and "reasoning_effort" not in merged_kwargs:
-        merged_kwargs["reasoning_effort"] = effort_kwargs["reasoning_effort"]
-        injected_effort = True
+        eff_val: str | None = effort_kwargs["reasoning_effort"]
+        if cacheable_pm_key:
+            with _EFFORT_FALLBACK_LOCK:
+                if pm_key in _REASONING_EFFORT_DOWNGRADE_CACHE:
+                    cached_target = _REASONING_EFFORT_DOWNGRADE_CACHE[pm_key]
+                    if cached_target is None:
+                        eff_val = None
+                    elif eff_val == "minimal":
+                        eff_val = cached_target
+        if eff_val is not None:
+            merged_kwargs["reasoning_effort"] = eff_val
+            injected_effort = True
     started = time.monotonic()
     try:
         resp = await _core_safe_aux_text_chat(
@@ -123,9 +184,19 @@ async def safe_aux_text_chat(
             thinking_output_cap=resolved_cap,
             **merged_kwargs,
         )
-    except TypeError as error:
-        if injected_effort and "reasoning_effort" in str(error):
-            merged_kwargs.pop("reasoning_effort", None)
+    except Exception as error:
+        is_kwarg_type_error = isinstance(error, TypeError) and "reasoning_effort" in str(error)
+        if injected_effort and (is_kwarg_type_error or _is_reasoning_effort_rejected_error(error)):
+            failed_effort = merged_kwargs.pop("reasoning_effort", None)
+            if cacheable_pm_key:
+                with _EFFORT_FALLBACK_LOCK:
+                    if len(_REASONING_EFFORT_DOWNGRADE_CACHE) < 256 or pm_key in _REASONING_EFFORT_DOWNGRADE_CACHE:
+                        if is_kwarg_type_error:
+                            _REASONING_EFFORT_DOWNGRADE_CACHE[pm_key] = None
+                        elif failed_effort == "minimal" and pm_key not in _REASONING_EFFORT_DOWNGRADE_CACHE:
+                            _REASONING_EFFORT_DOWNGRADE_CACHE[pm_key] = "low"
+                        else:
+                            _REASONING_EFFORT_DOWNGRADE_CACHE[pm_key] = None
             resp = await _core_safe_aux_text_chat(
                 provider,
                 max_tokens=max_tokens,

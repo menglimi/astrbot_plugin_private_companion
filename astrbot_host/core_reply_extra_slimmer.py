@@ -416,8 +416,17 @@ def render_group_network_daily_anchor(
     group_id: str,
     max_members: int = 8,
     max_edges: int = 6,
+    max_total_chars: int = 1600,
+    external_group_people_active: bool = False,
 ) -> tuple[str, frozenset[tuple[str, str]]]:
-    """Render a speaker-invariant daily Layer-2 group relationship baseline and return pinned edge pairs."""
+    """Render a speaker-invariant, ID-sorted daily Layer-2 group relationship baseline.
+
+    Members are deterministically sorted by ``native_account_id`` and edges by
+    canonical ``(min(a, b), max(a, b))`` so process restarts never reorder rows
+    and invalidate KV-Cache prefixes. When ``external_group_people_active`` is
+    True (e.g. ``memory_companion`` already owns ``<group_regulars>``), omits
+    duplicated acquaintance prose to prevent cross-plugin static bloat.
+    """
     if not document:
         return "", frozenset()
     try:
@@ -427,29 +436,42 @@ def render_group_network_daily_anchor(
         return "", frozenset()
     members = projected.get("members") if isinstance(projected, Mapping) else ()
     edges = projected.get("edges") if isinstance(projected, Mapping) else ()
+    selected_members = [
+        item for item in (members or ())
+        if isinstance(item, Mapping) and str(item.get("native_account_id") or "").strip()
+    ]
+    # Select the top-N most active regulars first (so low-UID lurkers never crowd
+    # out core active members), then sort the chosen subset stably by account ID.
+    def _member_activity_rank(item: Mapping[str, Any]) -> tuple[int, int, str]:
+        obs = item.get("group_observation")
+        obs_map = obs if isinstance(obs, Mapping) else {}
+        msg_count = int(item.get("message_count") or obs_map.get("message_count") or 0)
+        act_days = int(item.get("active_days") or obs_map.get("active_days") or 0)
+        return (-msg_count, -act_days, str(item.get("native_account_id") or "").strip())
+
+    selected_members.sort(key=_member_activity_rank)
+    selected_members = selected_members[:max_members]
+    selected_members.sort(key=lambda item: str(item.get("native_account_id") or "").strip())
+
     member_map: dict[str, str] = {}
     member_bits: list[str] = []
-    for item in (members or ())[:max_members]:
-        if not isinstance(item, Mapping):
-            continue
+    for item in selected_members:
         uid = str(item.get("native_account_id") or "").strip()
-        if not uid:
-            continue
         name = _compact_prose_snippet(item.get("display_name") or item.get("address_name"), max_chars=24)
         member_map[uid] = name
-        acq = _format_acquaintance_snippet(
+        acq = "" if external_group_people_active else _format_acquaintance_snippet(
             item.get("acquaintance"),
             group_observation=item.get("group_observation"),
             fallback=item.get("summary"),
             display_name=name,
-            max_chars=28,
+            max_chars=24,
         )
         collision = "同名留意ID" if item.get("name_collision") else ""
         detail = "·".join(filter(None, (name, acq, collision)))
         member_bits.append(f"{uid}({detail})" if detail else uid)
-    edge_bits: list[str] = []
-    pinned_pairs: set[tuple[str, str]] = set()
-    for edge in (edges or ())[:max_edges]:
+
+    selected_edges: list[tuple[tuple[str, str], Mapping[str, Any]]] = []
+    for edge in (edges or ()):
         if not isinstance(edge, Mapping):
             continue
         a = str(edge.get("a") or "").strip()
@@ -457,19 +479,87 @@ def render_group_network_daily_anchor(
         if not a or not b:
             continue
         pair = (a, b) if a <= b else (b, a)
-        pinned_pairs.add(pair)
+        selected_edges.append((pair, edge))
+    selected_edges.sort(key=lambda item: (-int(item[1].get("count") or 0), item[0]))
+    selected_edges = selected_edges[:max_edges]
+    selected_edges.sort(key=lambda item: item[0])
+
+    edge_entries: list[tuple[tuple[str, str], str]] = []
+    for pair, edge in selected_edges:
+        a, b = pair
         a_lbl = f"{member_map[a]}({a})" if member_map.get(a) else a
         b_lbl = f"{member_map[b]}({b})" if member_map.get(b) else b
         rel = _compact_prose_snippet(edge.get("relation") or edge.get("label") or edge.get("kind"), max_chars=20)
-        edge_bits.append(f"{a_lbl}↔{b_lbl}" + (f":{rel}" if rel else ""))
+        edge_entries.append((pair, f"{a_lbl}↔{b_lbl}" + (f":{rel}" if rel else "")))
+
+    header = "\n\n【今日群成员关系基座】\n"
     lines: list[str] = []
+    pinned_pairs: set[tuple[str, str]] = set()
+    budget = max(80, int(max_total_chars))
+    body_budget = max(48, budget - len(header))
     if member_bits:
-        lines.append("熟面孔：" + "；".join(member_bits))
-    if edge_bits:
-        lines.append("常互动：" + "；".join(edge_bits))
+        kept_members: list[str] = []
+        used = len("熟面孔：")
+        for bit in member_bits:
+            sep = 1 if kept_members else 0
+            if kept_members and used + sep + len(bit) > int(body_budget * 0.65):
+                break
+            kept_members.append(bit)
+            used += sep + len(bit)
+        if kept_members:
+            lines.append("熟面孔：" + "；".join(kept_members))
+    if edge_entries:
+        kept_edges: list[str] = []
+        used = sum(len(line) + 1 for line in lines) + len("常互动：")
+        for pair, bit in edge_entries:
+            sep = 1 if kept_edges else 0
+            if kept_edges and used + sep + len(bit) > body_budget:
+                break
+            kept_edges.append(bit)
+            pinned_pairs.add(pair)
+            used += sep + len(bit)
+        if kept_edges:
+            lines.append("常互动：" + "；".join(kept_edges))
     if not lines:
         return "", frozenset()
-    return "\n\n【今日群成员关系基座】\n" + "\n".join(lines), frozenset(pinned_pairs)
+    return header + "\n".join(lines), frozenset(pinned_pairs)
+
+
+_GROWTH_SHELL_DROP_KEYS = frozenset({
+    "schema", "version", "source_refs", "sources", "revision", "updated_at",
+    "created_at", "captured_at", "computed_at", "owner_key", "role_id",
+})
+
+
+def compact_growth_payload_for_pin(payload: Any) -> Any:
+    """Strip redundant JSON metadata shells and deterministically sort growth lists for daily pinning."""
+    cleaned = normalize_pinned_timestamps(strip_metadata_shells(payload))
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out = {}
+            for k in sorted(node.keys(), key=str):
+                if k in _GROWTH_SHELL_DROP_KEYS:
+                    continue
+                val = _walk(node[k])
+                if val in (None, "", [], {}):
+                    continue
+                out[k] = val
+            return out
+        if isinstance(node, list):
+            items = [_walk(item) for item in node]
+            items = [item for item in items if item not in (None, "", [], {})]
+            if items and all(isinstance(item, dict) for item in items):
+                items.sort(
+                    key=lambda item: (
+                        str(item.get("id") or item.get("skill_id") or item.get("goal_id") or item.get("name") or item.get("title") or ""),
+                        json.dumps(item, ensure_ascii=False, sort_keys=True),
+                    )
+                )
+            return items
+        return node
+
+    return _walk(cleaned)
 
 
 def slim_group_network_material(

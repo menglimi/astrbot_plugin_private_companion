@@ -1768,6 +1768,32 @@
         ],
         "default": "off"
       },
+      "tool_result_epoch_min_chars": {
+        "description": "工具结果检查点批量冻结字符阈值",
+        "hint": "仅在启用超长工具结果折叠时生效。未冻结的历史工具结果累计超过该字符数（默认 24000）或条目数阈值时，一次性向前推进检查点批量折叠，避免每轮原地改动破坏 KV 缓存前缀；填 0 表示每次立即可折叠。",
+        "type": "int",
+        "default": 24000,
+        "min": 0,
+        "max": 500000,
+        "search_aliases": [
+          "工具检查点字符阈值",
+          "KV批量冻结",
+          "tool_result_epoch_min_chars"
+        ]
+      },
+      "tool_result_epoch_min_items": {
+        "description": "工具结果检查点批量冻结条目阈值",
+        "hint": "仅在启用超长工具结果折叠时生效。未冻结的历史超长工具结果累计达到该条数（默认 6）时推进检查点批量折叠，保持检查点之间历史字节级稳定。",
+        "type": "int",
+        "default": 6,
+        "min": 0,
+        "max": 200,
+        "search_aliases": [
+          "工具检查点条数阈值",
+          "KV批量冻结条数",
+          "tool_result_epoch_min_items"
+        ]
+      },
       "post_reply_sticker_enabled": {
         "description": "启用群聊回复后零额外轮次表情补片",
         "hint": "默认关闭。开启后在群聊纯文本回复末尾复用本轮缓存向量与本地已嵌入表情库进行 <10ms 纯数值匹配，零额外模型往返、防连续复读，并自动尊重用户拒收与严肃语境。",
@@ -2050,6 +2076,26 @@
           "1024px",
           "640px",
           "layered_image_active_max_edge"
+        ]
+      },
+      "group_vision_thinking_effort": {
+        "description": "群图后台预看图思考档位",
+        "hint": "仅控制群聊后台静音图片/表情预看图通道的推理强度（绝不影响主聊天思考强度）。默认 minimal（极简思考），避免 30 字短图注继承主聊高思考白烧推理 Token；若模型代理不支持 minimal 会自动降级重试。",
+        "type": "string",
+        "options": [
+          "follow",
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "default": "minimal",
+        "search_aliases": [
+          "群图预看图思考",
+          "看图思考档位",
+          "后台识图思考",
+          "group_vision_thinking_effort"
         ]
       }
     }

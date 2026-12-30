@@ -1032,6 +1032,29 @@ def prepare_core_reply_outbound_message(
         except Exception:
             pass
         return "" if isinstance(message, str) else _derive(message, [])
+
+    # Universal outbound control-token floor: scrub any surviving internal
+    # split markers (e.g. ``<<PRIVATE_COMPANION_SPLIT>>``), voice wrappers, or
+    # skip controls right before host send, preserving Markdown code spans.
+    from .protocol_floor_guard import sanitize_message_with_protocol_floor
+    sanitized_msg, stripped_protocol_chars = sanitize_message_with_protocol_floor(
+        message,
+        allow_split=False,
+        allow_voice=False,
+        allow_reply_target=False,
+    )
+    if stripped_protocol_chars:
+        logger.info("[CompanionV2] 出站出口层净洗内部控制符 chars=%d", stripped_protocol_chars)
+        message = sanitized_msg
+        if isinstance(message, str):
+            if not message.strip():
+                return ""
+            chain = [Plain(message)]
+        else:
+            chain = getattr(message, "chain", None)
+            if not isinstance(chain, (list, tuple)) or not chain:
+                return _derive(message, [])
+        text = message if isinstance(message, str) else sent_core_text(message)
     route = None
     core = None
     try:

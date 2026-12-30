@@ -218,6 +218,30 @@ def parse_runtime_compaction_settings(
             minimum=120,
             maximum=8_000,
         )
+        from companion_v2.conversation.wire_epoch_compaction import (
+            DEFAULT_TOOL_EPOCH_MIN_CHARS,
+            DEFAULT_TOOL_EPOCH_MIN_ITEMS,
+        )
+        default_epoch_chars = (
+            DEFAULT_TOOL_EPOCH_MIN_CHARS
+            if (conservative_preset or raw_tool_min >= 2000)
+            else 0
+        )
+        default_epoch_items = (
+            DEFAULT_TOOL_EPOCH_MIN_ITEMS
+            if (conservative_preset or raw_tool_min >= 2000)
+            else 0
+        )
+        raw_epoch_chars = _integer(
+            raw_runtime.get("tool_result_epoch_min_chars", default_epoch_chars),
+            minimum=0,
+            maximum=500_000,
+        )
+        raw_epoch_items = _integer(
+            raw_runtime.get("tool_result_epoch_min_items", default_epoch_items),
+            minimum=0,
+            maximum=200,
+        )
         if conservative_preset:
             # Selecting ``conservative_lossless`` must actively enable lossless
             # compaction with the 3500/800 floor even when legacy AstrBot JSON
@@ -226,12 +250,16 @@ def parse_runtime_compaction_settings(
                 enabled=True,
                 threshold_chars=max(CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS, raw_tool_min),
                 max_condensed_chars=max(CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS, raw_tool_max),
+                epoch_batch_min_chars=raw_epoch_chars,
+                epoch_batch_min_items=raw_epoch_items,
             )
         else:
             tool_cfg = ToolCondenserConfig(
                 enabled=raw_tool_enabled,
                 threshold_chars=raw_tool_min,
                 max_condensed_chars=raw_tool_max,
+                epoch_batch_min_chars=raw_epoch_chars,
+                epoch_batch_min_items=raw_epoch_items,
             )
         return RuntimeCompactionSettings(history=history_cfg, tool_result=tool_cfg)
 
@@ -256,17 +284,41 @@ def parse_runtime_compaction_settings(
     safe_tool_enabled = _safe_bool("tool_result_compaction_enabled", default_tool_enabled)
     safe_tool_min = _safe_int("tool_result_compaction_min_chars", default_tool_min_chars, minimum=100, maximum=100_000)
     safe_tool_max = _safe_int("tool_result_compaction_max_chars", default_tool_max_chars, minimum=120, maximum=8_000)
+    from companion_v2.conversation.wire_epoch_compaction import (
+        DEFAULT_TOOL_EPOCH_MIN_CHARS,
+        DEFAULT_TOOL_EPOCH_MIN_ITEMS,
+    )
+    safe_default_epoch_chars = (
+        DEFAULT_TOOL_EPOCH_MIN_CHARS
+        if (conservative_preset or safe_tool_min >= 2000)
+        else 0
+    )
+    safe_default_epoch_items = (
+        DEFAULT_TOOL_EPOCH_MIN_ITEMS
+        if (conservative_preset or safe_tool_min >= 2000)
+        else 0
+    )
+    safe_epoch_chars = _safe_int(
+        "tool_result_epoch_min_chars", safe_default_epoch_chars, minimum=0, maximum=500_000,
+    )
+    safe_epoch_items = _safe_int(
+        "tool_result_epoch_min_items", safe_default_epoch_items, minimum=0, maximum=200,
+    )
     if conservative_preset:
         tool_result_cfg = ToolCondenserConfig(
             enabled=True,
             threshold_chars=max(CONSERVATIVE_LOSSLESS_THRESHOLD_CHARS, safe_tool_min),
             max_condensed_chars=max(CONSERVATIVE_LOSSLESS_MAX_CONDENSED_CHARS, safe_tool_max),
+            epoch_batch_min_chars=safe_epoch_chars,
+            epoch_batch_min_items=safe_epoch_items,
         )
     else:
         tool_result_cfg = ToolCondenserConfig(
             enabled=safe_tool_enabled,
             threshold_chars=safe_tool_min,
             max_condensed_chars=safe_tool_max,
+            epoch_batch_min_chars=safe_epoch_chars,
+            epoch_batch_min_items=safe_epoch_items,
         )
 
     raw_mode_safe = raw_runtime.get("kv_history_compaction_mode", DEFAULT_COMPACTION_MODE)

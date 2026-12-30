@@ -5202,7 +5202,8 @@ class ProactiveAbilityRegistry:
             if len(candidates) >= cap:
                 break
             if entry.extension_id and callable(self._authorize_fn):
-                allowed, _reason = self._authorize_fn(
+                allowed, _reason = await asyncio.to_thread(
+                    self._authorize_fn,
                     entry.extension_id,
                     capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
                     extension_token=entry.extension_token,

@@ -327,6 +327,15 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "segmentation.strip_trailing_bubble_comma": (
         "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
     ),
+    "runtime.tool_result_epoch_min_chars": (
+        "工具检查点字符阈值", "KV批量冻结", "tool_result_epoch_min_chars",
+    ),
+    "runtime.tool_result_epoch_min_items": (
+        "工具检查点条数阈值", "KV批量冻结条数", "tool_result_epoch_min_items",
+    ),
+    "media.group_vision_thinking_effort": (
+        "群图预看图思考", "看图思考档位", "后台识图思考", "group_vision_thinking_effort",
+    ),
     "poke.super_poke_trigger_mode": (
         "五连戳语义触发", "五连戳触发方式", "彩蛋触发模式", "laya_semantic", "super_poke_trigger_mode",
     ),
