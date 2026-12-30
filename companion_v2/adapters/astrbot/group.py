@@ -144,8 +144,34 @@ def _native_reply_is_resolved(part) -> bool:
     return isinstance(chain, (list, tuple)) and bool(chain)
 
 
-def _event_has_resolved_native_reply(event, reply_id=None) -> bool:
-    """True when the event's native ``Reply`` component already holds resolved quote content."""
+def _extract_native_reply_preview(part, *, max_chars: int = 80) -> str:
+    """Extract compact single-line preview text from a resolved native ``Reply`` component."""
+    for attr in ("message_str", "text"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            cleaned = " ".join(val.split()).strip()
+            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+    chain = getattr(part, "chain", None)
+    if isinstance(chain, (list, tuple)):
+        pieces = []
+        for item in chain:
+            if isinstance(item, Mapping):
+                kind = item.get("type")
+                data = item.get("data") if isinstance(item.get("data"), Mapping) else {}
+                if kind == "text" and isinstance(data.get("text"), str):
+                    pieces.append(data["text"])
+            else:
+                kind = getattr(getattr(item, "type", None), "value", getattr(item, "type", None))
+                if kind == "Plain" and isinstance(getattr(item, "text", None), str):
+                    pieces.append(item.text)
+        cleaned = " ".join("".join(pieces).split()).strip()
+        if cleaned:
+            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+    return ""
+
+
+def _find_resolved_native_reply(event, reply_id=None):
+    """Return the matching resolved native ``Reply`` component, or None."""
     target_id = str(reply_id).strip() if reply_id is not None and str(reply_id).strip() else ""
     native_parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
     for part in native_parts:
@@ -157,8 +183,73 @@ def _event_has_resolved_native_reply(event, reply_id=None) -> bool:
             if part_id is not None and str(part_id).strip() and str(part_id).strip() != target_id:
                 continue
         if _native_reply_is_resolved(part):
-            return True
-    return False
+            return part
+    return None
+
+
+def _event_has_resolved_native_reply(event, reply_id=None) -> bool:
+    """True when the event's native ``Reply`` component already holds resolved quote content."""
+    return _find_resolved_native_reply(event, reply_id) is not None
+
+
+def _format_resolved_native_reply_marker(part, *, account_id="", display_names=None) -> str:
+    """Render compact readable quote attribution for text-only group capture (no trailing space)."""
+    if part is None:
+        return ""
+    sender_id = str(getattr(part, "sender_id", "") or "").strip()
+    sender_name = ""
+    if sender_id and isinstance(display_names, Mapping):
+        raw_dn = display_names.get(sender_id)
+        if isinstance(raw_dn, str) and raw_dn.strip():
+            sender_name = " ".join(raw_dn.split()).strip()[:48]
+    if not sender_name:
+        for attr in ("sender_nickname", "sender_name"):
+            raw = getattr(part, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                sender_name = " ".join(raw.split()).strip()[:48]
+                break
+    if not sender_name and sender_id:
+        if account_id and sender_id == str(account_id):
+            sender_name = "机器人"
+        elif len(sender_id) >= 4:
+            sender_name = f"群友(*{sender_id[-4:]})"
+        else:
+            sender_name = sender_id
+    preview = _extract_native_reply_preview(part, max_chars=80)
+    if sender_name and preview:
+        return f"[引用 {sender_name}: {preview}]"
+    if sender_name:
+        return f"[引用 {sender_name}]"
+    if preview:
+        return f"[引用: {preview}]"
+    return ""
+
+
+def _inline_display_names_from_event(event) -> dict[str, str]:
+    """Extract inline nickname hints already present on the authenticated event components."""
+    names: dict[str, str] = {}
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is None:
+        return names
+    sender = getattr(msg_obj, "sender", None)
+    if sender is not None:
+        uid = str(getattr(sender, "user_id", "") or "").strip()
+        nick = str(getattr(sender, "card", "") or getattr(sender, "nickname", "") or "").strip()
+        if uid and nick and nick != uid:
+            names[uid] = " ".join(nick.split())[:48]
+    for part in getattr(msg_obj, "message", ()) or ():
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind == "At":
+            qq = str(getattr(part, "qq", "") or "").strip()
+            nm = str(getattr(part, "name", "") or "").strip().lstrip("@")
+            if qq and nm and nm != qq:
+                names[qq] = " ".join(nm.split())[:48]
+        elif kind == "Reply":
+            sid = str(getattr(part, "sender_id", "") or "").strip()
+            snm = str(getattr(part, "sender_nickname", "") or getattr(part, "sender_name", "") or "").strip()
+            if sid and snm and snm != sid:
+                names[sid] = " ".join(snm.split())[:48]
+    return names
 
 
 def group_event_route(event):
@@ -226,7 +317,15 @@ class NativeGroupBridge(NativePrivateBridge):
                 and self._connection(client, account.self_id) is connection)
 
     @staticmethod
-    def _text_only_parts(event, route, *, require_text=False, include_parsed_forwards=True):
+    def _text_only_parts(
+        event,
+        route,
+        *,
+        require_text=False,
+        include_parsed_forwards=True,
+        display_names=None,
+        include_resolved_reply_summary=False,
+    ):
         """Read the authenticated text skeleton without requiring attachments.
 
         AstrBot may hand the plugin a message whose quote/image/forward lookup
@@ -334,7 +433,14 @@ class NativeGroupBridge(NativePrivateBridge):
                     has_text |= bool(value.strip())
                 elif kind == "at":
                     try:
-                        value = current_mention_text(data.get("qq"), event, route.account_id)
+                        inline_name = data.get("name") if isinstance(data.get("name"), str) else ""
+                        value = current_mention_text(
+                            data.get("qq"),
+                            event,
+                            route.account_id,
+                            display_names=display_names,
+                            fallback_name=inline_name,
+                        )
                         text.append(value)
                         has_text |= value == SELF_MENTION
                     except (TaskError, ValueError, TypeError):
@@ -349,8 +455,17 @@ class NativeGroupBridge(NativePrivateBridge):
                     else:
                         text.append("\n[图片不可用]\n")
                 elif kind == "reply":
-                    if _event_has_resolved_native_reply(event, data.get("id")):
+                    resolved_reply = _find_resolved_native_reply(event, data.get("id"))
+                    if resolved_reply is not None:
                         has_resolved_reply = True
+                        if include_resolved_reply_summary:
+                            marker = _format_resolved_native_reply_marker(
+                                resolved_reply,
+                                account_id=route.account_id,
+                                display_names=display_names,
+                            )
+                            if marker:
+                                text.append(marker)
                         has_text |= not require_text
                     else:
                         text.append("\n[引用消息不可用]\n")
@@ -410,7 +525,14 @@ class NativeGroupBridge(NativePrivateBridge):
                 has_text |= bool(value.strip())
             elif kind == "At":
                 try:
-                    value = current_mention_text(part.qq, event, route.account_id)
+                    inline_name = getattr(part, "name", "")
+                    value = current_mention_text(
+                        part.qq,
+                        event,
+                        route.account_id,
+                        display_names=display_names,
+                        fallback_name=inline_name if isinstance(inline_name, str) else "",
+                    )
                     text.append(value)
                     has_text |= value == SELF_MENTION
                 except (TaskError, ValueError, TypeError):
@@ -447,6 +569,14 @@ class NativeGroupBridge(NativePrivateBridge):
                         continue
                 if kind == "Reply" and _native_reply_is_resolved(part):
                     has_resolved_reply = True
+                    if include_resolved_reply_summary:
+                        marker = _format_resolved_native_reply_marker(
+                            part,
+                            account_id=route.account_id,
+                            display_names=display_names,
+                        )
+                        if marker:
+                            text.append(marker)
                     has_text |= not require_text
                     continue
                 has_text |= kind == "Reply" and not require_text
@@ -457,7 +587,13 @@ class NativeGroupBridge(NativePrivateBridge):
                              "File": "\n[文件附件，正文尚未读取]\n"}[kind])
             else:
                 text.append("\n[消息组件不可用]\n")
-        value = "".join(text)
+        value = (
+            (text[0] + " " + "".join(text[1:]).lstrip(" "))
+            if (include_resolved_reply_summary and len(text) > 1 and text[0].startswith("[引用"))
+            else "".join(text)
+        )
+        if include_resolved_reply_summary:
+            value = value.strip()
         if not has_text and _has_self_mention_segment(segments, event, route.account_id):
             value = SELF_MENTION if not value.strip() else f"{SELF_MENTION} {value.strip()}"
             has_text = True
@@ -483,8 +619,14 @@ class NativeGroupBridge(NativePrivateBridge):
             raw = getattr(event.message_obj, "raw_message", None)
             original_parts = raw.get("message") if isinstance(raw, Mapping) else None
             self._validate_quote_components(original_parts, parts)
-            text = self._text_only_parts(event, route, include_parsed_forwards=include_parsed_forwards)
-            message_text = group_message_text(event, route.account_id)
+            event_names = _inline_display_names_from_event(event)
+            text = self._text_only_parts(
+                event,
+                route,
+                include_parsed_forwards=include_parsed_forwards,
+                display_names=event_names or None,
+            )
+            message_text = group_message_text(event, route.account_id, display_names=event_names or None)
             lease = self.connections.acquire(account)
             at, event_client = datetime.fromtimestamp(event.created_at, timezone.utc), event_native_client(
                 self.context.get_platform_inst(route.platform_id), event)
@@ -625,13 +767,21 @@ class NativeGroupBridge(NativePrivateBridge):
             text_parts, image_locators, quote_locators, forward_locators = [], [], [], []
             audio_locators, video_locators = [], []
             file_locators = []
+            inline_names = _inline_display_names_from_event(event) or None
             parts = group_message_parts(event, route.account_id, native_parts=parts)
             for position, part in enumerate(parts):
                 kind = getattr(part.type, "value", part.type)
                 if kind == "Plain" and isinstance(part.text, str):
                     text_parts.append(part.text)
                 elif kind == "At":
-                    text_parts.append(current_mention_text(part.qq, event, route.account_id))
+                    text_parts.append(
+                        current_mention_text(
+                            part.qq,
+                            event,
+                            route.account_id,
+                            display_names=inline_names,
+                        )
+                    )
                 elif kind == "Image" and self.image_type is not None and type(part) is self.image_type:
                     image_locators.append(image_locator(position, part.file, part.url))
                     text_parts.append("\n[图片 " + str(len(image_locators)) + "]\n")

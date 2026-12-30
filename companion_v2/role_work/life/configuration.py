@@ -25,6 +25,10 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "diary_style_prompt": "",
             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
+            "homeostasis_enabled": True,
+            "homeostasis_bimodal_nap_enabled": True,
+            "homeostasis_chat_burst_window_seconds": 90,
+            "homeostasis_coregulation_hourly_cap_pct": 18,
             **REST_GATE_DEFAULTS}
 OWNER = "role.life.settings"
 SLEEP_RHYTHM_LIMITS = {
@@ -32,11 +36,17 @@ SLEEP_RHYTHM_LIMITS = {
     "wind_down_minutes": (5, 120),
     "wake_recovery_minutes": (5, 180),
 }
+HOMEOSTASIS_LIMITS = {
+    "homeostasis_chat_burst_window_seconds": (15, 300),
+    "homeostasis_coregulation_hourly_cap_pct": (5, 35),
+}
 ROLE_SHARED_LIFE_FIELDS = frozenset((
     "timezone", "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
     "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
     "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes",
     "reading_share_in_group",
+    "homeostasis_enabled", "homeostasis_bimodal_nap_enabled",
+    "homeostasis_chat_burst_window_seconds", "homeostasis_coregulation_hourly_cap_pct",
 ))
 # Backward-compatible alias imported by configuration management, soul presets and tests.
 SLEEP_FIELDS = ROLE_SHARED_LIFE_FIELDS
@@ -51,6 +61,8 @@ def configuration_fields():
                   {"minimum": 0, "maximum": 360} if name == "sleep_window_minutes" else
                   {"minimum": SLEEP_RHYTHM_LIMITS[name][0], "maximum": SLEEP_RHYTHM_LIMITS[name][1]}
                   if name in SLEEP_RHYTHM_LIMITS else
+                  {"minimum": HOMEOSTASIS_LIMITS[name][0], "maximum": HOMEOSTASIS_LIMITS[name][1]}
+                  if name in HOMEOSTASIS_LIMITS else
                   {"minimum": REST_GATE_LIMITS[name][0], "maximum": REST_GATE_LIMITS[name][1]}
                   if name in REST_GATE_LIMITS else {"minimum": 1, "maximum": 1440})
         fields.append(FieldDefinition(GROUP + "." + name, GROUP, GROUP, kind, value,
@@ -87,6 +99,16 @@ def values(snapshot):
         val = result.get(name, DEFAULTS[name])
         if type(val) is not int or not low <= val <= high:
             raise ValueError(f"{name} must be {low}..{high} minutes")
+        result[name] = val
+    for name in ("homeostasis_enabled", "homeostasis_bimodal_nap_enabled"):
+        val = result.get(name, DEFAULTS[name])
+        if type(val) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+        result[name] = val
+    for name, (low, high) in HOMEOSTASIS_LIMITS.items():
+        val = result.get(name, DEFAULTS[name])
+        if type(val) is not int or not low <= val <= high:
+            raise ValueError(f"{name} must be {low}..{high}")
         result[name] = val
     if result["dream_afterglow_mode"] not in AFTERGLOW_MODES:
         raise ValueError("unsupported dream afterglow mode")

@@ -49,9 +49,9 @@ from companion_v2.decision.prompt import (
 
 
 def test_board_94_zero_surprise_defaults_all_new_behavioral_switches_off():
-    # Legacy defaults remain unchanged so existing users experience zero surprise!
+    # Legacy defaults remain unchanged except calibrated group_auto_quote_policy="smart_pushed".
     assert DEFAULT_REPLY_QUOTE_POLICY == "classic"
-    assert GROUP_RHYTHM_DEFAULTS["group_auto_quote_policy"] == "auto"
+    assert GROUP_RHYTHM_DEFAULTS["group_auto_quote_policy"] == "smart_pushed"
     assert GROUP_RHYTHM_DEFAULTS["group_zone_c_temporal_elision_enabled"] is False
     assert GROUP_RHYTHM_DEFAULTS["group_laya_peer_framing_enabled"] is False
     assert GROUP_RHYTHM_DEFAULTS["group_voluntary_silence_enabled"] is False

@@ -198,6 +198,7 @@ class GroupDebounceTurnContext:
     is_mentioned: bool = False
     elapsed_seconds: float = 0.0
     current_remaining_seconds: float = 0.0
+    is_deadline_expired: bool = False
 
 
 @dataclass(frozen=True)
@@ -259,54 +260,36 @@ class SmartNaturalGroupDebounceTimingPolicy:
     ) -> GroupDebounceWaitPlan:
         if not settings.active:
             return GroupDebounceWaitPlan(0.0, False, 0.0, "disabled")
-        elapsed = max(0.0, float(turn.elapsed_seconds))
-        cap = min(SMART_NATURAL_TOTAL_CAP_SECONDS, settings.total_seconds)
-        remaining_cap = max(0.0, cap - elapsed)
-        if turn.is_mentioned:
-            mention_wait = min(SMART_NATURAL_MENTION_CAP_SECONDS, remaining_cap)
-            return GroupDebounceWaitPlan(
-                wait_seconds=mention_wait,
-                extend_batch=True,
-                cap_seconds=SMART_NATURAL_MENTION_CAP_SECONDS,
-                reason="mentioned_fast",
-            )
-        if turn.is_pure_sticker and turn.is_followup:
-            return GroupDebounceWaitPlan(
-                wait_seconds=max(0.0, min(float(turn.current_remaining_seconds), remaining_cap)),
-                extend_batch=False,
-                cap_seconds=cap,
-                reason="pure_sticker_no_extend",
-            )
-        if turn.is_bare_image_without_text:
-            wait = min(max(SMART_NATURAL_BARE_IMAGE_MIN_SECONDS, settings.min_seconds), remaining_cap)
-            return GroupDebounceWaitPlan(
-                wait_seconds=wait,
-                extend_batch=True,
-                cap_seconds=cap,
-                reason="bare_image_wait_caption",
-            )
-        if turn.is_followup:
-            if turn.is_same_speaker_followup:
-                base = SMART_NATURAL_SAME_SPEAKER_EXTEND_SECONDS
-                reason = "same_speaker_extend"
-            elif turn.is_speaker_change_followup:
-                base = SMART_NATURAL_SPEAKER_CHANGE_EXTEND_SECONDS
-                reason = "speaker_change_extend"
-            else:
-                base = SMART_NATURAL_QUIET_SECONDS
-                reason = "followup_default"
-            return GroupDebounceWaitPlan(
-                wait_seconds=min(base, remaining_cap),
-                extend_batch=True,
-                cap_seconds=cap,
-                reason=reason,
-            )
-        base = SMART_NATURAL_ACTIVE_SECONDS if turn.is_active_group else SMART_NATURAL_QUIET_SECONDS
-        reason = "active_group_open" if turn.is_active_group else "quiet_group_open"
+        from .group_debounce_state import DebounceMachineConfig, plan_smart_natural_step
+
+        cfg = DebounceMachineConfig(
+            quiet_open_s=SMART_NATURAL_QUIET_SECONDS,
+            active_open_s=SMART_NATURAL_ACTIVE_SECONDS,
+            same_speaker_extend_s=SMART_NATURAL_SAME_SPEAKER_EXTEND_SECONDS,
+            speaker_change_fast_close_s=SMART_NATURAL_SPEAKER_CHANGE_EXTEND_SECONDS,
+            bare_image_min_wait_s=SMART_NATURAL_BARE_IMAGE_MIN_SECONDS,
+            mention_cap_s=SMART_NATURAL_MENTION_CAP_SECONDS,
+            hard_total_cap_s=SMART_NATURAL_TOTAL_CAP_SECONDS,
+        )
+        wait_seconds, extend_batch, cap_seconds, reason = plan_smart_natural_step(
+            cfg,
+            total_cap_seconds=settings.total_seconds,
+            min_seconds=settings.min_seconds,
+            is_active_group=turn.is_active_group,
+            is_followup=turn.is_followup,
+            is_same_speaker_followup=turn.is_same_speaker_followup,
+            is_speaker_change_followup=turn.is_speaker_change_followup,
+            is_bare_image_without_text=turn.is_bare_image_without_text,
+            is_pure_sticker=turn.is_pure_sticker,
+            is_mentioned=turn.is_mentioned,
+            elapsed_seconds=turn.elapsed_seconds,
+            current_remaining_seconds=turn.current_remaining_seconds,
+            is_deadline_expired=turn.is_deadline_expired,
+        )
         return GroupDebounceWaitPlan(
-            wait_seconds=min(base, remaining_cap),
-            extend_batch=True,
-            cap_seconds=cap,
+            wait_seconds=wait_seconds,
+            extend_batch=extend_batch,
+            cap_seconds=cap_seconds,
             reason=reason,
         )
 

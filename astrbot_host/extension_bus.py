@@ -931,14 +931,29 @@ class ContextProviderEntry:
     owner_extension_id: str = ""
 
 
+_CONTRACT_EXCEPTION_TYPES = (TypeError, AttributeError, NameError)
+_CONTRACT_WARN_INTERVAL_SECONDS = 300.0
+_CONTRACT_WARN_MAX_KEYS = 64
+_CONTRACT_WARN_DETAIL_LIMIT = 160
+
+
 class ContextProviderRegistry:
     """Thread-safe registry for optional dynamic user-side context providers."""
 
-    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        contract_warn_interval_seconds: float = _CONTRACT_WARN_INTERVAL_SECONDS,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+    ):
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, ContextProviderEntry] = {}
         self._cache: dict[tuple, tuple[float, str]] = {}
+        self._contract_warn_interval = max(0.0, float(contract_warn_interval_seconds))
+        self._clock = monotonic_clock
+        self._contract_warns: dict[tuple[str, str, str], tuple[float, int]] = {}
         self._closed = False
 
     def register(
@@ -998,6 +1013,62 @@ class ContextProviderRegistry:
             for key in tuple(self._cache):
                 if key[0] == provider_id:
                     del self._cache[key]
+            for warn_key in tuple(self._contract_warns):
+                if warn_key[0] == provider_id:
+                    del self._contract_warns[warn_key]
+
+    def _log_provider_exception(self, provider_id: str, hook: str, exc: Exception) -> None:
+        exc_type = type(exc).__name__
+        if isinstance(exc, _CONTRACT_EXCEPTION_TYPES):
+            detail = _clean_text(str(exc), _CONTRACT_WARN_DETAIL_LIMIT)
+            key = (provider_id, hook, exc_type)
+            now = self._clock()
+            emit_warn = False
+            suppressed = 0
+            with self._lock:
+                prev = self._contract_warns.get(key)
+                if prev is None or (now - prev[0]) >= self._contract_warn_interval:
+                    emit_warn = True
+                    suppressed = prev[1] if prev is not None else 0
+                    self._contract_warns[key] = (now, 0)
+                    if len(self._contract_warns) > _CONTRACT_WARN_MAX_KEYS:
+                        oldest = min(self._contract_warns, key=lambda item: self._contract_warns[item][0])
+                        self._contract_warns.pop(oldest, None)
+                else:
+                    self._contract_warns[key] = (prev[0], prev[1] + 1)
+            if emit_warn:
+                suppressed_note = f" (suppressed={suppressed})" if suppressed > 0 else ""
+                if detail:
+                    logger.warning(
+                        "[ExtensionBus] context provider '%s' %s contract error: %s: %s%s",
+                        provider_id,
+                        hook,
+                        exc_type,
+                        detail,
+                        suppressed_note,
+                    )
+                else:
+                    logger.warning(
+                        "[ExtensionBus] context provider '%s' %s contract error: %s%s",
+                        provider_id,
+                        hook,
+                        exc_type,
+                        suppressed_note,
+                    )
+            else:
+                logger.debug(
+                    "[ExtensionBus] context provider '%s' %s skipped: %s%s",
+                    provider_id,
+                    hook,
+                    exc_type,
+                    f": {detail}" if detail else "",
+                )
+            return
+        logger.debug(
+            "[ExtensionBus] context provider '%s' skipped: %s",
+            provider_id,
+            exc_type,
+        )
 
     def _cache_key(self, entry, ctx, scope):
         if not entry.cache_ttl_seconds or not isinstance(ctx, Mapping):
@@ -1135,11 +1206,7 @@ class ContextProviderRegistry:
                         if key:
                             self._remember(entry, key, raw)
             except Exception as exc:
-                logger.debug(
-                    "[ExtensionBus] context provider '%s' skipped: %s",
-                    entry.provider_id,
-                    type(exc).__name__,
-                )
+                self._log_provider_exception(entry.provider_id, "get_context", exc)
                 return entry.provider_id, None, None
 
             visual = None
@@ -1154,7 +1221,8 @@ class ContextProviderRegistry:
                         timeout_seconds=entry.timeout_seconds,
                         **v_kwargs,
                     )
-                except Exception:
+                except Exception as exc:
+                    self._log_provider_exception(entry.provider_id, "get_visual_brief", exc)
                     visual = None
             return entry.provider_id, raw, visual
 
@@ -1238,7 +1306,8 @@ class ContextProviderRegistry:
                 kwargs = _provider_scope_kwargs(cb, scope_str)
                 args = (call_ctx,) if _positional_arity(cb) >= 1 else ()
                 raw = await _invoke_with_timeout(cb, *args, timeout_seconds=entry.timeout_seconds, **kwargs)
-            except Exception:
+            except Exception as exc:
+                self._log_provider_exception(entry.provider_id, "get_visual_brief", exc)
                 return ""
             if raw in (None, "", [], {}):
                 return ""
@@ -1272,7 +1341,8 @@ class ContextProviderRegistry:
                 kwargs = _provider_scope_kwargs(cb, scope_str)
                 args = (call_ctx,) if _positional_arity(cb) >= 1 else ()
                 raw = await _invoke_with_timeout(cb, *args, timeout_seconds=entry.timeout_seconds, **kwargs)
-            except Exception:
+            except Exception as exc:
+                self._log_provider_exception(entry.provider_id, "poll_proactive", exc)
                 return None
             if raw in (None, "", [], {}):
                 return None
@@ -1289,6 +1359,7 @@ class ContextProviderRegistry:
             self._closed = True
             self._entries.clear()
             self._cache.clear()
+            self._contract_warns.clear()
 
 
 @dataclass(frozen=True)
@@ -2186,9 +2257,9 @@ class UIExtensionCardRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, UIExtensionCardEntry] = {}
-        self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = {}
-        self._telemetry_lkg: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
-        self._telemetry_timeout_state: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._telemetry_cache: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any] | None]] = {}
+        self._telemetry_lkg: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_timeout_state: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
         self._closed = False
 
     def register(self, card_spec: Mapping[str, Any]) -> str:
@@ -2350,6 +2421,9 @@ class UIExtensionCardRegistry:
         *,
         scope: str = "private",
         role_id: str = "",
+        window_id: str = "",
+        user_id: str = "",
+        account_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
         lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
@@ -2387,7 +2461,10 @@ class UIExtensionCardRegistry:
             }
         normalized_scope = "group" if str(scope or "private").strip().casefold() != "private" else "private"
         clean_role = _clean_text(role_id, 160)
-        cache_key = (entry.token, normalized_scope, clean_role)
+        clean_window = _clean_text(window_id, 256) if normalized_scope == "private" else ""
+        clean_user = _clean_text(user_id, 160) if normalized_scope == "private" else ""
+        clean_account = _clean_text(account_id, 160) if normalized_scope == "private" else ""
+        cache_key = (entry.token, normalized_scope, clean_role, clean_window, clean_user, clean_account)
         now_mono = time.monotonic()
         with self._lock:
             cached = self._telemetry_cache.get(cache_key)
@@ -2401,7 +2478,13 @@ class UIExtensionCardRegistry:
 
         timeout = _validate_timeout(timeout_seconds)
         lkg_ttl = max(0.0, float(lkg_ttl_seconds))
-        req_ctx = {"scope": normalized_scope, "role_id": clean_role}
+        req_ctx: dict[str, Any] = {"scope": normalized_scope, "role_id": clean_role}
+        if clean_window:
+            req_ctx["window_id"] = clean_window
+        if clean_user:
+            req_ctx["user_id"] = clean_user
+        if clean_account:
+            req_ctx["account_id"] = clean_account
         raw_result: Any = None
         try:
             cb = entry.get_telemetry
@@ -2410,6 +2493,12 @@ class UIExtensionCardRegistry:
                 scope_kwargs["scope"] = normalized_scope
             if _accepts_kwarg(cb, "role_id"):
                 scope_kwargs["role_id"] = clean_role
+            if clean_window and _accepts_kwarg(cb, "window_id"):
+                scope_kwargs["window_id"] = clean_window
+            if clean_user and _accepts_kwarg(cb, "user_id"):
+                scope_kwargs["user_id"] = clean_user
+            if clean_account and _accepts_kwarg(cb, "account_id"):
+                scope_kwargs["account_id"] = clean_account
             arity = _positional_arity(cb)
             if arity == 0:
                 raw_result = await _invoke_with_timeout(cb, timeout_seconds=timeout, **scope_kwargs)
@@ -5202,7 +5291,8 @@ class ProactiveAbilityRegistry:
             if len(candidates) >= cap:
                 break
             if entry.extension_id and callable(self._authorize_fn):
-                allowed, _reason = self._authorize_fn(
+                allowed, _reason = await asyncio.to_thread(
+                    self._authorize_fn,
                     entry.extension_id,
                     capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
                     extension_token=entry.extension_token,
@@ -7007,6 +7097,9 @@ class CompanionExtensionBus:
         *,
         scope: str = "private",
         role_id: str = "",
+        window_id: str = "",
+        user_id: str = "",
+        account_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
         lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
@@ -7014,6 +7107,9 @@ class CompanionExtensionBus:
         return await self.ui_cards.collect_world_globe(
             scope=scope,
             role_id=role_id,
+            window_id=window_id,
+            user_id=user_id,
+            account_id=account_id,
             timeout_seconds=timeout_seconds,
             cache_ttl_seconds=cache_ttl_seconds,
             lkg_ttl_seconds=lkg_ttl_seconds,

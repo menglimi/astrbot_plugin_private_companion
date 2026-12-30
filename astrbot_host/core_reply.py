@@ -69,6 +69,7 @@ _IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
 # and separate-after reaction stickers) always deliver in turn order without
 # holding AstrBot's session lock across synthesis latency.
 _SESSION_POST_DELIVERY_CHAINS: dict[str, asyncio.Task[Any]] = {}
+_SESSION_DELAYED_STICKER_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
 # Per-session FIFO voice queue guaranteeing zero cross-turn interleaving while
 # allowing stale queued AMBIENT voice turns to be preempted by newer turns
 # (STRICTLY NEVER preempting EXPLICIT / ASMR / singing turns).
@@ -690,7 +691,7 @@ class _ReplyReceipts:
         self.pending = {}
         self.stream_started_at = None
         self.sequence = 0
-        self.counts = {"returned": 0, "failed": 0, "unknown": 0}
+        self.counts = {"returned": 0, "failed": 0, "unknown": 0, "ambiguous_ack": 0}
 
     def observe(self, stage, part=None):
         if stage == "stream_started":
@@ -771,6 +772,8 @@ def enqueue_session_post_delivery(
                 await previous
             except BaseException:
                 pass
+        if is_core_reply_turn_discarded(event) or state.get("send_unknown"):
+            return None
         try:
             return await coro_factory()
         except asyncio.CancelledError:
@@ -797,15 +800,260 @@ def enqueue_session_post_delivery(
 
 
 async def await_core_reply_post_delivery(event: Any, *, timeout: float | None = None) -> Any:
-    """Await any background post-text voice/reaction task scheduled for *event*."""
+    """Await any background post-text voice/reaction/sticker tasks within a single shared timeout."""
     getter = getattr(event, "get_extra", None)
     state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
     task = state.get("_post_delivery_task") if isinstance(state, dict) else None
-    if task is None:
-        return None
+    deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+    result = None
+    primary_error: BaseException | None = None
+    try:
+        if task is not None:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                result = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            else:
+                result = await task
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        if not isinstance(primary_error, asyncio.CancelledError):
+            remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+            if remaining is None or remaining > 0.0:
+                try:
+                    await flush_deferred_sticker_tasks(
+                        event,
+                        timeout=remaining,
+                        cancel_on_timeout=False,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
+                    if primary_error is None:
+                        raise
+    return result
+
+
+def cancel_deferred_sticker_tasks(state: Mapping[str, Any] | None) -> int:
+    """Cancel any pending non-blocking delayed post-reply sticker tasks on *state*."""
+    if not isinstance(state, Mapping):
+        return 0
+    tasks = state.get("_deferred_sticker_tasks")
+    if not isinstance(tasks, set) or not tasks:
+        return 0
+    cancelled = 0
+    for task in tuple(tasks):
+        if not task.done():
+            task.cancel()
+            cancelled += 1
+    return cancelled
+
+
+async def flush_deferred_sticker_tasks(
+    event: Any,
+    *,
+    timeout: float | None = None,
+    cancel_on_timeout: bool = False,
+) -> int:
+    """Await all pending delayed post-reply sticker tasks scheduled for *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if not isinstance(state, Mapping):
+        return 0
+    tasks = state.get("_deferred_sticker_tasks")
+    if not isinstance(tasks, set) or not tasks:
+        return 0
+    pending = tuple(task for task in tuple(tasks) if not task.done())
+    if not pending:
+        return 0
+    gather = asyncio.gather(*pending, return_exceptions=True)
     if timeout is not None:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-    return await task
+        wait_target = gather if cancel_on_timeout else asyncio.shield(gather)
+        await asyncio.wait_for(wait_target, timeout=max(0.0, float(timeout)))
+    else:
+        await gather
+    return len(pending)
+
+
+def _schedule_delayed_post_reply_sticker(
+    event: Any,
+    state: dict[str, Any],
+    part: Any,
+    *,
+    delay_seconds: float,
+    authorize_delivery: Callable[[], Awaitable[Any]],
+    target_current: Callable[..., Awaitable[bool]] | None = None,
+    send_wire: Callable[..., Awaitable[Any]],
+    send_args: tuple[Any, ...],
+    send_kwargs: dict[str, Any],
+    notify_sent: Callable[[str], Any] | None = None,
+    notify_part: Callable[..., Any] | None = None,
+    sticker_info: Mapping[str, Any] | None = None,
+) -> asyncio.Task[Any]:
+    """Schedule a delayed post-reply sticker outside the synchronous ``event.send()`` loop.
+
+    Releases ``event.send()`` (and any outer session lock) immediately while still
+    guarding delivery with session/group turn epoch, interrupt/barge-in checks,
+    connection lease verification, and shutdown draining.
+    """
+    key = _post_delivery_session_key(event, state)
+    session_tasks = _SESSION_DELAYED_STICKER_TASKS.setdefault(key, set())
+    deferred_tasks: set[asyncio.Task[Any]] = state.setdefault("_deferred_sticker_tasks", set())
+    # Snapshot multi-target route at scheduling time because segmentation pops
+    # state["_multitarget_active_route"] immediately once event.send() returns.
+    raw_route = state.get("_multitarget_active_route")
+    route_snapshot = dict(raw_route) if isinstance(raw_route, Mapping) else None
+
+    async def _deliver() -> None:
+        from .core_reply_idempotency import (
+            record_core_reply_delivery,
+            should_drop_core_reply_duplicate,
+        )
+        from .core_reply_image_review_gate import enforce_group_image_review_gate
+        from .core_reply_media_delivery import native_wire_message
+        from .core_reply_reaction_delivery import is_deferred_bubble_superseded
+
+        def _aborted() -> bool:
+            return bool(
+                is_deferred_bubble_superseded(event, state, part)
+                or private_reply_interrupted(state, has_media=True)
+                or state.get("soft_barge_in_aborted")
+                or state.get("silent_suppressed")
+                or state.get("recall_aborted")
+                or is_core_reply_turn_discarded(event)
+                or state.get("send_unknown")
+            )
+
+        deadline = time.monotonic() + max(0.0, float(delay_seconds))
+        while True:
+            if _aborted():
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            await asyncio.sleep(min(0.2, rem))
+        if _aborted():
+            return
+        if should_drop_core_reply_duplicate(event, part):
+            return
+        gate_outcome = await enforce_group_image_review_gate(
+            event, part, source="core_reply_final"
+        )
+        deliver_part = part
+        if gate_outcome.blocked_count > 0:
+            if gate_outcome.message is None:
+                return
+            deliver_part = gate_outcome.message
+        if _aborted():
+            return
+        send_started = False
+        try:
+            await authorize_delivery()
+            wire = await native_wire_message(event, deliver_part)
+            assert_core_reply_connection(event)
+            if callable(target_current) and not await target_current(event, state, route_snapshot):
+                return
+            if _aborted():
+                return
+            state["send_attempts"] += 1
+            send_started = True
+            if callable(notify_part):
+                notify_part("started", part=wire)
+            send_result, _mid = await _send_with_onebot_mid_capture(
+                event,
+                wire,
+                send_wire,
+                *send_args,
+                capture_onebot_mid=True,
+                **send_kwargs,
+            )
+            if send_result is not False:
+                sent_mid = _mid or _extract_sent_message_id(send_result)
+                from .core_reply_outbound import (
+                    extract_post_reply_sticker_marker,
+                    observe_group_scroll_bot_send,
+                    record_memory_outgoing_segment,
+                )
+                if sent_mid:
+                    record_bot_self_sent_message_id(event, sent_mid, text="[表情]")
+                    observe_group_scroll_bot_send(event, state.get("prepared"), sent_mid)
+                state["send_returns"] += 1
+                record_core_reply_delivery(event, deliver_part)
+                receipt_result = (
+                    {"message_id": sent_mid}
+                    if (sent_mid and not _extract_sent_message_id(send_result))
+                    else send_result
+                )
+                if callable(notify_part):
+                    notify_part("returned", result=receipt_result, part=deliver_part)
+                if isinstance(sticker_info, Mapping):
+                    state["_sent_post_reply_sticker"] = dict(sticker_info)
+                sticker_marker = extract_post_reply_sticker_marker(deliver_part)
+                if sticker_marker:
+                    if callable(notify_sent):
+                        try:
+                            notify_sent(sticker_marker)
+                        except Exception:
+                            pass
+                    try:
+                        from .core_reply_followup_guard import _event_display_name, event_sender_id
+                        if isinstance(route_snapshot, Mapping):
+                            seg_sender = str(route_snapshot.get("sender_id") or "") if route_snapshot.get("valid") else ""
+                            seg_name = str(route_snapshot.get("display_name") or "") if route_snapshot.get("valid") else ""
+                            seg_quote = str(route_snapshot.get("quote_msg_id") or "") if route_snapshot.get("valid") else ""
+                        else:
+                            prepared_ctx = state.get("prepared") if isinstance(state.get("prepared"), Mapping) else {}
+                            captured = prepared_ctx.get("native_input")
+                            seg_sender = (
+                                str(getattr(getattr(captured, "principal", None), "native_account_id", "") or "")
+                                or event_sender_id(event)
+                            )
+                            seg_name = _event_display_name(event, "")
+                            seg_quote = str(prepared_ctx.get("event_id") or "")
+                        record_memory_outgoing_segment(
+                            event,
+                            target_sender_id=seg_sender,
+                            target_sender_name=seg_name,
+                            quote_msg_id=seg_quote,
+                            text=sticker_marker,
+                        )
+                    except Exception:
+                        pass
+            else:
+                state["send_failed"] += 1
+                if callable(notify_part):
+                    notify_part("failed", part=deliver_part, continuing=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if send_started:
+                if is_definite_platform_rejection(error):
+                    state["send_failed"] += 1
+                    if callable(notify_part):
+                        notify_part("failed", part=deliver_part, continuing=True)
+                else:
+                    state["send_unknown"] += 1
+                    if callable(notify_part):
+                        notify_part("unknown", part=deliver_part, continuing=True)
+            logger.warning(
+                "[CompanionV2] 延迟表情气泡后台投递跳过 event_ref=%s error_type=%s",
+                str((state.get("prepared") or {}).get("event_ref") or "unknown"),
+                type(error).__name__,
+            )
+
+    task = asyncio.create_task(_deliver(), name="companion:delayed-post-reply-sticker")
+    session_tasks.add(task)
+    deferred_tasks.add(task)
+
+    def _cleanup(done: asyncio.Task[Any]) -> None:
+        session_tasks.discard(done)
+        deferred_tasks.discard(done)
+        if not deferred_tasks and state.pop("_unregister_active_on_sticker_drain", False):
+            unregister_active_core_reply(event)
+        if not session_tasks and _SESSION_DELAYED_STICKER_TASKS.get(key) is session_tasks:
+            _SESSION_DELAYED_STICKER_TASKS.pop(key, None)
+
+    task.add_done_callback(_cleanup)
+    return task
 
 
 async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
@@ -814,7 +1062,10 @@ async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
     wait_budget = max(0.0, float(timeout))
     deadline = time.monotonic() + wait_budget
     while True:
-        snapshot = tuple(_SESSION_POST_DELIVERY_CHAINS.values())
+        snapshot = [
+            *_SESSION_POST_DELIVERY_CHAINS.values(),
+            *(t for tasks in tuple(_SESSION_DELAYED_STICKER_TASKS.values()) for t in tuple(tasks)),
+        ]
         pending = [task for task in snapshot if not task.done()]
         if not pending:
             break
@@ -830,6 +1081,7 @@ async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
                         task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 _SESSION_POST_DELIVERY_CHAINS.clear()
+                _SESSION_DELAYED_STICKER_TASKS.clear()
                 raise
         for task in done:
             drained += 1
@@ -846,12 +1098,17 @@ async def drain_or_cancel_post_delivery_chains(timeout: float = 2.0) -> int:
             drained += len(still_pending)
             break
     # Clear any completed/stray references so shutdown always leaves the registry empty.
-    for task in tuple(_SESSION_POST_DELIVERY_CHAINS.values()):
+    all_remaining = [
+        *_SESSION_POST_DELIVERY_CHAINS.values(),
+        *(t for tasks in tuple(_SESSION_DELAYED_STICKER_TASKS.values()) for t in tuple(tasks)),
+    ]
+    for task in all_remaining:
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             drained += 1
     _SESSION_POST_DELIVERY_CHAINS.clear()
+    _SESSION_DELAYED_STICKER_TASKS.clear()
     return drained
 
 
@@ -1157,7 +1414,13 @@ def register_active_core_reply(event: Any, prepared: Any = None) -> tuple[tuple[
         if task is not None:
             def _cleanup_on_task_done(_task: Any) -> None:
                 if callable(getattr(event, "get_extra", None)) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
-                    unregister_active_core_reply(event)
+                    pending_stickers = state.get("_deferred_sticker_tasks")
+                    if isinstance(pending_stickers, set) and any(
+                        t is not None and not t.done() for t in tuple(pending_stickers)
+                    ):
+                        state["_unregister_active_on_sticker_drain"] = True
+                    else:
+                        unregister_active_core_reply(event)
             state["_active_recall_task"] = task
             state["_active_recall_task_done"] = _cleanup_on_task_done
             task.add_done_callback(_cleanup_on_task_done)
@@ -1483,6 +1746,7 @@ def abort_active_core_reply(
         if isinstance(state, dict):
             state["recall_aborted"] = True
             state["silent_suppressed"] = True
+            cancel_deferred_sticker_tasks(state)
         on_recall_abort = state.get("on_recall_abort") if isinstance(state, dict) else None
         if callable(on_recall_abort):
             try:
@@ -1973,7 +2237,7 @@ def prepare_core_reply_event(
             except Exception:
                 pass
 
-        def _record_qq_send(*, had_record: bool) -> None:
+        def _record_qq_send(_result=None, *, had_record: bool = False) -> None:
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
                 state["_qq_last_send_had_record"] = had_record
@@ -2026,21 +2290,34 @@ def prepare_core_reply_event(
                     notify_delivery("failed")
                     observe_core_behavior_delivery(event, part, "failed")
                     raise
+                ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                if ambiguous_code is not None:
+                    state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                    notify_part("unknown", continuing=True, ambiguous=True)
+                    observe_core_behavior_delivery(event, part, "unknown")
+                    logger.warning(
+                        "[CompanionV2] 延迟表情发送返回模糊回执，不重发当前项并结束本次附带发送 "
+                        "code=%s event_ref=%s",
+                        ambiguous_code,
+                        str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                    )
+                    _record_qq_send(had_record=attachment_has_record)
+                    return False, None
                 state["send_unknown"] += 1
-                notify_delivery("unknown")
+                notify_part("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
                 raise
             if send_result is False:
                 release_pending_voice_claim(event)
                 state["send_failed"] += 1
-                notify_delivery("failed")
+                notify_part("failed")
                 observe_core_behavior_delivery(event, part, "failed")
                 raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
             _record_qq_send(had_record=attachment_has_record)
             _observe_outbound_images(wire, part)
             state["send_returns"] += 1
             record_core_reply_delivery(event, part)
-            notify_delivery("returned")
+            notify_part("returned", result=send_result, part=part)
             observe_core_behavior_delivery(event, part, "returned")
             try:
                 from .core_reply_reaction_delivery import observe_core_reaction_returned
@@ -2097,16 +2374,17 @@ def prepare_core_reply_event(
                     anchored = [Reply(id=anchor_id), *raw_items]
                     chain = derive(anchored) if callable(derive) else MessageChain(chain=anchored)
             parts = native_reply_messages(event, chain)
-            delivered_any = False
+            progressed_any = False
+            voice_claim_committed = False
             for part in parts:
                 if state.get("silent_suppressed") or state.get("recall_aborted"):
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 if private_reply_interrupted(state, has_media=True):
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 current_has_record = any(
                     isinstance(component, Record) for component in getattr(part, "chain", ())
                 )
@@ -2116,15 +2394,16 @@ def prepare_core_reply_event(
                     wire = await native_wire_message(event, part)
                     assert_core_reply_connection(event)
                 except BaseException:
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state, has_media=True):
-                    if is_voice and not delivered_any:
+                if (is_core_reply_turn_discarded(event) or private_reply_interrupted(state, has_media=True)
+                        or (callable(state.get("invalidated")) and state["invalidated"]())):
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 state["send_attempts"] += 1
-                notify_delivery("started", part=wire)
+                notify_part("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     if current_has_record:
@@ -2150,17 +2429,17 @@ def prepare_core_reply_event(
                         send_result = await send_wire(wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
-                        if is_voice and not delivered_any:
+                        if is_voice and not voice_claim_committed:
                             release_pending_voice_claim(event)
                         state["send_failed"] += 1
-                        notify_delivery("failed")
+                        notify_part("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         raise
-                    state["send_unknown"] += 1
-                    notify_delivery("unknown")
-                    observe_core_behavior_delivery(event, part, "unknown")
                     ambiguous_code = extract_ambiguous_onebot_send_code(error)
                     if ambiguous_code is not None:
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        observe_core_behavior_delivery(event, part, "unknown")
                         logger.warning(
                             "[CompanionV2] 延迟媒体发送返回模糊回执，不重发当前项并继续后续发送 "
                             "code=%s has_record=%s event_ref=%s",
@@ -2168,23 +2447,28 @@ def prepare_core_reply_event(
                             current_has_record,
                             str(state.get("prepared", {}).get("event_ref") or "unknown"),
                         )
-                        if is_voice and not delivered_any:
+                        if is_voice and not voice_claim_committed:
                             commit_pending_voice_claim(event)
+                            voice_claim_committed = True
+                        progressed_any = True
                         _record_qq_send(had_record=current_has_record)
                         continue
+                    state["send_unknown"] += 1
+                    notify_part("unknown")
+                    observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
                     if is_optional_singing_message(part):
                         record_receipt("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
-                    notify_delivery("failed")
+                    notify_part("failed")
                     observe_core_behavior_delivery(event, part, "failed")
-                    return delivered_any
-                delivered_any = True
+                    return progressed_any
+                progressed_any = True
                 _record_qq_send(had_record=current_has_record)
                 if not current_has_record:
                     _observe_outbound_images(wire, part)
@@ -2192,7 +2476,8 @@ def prepare_core_reply_event(
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                    voice_claim_committed = True
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
                 if is_reaction:
                     try:
@@ -2200,9 +2485,9 @@ def prepare_core_reply_event(
                         observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                     except Exception:
                         pass
-            if is_voice and not delivered_any:
+            if is_voice and not voice_claim_committed:
                 release_pending_voice_claim(event)
-            return delivered_any
+            return progressed_any
 
         async def deliver_post_text_media(
             *,
@@ -2960,18 +3245,89 @@ def prepare_core_reply_event(
                 part_has_media = _message_has_media(part)
                 if private_reply_interrupted(state, has_media=part_has_media):
                     break
+                # Independent delayed post-reply sticker bubble (2.0-5.5s jitter),
+                # scheduled in a non-blocking background task guarded by session/group
+                # turn epoch and connection lease so event.send() returns immediately
+                # and never holds session locks across the delay.
+                _part_sticker_meta = None
+                for _comp in getattr(part, "chain", ()) or ():
+                    _cand_meta = getattr(_comp, "_companion_v2_reaction_attachment", None)
+                    if isinstance(_cand_meta, dict) and _cand_meta.get("post_reply_sticker") is True:
+                        _part_sticker_meta = _cand_meta
+                        break
+                if _part_sticker_meta is not None:
+                    from .core_reply_reaction_delivery import is_deferred_bubble_superseded
+                    if is_deferred_bubble_superseded(event, state, part):
+                        state.pop("_sent_post_reply_sticker", None)
+                        continue
+                    _prep_map = state.get("prepared") if isinstance(state.get("prepared"), Mapping) else {}
+                    _override_delay = _prep_map.get("post_reply_sticker_delay_override")
+                    _delay_s = (
+                        max(0.0, min(6.0, float(_override_delay)))
+                        if isinstance(_override_delay, (int, float)) and not isinstance(_override_delay, bool)
+                        else max(0.0, min(6.0, float(_part_sticker_meta.get("delay_seconds") or 0.0)))
+                    )
+                    if _delay_s > 0.0:
+                        _pending_sticker_info = state.pop("_sent_post_reply_sticker", None)
+
+                        def _notify_sticker_part(
+                            stage: str,
+                            *,
+                            result: Any = None,
+                            part: Any = None,
+                            continuing: bool = False,
+                        ) -> None:
+                            record_receipt(stage, part)
+                            observer = state.get("_group_part_observer")
+                            if callable(observer):
+                                try:
+                                    observer(stage, result=result, part=part)
+                                except Exception:
+                                    pass
+                            if not continuing:
+                                callback = state.get("on_delivery")
+                                if callback is not None:
+                                    try:
+                                        callback(stage)
+                                    except Exception:
+                                        pass
+
+                        _schedule_delayed_post_reply_sticker(
+                            event,
+                            state,
+                            part,
+                            delay_seconds=_delay_s,
+                            authorize_delivery=lambda: authorize_delivery(notify_denial=False),
+                            target_current=None,
+                            send_wire=send_wire,
+                            send_args=args,
+                            send_kwargs=kwargs,
+                            notify_sent=notify_sent,
+                            notify_part=_notify_sticker_part,
+                            sticker_info=_pending_sticker_info,
+                        )
+                        continue
                 # A repeat right after an accepted body is the same delivery twice.
                 # Only this guarded native loop is compared: send_streaming paths
                 # that do not re-enter it (native streaming bubbles) are not seen.
                 # Dropping it here keeps the send accounting honest: no attempt, no
                 # notification and no behavior record for a body that never leaves.
                 if should_drop_core_reply_duplicate(event, part):
+                    if any(
+                        getattr(c, "_companion_v2_post_reply_sticker_marker", "")
+                        for c in getattr(part, "chain", ()) or ()
+                    ):
+                        state.pop("_sent_post_reply_sticker", None)
                     continue
                 from .core_reply_image_review_gate import enforce_group_image_review_gate
                 gate_outcome = await enforce_group_image_review_gate(
                     event, part, source="core_reply_final"
                 )
                 if gate_outcome.blocked_count > 0:
+                    remaining = getattr(gate_outcome.message, "chain", ())
+                    removed = [c for c in getattr(part, "chain", ()) if all(c is not other for other in remaining)]
+                    if any(getattr(c, "_companion_v2_post_reply_sticker_marker", "") for c in removed):
+                        state.pop("_sent_post_reply_sticker", None)
                     if gate_outcome.message is None:
                         release_pending_voice_claim(event)
                         continue
@@ -2985,10 +3341,22 @@ def prepare_core_reply_event(
                     wire = await native_wire_message(event, rendered)
                     assert_core_reply_connection(event)
                 except BaseException:
+                    if any(
+                        getattr(c, "_companion_v2_post_reply_sticker_marker", "")
+                        for rem_p in (part, *outbound_parts)
+                        for c in getattr(rem_p, "chain", ()) or ()
+                    ):
+                        state.pop("_sent_post_reply_sticker", None)
                     release_pending_voice_claim(event)
                     raise
                 if state.get("soft_barge_in_aborted") or private_reply_interrupted(
                         state, has_media=part_has_media or _message_has_media(wire)):
+                    if any(
+                        getattr(c, "_companion_v2_post_reply_sticker_marker", "")
+                        for rem_p in (part, *outbound_parts)
+                        for c in getattr(rem_p, "chain", ()) or ()
+                    ):
+                        state.pop("_sent_post_reply_sticker", None)
                     release_pending_voice_claim(event)
                     if state.get("soft_barge_in_aborted"):
                         suppress_recalled_turn_history(event)
@@ -2998,7 +3366,7 @@ def prepare_core_reply_event(
                 notify_delivery("started", part=wire)
                 from .core_reply_behavior import observe_core_behavior_delivery
                 image_delivery = state.get("_generated_image_delivery")
-                observe_generated_image_send(image_delivery, part, "started")
+                observe_generated_image_send(image_delivery, part, "started", state=state)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     if current_has_record:
@@ -3040,20 +3408,20 @@ def prepare_core_reply_event(
                     if is_definite_platform_rejection(error):
                         release_pending_voice_claim(event)
                         state["send_failed"] += 1
-                        notify_delivery("failed")
-                        observe_generated_image_send(image_delivery, part, "failed")
+                        notify_part("failed")
+                        observe_generated_image_send(image_delivery, part, "failed", state=state)
                         observe_core_behavior_delivery(event, part, "failed")
                         raise
-                    state["send_unknown"] += 1
-                    notify_delivery("unknown")
-                    observe_generated_image_send(image_delivery, part, "unknown")
-                    observe_core_behavior_delivery(event, part, "unknown")
                     ambiguous_code = extract_ambiguous_onebot_send_code(error)
                     if ambiguous_code is not None:
                         # NTQQ/SnowLuma ``result=241`` frequently delivers the
                         # bubble even though OneBot returns an error ack. Never
-                        # resend the current bubble (anti-dup), and never crash
-                        # RespondStage and kill subsequent bubbles/voice either.
+                        # resend the current bubble (anti-dup), and never poison
+                        # global ``send_unknown`` or kill subsequent bubbles/voice.
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        observe_generated_image_send(image_delivery, part, "ambiguous_ack", state=state)
+                        observe_core_behavior_delivery(event, part, "unknown")
                         logger.warning(
                             "[CompanionV2] 平台返回模糊发送回执，不重发当前分段并继续后续收尾 "
                             "code=%s has_record=%s event_ref=%s",
@@ -3065,16 +3433,26 @@ def prepare_core_reply_event(
                             commit_pending_voice_claim(event)
                         _record_qq_send(had_record=current_has_record)
                         continue
+                    state["send_unknown"] += 1
+                    notify_part("unknown")
+                    observe_generated_image_send(image_delivery, part, "unknown", state=state)
+                    observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
                     release_pending_voice_claim(event)
+                    if any(
+                        getattr(c, "_companion_v2_post_reply_sticker_marker", "")
+                        for rem_p in (part, *outbound_parts)
+                        for c in getattr(rem_p, "chain", ()) or ()
+                    ):
+                        state.pop("_sent_post_reply_sticker", None)
                     if is_optional_singing_message(part):
                         record_receipt("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
-                    notify_delivery("failed")
-                    observe_generated_image_send(image_delivery, part, "failed")
+                    notify_part("failed")
+                    observe_generated_image_send(image_delivery, part, "failed", state=state)
                     observe_core_behavior_delivery(event, part, "failed")
                     raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
                 result = send_result
@@ -3094,9 +3472,9 @@ def prepare_core_reply_event(
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
-                observe_generated_image_send(image_delivery, part, "returned")
+                observe_generated_image_send(image_delivery, part, "returned", state=state)
                 from .core_reply_outbound import (
                     format_sent_text_with_sticker_marker,
                     record_same_target_reply_confirmed,
@@ -3160,15 +3538,29 @@ def prepare_core_reply_event(
             except Exception:
                 pass  # Diagnostics must never change the send result.
 
-        def notify_delivery(stage: str, *, part=None) -> None:
-            record_receipt(stage, part)
+        def notify_part(stage: str, *, result=None, part=None, continuing=False, ambiguous=False) -> None:
+            # This runs at the actual platform boundary, including managed
+            # bubbles dispatched while a tool has cleared event.get_result().
+            notify_delivery(stage, part=part, continuing=continuing, ambiguous=ambiguous)
+            observe = state.get("_group_part_observer")
+            if observe is not None:
+                obs_stage = "ambiguous_ack" if (ambiguous and stage == "unknown") else stage
+                observe(obs_stage, result=result, part=part)
+
+        def notify_delivery(stage: str, *, part=None, continuing=False, ambiguous=False) -> None:
+            obs_stage = "ambiguous_ack" if (ambiguous and stage == "unknown") else stage
+            record_receipt(obs_stage, part)
+            if stage in {"finished", "denied"} and not continuing:
+                observe = state.get("_group_part_observer")
+                if observe is not None:
+                    observe(stage)
             callback = state.get("on_delivery")
-            if callback is not None:
+            if callback is not None and not (stage == "finished" and continuing):
                 try:
-                    callback(stage)
+                    callback(obs_stage)
                 except Exception:
                     pass
-            if stage in {"denied", "unknown", "failed"}:
+            if stage in {"denied", "unknown", "failed"} and not continuing:
                 finish_core_reply_presence(event, force=True)
 
         def notify_sent(text: str) -> None:
@@ -3386,6 +3778,18 @@ def prepare_core_reply_event(
                             notify_delivery("unknown")
                     raise
                 except BaseException as error:
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None and not state.get("denial_notified"):
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        _record_qq_send(had_record=False)
+                        logger.warning(
+                            "[CompanionV2] 流式平台发送返回模糊回执，不重发并正常结束本段 "
+                            "code=%s event_ref=%s",
+                            ambiguous_code,
+                            state.get("prepared", {}).get("event_ref", "unknown"),
+                        )
+                        return None
                     if (stream_started and state["send_unknown"] == unknown_before
                             and not state.get("denial_notified")):
                         if is_definite_platform_rejection(error):
@@ -3422,6 +3826,7 @@ def prepare_core_reply_event(
         state["_streaming_wrapper"] = authorized_streaming
         state["_authorize_delivery"] = authorize_delivery
         state["_notify_delivery"] = notify_delivery
+        state["_notify_part"] = notify_part
         state["_notify_sent"] = notify_sent
         state["_deliver_deferred_reaction"] = deliver_deferred_reaction
         state["_dispatch_post_text_delivery"] = dispatch_post_text_delivery
@@ -3477,6 +3882,7 @@ def prepare_core_reply_event(
         send_attempts=0,
         send_returns=0,
         send_unknown=0,
+        send_ambiguous_ack=0,
         send_failed=0,
         _presence_finished=False,
         _presence_agent_running=False,
@@ -3487,8 +3893,21 @@ def prepare_core_reply_event(
     event.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
     register_active_core_reply(event, prepared)
     watch_core_reply_connection(event)
+    try:
+        from .core_reply_reaction_delivery import record_session_turn_epoch
+        _turn_id_epoch = str(
+            (prepared.get("turn_id") if isinstance(prepared, Mapping) else "")
+            or (prepared.get("event_id") if isinstance(prepared, Mapping) else "")
+            or f"anon:{id(state)}:{time.monotonic_ns()}"
+        ).strip()
+        state["_session_turn_epoch"] = record_session_turn_epoch(event, _turn_id_epoch)
+    except Exception:
+        pass
     from .core_reply_idempotency import begin_core_reply_delivery_turn, reset_core_reply_delivery_net
     if begin_core_reply_delivery_turn(event):
+        for key in ("_native_send_outcomes", "_native_send_ambiguous_media",
+                    "_generated_image_review_ledger"):
+            state.pop(key, None)
         # A new turn may legitimately repeat the last turn's words.  Re-entering
         # prepare with the same snapshot keeps the net instead of losing dedupe.
         reset_core_reply_delivery_net(event)
@@ -3599,6 +4018,16 @@ def adopt_core_reply_event(
         _cancel_connection_watcher(state)
     register_active_core_reply(event, prepared)
     watch_core_reply_connection(event)
+    try:
+        from .core_reply_reaction_delivery import record_session_turn_epoch
+        _turn_id_epoch = str(
+            (prepared.get("turn_id") if isinstance(prepared, Mapping) else "")
+            or (prepared.get("event_id") if isinstance(prepared, Mapping) else "")
+            or f"anon:{id(state)}:{time.monotonic_ns()}"
+        ).strip()
+        state["_session_turn_epoch"] = record_session_turn_epoch(event, _turn_id_epoch)
+    except Exception:
+        pass
     if changed_owner and on_reply_end is not None:
         task = asyncio.current_task()
         if task is not None:
@@ -3725,7 +4154,13 @@ def restore_core_reply_event(event: Any) -> None:
     state.pop("_deferred_t2i", None)
     state.pop("_private_reply_history", None)
     state.pop("_active_provider_request", None)
-    unregister_active_core_reply(event)
+    pending_stickers = state.get("_deferred_sticker_tasks")
+    if isinstance(pending_stickers, set) and any(
+        t is not None and not t.done() for t in tuple(pending_stickers)
+    ):
+        state["_unregister_active_on_sticker_drain"] = True
+    else:
+        unregister_active_core_reply(event)
     if "_orig_platform_meta" in state:
         orig_meta = state.pop("_orig_platform_meta")
         try:
@@ -3766,13 +4201,35 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
             pass
     state["_presence_finished"] = True
     receipts = state.get("_reply_receipts")
-    if receipts is not None:
-        # Whole-reply voice/stickers may run after the streaming wrapper returns.
-        tail = state.get("_post_delivery_task")
-        if tail is not None and not tail.done():
-            tail.add_done_callback(receipts.finish)
-        else:
-            receipts.finish()
+    # Whole-reply voice/stickers may run after the streaming wrapper returns.
+    pending_tails: list[asyncio.Task[Any]] = []
+    tail = state.get("_post_delivery_task")
+    if tail is not None and not tail.done():
+        pending_tails.append(tail)
+    deferred = state.get("_deferred_sticker_tasks")
+    if isinstance(deferred, (set, list, tuple)):
+        for dtask in list(deferred):
+            if dtask is not None and not dtask.done() and dtask not in pending_tails:
+                pending_tails.append(dtask)
+    if pending_tails:
+        remaining = len(pending_tails)
+
+        def _on_tail_done(_done: Any = None) -> None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining <= 0:
+                if receipts is not None:
+                    receipts.finish()
+                try:
+                    from .core_reply_telemetry import finish_core_reply_telemetry
+                    finish_core_reply_telemetry(event)
+                except Exception:
+                    pass
+
+        for pending_task in pending_tails:
+            pending_task.add_done_callback(_on_tail_done)
+    elif receipts is not None:
+        receipts.finish()
     from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
     from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
     cancel_pending_core_voice_segment_prefetch(state)

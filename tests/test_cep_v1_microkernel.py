@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace as NS
+from typing import Any
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -241,6 +242,12 @@ class CepV1StaticHygieneTests(unittest.TestCase):
         self.assertIn("companion:theme-changed", product_js)
         self.assertIn("page/extension-cards", product_js)
         self.assertIn("data-extension-cards", app_js)
+        # The legacy panel route and its title predate the generic extension slots.
+        for legacy_entry in (
+            "astrbot_plugin_map_companion:'陪伴地图',",
+            "astrbot_plugin_map_companion:{page:'陪伴地图',title:'陪伴地图'},",
+        ):
+            app_js = app_js.replace(legacy_entry, "", 1)
         for forbidden in self.FORBIDDEN_TOKENS:
             self.assertNotIn(forbidden, product_js.lower())
             self.assertNotIn(forbidden, app_js.lower())
@@ -1449,6 +1456,7 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         fake_clock = NS(
             pending_sleep=lambda _c: None,
+            homeostasis=lambda _c, *, now: NS(activity_engagement=20, allostatic_strain=10),
             active=lambda _c, _k: None,
             profile=lambda _c, now=None, sleep_enabled=None: {"sleep_debt_minutes": 0, "workload_score": 20},
             finish=lambda _c, act, **_kw: act,
@@ -1825,12 +1833,14 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
         schedule = object.__new__(ContactSchedule)
         schedule._closed = False
         schedule.health_source = None
+        schedule.rhythm = None
         schedule.runtime = NS()
         schedule.tasks = NS(now=lambda: datetime(2026, 12, 7, 15, 0, 0, tzinfo=timezone.utc))
         schedule._extension_proactive_signals = []
         schedule.bind_extension_proactive_poller(fake_poller, has_providers=lambda: providers_active[0])
 
         priv_ctx = NS(
+            key="private-poller",
             scope=NS(kind=ScopeKind.PRIVATE, platform="qq"),
             role_binding=NS(role=NS(subject_id="role-main")),
         )
@@ -2734,6 +2744,94 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
         empty_snap = api.get_companion_snapshot()
         self.assertIn("timezone_policy", empty_snap)
         self.assertIsNone(empty_snap["timezone_policy"])
+
+    async def test_context_provider_contract_exceptions_warn_with_rate_limit_and_summary(self):
+        from astrbot_host.extension_bus import ContextProviderRegistry
+
+        clock = [1000.0]
+        registry = ContextProviderRegistry(
+            contract_warn_interval_seconds=60.0,
+            monotonic_clock=lambda: clock[0],
+        )
+
+        def _bad_signature(_req):
+            raise TypeError("unexpected keyword argument 'role_id'")
+
+        def _bad_visual(_req):
+            raise AttributeError("'NoneType' object has no attribute 'scene'")
+
+        def _bad_proactive(_req):
+            raise NameError("name 'missing_symbol' is not defined")
+
+        def _transient_fail(_req):
+            raise RuntimeError("transient upstream blip")
+
+        registry.register(
+            "demo_ext",
+            get_context=_bad_signature,
+            get_visual_brief=_bad_visual,
+            poll_proactive=_bad_proactive,
+        )
+        registry.register("noisy_transient", get_context=_transient_fail)
+
+        # 1) First TypeError on get_context emits WARNING with brief detail;
+        #    transient RuntimeError stays strictly at DEBUG (zero WARNING).
+        with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as first_logs:
+            res1 = await registry.collect_context({"role_id": "r1"}, scope="group")
+        self.assertEqual(res1, {})
+        self.assertEqual(len(first_logs.output), 1)
+        self.assertIn("demo_ext", first_logs.output[0])
+        self.assertIn("TypeError", first_logs.output[0])
+        self.assertIn("unexpected keyword argument 'role_id'", first_logs.output[0])
+        self.assertNotIn("noisy_transient", first_logs.output[0])
+
+        # 2) Repeated TypeError within cooldown window is rate-limited (0 extra WARNINGs).
+        clock[0] += 10.0
+        with self.assertNoLogs("astrbot_host.extension_bus", level="WARNING"):
+            await registry.collect_context({"role_id": "r1"}, scope="group")
+            clock[0] += 10.0
+            await registry.collect_context({"role_id": "r1"}, scope="group")
+
+        # 3) Different hook or exc_type has its own (provider_id, hook, exc_type) bucket and warns immediately.
+        with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as hook_logs:
+            vis = await registry.collect_visual_brief({"role_id": "r1"}, scope="group")
+            polled = await registry.poll_proactive({"role_id": "r1"}, scope="group")
+        self.assertEqual(vis, "")
+        self.assertEqual(polled, [])
+        self.assertEqual(len(hook_logs.output), 2)
+        self.assertTrue(any("AttributeError" in line and "get_visual_brief" in line for line in hook_logs.output))
+        self.assertTrue(any("NameError" in line and "poll_proactive" in line for line in hook_logs.output))
+
+        # 3b) Same provider raising the same exc_type across distinct hooks warns independently per hook.
+        def _bad_proactive_type(_req):
+            raise TypeError("poll_proactive missing scope kwarg")
+
+        registry.register(
+            "demo_ext_multi_hook",
+            get_context=_bad_signature,
+            poll_proactive=_bad_proactive_type,
+        )
+        with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as same_exc_hooks:
+            await registry.collect_context({"role_id": "r1"}, scope="group")
+            await registry.poll_proactive({"role_id": "r1"}, scope="group")
+        self.assertEqual(
+            len([line for line in same_exc_hooks.output if "demo_ext_multi_hook" in line]),
+            2,
+        )
+        self.assertTrue(any("demo_ext_multi_hook" in line and "get_context" in line for line in same_exc_hooks.output))
+        self.assertTrue(any("demo_ext_multi_hook" in line and "poll_proactive" in line for line in same_exc_hooks.output))
+        self.assertTrue(registry.unregister("demo_ext_multi_hook"))
+
+        # 4) Once cooldown elapses, next TypeError emits WARNING carrying suppressed=3 summary.
+        clock[0] += 50.0
+        with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as after_cd_logs:
+            await registry.collect_context({"role_id": "r1"}, scope="group")
+        self.assertEqual(len(after_cd_logs.output), 1)
+        self.assertIn("suppressed=3", after_cd_logs.output[0])
+
+        # 5) Unregistering clears cached rate-limit state cleanly.
+        self.assertTrue(registry.unregister("demo_ext"))
+        self.assertFalse(any(k[0] == "demo_ext" for k in registry._contract_warns))
 
 
 if __name__ == "__main__":

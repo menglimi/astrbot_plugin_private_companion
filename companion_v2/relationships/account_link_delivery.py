@@ -123,7 +123,20 @@ class PrivateAccountDelivery:
                     or contact_group_input_changed(self.runtime, context, data, peers=resolved_peers)):
                 raise TaskError("contact_conversation_changed", "new private input superseded this contact route")
         if data.get("administrator_test") is not True:
-            self.app.proactive.budget.contacts(context, preferences, self.app.now(), exclude_contact_id=logical_key)
+            burst_round_id = str(data.get("burst_round_origin_id") or "").strip() if isinstance(data, dict) else ""
+            if not burst_round_id and isinstance(data, dict):
+                origin_doc = data.get("automatic_origin")
+                burst_ev = origin_doc.get("burst_event") if isinstance(origin_doc, dict) else None
+                parent_id = burst_ev.get("origin_contact_id") if isinstance(burst_ev, dict) else None
+                if isinstance(parent_id, str) and parent_id:
+                    burst_round_id = self.app.proactive._resolve_burst_round_origin_id(parent_id)
+            self.app.proactive.budget.contacts(
+                context,
+                preferences,
+                self.app.now(),
+                exclude_contact_id=logical_key,
+                exclude_round_id=burst_round_id,
+            )
         if not self.available(context):
             raise TaskError("account_link_transport_unavailable", "account transport is unavailable")
         return context

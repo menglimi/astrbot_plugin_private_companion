@@ -22,6 +22,10 @@ from companion_v2.conversation.segmentation import (
     SegmentationPolicy,
     part_gap_seconds,
 )
+try:
+    from companion_v2.conversation.segmentation import TRAILING_BUBBLE_PERIOD_CHAR
+except ImportError:
+    TRAILING_BUBBLE_PERIOD_CHAR = "。"
 from companion_v2.conversation.segment_control import (
     LLM_SEGMENT_MARKER,
     control_token_ranges,
@@ -611,7 +615,7 @@ def prepare_core_reply_segmentation(event):
             slot_first_sent: set[str] = set()
             planned_items: list[tuple[dict | None, Any]] = []
             recalled_any_block = False
-            for block in routed_blocks:
+            for block_idx, block in enumerate(routed_blocks):
                 route = resolve_multitarget_route(bundle, block.get("attrs"))
                 if isinstance(route, Mapping) and route.get("recalled"):
                     recalled_any_block = True
@@ -622,6 +626,22 @@ def prepare_core_reply_segmentation(event):
                     scope_kind=prepared.get("channel", "private"),
                     tool_names=core.get("_native_tool_names", ()),
                 )
+                block_parts, block_raw_sources = _apply_non_streaming_bilingual_guard(
+                    block_parts,
+                    core=core,
+                    prepared=prepared,
+                    event=event,
+                    route=route if isinstance(route, Mapping) else None,
+                    block_seq=block_idx,
+                )
+                if (
+                    core.get("_voice_authored")
+                    and block_raw_sources is not None
+                    and len(block_raw_sources) == len(block_parts)
+                ):
+                    for raw_text, bpart in zip(block_raw_sources, block_parts):
+                        if hasattr(bpart, "chain"):
+                            object.__setattr__(bpart, "_companion_v2_voice_source", raw_text)
                 for bpart in block_parts:
                     planned_items.append((route, bpart))
             if non_plain:
@@ -683,14 +703,25 @@ def prepare_core_reply_segmentation(event):
                               scope_kind=prepared.get("channel", "private"),
                               tool_names=core.get("_native_tool_names", ()),
                               pre_split=pre_split)
+        parts, bilingual_raw_sources = _apply_non_streaming_bilingual_guard(
+            parts,
+            core=core,
+            prepared=prepared,
+            event=event,
+        )
         if not parts and presentation is not None:
             note_removed_text(event)
         if core.get("_voice_authored") and presentation is not None:
-            raw_parts = split_message(message, policy, pre_split=pre_split)
-            if len(raw_parts) == len(parts):
-                for raw, part in zip(raw_parts, parts):
+            if bilingual_raw_sources is not None and len(bilingual_raw_sources) == len(parts):
+                for raw_text, part in zip(bilingual_raw_sources, parts):
                     if hasattr(part, "chain"):
-                        object.__setattr__(part, "_companion_v2_voice_source", sent_core_text(raw))
+                        object.__setattr__(part, "_companion_v2_voice_source", raw_text)
+            else:
+                raw_parts = split_message(message, policy, pre_split=pre_split)
+                if len(raw_parts) == len(parts):
+                    for raw, part in zip(raw_parts, parts):
+                        if hasattr(part, "chain"):
+                            object.__setattr__(part, "_companion_v2_voice_source", sent_core_text(raw))
         from .core_reply_t2i import collapse_segments_for_t2i, should_collapse_segments_for_t2i
         if should_collapse_segments_for_t2i(event, parts):
             parts = (collapse_segments_for_t2i(message, parts),)
@@ -1794,6 +1825,29 @@ class _StreamingVoiceProtocolFilter:
                 ))
         return tuple(spans)
 
+    def append_rescued_voice_span(
+        self,
+        spoken_text: str,
+        *,
+        lang: str = "ja",
+        reply_target: dict | None = None,
+        block_seq: int | None = None,
+    ) -> int | None:
+        """Route untagged foreign speech rescued from visible text onto the voice track."""
+        cleaned = str(spoken_text or "").strip()
+        if not cleaned:
+            return None
+        span_index = len(self._voice_spans)
+        spoken_out = wrap_authored_speech(cleaned, lang=lang)
+        self._voice_spans.append((self._visible_len, spoken_out, lang, False))
+        self._voice_span_targets.append(
+            dict(reply_target) if isinstance(reply_target, Mapping) else None
+        )
+        self._voice_span_block_seqs.append(
+            int(block_seq if block_seq is not None else self._target_block_seq)
+        )
+        return span_index
+
     def voice_span_targets(self) -> tuple[dict | None, ...]:
         targets = list(self._voice_span_targets)
         if self._voice_open is not None:
@@ -2699,6 +2753,442 @@ def _resolve_whole_voice_spans(protocol, core, policy=None):
     return protocol_spans, raw_spans
 
 
+def _inbound_user_text_for_bilingual_guard(event, prepared) -> str:
+    if isinstance(prepared, Mapping):
+        for key in ("input_text", "user_text", "text", "message_text"):
+            val = prepared.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    raw = getattr(event, "message_str", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    getter = getattr(event, "get_message_str", None)
+    if callable(getter):
+        try:
+            val = getter()
+            if isinstance(val, str) and val.strip():
+                return val
+        except Exception:
+            pass
+    return ""
+
+
+def _is_bilingual_voice_guard_active(core, prepared, *, route=None) -> bool:
+    """Return True only when bilingual ja/translation voice delivery is active for this turn/slot."""
+    if not isinstance(prepared, Mapping):
+        return False
+    vp = prepared.get("voice_reply_policy")
+    if (
+        not isinstance(vp, VoiceReplyPolicy)
+        or vp.language != "ja"
+        or vp.foreign_text_mode != "translation"
+    ):
+        return False
+    if prepared.get("voice_reply_enabled") is False:
+        return False
+    if isinstance(core, Mapping) and core.get("_voice_reply_suppressed"):
+        return False
+    gate = prepared.get("voice_multimodal_gate")
+    if isinstance(gate, Mapping) and gate.get("allow") is False:
+        return False
+    if isinstance(route, Mapping) and route.get("voice_gate_allow") is False:
+        return False
+    channel = str(prepared.get("channel") or "private").strip().lower()
+    if channel not in {"private", "group"}:
+        channel = "private"
+    has_authored = bool(isinstance(core, Mapping) and core.get("_voice_authored"))
+    if vp.chance(channel) <= 0 and not has_authored:
+        return False
+    return True
+
+
+def _apply_non_streaming_bilingual_guard(
+    parts,
+    *,
+    core,
+    prepared,
+    event,
+    route=None,
+    block_seq: int = 0,
+) -> tuple[tuple[Any, ...], list[str] | None]:
+    """Filter untagged foreign voice lines in non-streaming replies with aligned visible offsets."""
+    parts_tuple = tuple(parts or ())
+    if not parts_tuple or not _is_bilingual_voice_guard_active(core, prepared, route=route):
+        return parts_tuple, None
+    vp = prepared["voice_reply_policy"]
+    user_txt = _inbound_user_text_for_bilingual_guard(event, prepared)
+    from companion_v2.conversation.bilingual_track_guard import (
+        contains_japanese_kana,
+        separate_untagged_bilingual_segment,
+    )
+    if contains_japanese_kana(user_txt):
+        return parts_tuple, None
+
+    plain_texts = [sent_core_text(p) for p in parts_tuple]
+    has_vis = any(
+        separate_untagged_bilingual_segment(
+            t,
+            target_lang=vp.language,
+            user_has_target_script=False,
+            has_visible_sibling=True,
+        )[0].strip()
+        for t in plain_texts
+        if t.strip()
+    )
+    cleaned_parts: list[Any] = []
+    aligned_raw_sources: list[str] = []
+    # Track per-part cleaning transitions: (raw_t, vis_t, rescued_ja_wrapped_or_empty)
+    part_transitions: list[tuple[str, str, str]] = []
+    visible_chunks: list[str] = []
+    visible_len = 0
+    modified = False
+
+    for p in parts_tuple:
+        p_chain = getattr(p, "chain", None)
+        raw_t = sent_core_text(p)
+        if not isinstance(p_chain, (list, tuple)) or any(not isinstance(c, Plain) for c in p_chain):
+            cleaned_parts.append(p)
+            aligned_raw_sources.append(raw_t)
+            part_transitions.append((raw_t, raw_t, ""))
+            if raw_t:
+                visible_chunks.append(raw_t)
+                visible_len += len(raw_t)
+            continue
+        vis_t, rescued_ja = separate_untagged_bilingual_segment(
+            raw_t,
+            target_lang=vp.language,
+            user_has_target_script=False,
+            has_visible_sibling=has_vis,
+        )
+        wrapped_ja = wrap_authored_speech(rescued_ja, lang=vp.language) if rescued_ja else ""
+        if rescued_ja:
+            modified = True
+        if vis_t.strip():
+            if vis_t != raw_t:
+                modified = True
+                derive_fn = getattr(p, "derive", None)
+                p = derive_fn([Plain(vis_t)]) if callable(derive_fn) else MessageChain(chain=[Plain(vis_t)])
+                setattr(p, MARKED, True)
+            cleaned_parts.append(p)
+            aligned_raw_sources.append(vis_t)
+            visible_chunks.append(vis_t)
+            visible_len += len(vis_t)
+            part_transitions.append((raw_t, vis_t, wrapped_ja))
+        else:
+            if raw_t.strip():
+                modified = True
+            part_transitions.append((raw_t, "", wrapped_ja))
+
+    route_slot = (
+        str(route.get("slot") or "")
+        if isinstance(route, Mapping) and route.get("valid") and route.get("slot")
+        else ""
+    )
+    is_routed_block = bool(route_slot) or block_seq > 0
+    has_rescued = any(wrapped for _, _, wrapped in part_transitions)
+
+    if isinstance(core, dict):
+        authored = core.get("_voice_authored")
+        if isinstance(authored, dict):
+            old_visible = str(authored.get("visible") or "")
+            existing_spans = list(authored.get("spans") or ())
+            raw_slots = authored.get("span_slots")
+            raw_seqs = authored.get("span_block_seqs")
+            pending_slots = authored.get("_bilingual_span_slots")
+            pending_seqs = authored.get("_bilingual_span_seqs")
+            if isinstance(raw_slots, (list, tuple)) and len(raw_slots) == len(existing_spans):
+                eff_slots = [str(s or "") for s in raw_slots]
+                eff_seqs = (
+                    [int(q) for q in raw_seqs]
+                    if isinstance(raw_seqs, (list, tuple)) and len(raw_seqs) == len(existing_spans)
+                    else [0] * len(existing_spans)
+                )
+            elif isinstance(pending_slots, list) and len(pending_slots) == len(existing_spans):
+                eff_slots = list(pending_slots)
+                eff_seqs = (
+                    list(pending_seqs)
+                    if isinstance(pending_seqs, list) and len(pending_seqs) == len(existing_spans)
+                    else [0] * len(existing_spans)
+                )
+            else:
+                eff_slots = [""] * len(existing_spans)
+                eff_seqs = [0] * len(existing_spans)
+
+            # Locate each part's actual span in old_visible (preserving any inter-part
+            # delimiters such as <<PRIVATE_COMPANION_SPLIT>> and other routed blocks).
+            scan_start = int(authored.get("_bilingual_scan_cursor") or 0) if is_routed_block else 0
+            scan_pos = max(0, min(scan_start, len(old_visible)))
+            matched_ranges: list[tuple[int, int, str, str, str]] = []  # (orig_s, orig_e, raw_t, vis_t, wrapped)
+            any_matched = False
+            for raw_t, vis_t, wrapped in part_transitions:
+                if not raw_t:
+                    continue
+                found = old_visible.find(raw_t, scan_pos)
+                if found >= 0:
+                    matched_ranges.append((found, found + len(raw_t), raw_t, vis_t, wrapped))
+                    scan_pos = found + len(raw_t)
+                    any_matched = True
+                else:
+                    stripped_raw = raw_t.strip()
+                    found_s = old_visible.find(stripped_raw, scan_pos) if stripped_raw else -1
+                    if found_s >= 0:
+                        matched_ranges.append((found_s, found_s + len(stripped_raw), raw_t, vis_t, wrapped))
+                        scan_pos = found_s + len(stripped_raw)
+                        any_matched = True
+
+            # Tag any pre-existing un-slotted spans falling inside this routed block so
+            # multi-target mixed turns preserve every block's <pc_tts> owner_slot.
+            if is_routed_block and route_slot and any_matched and existing_spans:
+                blk_lo = matched_ranges[0][0]
+                blk_hi = matched_ranges[-1][1]
+                for sp_idx, (sp_off, _) in enumerate(existing_spans):
+                    if not eff_slots[sp_idx] and blk_lo <= sp_off < blk_hi:
+                        eff_slots[sp_idx] = route_slot
+                        eff_seqs[sp_idx] = int(block_seq)
+                authored["_bilingual_span_slots"] = eff_slots
+                authored["_bilingual_span_seqs"] = eff_seqs
+                if isinstance(raw_slots, (list, tuple)) or all(eff_slots):
+                    authored["span_slots"] = tuple(eff_slots)
+                    authored["span_block_seqs"] = tuple(eff_seqs)
+
+            if has_rescued:
+                if any_matched:
+                    # Splice ONLY the matched ranges in place; preserve surrounding blocks
+                    # and delimiters verbatim and remap every existing span offset exactly.
+                    pieces: list[str] = []
+                    cursor = 0
+                    # Record (orig_s, orig_e, new_s, new_e) for exact piecewise offset remapping.
+                    remap_segs: list[tuple[int, int, int, int]] = []
+                    new_len = 0
+                    rescued_with_pos: list[tuple[int, str, str, int]] = []
+                    last_vis_start: int | None = None
+                    trailing_rescued_indices: list[int] = []
+                    for orig_s, orig_e, _raw_t, vis_t, wrapped in matched_ranges:
+                        if orig_s > cursor:
+                            gap = old_visible[cursor:orig_s]
+                            pieces.append(gap)
+                            new_len += len(gap)
+                        new_s = new_len
+                        if vis_t:
+                            pieces.append(vis_t)
+                            new_len += len(vis_t)
+                            last_vis_start = new_s
+                            trailing_rescued_indices.clear()
+                        new_e = new_len
+                        remap_segs.append((orig_s, orig_e, new_s, new_e))
+                        if wrapped:
+                            rescued_with_pos.append((new_s, wrapped, route_slot, int(block_seq)))
+                            if not vis_t:
+                                trailing_rescued_indices.append(len(rescued_with_pos) - 1)
+                        cursor = orig_e
+                    if cursor < len(old_visible):
+                        tail_gap = old_visible[cursor:]
+                        pieces.append(tail_gap)
+                        new_len += len(tail_gap)
+                    if trailing_rescued_indices and last_vis_start is not None:
+                        # Pure foreign line at the end of a block with no trailing visible
+                        # bubble in this block: anchor inside the preceding visible bubble.
+                        for r_idx in trailing_rescued_indices:
+                            _, w_txt, r_sl, r_sq = rescued_with_pos[r_idx]
+                            rescued_with_pos[r_idx] = (last_vis_start, w_txt, r_sl, r_sq)
+                    new_visible = "".join(pieces)
+
+                    def _remap_exact(old_off: int) -> int:
+                        pos = max(0, int(old_off))
+                        delta = 0
+                        for o_s, o_e, n_s, n_e in remap_segs:
+                            if pos < o_s:
+                                return max(0, min(pos + delta, len(new_visible)))
+                            if pos < o_e:
+                                # Inside a replaced span: pin to start of replacement.
+                                return max(0, min(n_s, len(new_visible)))
+                            delta = n_e - o_e
+                        return max(0, min(pos + delta, len(new_visible)))
+
+                    combined_rows: list[tuple[int, int, int, str, str, int]] = []
+                    for idx, (sp_off, sp_txt) in enumerate(existing_spans):
+                        combined_rows.append((_remap_exact(sp_off), 0, idx, sp_txt, eff_slots[idx], eff_seqs[idx]))
+                    for idx, (r_off, r_txt, r_sl, r_sq) in enumerate(rescued_with_pos):
+                        combined_rows.append((r_off, 1, idx, r_txt, r_sl, r_sq))
+                    combined_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+                    authored["visible"] = new_visible
+                    authored["spans"] = tuple((row[0], row[3]) for row in combined_rows)
+                    merged_slots = [row[4] for row in combined_rows]
+                    merged_seqs = [row[5] for row in combined_rows]
+                    authored["_bilingual_span_slots"] = merged_slots
+                    authored["_bilingual_span_seqs"] = merged_seqs
+                    if is_routed_block:
+                        authored["_bilingual_scan_cursor"] = remap_segs[-1][3]
+                    if (
+                        (isinstance(raw_slots, (list, tuple)) and len(raw_slots) > 0)
+                        or (any(merged_slots) and all(merged_slots))
+                    ):
+                        authored["span_slots"] = tuple(merged_slots)
+                        authored["span_block_seqs"] = tuple(merged_seqs)
+                else:
+                    # Existing authored state did not include this block's text yet
+                    # (e.g. sequential per-block synthesis): append without overwriting.
+                    base_offset = len(old_visible)
+                    block_vis = "".join(visible_chunks)
+                    new_entries: list[tuple[int, str, str, int]] = []
+                    rel_off = 0
+                    last_rel_vis: int | None = None
+                    trail_idxs: list[int] = []
+                    for _raw_t, vis_t, wrapped in part_transitions:
+                        if wrapped:
+                            new_entries.append((base_offset + rel_off, wrapped, route_slot, int(block_seq)))
+                            if not vis_t:
+                                trail_idxs.append(len(new_entries) - 1)
+                        if vis_t:
+                            last_rel_vis = base_offset + rel_off
+                            rel_off += len(vis_t)
+                            trail_idxs.clear()
+                    if trail_idxs and last_rel_vis is not None:
+                        for r_idx in trail_idxs:
+                            _, w_txt, r_sl, r_sq = new_entries[r_idx]
+                            new_entries[r_idx] = (last_rel_vis, w_txt, r_sl, r_sq)
+                    authored["visible"] = old_visible + block_vis
+                    authored["spans"] = (
+                        *existing_spans,
+                        *((row[0], row[1]) for row in new_entries),
+                    )
+                    merged_slots = [*eff_slots, *(row[2] for row in new_entries)]
+                    merged_seqs = [*eff_seqs, *(row[3] for row in new_entries)]
+                    authored["_bilingual_span_slots"] = merged_slots
+                    authored["_bilingual_span_seqs"] = merged_seqs
+                    if is_routed_block:
+                        authored["_bilingual_scan_cursor"] = len(authored["visible"])
+                    if (
+                        (isinstance(raw_slots, (list, tuple)) and len(raw_slots) > 0)
+                        or (any(merged_slots) and all(merged_slots))
+                    ):
+                        authored["span_slots"] = tuple(merged_slots)
+                        authored["span_block_seqs"] = tuple(merged_seqs)
+            elif is_routed_block and any_matched:
+                authored["_bilingual_scan_cursor"] = scan_pos
+        elif has_rescued:
+            full_visible = "".join(visible_chunks)
+            fresh_entries: list[tuple[int, str]] = []
+            rel_off = 0
+            last_rel_vis: int | None = None
+            trail_idxs: list[int] = []
+            for _raw_t, vis_t, wrapped in part_transitions:
+                if wrapped:
+                    fresh_entries.append((rel_off, wrapped))
+                    if not vis_t:
+                        trail_idxs.append(len(fresh_entries) - 1)
+                if vis_t:
+                    last_rel_vis = rel_off
+                    rel_off += len(vis_t)
+                    trail_idxs.clear()
+            if trail_idxs and last_rel_vis is not None:
+                for r_idx in trail_idxs:
+                    fresh_entries[r_idx] = (last_rel_vis, fresh_entries[r_idx][1])
+            authored_payload: dict[str, Any] = {
+                "visible": full_visible,
+                "spans": tuple(fresh_entries),
+                "cursor": 0,
+                "used": set(),
+                "singing": False,
+            }
+            if is_routed_block:
+                authored_payload["_bilingual_scan_cursor"] = len(full_visible)
+            if route_slot:
+                authored_payload["span_slots"] = tuple(route_slot for _ in fresh_entries)
+                authored_payload["span_block_seqs"] = tuple(int(block_seq) for _ in fresh_entries)
+                authored_payload["_bilingual_span_slots"] = list(authored_payload["span_slots"])
+                authored_payload["_bilingual_span_seqs"] = list(authored_payload["span_block_seqs"])
+            core["_voice_authored"] = authored_payload
+
+    if not modified:
+        return parts_tuple, None
+    return tuple(cleaned_parts), aligned_raw_sources
+
+
+def _separate_bilingual_visible_parts(
+    parts,
+    *,
+    voice_policy,
+    user_text: str,
+    sent_any_text: bool = False,
+    protocol=None,
+    active_route=None,
+    block_seq: int = 0,
+    core=None,
+) -> tuple[list[str], list[str]]:
+    """Separate untagged foreign voice text from visible Chinese bubbles in translation mode."""
+    if (
+        not parts
+        or not isinstance(voice_policy, VoiceReplyPolicy)
+        or voice_policy.language != "ja"
+        or voice_policy.foreign_text_mode != "translation"
+    ):
+        return list(parts), []
+    from companion_v2.conversation.bilingual_track_guard import (
+        contains_japanese_kana,
+        separate_untagged_bilingual_segment,
+    )
+
+    user_has_kana = contains_japanese_kana(user_text)
+    if user_has_kana:
+        return list(parts), []
+
+    # Check whether another bubble in this turn already provides visible non-Japanese prose.
+    has_other_visible = bool(sent_any_text)
+    if not has_other_visible:
+        for item in parts:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            vis_probe, _ = separate_untagged_bilingual_segment(
+                item,
+                target_lang=voice_policy.language,
+                user_has_target_script=False,
+                has_visible_sibling=True,
+            )
+            if vis_probe.strip():
+                has_other_visible = True
+                break
+
+    filtered: list[str] = []
+    rescued: list[str] = []
+    for body in parts:
+        if not isinstance(body, str) or not body.strip():
+            continue
+        visible_body, rescued_voice = separate_untagged_bilingual_segment(
+            body,
+            target_lang=voice_policy.language,
+            user_has_target_script=False,
+            has_visible_sibling=has_other_visible,
+        )
+        if rescued_voice:
+            rescued.append(rescued_voice)
+            appender = getattr(protocol, "append_rescued_voice_span", None)
+            if callable(appender):
+                appender(
+                    rescued_voice,
+                    lang=voice_policy.language,
+                    reply_target=active_route if isinstance(active_route, Mapping) else None,
+                    block_seq=block_seq,
+                )
+            elif isinstance(core, dict):
+                authored = core.get("_voice_authored")
+                spoken_wrapped = wrap_authored_speech(rescued_voice, lang=voice_policy.language)
+                if isinstance(authored, dict):
+                    existing_spans = tuple(authored.get("spans") or ())
+                    authored["spans"] = (*existing_spans, (len(str(authored.get("visible") or "")), spoken_wrapped))
+                else:
+                    core["_voice_authored"] = {
+                        "visible": visible_body,
+                        "spans": ((0, spoken_wrapped),),
+                        "cursor": 0,
+                        "used": set(),
+                        "singing": False,
+                    }
+        if visible_body.strip():
+            filtered.append(visible_body)
+    return filtered, rescued
+
+
 async def send_managed_core_stream(event, generator):
     """Consume an upstream SSE stream and deliver clean native MessageChains.
 
@@ -2809,7 +3299,14 @@ async def send_managed_core_stream(event, generator):
         text_stream = TextSegmentStream(policy)
         text_sequence = 0
         sent_any_text = False
+        sent_visible_slots: set[tuple[str, int]] = set()
         published_final_bubble = False
+        pending_held_foreign: list[tuple[str, dict | None, int]] = []
+
+        def _bilingual_slot_key(route_obj: Any, block_seq_val: int) -> tuple[str, int]:
+            if isinstance(route_obj, Mapping) and route_obj.get("valid") and route_obj.get("slot"):
+                return (str(route_obj.get("slot")), int(block_seq_val))
+            return ("", 0)
         from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
         from .core_reply_outbound import resolve_multitarget_route
         multitarget_bundle = (
@@ -2935,16 +3432,138 @@ async def send_managed_core_stream(event, generator):
         if async_whole_voice:
             core["_voice_async_whole_deferred"] = True
 
-        async def publish(parts, *, final=False):
+        async def publish(parts, *, final=False, _fallback_foreign=False):
             nonlocal text_sequence, sent_any_text, published_final_bubble, published_visible_cursor
             nonlocal first_bubble_end_offset, last_bubble_start_offset, last_bubble_end_offset, last_published_slot
             nonlocal first_published_block_seq, last_published_block_seq
             nonlocal first_published_slot_block, last_published_slot_block
+            nonlocal active_route, current_target_block_seq
             if not parts:
                 return
             from .core_reply_idempotency import evaluate_completed_turn_suppression
             if isinstance(active_route, Mapping) and active_route.get("recalled"):
                 return
+            if has_active_voice and _is_bilingual_voice_guard_active(core, prepared, route=active_route):
+                user_txt_guard = _inbound_user_text_for_bilingual_guard(event, prepared)
+                from companion_v2.conversation.bilingual_track_guard import (
+                    contains_japanese_kana,
+                    separate_untagged_bilingual_segment,
+                )
+                cur_slot_key = _bilingual_slot_key(active_route, current_target_block_seq)
+                if not contains_japanese_kana(user_txt_guard):
+                    has_vis_now = (cur_slot_key in sent_visible_slots) or any(
+                        separate_untagged_bilingual_segment(
+                            item,
+                            target_lang=voice_policy.language,
+                            user_has_target_script=False,
+                            has_visible_sibling=True,
+                        )[0].strip()
+                        for item in parts
+                        if isinstance(item, str) and item.strip()
+                    )
+                    if not has_vis_now and not final:
+                        held_now: list[str] = []
+                        pass_now: list[str] = []
+                        for item in parts:
+                            if not isinstance(item, str) or not item.strip():
+                                continue
+                            v_probe, r_probe = separate_untagged_bilingual_segment(
+                                item,
+                                target_lang=voice_policy.language,
+                                user_has_target_script=False,
+                                has_visible_sibling=True,
+                            )
+                            if not v_probe.strip() and r_probe:
+                                pending_held_foreign.append(
+                                    (
+                                        item,
+                                        active_route if isinstance(active_route, Mapping) else None,
+                                        current_target_block_seq,
+                                    )
+                                )
+                                held_now.append(r_probe)
+                            else:
+                                pass_now.append(item)
+                        if held_now:
+                            parts = pass_now
+                            if not parts:
+                                return
+                    elif has_vis_now and pending_held_foreign:
+                        # Visible sibling arrived for this slot: rescue ONLY this slot's
+                        # held pure-Japanese lead bubbles to voice track so other multi-target
+                        # slots without visible Chinese siblings are never silenced.
+                        appender = getattr(protocol, "append_rescued_voice_span", None)
+                        remaining_held: list[tuple[str, dict | None, int]] = []
+                        for held_text, held_route, held_seq in pending_held_foreign:
+                            if _bilingual_slot_key(held_route, held_seq) != cur_slot_key:
+                                remaining_held.append((held_text, held_route, held_seq))
+                                continue
+                            _, held_voice = separate_untagged_bilingual_segment(
+                                held_text,
+                                target_lang=voice_policy.language,
+                                user_has_target_script=False,
+                                has_visible_sibling=True,
+                            )
+                            if held_voice and callable(appender):
+                                appender(
+                                    held_voice,
+                                    lang=voice_policy.language,
+                                    reply_target=held_route,
+                                    block_seq=held_seq,
+                                )
+                        pending_held_foreign[:] = remaining_held
+                    elif final and not has_vis_now and pending_held_foreign:
+                        # Drain held lead bubbles for the same slot (and any unrelated
+                        # unfulfilled slots) under their original (held_route, held_seq)
+                        # before publishing the current route's parts.
+                        cur_route_snap = active_route if isinstance(active_route, Mapping) else None
+                        cur_seq_snap = current_target_block_seq
+                        same_route = all(
+                            held_route == cur_route_snap and held_seq == cur_seq_snap
+                            for _, held_route, held_seq in pending_held_foreign
+                        )
+                        if same_route:
+                            parts = [item[0] for item in pending_held_foreign] + list(parts)
+                            pending_held_foreign.clear()
+                            _fallback_foreign = True
+                        else:
+                            grouped_held: list[tuple[Any, int, list[str]]] = []
+                            for held_text, held_route, held_seq in [
+                                *pending_held_foreign,
+                                *((p, cur_route_snap, cur_seq_snap) for p in parts),
+                            ]:
+                                if grouped_held and grouped_held[-1][0] == held_route and grouped_held[-1][1] == held_seq:
+                                    grouped_held[-1][2].append(held_text)
+                                else:
+                                    grouped_held.append((held_route, held_seq, [held_text]))
+                            pending_held_foreign.clear()
+                            prev_route, prev_seq = active_route, current_target_block_seq
+                            try:
+                                for h_route, h_seq, h_texts in grouped_held:
+                                    active_route = h_route
+                                    current_target_block_seq = h_seq
+                                    await publish(h_texts, final=True, _fallback_foreign=True)
+                            finally:
+                                active_route, current_target_block_seq = prev_route, prev_seq
+                            return
+                parts, rescued_voice = _separate_bilingual_visible_parts(
+                    parts,
+                    voice_policy=voice_policy,
+                    user_text=user_txt_guard,
+                    sent_any_text=(False if _fallback_foreign else (cur_slot_key in sent_visible_slots)),
+                    protocol=protocol,
+                    active_route=active_route,
+                    block_seq=current_target_block_seq,
+                    core=core,
+                )
+                if rescued_voice:
+                    logger.info(
+                        "[CompanionV2] 双语语音译文轨分离：拦截未包标签日文并转入语音轨 segments=%d",
+                        len(rescued_voice),
+                    )
+                if not parts:
+                    _sync_incremental_voice()
+                    return
             _sync_incremental_voice()
             total_parts = len(parts)
             with managed_core_delivery(event):
@@ -2994,6 +3613,8 @@ async def send_managed_core_stream(event, generator):
                     if state["sent"] > sent_before:
                         text_sequence += 1
                         sent_any_text = True
+                        if not _fallback_foreign and body.strip():
+                            sent_visible_slots.add(_bilingual_slot_key(active_route, current_target_block_seq))
                         if first_published_block_seq < 0:
                             first_published_block_seq = current_target_block_seq
                         last_published_block_seq = current_target_block_seq
@@ -3009,12 +3630,17 @@ async def send_managed_core_stream(event, generator):
                                 published_visible_cursor,
                                 recalled_visible_ranges,
                             )
+                            _allowed_edge_seps = set()
+                            if getattr(policy, "strip_trailing_bubble_comma", True):
+                                _allowed_edge_seps.update(TRAILING_BUBBLE_COMMA_CHARS)
+                            if getattr(policy, "strip_trailing_bubble_period", False):
+                                _allowed_edge_seps.add(TRAILING_BUBBLE_PERIOD_CHAR)
                             if (
                                 _p_start >= 0
-                                and getattr(policy, "strip_trailing_bubble_comma", True)
+                                and _allowed_edge_seps
                                 and _p_end < len(_vis_full)
-                                and _vis_full[_p_end] in TRAILING_BUBBLE_COMMA_CHARS
-                                and stripped_body[-1] not in TRAILING_BUBBLE_COMMA_CHARS
+                                and _vis_full[_p_end] in _allowed_edge_seps
+                                and stripped_body[-1] not in _allowed_edge_seps
                             ):
                                 _after_comma = _vis_full[_p_end + 1:].lstrip(" \t\r\n")
                                 _cur_block_end = (
@@ -3025,7 +3651,16 @@ async def send_managed_core_stream(event, generator):
                                 if (
                                     not _after_comma
                                     or _after_comma.startswith(LLM_SEGMENT_MARKER)
-                                    or (not policy.llm_controlled and _vis_full[_p_end] in {";", "；"})
+                                    or (
+                                        not policy.llm_controlled
+                                        and (
+                                            _vis_full[_p_end] in {";", "；"}
+                                            or (
+                                                getattr(policy, "strip_trailing_bubble_period", False)
+                                                and _vis_full[_p_end] == TRAILING_BUBBLE_PERIOD_CHAR
+                                            )
+                                        )
+                                    )
                                     or (
                                         isinstance(_cur_block_end, int)
                                         and _p_end + 1 <= _cur_block_end
@@ -3131,6 +3766,57 @@ async def send_managed_core_stream(event, generator):
                 final_parts = text_stream.finish()
                 if final_parts:
                     await publish(final_parts, final=True)
+                if pending_held_foreign:
+                    rescuable_held = [
+                        item for item in pending_held_foreign
+                        if _bilingual_slot_key(item[1], item[2]) in sent_visible_slots
+                    ]
+                    fallback_held = [
+                        item for item in pending_held_foreign
+                        if _bilingual_slot_key(item[1], item[2]) not in sent_visible_slots
+                    ]
+                    pending_held_foreign.clear()
+                    if rescuable_held:
+                        from companion_v2.conversation.bilingual_track_guard import (
+                            separate_untagged_bilingual_segment,
+                        )
+                        appender = getattr(protocol, "append_rescued_voice_span", None)
+                        for held_text, held_route, held_seq in rescuable_held:
+                            _, held_voice = separate_untagged_bilingual_segment(
+                                held_text,
+                                target_lang=voice_policy.language if isinstance(voice_policy, VoiceReplyPolicy) else "ja",
+                                user_has_target_script=False,
+                                has_visible_sibling=True,
+                            )
+                            if held_voice and callable(appender):
+                                appender(
+                                    held_voice,
+                                    lang=voice_policy.language if isinstance(voice_policy, VoiceReplyPolicy) else "ja",
+                                    reply_target=held_route,
+                                    block_seq=held_seq,
+                                )
+                        _sync_incremental_voice()
+                    if fallback_held:
+                        # Restore each held group's original (held_route, held_seq) so
+                        # multi-target group slots retain quote/target routing on fallback.
+                        grouped_held: list[tuple[Any, int, list[str]]] = []
+                        for held_text, held_route, held_seq in fallback_held:
+                            if grouped_held and grouped_held[-1][0] == held_route and grouped_held[-1][1] == held_seq:
+                                grouped_held[-1][2].append(held_text)
+                            else:
+                                grouped_held.append((held_route, held_seq, [held_text]))
+                        prev_route, prev_seq = active_route, current_target_block_seq
+                        try:
+                            for g_idx, (h_route, h_seq, h_texts) in enumerate(grouped_held):
+                                active_route = h_route
+                                current_target_block_seq = h_seq
+                                await publish(
+                                    h_texts,
+                                    final=(g_idx == len(grouped_held) - 1),
+                                    _fallback_foreign=True,
+                                )
+                        finally:
+                            active_route, current_target_block_seq = prev_route, prev_seq
 
                 voice_spec = None
                 deferred_repair = core.pop("_voice_deferred_repair", None)

@@ -32,6 +32,7 @@ from .voice_markup import VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT
 
 
 BOUNDARY_LEVELS = frozenset({"push", "harassment"})
+CHAT_LOAD_LEVELS = frozenset({"soothing", "light", "engaged", "taxing"})
 USER_FEEDBACK_TARGETS = frozenset({"sticker", "style", "address"})
 USER_FEEDBACK_POLARITIES = frozenset({"pos", "neg"})
 _POLARITY_ALIASES = {
@@ -54,7 +55,7 @@ TRAILING_META_STATIC_INSTRUCTION_NO_BOUNDARY = (
     "可用键："
     'reaction（{"intent":"简短交流意图","appropriate":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、'
     "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
-    'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊玩梗可标 false）、'
+    'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊玩梗可标 false；可选 chat_load:"soothing"|"light"|"engaged"|"taxing"，分别对应治愈安抚/轻松闲聊/投入热聊/烧脑或情绪消耗，常态 light 省略）、'
     'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣或评述他人不填）、'
     'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
     'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}，临时停下来聊天填{"pause":true}，聊完继续原事填{"resume":true}，结束或取消填{"done":true}；仅当本轮明确说明自己正在/正准备进行有自然持续时长的活动或暂停/恢复原活动时填写；私聊亲口答应结束后主动回来联系对方时设 callback=true，普通闲聊省略）。'
@@ -68,7 +69,7 @@ TRAILING_META_STATIC_INSTRUCTION = (
     'reaction（{"intent":"简短交流意图","appropriate":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、'
     "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
     + TRAILING_META_BOUNDARY_FIELD_CLAUSE
-    + 'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、'
+    + 'state_delta（{"needs_maintain":true/false,"mood_shift":"简短变化","activity":"简短活动","location":"当前地点"}，真实换地点/忙闲/心境转移填 needs_maintain=true，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false；可选 chat_load:"soothing"|"light"|"engaged"|"taxing"，常态 light 省略）、'
     'user_feedback（{"target":"sticker|style|address","polarity":"pos|neg"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、'
     'room_hint（{"room":"房间或地点","mood":"氛围","surprise":"小意外"}，可选轻提示）、'
     'life_lease（{"activity":"简短活动","minutes":5到240整数,"callback":true/false}，临时停下来聊天填{"pause":true}，聊完继续原事填{"resume":true}，结束或取消填{"done":true}；仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动或暂停/恢复原活动时填写；私聊亲口答应忙完主动回来联系对方时设 callback=true，普通闲聊省略）。'
@@ -173,6 +174,13 @@ def _first_clean_text(raw: Mapping[str, Any], keys: tuple[str, ...], *, limit: i
     return ""
 
 
+def _normalize_chat_load(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    candidate = raw.strip().lower()
+    return candidate if candidate in CHAT_LOAD_LEVELS else ""
+
+
 def _normalize_state_delta(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
@@ -181,7 +189,8 @@ def _normalize_state_delta(raw: Any) -> dict[str, Any] | None:
     busy = _clean_text(raw.get("busy"), limit=160)
     activity = _first_clean_text(raw, ("activity", "busy"), limit=160)
     location = _first_clean_text(raw, ("location", "place", "room"), limit=160)
-    if needs_maintain is None and not mood_shift and not activity and not location:
+    chat_load = _normalize_chat_load(raw.get("chat_load"))
+    if needs_maintain is None and not mood_shift and not activity and not location and not chat_load:
         return None
     normalized: dict[str, Any] = {
         "needs_maintain": needs_maintain,
@@ -192,6 +201,8 @@ def _normalize_state_delta(raw: Any) -> dict[str, Any] | None:
         normalized["location"] = location
     if busy and busy != activity:
         normalized["busy"] = busy
+    if chat_load:
+        normalized["chat_load"] = chat_load
     return normalized
 
 
@@ -382,6 +393,7 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
 
 __all__ = [
     "BOUNDARY_LEVELS",
+    "CHAT_LOAD_LEVELS",
     "EMPTY_TRAILING_META",
     "TRAILING_META_BOUNDARY_FIELD_CLAUSE",
     "TRAILING_META_STATIC_INSTRUCTION",

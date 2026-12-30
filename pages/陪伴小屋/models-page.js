@@ -912,7 +912,10 @@ window.CompanionModelsPage = (() => {
       }
     } finally {
       gr.loading = false;
-      if (current(ticket, s)) render();
+      if (current(ticket, s)) {
+        render();
+        maybeFlushPendingRepeatCardFocus(s);
+      }
     }
   }
   async function saveGroupRepeat(s) {
@@ -3106,7 +3109,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
           data-global-default-field="background_temperature_locked" aria-label="后台任务温度锁 0"
           ${lockedOn ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label>
-          <span class="model-cap">后台任务温度锁 0 <em>记忆总结、角色状态、日程规划、JSON 抽取这类结构化请求固定发送 temperature=0，减少格式抖动导致的解析失败。默认关闭。</em></span></div>
+          <span class="model-cap">后台任务温度锁 0 <em>开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。默认关闭。</em></span></div>
         <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
           data-conversation-temperature-switch aria-label="启用对话温度"
           ${temperatureDraft(value) === null ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
@@ -3704,6 +3707,7 @@ window.CompanionModelsPage = (() => {
           pendingTaskFocus = null;
           focusTask(queued.kind, { openInspector: queued.openInspector });
         }
+        maybeFlushPendingRepeatCardFocus(s);
       }
     } }
   async function reloadConflict(s, ticket) {
@@ -5764,7 +5768,193 @@ window.CompanionModelsPage = (() => {
       }
     }
   }
-  /* ---------- optional Laya decision model ---------- */
+  /* ---------- optional Laya decision model (Engine Room) ---------- */
+  const LAYA_DEFAULT_INTENT_HEAD_COUNT = 22;
+  const LAYA_DUAL_ZONE_NAV_TTL_MS = 10 * 60 * 1000;
+  function layaIntentHeadCount(data) {
+    const manifest = data?.intent_bundle_manifest;
+    if (manifest && typeof manifest === "object") {
+      const manifestCount = Number(manifest.head_count);
+      if (Number.isFinite(manifestCount) && manifestCount > 0) return Math.round(manifestCount);
+      const coreLen = Array.isArray(manifest.core_heads) ? manifest.core_heads.length : 0;
+      const condLen = Array.isArray(manifest.conditional_heads) ? manifest.conditional_heads.length : 0;
+      if (coreLen + condLen > 0) return coreLen + condLen;
+    }
+    const n = Number(data?.turn_intent_head_count ?? data?.intent_head_count);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : LAYA_DEFAULT_INTENT_HEAD_COUNT;
+  }
+  function layaHasAnyDirtyGuard(ownDirty) {
+    if (typeof window !== "undefined" && typeof window.CompanionLayaControlCenter?.hasAnyDirtyGuard === "function") {
+      return window.CompanionLayaControlCenter.hasAnyDirtyGuard(ownDirty);
+    }
+    if (ownDirty) return true;
+    return typeof window !== "undefined" && Boolean(
+      window.CompanionPageGuards?.dirty?.()?.length
+      || window.CompanionWorkbench?.dirtyEditors?.()?.length
+      || window.CompanionProduct?.workspaceDirtyDrafts?.()?.length
+    );
+  }
+  let layaPendingDualNav = null;
+  let layaDetachPendingDualNavWatchers = null;
+  function layaClearPendingDualNav() {
+    layaPendingDualNav = null;
+    if (typeof layaDetachPendingDualNavWatchers === "function") {
+      try { layaDetachPendingDualNavWatchers(); } catch {}
+      layaDetachPendingDualNavWatchers = null;
+    }
+  }
+  function layaAttachStandaloneDualNavCancelWatchers(triggerEvent, onCancel) {
+    if (typeof document === "undefined" || typeof document.addEventListener !== "function") return null;
+    const dlg = document.querySelector?.("#confirmationDialog");
+    const isBusy = d => Boolean(d?.open && d.getAttribute?.("aria-busy") === "true");
+    const onDocClick = ev => {
+      if (ev === triggerEvent) return;
+      const d = dlg || document.querySelector?.("#confirmationDialog");
+      if (isBusy(d) || ev.target?.closest?.("#confirmationAccept, #confirmationSave")) return;
+      const b = d && ev.target === d && typeof d.getBoundingClientRect === "function" ? d.getBoundingClientRect() : null;
+      const inDlg = Boolean(d?.open && d.contains?.(ev.target) && (ev.target !== d || (b && (b.width > 0 || b.height > 0) && ev.clientX >= b.left && ev.clientX <= b.right && ev.clientY >= b.top && ev.clientY <= b.bottom)));
+      if (inDlg && !ev.target?.closest?.("#confirmationCancel")) return;
+      onCancel();
+    };
+    const onDocKeydown = ev => { if (ev.key === "Escape" && !isBusy(dlg || document.querySelector?.("#confirmationDialog"))) onCancel(); };
+    const onDialogClose = () => { if (!dlg || dlg.returnValue !== "confirm") onCancel(); };
+    document.addEventListener("click", onDocClick, true);
+    document.addEventListener("keydown", onDocKeydown, true);
+    dlg?.addEventListener?.("close", onDialogClose);
+    return () => { document.removeEventListener("click", onDocClick, true); document.removeEventListener("keydown", onDocKeydown, true); dlg?.removeEventListener?.("close", onDialogClose); };
+  }
+  function layaStagePendingDualNav(pending, triggerEvent) {
+    layaClearPendingDualNav();
+    layaPendingDualNav = pending;
+    const attach = typeof window !== "undefined" && typeof window.CompanionLayaControlCenter?.attachDualNavCancelWatchers === "function"
+      ? window.CompanionLayaControlCenter.attachDualNavCancelWatchers
+      : layaAttachStandaloneDualNavCancelWatchers;
+    layaDetachPendingDualNavWatchers = attach(triggerEvent, layaClearPendingDualNav);
+  }
+  function layaDualReadNav(expectedTarget = "models") {
+    if (typeof window === "undefined") return null;
+    if (typeof window.CompanionLayaControlCenter?.readDualZoneNav === "function") {
+      return window.CompanionLayaControlCenter.readDualZoneNav(expectedTarget);
+    }
+    const raw = window.__CompanionLayaDualZoneNav;
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.createdAt && Date.now() - Number(raw.createdAt) > LAYA_DUAL_ZONE_NAV_TTL_MS) {
+      window.__CompanionLayaDualZoneNav = null;
+      return null;
+    }
+    if (expectedTarget && raw.to !== expectedTarget) return null;
+    return raw;
+  }
+  function layaDualRecordJump(payload = {}) {
+    if (typeof window === "undefined") return null;
+    if (typeof window.CompanionLayaControlCenter?.recordDualZoneJump === "function") {
+      return window.CompanionLayaControlCenter.recordDualZoneJump(payload);
+    }
+    const record = {
+      from: String(payload.from || "models"),
+      fromLabel: String(payload.fromLabel || "Laya 判断（引擎机房）"),
+      to: String(payload.to || "hub"),
+      focusSelector: String(payload.focusSelector || ""),
+      openCollapsible: String(payload.openCollapsible || ""),
+      reason: String(payload.reason || ""),
+      focused: false,
+      createdAt: Date.now(),
+    };
+    window.__CompanionLayaDualZoneNav = record;
+    return record;
+  }
+  function layaDualClearNav() {
+    if (typeof window === "undefined") return;
+    if (typeof window.CompanionLayaControlCenter?.clearDualZoneNav === "function") {
+      window.CompanionLayaControlCenter.clearDualZoneNav();
+    } else {
+      window.__CompanionLayaDualZoneNav = null;
+    }
+  }
+  function layaReturnBreadcrumbMarkup() {
+    const nav = layaDualReadNav("models");
+    if (!nav) return "";
+    return `<nav class="laya-dual-breadcrumb" data-laya-return-breadcrumb aria-label="快捷返回来源页">
+      <button type="button" class="laya-dual-breadcrumb-back" data-laya-return-back data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">
+        <i data-lucide="arrow-left" aria-hidden="true"></i><span>返回 ${esc(nav.fromLabel || "Laya 控制中心")}</span>
+      </button>
+      ${nav.reason ? `<span class="laya-dual-breadcrumb-note">${esc(nav.reason)}</span>` : ""}
+      <button type="button" class="laya-dual-breadcrumb-dismiss" data-laya-return-dismiss aria-label="关闭返回提示"><i data-lucide="x" aria-hidden="true"></i></button>
+    </nav>`;
+  }
+  function layaConsumeDualZoneFocus(s) {
+    if (!s || s.tab !== "laya" || !s.laya?.data || s.laya.loading || !useLiveDom() || !root?.isConnected) return false;
+    const nav = layaDualReadNav("models");
+    if (!nav || nav.focused) return false;
+    const openId = String(nav.openCollapsible || "").trim();
+    if (openId) {
+      window.CompanionCollapsibleState?.setOpen?.(openId, true);
+      const safeOpen = globalThis.CSS?.escape?.(openId) || openId.replace(/["\\]/g, "\\$&");
+      const details = root.querySelector(`[data-collapsible-id="${safeOpen}"]`);
+      if (details && details.tagName === "DETAILS") details.open = true;
+    }
+    const sel = String(nav.focusSelector || "").trim();
+    if (!sel) {
+      nav.focused = true;
+      return true;
+    }
+    const targetsOnnxInput = sel.includes("data-laya-onnx-dir");
+    if (targetsOnnxInput && s.laya.onnxLoaded !== true) {
+      if (useLiveDom() && !s.laya.onnxLoading) void layaLoadOnnxModelDir(s, version);
+      return false;
+    }
+    const ticket = version;
+    nav.focused = true;
+    const applyFocus = () => {
+      const isSameNav = layaDualReadNav("models") === nav;
+      if (!current(ticket, s) || s.tab !== "laya" || s.laya?.loading || !isSameNav) {
+        if (isSameNav) nav.focused = false;
+        return;
+      }
+      let target = null;
+      for (const part of sel.split(",").map(x => x.trim()).filter(Boolean)) {
+        try { target = root.querySelector(part); } catch { target = null; }
+        if (target) break;
+      }
+      if (!target) {
+        if (layaDualReadNav("models") === nav) nav.focused = false;
+        return;
+      }
+      let cur = target.parentElement;
+      while (cur && cur !== root) {
+        if (cur.tagName === "DETAILS" && !cur.open) {
+          cur.open = true;
+          const cid = cur.dataset?.collapsibleId || cur.getAttribute?.("data-collapsible-id");
+          if (cid) window.CompanionCollapsibleState?.setOpen?.(cid, true);
+        }
+        cur = cur.parentElement;
+      }
+      target.scrollIntoView?.({ behavior: isReducedMotion() ? "instant" : "smooth", block: "center" });
+      if (typeof window.CompanionSearchHighlight === "function") {
+        window.CompanionSearchHighlight(target);
+      } else {
+        target.classList?.add?.("is-search-target");
+        const timer = setTimeout(() => target.classList?.remove?.("is-search-target"), 2400);
+        timer?.unref?.();
+      }
+      const isDirectEnabledControl = target.matches?.("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary");
+      const focusable = isDirectEnabledControl
+        ? target
+        : target.querySelector?.("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary");
+      if (focusable) {
+        focusable.focus?.({ preventScroll: true });
+      } else {
+        const container = target.disabled
+          ? (target.closest?.(".model-laya-onnx-box, .model-laya-fd, .model-laya-section, .model-card") || target)
+          : target;
+        if (!container.hasAttribute?.("tabindex")) container.setAttribute?.("tabindex", "-1");
+        container.focus?.({ preventScroll: true });
+      }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(applyFocus);
+    else applyFocus();
+    return true;
+  }
   const LAYA_DECISION_FIELDS = [
     ["turn_state", "判断是否说完", "完整表达、明确补充中或暂不确定"],
     ["action", "判断对话行为", "回复、等待、静默、澄清或群聊插话"],
@@ -5801,13 +5991,6 @@ window.CompanionModelsPage = (() => {
       return { ok: false, error: "自定义请求头 JSON 格式无效，请检查引号与逗号。" };
     }
   };
-  const LAYA_CONTEXT_KNOB_LIMITS = {
-    decision_private_context_messages: [4, 40],
-    decision_group_context_messages: [8, 60],
-    decision_debounce_context_messages: [2, 12],
-    decision_proactive_context_messages: [4, 24],
-    decision_background_context_messages: [6, 40],
-  };
   const LAYA_TIER_PROFILES = {
     gemini_decision: {
       tier: "gemini_decision", label: "Gemini Decision 2", shortLabel: "Gemini Decision",
@@ -5825,14 +6008,24 @@ window.CompanionModelsPage = (() => {
       privateMsgs: 6, groupMsgs: 18, debounceMsgs: 2, proactiveMsgs: 6, backgroundMsgs: 12,
     },
   };
-  const layaNormalizeContextKnob = (key, raw, { snapMin = true } = {}) => {
-    const [low, high] = LAYA_CONTEXT_KNOB_LIMITS[key] || [0, 60];
-    const num = Number(raw);
-    if (!Number.isFinite(num) || num <= 0) return 0;
-    const rounded = Math.round(num);
-    if (rounded > high) return high;
-    if (snapMin && rounded < low) return low;
-    return rounded;
+  const layaDecisionFieldsFrom = data => Object.fromEntries(
+    LAYA_DECISION_FIELDS.map(([key]) => [key, data?.decision_fields?.[key] !== false])
+  );
+  const layaOnnxDirty = l => Boolean(
+    l && l.onnxAvailable === true && l.onnxDirDraft != null
+    && String(l.onnxDirDraft).trim() !== String(l.onnxDirSaved ?? "").trim()
+  );
+  const layaOnnxHelpText = l => {
+    if (l?.onnxAvailable === true) {
+      if (!l?.onnxEditToken) {
+        return "当前本地 ONNX 目录处于只读状态（编辑令牌未就绪），请点击「刷新」后重试。";
+      }
+      return "用于私聊语义补话选择「本地 ONNX」模式时的离线推理权重目录（对应 private_debounce_semantic.model_dir）。";
+    }
+    if (l?.onnxLoading === true || (useLiveDom() && l?.onnxLoaded !== true && l?.onnxAvailable !== false)) {
+      return "正在读取本地 ONNX 目录配置…";
+    }
+    return "当前后端暂未暴露本地 ONNX 目录字段，可直接使用「复用 Laya」模式。";
   };
   const layaResolveTierProfile = (draft, data) => {
     const mode = String(draft?.mode || data?.mode || "local").trim().toLowerCase();
@@ -5881,18 +6074,11 @@ window.CompanionModelsPage = (() => {
     endpoint: String(data.endpoint ?? ""), local_model_path: String(data.local_model_path ?? ""),
     api_key: "", clear_api_key: false, proxy: String(data.proxy ?? ""),
     timeout_seconds: Number.isFinite(Number(data.timeout_seconds)) ? Math.max(1, Math.min(300, Number(data.timeout_seconds))) : 20,
-    followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
-    turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     lane_isolation_enabled: data.lane_isolation_enabled !== false,
     foreground_max_concurrency: Math.max(1, Math.min(32, Number.isFinite(Number(data.foreground_max_concurrency)) ? Math.round(Number(data.foreground_max_concurrency)) : 8)),
     background_max_concurrency: Math.max(1, Math.min(8, Number.isFinite(Number(data.background_max_concurrency)) ? Math.round(Number(data.background_max_concurrency)) : 2)),
     max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
     max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
-    decision_private_context_messages: layaNormalizeContextKnob("decision_private_context_messages", data.decision_private_context_messages),
-    decision_group_context_messages: layaNormalizeContextKnob("decision_group_context_messages", data.decision_group_context_messages),
-    decision_debounce_context_messages: layaNormalizeContextKnob("decision_debounce_context_messages", data.decision_debounce_context_messages),
-    decision_proactive_context_messages: layaNormalizeContextKnob("decision_proactive_context_messages", data.decision_proactive_context_messages),
-    decision_background_context_messages: layaNormalizeContextKnob("decision_background_context_messages", data.decision_background_context_messages),
     multimodal_image_enabled: data.multimodal_image_enabled !== false,
     breaker_failure_threshold: Math.max(2, Math.min(10, Number.isFinite(Number(data.breaker_failure_threshold)) ? Math.round(Number(data.breaker_failure_threshold)) : 3)),
     breaker_cooldown_seconds: Math.max(5, Math.min(120, Number.isFinite(Number(data.breaker_cooldown_seconds)) ? Math.round(Number(data.breaker_cooldown_seconds)) : 15)),
@@ -5903,31 +6089,22 @@ window.CompanionModelsPage = (() => {
     fallback_api_key: "",
     clear_fallback_api_key: false,
     fallback_remote_model: String(data.fallback_remote_model ?? ""),
-    custom_headers_text: layaCustomHeadersText(data.custom_headers),
-    decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
+    custom_headers_text: layaCustomHeadersText(data.custom_headers)});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
     if (!l.data || !l.draft) return changes;
     const saved = layaDraftFrom(l.data);
     [
       "enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint",
-      "timeout_seconds", "local_model_path", "followup_confidence_threshold",
-      "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency",
+      "timeout_seconds", "local_model_path",
+      "lane_isolation_enabled", "foreground_max_concurrency",
       "background_max_concurrency", "max_questions_per_request", "max_batch_tokens",
-      "decision_private_context_messages", "decision_group_context_messages",
-      "decision_debounce_context_messages", "decision_proactive_context_messages",
-      "decision_background_context_messages",
       "multimodal_image_enabled", "breaker_failure_threshold", "breaker_cooldown_seconds",
       "max_retries", "fallback_mode", "fallback_astrbot_provider_id",
       "fallback_endpoint", "fallback_remote_model",
     ].forEach(key => {
-      const nextVal = Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
-        ? layaNormalizeContextKnob(key, l.draft[key], { snapMin: true })
-        : l.draft[key];
-      if (nextVal !== saved[key]) changes[key] = nextVal;
+      if (l.draft[key] !== saved[key]) changes[key] = l.draft[key];
     });
-    if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
-      changes.decision_fields = l.draft.decision_fields;
     if (l.draft.api_key) changes.api_key = l.draft.api_key;
     else if (l.draft.clear_api_key && l.data.api_key_set) changes.clear_api_key = true;
     if (l.draft.fallback_api_key) changes.fallback_api_key = l.draft.fallback_api_key;
@@ -5950,7 +6127,7 @@ window.CompanionModelsPage = (() => {
     gemini_decision: {label: "Google Gemini Decision 官方", endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions", remote_model: "gemini-decision-1"},
   };
   function layaApplyPreset(s, name) { const l = s.laya, preset = LAYA_PRESETS[name];
-    if (!preset || !l.draft || l.loading || l.busy) return;
+    if (!preset || !l.draft || l.loading || l.busy || l.onnxBusy) return;
     l.draft.endpoint = preset.endpoint; l.draft.remote_model = preset.remote_model; l.draft.request_format = "native";
     const protoName = name === "gemini_decision" ? "Gemini Decision" : "SystemOne";
     l.bad = false; l.notice = `已填入「${preset.label}」的 ${protoName} 地址与模型名，请填写 API Key 后保存。`; render(); }
@@ -5964,20 +6141,117 @@ window.CompanionModelsPage = (() => {
     return ""; }
   const isGroupLaya = s => s?.status?.scope_kind === "group" || s?.laya?.logsScopeKind === "group" || s?.laya?.logsUnavailable === true;
   const layaLogsParams = s => (isGroupLaya(s) ? undefined : {scope: s?.laya?.logsScope || "all"});
-  async function layaRefresh(s) { const l = s.laya, ticket = version; if (l.loading) return; l.loading = true; l.notice = "正在读取 Laya 配置…"; render();
-    try { const [config, history] = await Promise.allSettled([api("GET", path + "/laya"), api("GET", path + "/laya/logs", layaLogsParams(s))]); if (!current(ticket, s)) return;
+  async function layaLoadOnnxModelDir(s, ticket = version) {
+    const l = s?.laya;
+    if (!l || l.onnxLoading || l.onnxBusy || l.onnxLoaded) return;
+    const reqId = (l._onnxReqId = (l._onnxReqId || 0) + 1);
+    l.onnxLoading = true;
+    const syncOnnxDom = (dirDirty = false) => {
+      if (!useLiveDom() || !root?.isConnected || s.tab !== "laya") return;
+      const inputEl = root.querySelector("[data-laya-onnx-dir]");
+      const saveBtn = root.querySelector("[data-laya-onnx-save]");
+      const helpEl = root.querySelector("[data-laya-onnx-help]");
+      if (inputEl && !dirDirty) inputEl.value = String(l.onnxDirDraft ?? "");
+      if (inputEl) inputEl.disabled = Boolean(l.loading || l.busy || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken);
+      if (saveBtn) {
+        saveBtn.disabled = Boolean(l.loading || l.busy || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken || !layaOnnxDirty(l));
+      }
+      if (helpEl) helpEl.textContent = layaOnnxHelpText(l);
+    };
+    try {
+      const hostOpts = await api("GET", "host-options");
+      if (!current(ticket, s) || l._onnxReqId !== reqId || !hostOpts || typeof hostOpts !== "object") return;
+      const lr = hostOpts.laya_runtime && typeof hostOpts.laya_runtime === "object" ? hostOpts.laya_runtime : null;
+      const savedDir = String(lr?.semantic_debounce_model_dir ?? "");
+      const prevSaved = String(l.onnxDirSaved ?? "");
+      const dirDirty = l.onnxDirDraft != null && String(l.onnxDirDraft).trim() !== prevSaved.trim();
+      l.onnxDirSaved = savedDir;
+      if (!dirDirty) l.onnxDirDraft = savedDir;
+      l.onnxEditToken = String(hostOpts.edit_tokens?.laya_runtime || "");
+      l.onnxAvailable = lr != null && Object.hasOwn(lr, "semantic_debounce_model_dir");
+      l.onnxLoaded = true;
+      l.onnxLoading = false;
+      syncOnnxDom(dirDirty);
+      layaConsumeDualZoneFocus(s);
+    } catch {
+      if (current(ticket, s) && l._onnxReqId === reqId) {
+        l.onnxAvailable = false;
+        l.onnxLoaded = true;
+        l.onnxLoading = false;
+        syncOnnxDom(false);
+        layaConsumeDualZoneFocus(s);
+      }
+    } finally {
+      if (l._onnxReqId === reqId) {
+        l.onnxLoading = false;
+      }
+    }
+  }
+  async function layaRefresh(s) { const l = s.laya, ticket = version; if (l.loading || l.busy || l.onnxBusy) return; const reqId = (l._layaRefreshReqId = (l._layaRefreshReqId || 0) + 1); l.loading = true; l.notice = "正在读取 Laya 配置…"; render();
+    try { const [config, history] = await Promise.allSettled([api("GET", path + "/laya"), api("GET", path + "/laya/logs", layaLogsParams(s))]); if (!current(ticket, s) || l._layaRefreshReqId !== reqId) return;
       if (config.status === "rejected") throw config.reason;
       const data = config.value;
-      if (!layaDirty(l) || l.stale) l.draft = layaDraftFrom(data); l.data = {...data, decision_fields: layaDraftFrom(data).decision_fields};
+      if (!layaDirty(l) || l.stale) l.draft = layaDraftFrom(data); l.data = {...data, decision_fields: layaDecisionFieldsFrom(data)};
       l.logs = history.status === "fulfilled" ? history.value.events || [] : [];
       l.logsUnavailable = history.status === "fulfilled" && history.value.available === false;
       l.logsScopeKind = history.status === "fulfilled" ? history.value.scope_kind || "" : "";
       if (history.status === "fulfilled" && !isGroupLaya(s) && ["all", "current"].includes(history.value.scope)) l.logsScope = history.value.scope;
       l.logsError = history.status === "rejected";
-      l.loaded = true; l._epoch = productMutationEpoch(); l.stale = false; l.bad = false;
+      l.loaded = true; l._epoch = productMutationEpoch(); l.stale = false; l.bad = false; l.justReady = false; l.onnxLoaded = false; l.onnxLoading = false; l._onnxReqId = (l._onnxReqId || 0) + 1;
       l.notice = l.logsError ? "Laya 配置已读取；近期记录暂不可用。" : "已读取 Laya 接入状态。"; }
-    catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "无法读取 Laya 配置。"); }
-    finally { l.loading = false; if (current(ticket, s)) render(); } }
+    catch (err) { if (!current(ticket, s) || l._layaRefreshReqId !== reqId) return; l.bad = true; l.notice = fail(err, "无法读取 Laya 配置。"); }
+    finally { if (l._layaRefreshReqId === reqId) l.loading = false; if (current(ticket, s) && l._layaRefreshReqId === reqId) { render(); layaConsumeDualZoneFocus(s); if (useLiveDom()) void layaLoadOnnxModelDir(s, ticket); } } }
+  async function layaSaveOnnxModelDir(s) {
+    const l = s.laya;
+    if (l.busy || l.onnxBusy || l.loading || !l.onnxEditToken) return;
+    const nextDir = String(l.onnxDirDraft ?? "").trim();
+    const ticket = version;
+    const reqId = (l._onnxBusyReqId = (l._onnxBusyReqId || 0) + 1);
+    l._onnxReqId = (l._onnxReqId || 0) + 1;
+    l.onnxLoading = false;
+    l.onnxBusy = true;
+    l.onnxBad = false;
+    l.onnxNotice = "正在保存本地 ONNX 模型目录…";
+    render();
+    try {
+      const savedResp = await api("POST", "host-options/laya_runtime", {
+        edit_token: l.onnxEditToken,
+        changes: { semantic_debounce_model_dir: nextDir },
+      });
+      if (!current(ticket, s) || l._onnxBusyReqId !== reqId) return;
+      l._onnxReqId = (l._onnxReqId || 0) + 1;
+      l.onnxLoading = false;
+      const nextToken = savedResp?.edit_tokens?.laya_runtime;
+      if (nextToken) {
+        l.onnxEditToken = String(nextToken);
+      }
+      l.onnxDirSaved = nextDir;
+      l.onnxDirDraft = nextDir;
+      l.onnxBad = false;
+      l.onnxNotice = nextDir ? "已保存本地 ONNX 模型目录。" : "已清空自定义目录，将自动探测默认 ONNX 路径。";
+      modelsEmitConfigChanged({ domain: "laya", group: "laya" });
+      l._epoch = productMutationEpoch();
+      if (!nextToken) {
+        try {
+          const refreshed = await api("GET", "host-options");
+          if (current(ticket, s) && l._onnxBusyReqId === reqId && refreshed?.edit_tokens?.laya_runtime) {
+            l.onnxEditToken = String(refreshed.edit_tokens.laya_runtime);
+          }
+        } catch {}
+      }
+      if (!current(ticket, s) || l._onnxBusyReqId !== reqId) return;
+      try {
+        await layaRefreshQuiet(s, ticket, { preserveDraft: true });
+      } catch {}
+    } catch (err) {
+      if (!current(ticket, s) || l._onnxBusyReqId !== reqId) return;
+      l.onnxBad = true;
+      l.onnxNotice = fail(err, "保存本地 ONNX 模型目录失败，请刷新后重试。");
+    } finally {
+      if (l._onnxBusyReqId === reqId) l.onnxBusy = false;
+      if (current(ticket, s) && l._onnxBusyReqId === reqId) render();
+    }
+  }
   async function layaSwitchLogsScope(s, nextScope) {
     const l = s.laya;
     if (!["all", "current"].includes(nextScope) || l.logsScope === nextScope || l.loading || isGroupLaya(s)) return;
@@ -6000,54 +6274,62 @@ window.CompanionModelsPage = (() => {
       if (current(ticket, s) && l.logsScope === nextScope) { l.logsLoading = false; render(); }
     }
   }
-  async function layaSave(s) { const l = s.laya; if (l.busy || l.loading || !l.data || l.stale || !layaDirty(l)) return;
+  async function layaSave(s) { const l = s.laya; if (l.busy || l.onnxBusy || l.loading || !l.data || l.stale || !layaDirty(l)) return;
     const rawChanges = layaChanges(l);
     if (rawChanges.__custom_headers_error) {
       l.bad = true; l.notice = rawChanges.__custom_headers_error; render(); return;
     }
     /* 保存时总是带上代理地址（含空串）：空串就是直连，不能让「没提交」被误读成
        「保持原值」。 */
-    const ticket = version, changes = {...rawChanges, proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
-    try { const data = await api("POST", path + "/laya/save", {revision: l.data.revision, changes}); if (!current(ticket, s)) return;
-      l.data = data; l.draft = layaDraftFrom(data);
+    const ticket = version, reqId = (l._layaBusyReqId = (l._layaBusyReqId || 0) + 1), changes = {...rawChanges, proxy: layaProxyValue(l)}; l.busy = true; l.notice = "正在保存 Laya 配置…"; render();
+    try { const data = await api("POST", path + "/laya/save", {revision: l.data.revision, changes}); if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
+      l.data = {...data, decision_fields: layaDecisionFieldsFrom(data)}; l.draft = layaDraftFrom(data);
       secretRevealedSet(s).delete("laya.api_key");
       secretRevealedSet(s).delete("laya.fallback_api_key");
-      l.stale = false; l.bad = false; l.notice = "Laya 配置已保存。";
+      l.stale = false; l.bad = false; l.justReady = Boolean(data?.enabled && data?.endpoint_configured !== false && data?.breaker?.state !== "open"); l.notice = "Laya 配置已保存。";
       modelsEmitConfigChanged({ domain: "laya", group: "laya" });
       l._epoch = productMutationEpoch(); }
-    catch (err) { if (!current(ticket, s)) return; l.bad = true; l.notice = fail(err, "Laya 配置保存未完成。"); }
-    finally { l.busy = false; if (current(ticket, s)) render(); } }
+    catch (err) { if (!current(ticket, s) || l._layaBusyReqId !== reqId) return; l.bad = true; l.notice = fail(err, "Laya 配置保存未完成。"); }
+    finally { if (l._layaBusyReqId === reqId) l.busy = false; if (current(ticket, s) && l._layaBusyReqId === reqId) render(); } }
   async function layaResetBreaker(s) {
-    const l = s.laya; if (l.busy || l.loading || !l.data) return;
-    const ticket = version; l.busy = true; l.notice = "正在重置 Laya 熔断器…"; render();
+    const l = s.laya; if (l.busy || l.onnxBusy || l.loading || !l.data) return;
+    const ticket = version, reqId = (l._layaBusyReqId = (l._layaBusyReqId || 0) + 1); l.busy = true; l.notice = "正在重置 Laya 熔断器…"; render();
     try {
       const data = await api("POST", path + "/laya/breaker/reset", {});
-      if (!current(ticket, s)) return;
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       if (data && typeof data === "object" && Object.hasOwn(data, "enabled")) {
-        l.data = data; l.draft = layaDraftFrom(data);
+        const keepDraft = layaDirty(l);
+        l.data = {...data, decision_fields: layaDecisionFieldsFrom(data)};
+        if (!keepDraft) l.draft = layaDraftFrom(data);
       }
       l.bad = false; l.notice = "已手动重置 Laya 熔断器，后续请求将立即恢复探测。";
-      await layaRefreshQuiet(s, ticket);
+      modelsEmitConfigChanged({ domain: "laya", group: "laya" });
+      await layaRefreshQuiet(s, ticket, { preserveDraft: true });
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
     } catch (err) {
-      if (!current(ticket, s)) return;
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       l.bad = true; l.notice = layaErrorText(err, "重置熔断失败，请确认后端已升级支持手动重置。");
-    } finally { l.busy = false; if (current(ticket, s)) render(); }
+    } finally { if (l._layaBusyReqId === reqId) l.busy = false; if (current(ticket, s) && l._layaBusyReqId === reqId) render(); }
   }
   async function layaResetMultimodalCache(s) {
-    const l = s.laya; if (l.busy || l.loading || !l.data) return;
-    const ticket = version; l.busy = true; l.notice = "正在清除多模态图文负向冷却缓存…"; render();
+    const l = s.laya; if (l.busy || l.onnxBusy || l.loading || !l.data) return;
+    const ticket = version, reqId = (l._layaBusyReqId = (l._layaBusyReqId || 0) + 1); l.busy = true; l.notice = "正在清除多模态图文负向冷却缓存…"; render();
     try {
       const data = await api("POST", path + "/laya/multimodal/reset", {});
-      if (!current(ticket, s)) return;
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       if (data && typeof data === "object" && Object.hasOwn(data, "enabled")) {
-        l.data = data; l.draft = layaDraftFrom(data);
+        const keepDraft = layaDirty(l);
+        l.data = {...data, decision_fields: layaDecisionFieldsFrom(data)};
+        if (!keepDraft) l.draft = layaDraftFrom(data);
       }
       l.bad = false; l.notice = "已清除 30 分钟多模态负向缓存，下次图文判断将重新探测端点能力。";
-      await layaRefreshQuiet(s, ticket);
+      modelsEmitConfigChanged({ domain: "laya", group: "laya" });
+      await layaRefreshQuiet(s, ticket, { preserveDraft: true });
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
     } catch (err) {
-      if (!current(ticket, s)) return;
+      if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       l.bad = true; l.notice = layaErrorText(err, "清除多模态缓存失败，请确认后端已升级支持重置接口。");
-    } finally { l.busy = false; if (current(ticket, s)) render(); }
+    } finally { if (l._layaBusyReqId === reqId) l.busy = false; if (current(ticket, s) && l._layaBusyReqId === reqId) render(); }
   }
   /* 远程服务返回的 reason 已由后端脱敏，比 codes 里的通用文案更有诊断价值；
      状态码解释只在 Laya 这里使用，避免影响其他配置页的错误提示。 */
@@ -6079,27 +6361,32 @@ window.CompanionModelsPage = (() => {
     if (detail && !CODE.test(detail)) return detail;
     return errors[err?.code] || errors[err?.message] || fallback;
   }
-  async function layaTest(s) { const l = s.laya; if (l.busy || l.loading || !l.data) return;
+  async function layaTest(s) { const l = s.laya; if (l.busy || l.onnxBusy || l.loading || !l.data) return;
     if (layaDirty(l)) { l.bad = true; l.notice = "请先保存当前 Laya 配置，再执行连接或模型下载测试。"; render(); return; }
     if ((l.draft?.mode || l.data.mode) === "local" && l.data.local_runtime_state === "gpu_unavailable") {
       l.bad = true;
       l.notice = "本地 Laya 无法测试：当前 AstrBot Python 的 PyTorch 不支持 CUDA。请安装 CUDA 版 PyTorch 并重启，或切换到远程 HTTP 服务。";
       render(); return;
     }
-    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : l.data.mode === "gemini_decision" ? "正在调用 Google Gemini Decision 接口…" : "正在调用官方 SystemOne HTTP 接口…"; render();
-    try { const result = await api("POST", path + "/laya/test", {}, 600000); if (!current(ticket, s)) return;
+    const ticket = version, reqId = (l._layaBusyReqId = (l._layaBusyReqId || 0) + 1); l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : l.data.mode === "gemini_decision" ? "正在调用 Google Gemini Decision 接口…" : "正在调用官方 SystemOne HTTP 接口…"; render();
+    try { const result = await api("POST", path + "/laya/test", {}, 600000); if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       if (result?.status === "failed") {
         l.test = result; l.bad = true; l.notice = layaErrorText(result, "Laya 连接测试未完成。");
         render(); await layaRefreshQuiet(s, ticket); return;
       }
-      l.test = result; l.notice = "Laya 调用完成；当前模式和检查点已验证。"; l.bad = false; await layaRefreshQuiet(s, ticket); }
-    catch (err) { if (!current(ticket, s)) return; l.test = {status: "unknown", code: err.code || err.message, reason: err.reason || ""}; l.bad = true; l.notice = layaErrorText(err, "Laya 连接测试未完成。");
+      l.test = result; l.justReady = true; l.notice = "Laya 调用完成；当前模式和检查点已验证。"; l.bad = false; await layaRefreshQuiet(s, ticket); }
+    catch (err) { if (!current(ticket, s) || l._layaBusyReqId !== reqId) return; l.test = {status: "unknown", code: err.code || err.message, reason: err.reason || ""}; l.bad = true; l.notice = layaErrorText(err, "Laya 连接测试未完成。");
       /* 先把失败原因画出来，再补拉运行记录；日志读取慢时用户也不会一直停在等待态。 */
       render(); await layaRefreshQuiet(s, ticket); }
-    finally { l.busy = false; if (current(ticket, s)) render(); } }
-  async function layaRefreshQuiet(s, ticket) { const [config, history] = await Promise.allSettled([api("GET", path + "/laya"), api("GET", path + "/laya/logs", layaLogsParams(s))]);
+    finally { if (l._layaBusyReqId === reqId) l.busy = false; if (current(ticket, s) && l._layaBusyReqId === reqId) render(); } }
+  async function layaRefreshQuiet(s, ticket, { preserveDraft = false } = {}) { const [config, history] = await Promise.allSettled([api("GET", path + "/laya"), api("GET", path + "/laya/logs", layaLogsParams(s))]);
     if (!current(ticket, s)) return;
-    if (config.status === "fulfilled") { s.laya.data = config.value; s.laya.draft = layaDraftFrom(config.value); }
+    if (config.status === "fulfilled") {
+      const keepDraft = preserveDraft && layaDirty(s.laya);
+      s.laya.data = {...config.value, decision_fields: layaDecisionFieldsFrom(config.value)};
+      if (!keepDraft) s.laya.draft = layaDraftFrom(config.value);
+      s.laya._epoch = productMutationEpoch();
+    }
     if (history.status === "fulfilled") {
       s.laya.logs = history.value.events || [];
       s.laya.logsUnavailable = history.value.available === false;
@@ -6196,7 +6483,7 @@ window.CompanionModelsPage = (() => {
       isCurrent: ticket => current(ticket, s), ticket: () => version, root: () => root, fail,
     };
   }
-  async function layaDecide(s) { const l = s.laya; if (l.busy || l.loading || !l.data) return;
+  async function layaDecide(s) { const l = s.laya; if (l.busy || l.onnxBusy || l.loading || !l.data) return;
     if (layaDirty(l)) { l.bad = true; l.notice = "请先保存当前 Laya 配置，再执行决策预览。"; render(); return; }
     if ((l.draft?.mode || l.data.mode) === "local" && l.data.local_runtime_state === "gpu_unavailable") {
       l.bad = true;
@@ -6204,19 +6491,19 @@ window.CompanionModelsPage = (() => {
       render(); return;
     }
     const text = String(l.previewText || "").trim(); if (!text) { l.bad = true; l.notice = "先输入一段测试消息。"; render(); return; }
-    const ticket = version; l.busy = true; l.preview = {status: "testing"}; l.notice = "正在请求 Laya 进行语义分类…"; render();
-    try { const result = await api("POST", path + "/laya/decide", {facts: {message_kind: "text", user_text: text}}, 125000); if (!current(ticket, s)) return;
+    const ticket = version, reqId = (l._layaBusyReqId = (l._layaBusyReqId || 0) + 1); l.busy = true; l.preview = {status: "testing"}; l.notice = "正在请求 Laya 进行语义分类…"; render();
+    try { const result = await api("POST", path + "/laya/decide", {facts: {message_kind: "text", user_text: text}}, 125000); if (!current(ticket, s) || l._layaBusyReqId !== reqId) return;
       if (result?.status === "failed") {
         l.preview = result; l.bad = true; l.notice = layaErrorText(result, "Laya 决策调用未完成。");
         render(); await layaRefreshQuiet(s, ticket); return;
       }
       l.preview = result; l.notice = result.status === "skipped" ? "这条测试消息被规则跳过。" : "已收到 Laya 决策。"; l.bad = false; await layaRefreshQuiet(s, ticket); }
-    catch (err) { if (!current(ticket, s)) return; l.preview = {status: "unknown", code: err.code || err.message, reason: err.reason || ""}; l.bad = true; l.notice = layaErrorText(err, "Laya 决策调用未完成。");
+    catch (err) { if (!current(ticket, s) || l._layaBusyReqId !== reqId) return; l.preview = {status: "unknown", code: err.code || err.message, reason: err.reason || ""}; l.bad = true; l.notice = layaErrorText(err, "Laya 决策调用未完成。");
       /* 先让失败原因可见，再补拉运行记录，避免日志读取拖住错误提示。 */
       render(); await layaRefreshQuiet(s, ticket); }
-    finally { l.busy = false; if (current(ticket, s)) render(); } }
+    finally { if (l._layaBusyReqId === reqId) l.busy = false; if (current(ticket, s) && l._layaBusyReqId === reqId) render(); } }
   function layaField(l, key, label, hint, type = "text", badge = "", extraClass = "", attrs = null) {
-    const value = l.draft?.[key] ?? "", disabled = l.loading || l.busy;
+    const value = l.draft?.[key] ?? "", disabled = l.loading || l.busy || l.onnxBusy;
     const cls = `model-fd model-laya-fd${extraClass ? " " + extraClass : ""}`;
     if (type === "bool") return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span>${badge}</span><div class="model-laya-control"><span class="model-switch"><input type="checkbox" data-laya-field="${key}" ${value ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`;
     const attrStr = attrs && typeof attrs === "object"
@@ -6224,13 +6511,7 @@ window.CompanionModelsPage = (() => {
       : typeof attrs === "string" && attrs.trim() ? ` ${attrs.trim()}` : "";
     return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span>${badge}</span><div class="model-laya-control"><input type="${type}" data-laya-field="${key}" value="${esc(value)}"${attrStr} ${disabled ? "disabled" : ""}></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`;
   }
-  function layaPercentField(l, key, label, hint) {
-    const value = l.draft?.[key] ?? 0, disabled = l.loading || l.busy;
-    const numVal = Number.isFinite(Number(value)) ? Math.max(0, Math.min(100, Math.round(Number(value)))) : 0;
-    const recText = numVal > 0 ? `${numVal}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
-    return `<div class="model-fd model-laya-fd model-laya-fd-wide"><span class="model-laya-label"><label for="laya-field-${key}">${label}</label><span class="model-laya-rec-pill" data-laya-rec="${key}">${esc(recText)}</span></span><div class="model-laya-slider-row"><div class="model-laya-range-wrap"><input type="range" class="model-laya-range" min="0" max="100" step="1" data-laya-range="${key}" value="${esc(numVal)}" aria-label="${esc(label)}滑块" ${disabled ? "disabled" : ""}><div class="model-laya-range-scale" aria-hidden="true"><span>0%</span><span class="is-rec">40–55% 推荐区间</span><span>100%</span></div></div><span class="model-unit"><input id="laya-field-${key}" type="number" min="0" max="100" step="1" data-laya-field="${key}" value="${esc(value)}" ${disabled ? "disabled" : ""}><i>%</i></span></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</div>`;
-  }
-  function layaSelect(l, key, label, hint, options, extraClass = "") { const value = l.draft?.[key] || "", disabled = l.loading || l.busy;
+  function layaSelect(l, key, label, hint, options, extraClass = "") { const value = l.draft?.[key] || "", disabled = l.loading || l.busy || l.onnxBusy;
     const cls = `model-fd model-laya-fd${extraClass ? " " + extraClass : ""}`;
     return `<label class="${cls}"><span class="model-laya-label"><span>${label}</span></span><div class="model-laya-control"><select data-laya-field="${key}" ${disabled ? "disabled" : ""}>${options.map(([id, name]) => `<option value="${id}" ${value === id ? "selected" : ""}>${name}</option>`).join("")}</select></div>${hint ? `<small class="model-laya-help">${hint}</small>` : ""}</label>`; }
   function layaSanitizeCommand(value) {
@@ -6485,7 +6766,7 @@ window.CompanionModelsPage = (() => {
     const hint = String(l.data?.[`${key}_hint`] || "");
     const draftVal = String(l.draft?.[key] ?? "");
     const clearFlag = Boolean(l.draft?.[clearKey]);
-    const disabled = Boolean(l.loading || l.busy);
+    const disabled = Boolean(l.loading || l.busy || l.onnxBusy);
     const inputDisabled = disabled || clearFlag;
     const pillId = `laya.${key}`;
     const revealed = secretRevealedSet(state).has(pillId) && Boolean(draftVal) && !inputDisabled;
@@ -6515,10 +6796,172 @@ window.CompanionModelsPage = (() => {
   function layaProxyBadgeMarkup(l) {
     return layaProxyValue(l) ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
   }
-  function layaPane(s) { const l = s.laya, context = layaContextMarkup(); if (!l.data) return `<div class="model-subpane model-laya-pane">${context}<div class="model-card"><p class="model-empty">${esc(l.notice || "正在读取 Laya 配置…")}</p></div></div>`;
+  function layaBusinessHandoffCardMarkup(l, tierProfile) {
+    const d = l.data || {};
+    const fieldsObj = d.decision_fields && typeof d.decision_fields === "object" ? d.decision_fields : {};
+    const activeDims = LAYA_DECISION_FIELDS.filter(([k]) => fieldsObj[k] !== false);
+    const bundleOn = d.turn_intent_bundle_enabled === true;
+    const followupPct = Number.isFinite(Number(d.followup_confidence_threshold)) ? Math.round(Number(d.followup_confidence_threshold)) : 0;
+    const privCtx = Number(d.decision_private_context_messages) > 0 ? `${Math.round(Number(d.decision_private_context_messages))} 条` : `自动 ${tierProfile.privateMsgs} 条`;
+    const grpCtx = Number(d.decision_group_context_messages) > 0 ? `${Math.round(Number(d.decision_group_context_messages))} 条` : `自动 ${tierProfile.groupMsgs} 条`;
+    const dimChips = LAYA_DECISION_FIELDS.map(([key, label]) => {
+      const on = fieldsObj[key] !== false;
+      return `<span class="model-laya-handoff-dim${on ? " is-on" : ""}" data-laya-decision="${esc(key)}" data-readonly-summary="1">${esc(label)}<em>${on ? "开" : "关"}</em></span>`;
+    }).join("");
+    return `<section class="model-laya-section model-laya-handoff-card" data-laya-business-handoff aria-label="业务策略与 7 维分类摘要（已收归 Laya 控制中心）">
+      <header class="model-laya-section-head">
+        <div>
+          <h4>业务开关、7 维分类与灵敏度阈值 <span class="model-tag n">已收归 Laya 控制中心</span></h4>
+          <span>本页专责引擎连接、并发、备用与日志；全部场景开关、连续接话阈值、上下文条数与 7 维分类已统一由「决策 → Laya 控制中心」单源维护（下方为实时只读摘要）。</span>
+        </div>
+        <div class="model-laya-handoff-actions">
+          <button type="button" class="button small" data-laya-dual-jump="hub" data-laya-dual-collapsible="advanced_thresholds" data-laya-dual-focus='[data-laya-adv-field="decision_fields.turn_state"]' data-laya-dual-reason="调整 7 维核心分类、上下文条数与灵敏度阈值" data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">配置 7 维分类与阈值 ›</button>
+          <button type="button" class="button small primary" data-laya-dual-jump="hub" data-laya-dual-reason="在 Laya 控制中心开启或切换各业务模块开关" data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往 Laya 控制中心 ›</button>
+        </div>
+      </header>
+      <div class="model-laya-handoff-pills">
+        <span class="model-laya-handoff-pill">单次意图汇总：<b>${bundleOn ? "已开启" : "已关闭"}</b></span>
+        <span class="model-laya-handoff-pill">群聊续接阈值：<b>${followupPct > 0 ? `${followupPct}%` : "关闭"}</b></span>
+        <span class="model-laya-handoff-pill">决策上下文：<b>私聊 ${esc(privCtx)} · 群聊 ${esc(grpCtx)}</b></span>
+        <span class="model-laya-handoff-pill">核心分类维度：<b>${activeDims.length} / ${LAYA_DECISION_FIELDS.length} 已开启</b></span>
+      </div>
+      <div class="model-laya-decision-summary" aria-label="核心 7 维分类只读状态">${dimChips}</div>
+    </section>`;
+  }
+  function layaLocalOnnxAndProvidersSectionMarkup(l, disabled) {
+    const onnxReady = l.data?.onnx_available === true;
+    const onnxDirty = layaOnnxDirty(l);
+    const onnxInputVal = l.onnxDirDraft != null ? l.onnxDirDraft : String(l.onnxDirSaved ?? "");
+    const onnxBlock = `<div class="model-laya-onnx-box">
+      <div class="model-laya-onnx-head">
+        <label class="model-laya-onnx-label" for="laya-onnx-dir-input">本地 ONNX 语义防抖模型目录</label>
+        <span class="model-tag ${onnxReady ? "g" : "n"}">${onnxReady ? "ONNX 模型已就绪" : "未探测到 ONNX 模型"}</span>
+      </div>
+      <div class="model-laya-onnx-row">
+        <input id="laya-onnx-dir-input" type="text" class="model-laya-onnx-input" data-laya-onnx-dir data-search-key="private_debounce_semantic.model_dir" aria-describedby="laya-onnx-dir-help" value="${esc(onnxInputVal)}" maxlength="512" placeholder="留空自动探测默认目录；或填写含 model.onnx 与 tokenizer.json 的本地路径" ${disabled || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken ? "disabled" : ""}>
+        <button type="button" class="button small primary" data-laya-onnx-save ${disabled || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken || !onnxDirty ? "disabled" : ""}>${l.onnxBusy ? "保存中…" : "保存目录"}</button>
+      </div>
+      <small id="laya-onnx-dir-help" class="model-laya-help" data-laya-onnx-help>${esc(layaOnnxHelpText(l))}</small>
+      ${l.onnxNotice ? `<div class="model-notice${l.onnxBad ? " error" : ""}">${esc(l.onnxNotice)}</div>` : ""}
+    </div>`;
+
+    const relatedProviders = [
+      {
+        title: "主动开口人设自评模型（全量 LLM）",
+        key: "proactive.judge",
+        desc: "在 Laya 毫秒级前置预筛之后，由完整语言模型按角色人设深度审核是否适合主动发消息（与 Laya 预筛分属两道关卡）。",
+        action: '<button type="button" class="button small" data-laya-focus-task="proactive.judge">前往功能模型配置 ›</button>',
+      },
+      {
+        title: "群复读打断专用模型",
+        key: "group_repeat_interrupt_provider_id",
+        desc: "群聊复读触发人设即兴打断时使用的专用 Provider 与思考强度。",
+        action: '<button type="button" class="button small" data-laya-focus-card="group_repeat">前往功能模型配置 ›</button>',
+      },
+      {
+        title: "视觉理解与成图质检模型",
+        key: "conversation.image_review · conversation.image_narration · screen.interpretation",
+        desc: "除 Laya 多模态极速预审外，复杂图像深度理解与成图质检仍由功能模型队列承担。",
+        action: '<button type="button" class="button small" data-laya-focus-task="conversation.image_review">前往视觉任务 ›</button>',
+      },
+      {
+        title: "状态维护与对话摘要模型",
+        key: "role.state.maintain · memory.reflect",
+        desc: "通过 Laya 后台预筛后的状态推演、日程规划与长对话整理均按功能模型路由执行。",
+        action: '<button type="button" class="button small" data-laya-focus-task="role.state.maintain">前往后台任务 ›</button>',
+      },
+      {
+        title: "语义向量与热词分析模型",
+        key: "semantic.embedding · semantic.analysis",
+        desc: "词条检索、黑话挖掘与向量匹配所用 Embedding / 分析模型提供方。",
+        action: '<button type="button" class="button small" data-go="manage" data-manage="learning" data-manage-subtab="semantic">前往语义页 ›</button>',
+      },
+      {
+        title: "联网搜索与网页抓取服务",
+        key: "search.deepseek_provider_id",
+        desc: "Laya 判断需要联网查证后，实际执行的 DeepSeek Search / AstrBot 网页搜索凭据与优先级。",
+        action: '<button type="button" class="button small" data-model-tab="search">切换至联网搜索 ›</button>',
+      },
+    ];
+
+    const mc = l.data?.memory_companion_laya;
+    const eco = l.data?.ecosystem_laya && typeof l.data.ecosystem_laya === "object" ? l.data.ecosystem_laya : {};
+    const ecoRows = [];
+    if (mc?.detected === true) {
+      const hasTemporalProv = Object.hasOwn(mc, "temporal_llm_provider_id");
+      const mcDetails = [
+        ...(hasTemporalProv ? [`时间跨度回溯兜底模型：${String(mc.temporal_llm_provider_id || "").trim() || "跟随记忆插件默认"}`] : []),
+        `回忆门控：${mc.recall_gate_mode || "默认"}`,
+        `写入门控：${mc.write_gate_engine || "默认"}`,
+        ...(mc.temporal_llm_fallback_enabled != null ? [`时间回溯兜底：${mc.temporal_llm_fallback_enabled ? "已开启" : "已关闭"}`] : []),
+      ];
+      ecoRows.push({
+        plugin: "记忆伴侣（我会牢牢记住你）",
+        detail: mcDetails.join(" · "),
+        code: hasTemporalProv
+          ? "recall_gate.mode / memory_capture.write_gate_engine / retrieval.temporal_llm_provider_id"
+          : "recall_gate.mode / memory_capture.write_gate_engine / retrieval.temporal_llm_fallback_enabled",
+      });
+    }
+    if (eco.video_watch?.detected === true) {
+      ecoRows.push({
+        plugin: "我会陪你刷视频",
+        detail: `判断模型提供商：${eco.video_watch.provider_id || "未指定（规则/主模型）"}`,
+        code: "decision.provider_id",
+      });
+    }
+    if (eco.game_companion?.detected === true) {
+      ecoRows.push({
+        plugin: "星光游戏伴侣",
+        detail: `独立决策模型：${[eco.game_companion.adapter, eco.game_companion.provider_id || eco.game_companion.model].filter(Boolean).join(" · ") || "默认配置"}`,
+        code: "decision.adapter / provider_id",
+      });
+    }
+    if (eco.map_companion?.detected === true) {
+      ecoRows.push({
+        plugin: "陪伴地图",
+        detail: `场景出图去重门控：${eco.map_companion.scene_auto_decision_gate || "auto_jev"}`,
+        code: "autonomy.scene_auto_decision_gate",
+      });
+    }
+    if (eco.live_companion?.detected === true || eco.live?.detected === true) {
+      const liveData = eco.live_companion || eco.live;
+      ecoRows.push({
+        plugin: "星光直播伴侣",
+        detail: `弹幕决策提供商：${liveData.provider_id || liveData.model || "默认配置"}`,
+        code: "decision.provider_id",
+      });
+    }
+    const ecoBlock = ecoRows.length
+      ? `<div class="model-laya-eco-topology" data-laya-eco-topology aria-label="生态判断模型拓扑（只读）">
+          <div class="model-laya-onnx-head"><strong>已安装生态插件判断模型拓扑（只读）</strong><span class="model-tag g">检测到 ${ecoRows.length} 项</span></div>
+          <div class="model-laya-eco-list">${ecoRows.map(row => `<div class="model-laya-eco-row"><strong>${esc(row.plugin)}</strong><span>${esc(row.detail)}</span><code>${esc(row.code)}</code></div>`).join("")}</div>
+        </div>`
+      : "";
+
+    return `<details class="model-laya-advanced-fold" data-collapsible-id="laya-local-onnx-models"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-local-onnx-models", false) : ""}>
+      <summary class="model-laya-advanced-summary"><span>本地 ONNX 模型目录与全站关联判断模型导航</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
+      <div class="model-laya-advanced-grid model-laya-engine-extras">
+        ${onnxBlock}
+        <div class="model-laya-related-wrap" data-laya-related-providers aria-label="全站关联判断与门控模型导航矩阵">
+          <div class="model-laya-onnx-head"><strong>站内关联判断与门控模型导航</strong><span class="model-tag n">${relatedProviders.length} 项入口</span></div>
+          <div class="model-laya-provider-grid">${relatedProviders.map(item => `<article class="model-laya-provider-card">
+            <div class="model-laya-provider-copy">
+              <strong>${esc(item.title)}</strong>
+              <code>${esc(item.key)}</code>
+              <small>${esc(item.desc)}</small>
+            </div>
+            <div class="model-laya-provider-act">${item.action}</div>
+          </article>`).join("")}</div>
+        </div>
+        ${ecoBlock}
+      </div>
+    </details>`;
+  }
+  function layaPane(s) { const l = s.laya, context = layaContextMarkup(); if (!l.data) return `<div class="model-subpane model-laya-pane">${layaReturnBreadcrumbMarkup()}${context}<div class="model-card"><p class="model-empty">${esc(l.notice || "正在读取 Laya 配置…")}</p></div></div>`;
     const dirty = layaDirty(l), installed = l.data.package_installed, mode = l.draft?.mode || l.data.mode;
     const fmt = l.draft?.request_format || l.data.request_format;
-    const disabled = l.loading || l.busy;
+    const disabled = l.loading || l.busy || l.onnxBusy;
     const astrbotDecision = l.data.astrbot_decision || null;
     const astrbotSupported = astrbotDecision?.supported === true || mode === "astrbot";
     const astrbotProviders = Array.isArray(astrbotDecision?.providers) ? astrbotDecision.providers : [];
@@ -6611,14 +7054,19 @@ window.CompanionModelsPage = (() => {
       ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
       : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : mode === "gemini_decision" ? "留空使用 gemini-decision-1；支持原生文本与内联图片多模态判断" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
     const needsManualConn = mode !== "local" && mode !== "astrbot";
-    return `<div class="model-subpane model-laya-pane">${context}
+    const intentHeadCount = layaIntentHeadCount(l.data);
+    const tierProfile = layaResolveTierProfile(l.draft, l.data);
+    const tierTone = tierProfile.tier === "gemini_decision" ? "g" : tierProfile.tier === "official_jev" ? "a" : "n";
+    const tierSummary = `${tierProfile.label} · 自动 ${tierProfile.maxQuestions} 题 / ${Math.round(tierProfile.maxBatchTokens / 1000)}K`;
+    const isConnectionReadyNow = Boolean(l.data.enabled && l.data.endpoint_configured !== false && l.data.breaker?.state !== "open");
+    return `<div class="model-subpane model-laya-pane">${layaReturnBreadcrumbMarkup()}${context}
       <div class="model-card model-laya-main-card">
         <div class="model-phead model-laya-head">
           <div class="model-grow">
-            <span class="model-eb">可选能力 · 语义决策</span>
-            <h3>Laya 决策模型</h3>
-            <p class="model-laya-lead">连接就绪后，可在「决策 → Laya 控制中心」按需开启群聊接话、私聊补话防抖、多模态触发与跨插件记忆把关；未启用或连接暂不可用时会自动平稳回退到本地规则，绝不卡住正常聊天。</p>
-            <details class="model-laya-guide" data-collapsible-id="models.laya-guide"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.laya-guide", false) : ""}><summary>了解工作原理与生效范围</summary><p>配置全局生效，统一服务于群聊接话与观望节奏、私聊连续输入补话防抖、私聊回复/等待决策、防骚扰边界语义分诊、私聊自然收尾、单轮并行意图打包（覆盖全部 17 个语义判断维度）、多模态触发门控与记忆伴侣跨插件门控。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI、AstrBot 判断提供商与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
+            <span class="model-eb">可选能力 · 引擎机房</span>
+            <h3 tabindex="-1" data-laya-engine-heading>Laya 判断（引擎机房）</h3>
+            <p class="model-laya-lead">专责 Laya 决策模型连接、认证、并发隔离、备用容错、熔断恢复与调用日志；业务场景开关、7 维分类与灵敏度阈值请前往「决策 → Laya 控制中心」按需开启。</p>
+            <details class="model-laya-guide" data-collapsible-id="models.laya-guide"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.laya-guide", false) : ""}><summary>了解工作原理与生效范围</summary><p>配置全局生效，统一服务于群聊接话与观望节奏、私聊连续输入补话防抖、私聊回复/等待决策、防骚扰边界语义分诊、私聊自然收尾、单轮并行意图打包（覆盖全部 ${intentHeadCount} 个语义判断维度）、多模态触发门控与记忆伴侣跨插件门控。模型不输出时间、段数等数值；执行始终遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI、AstrBot 判断提供商与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
           </div>
           <div class="model-laya-head-actions">
             <label class="model-laya-master" data-enabled="${enabledNow ? "1" : "0"}" title="关闭时所有 Laya 判断调用将跳过">
@@ -6638,9 +7086,11 @@ window.CompanionModelsPage = (() => {
           l.data.enabled && l.data.breaker?.state !== "open" && l.data.endpoint_configured !== false ? "g" : "a"
         )}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
         ${window.CompanionLayaControlCenter?.jumpBannerMarkup?.({
-          text: "此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」",
+          text: "此处为引擎机房（连接、并发、备用、熔断与日志）；全站业务开关、7 维分类与灵敏度阈值已汇总至「决策 → Laya 控制中心」",
           cta: "前往控制中心 ›",
-        }) || '<aside class="laya-hub-jump-banner" role="note"><span class="laya-hub-jump-copy"><span>此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'}
+          fromModels: true,
+          reason: "查看或开启全站 Laya 业务开关与一键预设",
+        }) || '<aside class="laya-hub-jump-banner" role="note"><span class="laya-hub-jump-copy"><span>此处为引擎机房（连接、并发、备用、熔断与日志）；全站业务开关、7 维分类与灵敏度阈值已汇总至「决策 → Laya 控制中心」</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-laya-dual-jump="hub" data-laya-dual-reason="查看或开启全站 Laya 业务开关与一键预设" data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'}
         ${gpuUnavailable ? `<div class="model-alert"><b>本地 Laya 当前不可用：</b>当前 AstrBot Python 使用的是 CPU 版 PyTorch${torchText ? `（${esc(torchText)}）` : ""}。Laya 本地模式需要 CUDA；请安装与驱动匹配的 CUDA 版 PyTorch 后重启 AstrBot，或在上方把接入方式切到「远程 HTTP 服务」或「OpenAI 兼容网关」。
           <div class="model-editor-actions"><button type="button" class="button small" data-laya-copy="torch_install_command">复制 CUDA PyTorch 安装命令</button></div>
           ${l.data.torch_install_command ? `<code class="model-laya-cmd">${esc(layaSanitizeCommand(l.data.torch_install_command))}</code><small>命令默认使用 cu128；请按显卡驱动把 cu128 换成 cu126 等兼容版本。安装会替换当前 CPU 版 torch，但不会改动已安装的 laya。</small>` : ""}</div>` : ""}
@@ -6670,30 +7120,12 @@ window.CompanionModelsPage = (() => {
             <button type="button" class="button small" data-laya-breaker-reset ${disabled ? "disabled" : ""}>重置熔断</button>
           </div>
         </section>
-        <section class="model-laya-section" aria-label="运行与阈值调优">
-          ${(() => {
-            const tierProfile = layaResolveTierProfile(l.draft, l.data);
-            const tierTone = tierProfile.tier === "gemini_decision" ? "g" : tierProfile.tier === "official_jev" ? "a" : "n";
-            const tierSummary = `${tierProfile.label} · 自动 ${tierProfile.maxQuestions} 题 / ${Math.round(tierProfile.maxBatchTokens / 1000)}K`;
-            const privAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：私聊 ${tierProfile.privateMsgs} 条 / 群聊 ${tierProfile.groupMsgs} 条；Gemini Decision：16 / 28；官方原研 Jev：12 / 24；本地 4B：6 / 18；手动范围 4–40 条）`;
-            const grpAutoHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：群聊 ${tierProfile.groupMsgs} 条 / 私聊 ${tierProfile.privateMsgs} 条；Gemini Decision：28；官方原研 Jev：24；本地 4B：18；手动范围 8–60 条）`;
-            const debHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.debounceMsgs} 条；GD2 4 条 / 官方原研 Jev 4 条 / 本地 4B 2 条；手动范围 2–12 条，独立覆盖不随私聊主旋钮联动）`;
-            const proHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.proactiveMsgs} 条；GD2 12 条 / 官方原研 Jev 10 条 / 本地 4B 6 条；手动范围 4–24 条，独立覆盖不随私聊主旋钮联动）`;
-            const bgHelp = `0 = 自动（当前 ${tierProfile.shortLabel}：${tierProfile.backgroundMsgs} 条；GD2 20 条 / 官方原研 Jev 16 条 / 本地 4B 12 条；手动范围 6–40 条，独立覆盖角色干预与后台状态预筛）`;
-            return `<header class="model-laya-section-head">
-            <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理、并发隔离、批处理容量与决策上下文条数（零输出 Token 分类批处理，不涉及生成温度）</span></div>
+        <section class="model-laya-section" aria-label="运行与引擎容量调优">
+          <header class="model-laya-section-head">
+            <div><h4>运行与引擎容量调优</h4><span>设置请求超时、可选代理、多模态直传、并发隔离与单批容量上限（零输出 Token 分类批处理，不涉及生成温度）</span></div>
             <span class="model-tag ${tierTone}" data-laya-tier-badge="${esc(tierProfile.tier)}">${esc(tierSummary)}</span>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 按三档模型自动适配（Gemini Decision 128 题 / 官方原研 Jev 64 题 / 本地与 4B 16 题）；超限时自动并行拆批不丢问题，可手动自定义 0–256", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 按三档模型自动适配（Gemini Decision 64K / 官方原研 Jev 32K 共享前缀 / 本地与 4B 24K 防 422）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}${layaField(l, "decision_private_context_messages", "私聊决策历史条数上限", privAutoHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}${layaField(l, "decision_group_context_messages", "群聊决策历史条数上限", grpAutoHelp, "number", "", "", {min: 0, max: 60, step: 1, inputmode: "numeric"})}</div>
-          <details class="model-laya-advanced-fold" data-collapsible-id="laya-subscene-context"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-subscene-context", false) : ""}>
-            <summary class="model-laya-advanced-summary"><span>细分场景上下文覆盖（默认按模型自动）</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
-            <div class="model-laya-fields model-laya-advanced-grid">
-              ${layaField(l, "decision_debounce_context_messages", "私聊防抖补话上下文条数", debHelp, "number", "", "", {min: 0, max: 12, step: 1, inputmode: "numeric"})}
-              ${layaField(l, "decision_proactive_context_messages", "主动消息预筛上下文条数", proHelp, "number", "", "", {min: 0, max: 24, step: 1, inputmode: "numeric"})}
-              ${layaField(l, "decision_background_context_messages", "后台状态与干预上下文条数", bgHelp, "number", "", "", {min: 0, max: 40, step: 1, inputmode: "numeric"})}
-            </div>
-          </details>`;
-          })()}
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接（1–300 秒，支持 0.5 秒步进；远程模式保底 5.0 秒，Gemini Decision 保底 6.5 秒，均不超过此处上限），不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaField(l, "multimodal_image_enabled", "允许原生图片多模态判断", "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发文本特征", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 按三档模型自动适配（Gemini Decision 128 题 / 官方原研 Jev 64 题 / 本地与 4B 16 题）；超限时自动并行拆批不丢问题，可手动自定义 0–256", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 按三档模型自动适配（Gemini Decision 64K / 官方原研 Jev 32K 共享前缀 / 本地与 4B 24K 防 422）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
           <details class="model-laya-advanced-fold" data-collapsible-id="laya-advanced-resilience"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("laya-advanced-resilience", false) : ""}>
             <summary class="model-laya-advanced-summary"><span>进阶传输、熔断阈值、并发与备用 Laya 容错通道</span><span class="model-laya-fold-chev" aria-hidden="true">▾</span></summary>
             <div class="model-laya-fields model-laya-advanced-grid">
@@ -6710,18 +7142,17 @@ window.CompanionModelsPage = (() => {
               </label>
             </div>
           </details>
+          ${layaLocalOnnxAndProvidersSectionMarkup(l, disabled)}
         </section>
-        <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
-          <header class="model-laya-section-head">
-            <div><h4>决策分类</h4><span>仅启用的分类会发送给 Laya；关闭的分类沿用宿主配置。${enabledNow ? "" : "（当前未启用 Laya，开启后生效）"}</span></div>
-          </header>
-          <div class="model-laya-decision-grid">${LAYA_DECISION_FIELDS.map(([key, label, hint]) => `<label class="model-laya-option"><span><strong>${label}</strong><small>${hint}</small></span><span class="model-switch"><input type="checkbox" data-laya-decision="${key}" ${l.draft.decision_fields[key] ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></label>`).join("")}</div>
-        </section>
+        ${layaBusinessHandoffCardMarkup(l, tierProfile)}
         <div class="model-editor-actions"><button type="button" class="button primary" data-laya-save ${!dirty || disabled || l.stale ? "disabled" : ""}>保存 Laya 配置</button><button type="button" class="button" data-laya-test ${disabled || gpuUnavailable ? "disabled" : ""}>${mode === "local" && installed && !l.data.model_cache_ready ? "下载并验证模型" : "测试 Laya 调用"}</button></div>
         ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${(() => {
           const testErr = l.test && l.test.status !== "ok" ? layaErrorText(l.test, "Laya 结果未知。") : "";
           const showNotice = Boolean(l.notice) && !(l.bad && testErr && String(l.notice).trim() === String(testErr).trim());
-          return `${showNotice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}`;
+          const readyCta = !l.bad && l.justReady && isConnectionReadyNow
+            ? ' <button type="button" class="model-laya-notice-cta" data-laya-dual-jump="hub" data-laya-dual-reason="连接已验证就绪，开启业务模块开关" data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">连接已就绪 · 去控制中心开启模块 ›</button>'
+            : "";
+          return `${showNotice ? `<div class="model-notice${l.bad ? " error" : ""}"><span>${esc(l.notice)}</span>${readyCta}</div>` : ""}${l.test ? layaResult(l.test) : ""}`;
         })()}
       </div>
       <div class="model-laya-workbench">
@@ -6740,7 +7171,7 @@ window.CompanionModelsPage = (() => {
     </div>`; }
   function layaSyncSaveButton(l) {
     const saveBtn = root?.querySelector?.("[data-laya-save]");
-    if (saveBtn) saveBtn.disabled = !layaDirty(l) || l.loading || l.busy || l.stale;
+    if (saveBtn) saveBtn.disabled = !layaDirty(l) || l.loading || l.busy || l.onnxBusy || l.stale;
   }
   function layaInput(s, event) { const l = s.laya, t = event.target;
     if (event.type === "change" && t.matches("[data-laya-target]")) {
@@ -6748,30 +7179,23 @@ window.CompanionModelsPage = (() => {
       if (roleId) void product.choose(t.value, roleId);
       return; }
     if (t.matches("[data-laya-preview]")) { l.previewText = t.value; return; }
-    if (t.matches("[data-laya-decision]") && l.draft) {
-      l.draft.decision_fields[t.dataset.layaDecision] = t.checked;
-      layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; }
+    if (t.matches("[data-laya-onnx-dir]")) {
+      if (l.loading || l.busy || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken) return;
+      layaClearPendingDualNav();
+      l.onnxDirDraft = t.value;
+      l.onnxBad = false;
+      l.onnxNotice = "";
+      const saveOnnxBtn = root?.querySelector?.("[data-laya-onnx-save]");
+      if (saveOnnxBtn) {
+        saveOnnxBtn.disabled = Boolean(l.loading || l.busy || l.onnxBusy || !l.onnxAvailable || !l.onnxEditToken || !layaOnnxDirty(l));
+      }
       return;
     }
-    const rangeKey = t.dataset?.layaRange;
-    if (rangeKey && l.draft && !l.loading && !l.busy) {
-      const clamped = Math.max(0, Math.min(100, Number.isFinite(Number(t.value)) ? Math.round(Number(t.value)) : 0));
-      l.draft[rangeKey] = clamped;
-      const numEl = root?.querySelector?.(`[data-laya-field="${rangeKey}"]`);
-      if (numEl && String(numEl.value) !== String(clamped)) numEl.value = String(clamped);
-      const pillEl = root?.querySelector?.(`[data-laya-rec="${rangeKey}"]`);
-      if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
-      layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; }
-      return;
-    }
-    const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy) return;
+    const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy || l.onnxBusy) return;
+    layaClearPendingDualNav();
     if (t.tagName === "SELECT" && event.type !== "change") return;
     const value = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
-    l.draft[key] = key === "followup_confidence_threshold"
-      ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
-      : key === "timeout_seconds"
+    l.draft[key] = key === "timeout_seconds"
         ? (Number.isFinite(Number(value)) ? Math.max(1, Math.min(300, Math.round(Number(value) * 2) / 2)) : 20)
       : key === "foreground_max_concurrency"
         ? Math.max(1, Math.min(32, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 8))
@@ -6787,20 +7211,7 @@ window.CompanionModelsPage = (() => {
         ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "max_batch_tokens"
         ? Math.max(0, Math.min(1000000, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
-      : Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key)
-        ? layaNormalizeContextKnob(key, value, { snapMin: event.type === "change" })
-        : value;
-    if (Object.hasOwn(LAYA_CONTEXT_KNOB_LIMITS, key) && event.type === "change") {
-      const snapped = l.draft[key];
-      if (String(t.value) !== String(snapped)) t.value = String(snapped);
-    }
-    if (key === "followup_confidence_threshold") {
-      const clamped = l.draft[key];
-      const rangeEl = root?.querySelector?.(`[data-laya-range="${key}"]`);
-      if (rangeEl) rangeEl.value = String(clamped);
-      const pillEl = root?.querySelector?.(`[data-laya-rec="${key}"]`);
-      if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
-    }
+      : value;
     if (key === "api_key" || key === "fallback_api_key") {
       const clearKey = `clear_${key}`;
       if (String(value || "").trim()) l.draft[clearKey] = false;
@@ -6876,14 +7287,113 @@ window.CompanionModelsPage = (() => {
       }
       return;
     }
-    if (key === "enabled" || key === "mode" || key === "request_format") {
+    if (key === "enabled") {
+      if (useLiveDom()) {
+        const masterLabel = t.closest?.(".model-laya-master");
+        if (masterLabel) {
+          masterLabel.dataset.enabled = l.draft.enabled ? "1" : "0";
+          const sm = masterLabel.querySelector?.("small");
+          if (sm) sm.textContent = l.draft.enabled ? "已开启" : "已关闭";
+          layaSyncSaveButton(l);
+          return;
+        }
+      }
+      renderAfterChange();
+      return;
+    }
+    if (key === "mode" || key === "request_format") {
       renderAfterChange();
     } }
   function layaClick(s, event) { const t = event.target;
+    if (t.closest("[data-laya-return-dismiss]")) {
+      layaClearPendingDualNav();
+      layaDualClearNav();
+      const bc = root?.querySelector?.("[data-laya-return-breadcrumb]");
+      if (bc && bc.nodeType === 1) {
+        bc.remove();
+      } else {
+        render();
+      }
+      const focusTarget = root?.querySelector?.('[data-laya-engine-heading], [data-laya-field="enabled"]:not([disabled]), [data-laya-refresh]:not([disabled])');
+      focusTarget?.focus?.({ preventScroll: true });
+      return;
+    }
+    if (t.closest("[data-laya-return-back]")) {
+      const ownDirty = isDirty();
+      const anyGuardDirty = layaHasAnyDirtyGuard(ownDirty);
+      if (anyGuardDirty) {
+        layaStagePendingDualNav({ op: "clear", approved: !ownDirty }, event);
+      } else {
+        layaClearPendingDualNav();
+        layaDualClearNav();
+      }
+      return;
+    }
+    const dualJump = t.closest("[data-laya-dual-jump]");
+    if (dualJump) {
+      const payload = {
+        from: "models",
+        fromLabel: "Laya 判断（引擎机房）",
+        to: dualJump.dataset?.layaDualJump || "hub",
+        focusSelector: dualJump.dataset?.layaDualFocus || "",
+        openCollapsible: dualJump.dataset?.layaDualCollapsible || "",
+        reason: dualJump.dataset?.layaDualReason || "",
+      };
+      const ownDirty = isDirty();
+      const anyGuardDirty = layaHasAnyDirtyGuard(ownDirty);
+      if (anyGuardDirty) {
+        layaStagePendingDualNav({ op: "jump", payload, approved: !ownDirty }, event);
+      } else {
+        layaClearPendingDualNav();
+        layaDualRecordJump(payload);
+      }
+      return;
+    }
+    layaClearPendingDualNav();
+    const focusCardBtn = t.closest("[data-laya-focus-card]");
+    if (focusCardBtn) {
+      const cardId = focusCardBtn.dataset?.layaFocusCard || "";
+      if (cardId === "group_repeat") {
+        pendingRepeatCardFocus = true;
+        selectTab("fn", { notify: true });
+        s.sub = "cfg";
+        s.view = "tasks";
+        render();
+        maybeFlushPendingRepeatCardFocus(s);
+      }
+      return;
+    }
+    const focusTaskBtn = t.closest("[data-laya-focus-task]");
+    if (focusTaskBtn) {
+      const kind = focusTaskBtn.dataset?.layaFocusTask || "";
+      if (kind) focusTask(kind, { openInspector: true, notify: true });
+      return;
+    }
+    if (t.closest("[data-laya-onnx-save]")) { void layaSaveOnnxModelDir(s); return; }
     if (t.closest("[data-laya-refresh]")) { layaRefresh(s); return; }
     if (t.closest("[data-laya-deploy-toggle]")) {
       const mode = s.laya.draft?.mode || s.laya.data?.mode || "local";
-      s.laya.deployOpen = !layaDeployExpanded(s.laya, mode);
+      const nextOpen = !layaDeployExpanded(s.laya, mode);
+      s.laya.deployOpen = nextOpen;
+      if (useLiveDom()) {
+        const card = t.closest(".model-laya-deploy-card");
+        const btn = card?.querySelector?.("[data-laya-deploy-toggle]");
+        const shell = card?.querySelector?.(".model-laya-deploy-shell");
+        if (card && btn && shell) {
+          card.classList.toggle("is-open", nextOpen);
+          btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+          shell.inert = !nextOpen;
+          shell.setAttribute("aria-hidden", nextOpen ? "false" : "true");
+          const stateSpan = btn.querySelector?.(".model-laya-deploy-state > span");
+          if (stateSpan) {
+            const countText = mode === "astrbot" ? "接入说明"
+              : (mode === "gemini_decision" || mode === "workers_ai" || mode === "jev") ? "接口说明"
+                : mode === "remote" ? "3 条命令" : "1 条命令";
+            stateSpan.textContent = nextOpen ? "收起" : `展开查看 ${countText}`;
+          }
+          return;
+        }
+      }
       render();
       return;
     }
@@ -10293,7 +10803,8 @@ window.CompanionModelsPage = (() => {
       if (staleSearch && !s.search.loading && !s.search.busy && !searchDirty(s.search)) searchRefresh(s);
     } else if (id === "laya") {
       const staleLaya = !s.laya.loaded || (s.laya._epoch !== undefined && s.laya._epoch !== epoch);
-      if (staleLaya && !s.laya.loading && !s.laya.busy && !layaDirty(s.laya)) layaRefresh(s);
+      if (staleLaya && !s.laya.loading && !s.laya.busy && !s.laya.onnxBusy && !layaDirty(s.laya) && !layaOnnxDirty(s.laya)) layaRefresh(s);
+      else if (s.laya.loaded && !s.laya.loading && !s.laya.onnxBusy && !s.laya.onnxLoaded && !s.laya.onnxLoading && useLiveDom()) void layaLoadOnnxModelDir(s, version);
     } else if (id === "pricing") {
       const stalePricing = !s.pricing?.loaded || (s._pricingEpoch !== undefined && s._pricingEpoch !== epoch);
       if (stalePricing) { s._pricingEpoch = epoch; pricingWorkbench()?.refresh?.(pricingCtx(s)); }
@@ -10406,20 +10917,56 @@ window.CompanionModelsPage = (() => {
   function selectTab(id, { notify = true } = {}) {
     if (!MODEL_TABS.has(id) || !state || !root?.isConnected) return false;
     if (state.tab !== id) {
+      if (state.tab === "laya" && id !== "laya") {
+        layaClearPendingDualNav();
+        layaDualClearNav();
+      }
+      if (state.tab === "fn" && id !== "fn") pendingRepeatCardFocus = false;
       clearTransientOverlays(state, { drawer: true, expanded: false, fbPop: true });
       state.tab = id;
       if (notify) onTabChange?.(id);
       loadTabData(state, id);
       render();
+      if (id === "laya") layaConsumeDualZoneFocus(state);
       const activeTab = root.querySelector?.(`.model-tabs [data-model-tab="${id}"]`);
       activeTab?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
       syncModelTabsOverflow();
     } else {
       loadTabData(state, id);
+      if (id === "laya") {
+        if (layaDualReadNav("models") && !root.querySelector?.("[data-laya-return-breadcrumb]")) {
+          render();
+        }
+        layaConsumeDualZoneFocus(state);
+      }
     }
     return true;
   }
   let pendingTaskFocus = null;
+  let pendingRepeatCardFocus = false;
+  function locateRepeatModelCard(s, ticket = version) {
+    if (!current(ticket, s) || s.tab !== "fn") return false;
+    const card = root.querySelector("[data-repeat-model-card]");
+    if (!card) return false;
+    const focusEl = card.querySelector?.('[data-repeat-model-field="group_repeat_interrupt_provider_id"]:not([disabled]), select:not([disabled]), button:not([disabled]), input:not([disabled])') || card;
+    if (focusEl === card && !card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
+    card.scrollIntoView?.({ behavior: isReducedMotion() ? "instant" : "smooth", block: "center" });
+    focusEl.focus?.({ preventScroll: true });
+    window.CompanionSearchHighlight?.(card);
+    return true;
+  }
+  function maybeFlushPendingRepeatCardFocus(s) {
+    if (!pendingRepeatCardFocus || !s || state !== s || s.tab !== "fn" || !root?.isConnected) return false;
+    const fnReady = Boolean(s.status && !s.loading);
+    const needRepeat = Boolean(repeatConfigPath());
+    const repeatReady = !needRepeat || Boolean(s.groupRepeat?.loaded && !s.groupRepeat?.loading);
+    if (!fnReady || !repeatReady) return false;
+    pendingRepeatCardFocus = false;
+    const ticket = version;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => locateRepeatModelCard(s, ticket));
+    else locateRepeatModelCard(s, ticket);
+    return true;
+  }
   function selectSub(sub, options = {}) {
     if (!state || !root?.isConnected || !["cfg", "pol"].includes(sub)) return false;
     selectTab("fn", { notify: false });
@@ -10445,10 +10992,10 @@ window.CompanionModelsPage = (() => {
     if (changed) render();
     return true;
   }
-  function focusTask(kind, { openInspector = false } = {}) {
+  function focusTask(kind, { openInspector = false, field = "", notify = false } = {}) {
     if (!kind || !state || !root?.isConnected) return false;
     const s = state;
-    selectTab("fn", { notify: false });
+    selectTab("fn", { notify });
     clearTransientOverlays(s, { drawer: true, expanded: false, fbPop: true });
     s.sub = "cfg";
     s.view = "tasks";
@@ -10471,8 +11018,9 @@ window.CompanionModelsPage = (() => {
     }
     if (openInspector) s.expanded = kind;
     render();
+    const ticket = version;
     const locate = () => {
-      if (!root?.isConnected) return;
+      if (!current(ticket, s) || s.tab !== "fn" || (field && s.focusField !== field)) return;
       const safe = globalThis.CSS?.escape?.(kind) || String(kind).replace(/["\\]/g, "\\$&");
       const row = root.querySelector(`[data-task-row="${safe}"]`) || root.querySelector(`[data-model-open="${safe}"]`);
       if (!row) return;
@@ -10643,7 +11191,23 @@ window.CompanionModelsPage = (() => {
     }
   }
   /* ---------- lifecycle ---------- */
-  function unmount() { version++;
+  function unmount() {
+    if (layaPendingDualNav) {
+      const pending = layaPendingDualNav;
+      layaClearPendingDualNav();
+      if (pending.approved) {
+        if (pending.op === "clear") layaDualClearNav();
+        else if (pending.op === "jump") layaDualRecordJump(pending.payload);
+      } else if (root && layaDualReadNav("models")) {
+        layaDualClearNav();
+      }
+    } else {
+      layaClearPendingDualNav();
+      if (root && layaDualReadNav("models")) {
+        layaDualClearNav();
+      }
+    }
+    version++;
     clearPointerTimers();
     if (overlayCloseTimer) { clearTimeout(overlayCloseTimer); overlayCloseTimer = null; }
     if (dockCloseTimer) { clearTimeout(dockCloseTimer); dockCloseTimer = null; }
@@ -10658,9 +11222,30 @@ window.CompanionModelsPage = (() => {
     if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("compositionend", input); root.removeEventListener("click", click); root.removeEventListener("toggle", handleDetailsToggle, true); root.removeEventListener("animationend", handleDetailsAnimationEnd, true); root.removeEventListener("dragstart", voiceDragHandler); root.removeEventListener("dragend", voiceDragHandler); root.removeEventListener("dragover", voiceDragHandler); root.removeEventListener("dragleave", voiceDragHandler); root.removeEventListener("drop", voiceDragHandler); root.removeEventListener("dragover", imageDragDrop); root.removeEventListener("dragleave", imageDragDrop); root.removeEventListener("drop", imageDragDrop); root.removeEventListener("keydown", voiceManualKeydown); root.removeEventListener("paste", voiceManualPaste); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
-    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; if (state.groupRepeat) { state.groupRepeat.loading = false; state.groupRepeat.busy = false; } }
+    if (state) {
+      quotaWorkbench()?.unmount?.(state.quota);
+      state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false;
+      if (state.voice) { state.voice.loading = false; state.voice.catalogLoading = false; }
+      if (state.image) { state.image.loading = false; state.image.configLoading = false; state.image.comfyTemplateLoading = false; }
+      if (state.laya) {
+        state.laya.loading = false;
+        state.laya.logsLoading = false;
+        state.laya.busy = false;
+        state.laya.onnxLoading = false;
+        state.laya.onnxBusy = false;
+        state.laya._layaRefreshReqId = (state.laya._layaRefreshReqId || 0) + 1;
+        state.laya._layaBusyReqId = (state.laya._layaBusyReqId || 0) + 1;
+        state.laya._onnxReqId = (state.laya._onnxReqId || 0) + 1;
+        state.laya._onnxBusyReqId = (state.laya._onnxBusyReqId || 0) + 1;
+      }
+      if (state.search) state.search.loading = false;
+      if (state.pricing) state.pricing.loading = false;
+      if (state.quota) state.quota.loading = false;
+      if (state.groupRepeat) { state.groupRepeat.loading = false; state.groupRepeat.busy = false; }
+    }
     window.CompanionHostOptionsPage?.detachExtraRoot?.();
     pendingTaskFocus = null;
+    pendingRepeatCardFocus = false;
     explicitEndpointMode = false;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
@@ -10751,7 +11336,8 @@ window.CompanionModelsPage = (() => {
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown, true); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("contextmenu", handlePointerAbort); document.addEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); window.addEventListener("pointerup", handlePointerUp); window.addEventListener("pointercancel", handlePointerUp); window.addEventListener("blur", handlePointerAbort); window.addEventListener("contextmenu", handlePointerAbort); }
     render();
-    loadTabData(state, state.tab); }
+    loadTabData(state, state.tab);
+    if (state.tab === "laya") layaConsumeDualZoneFocus(state); }
   /* Only the mounted scope can block navigation. Retained drafts belonging to
      another role or a closed page must not trigger a warning on every route. */
   function imageChangedFields(i) {
@@ -10849,19 +11435,36 @@ window.CompanionModelsPage = (() => {
     }
     if (s.image && imageConfigDirty(s.image)) changed.push(...imageChangedFields(s.image));
     if (s.laya && layaDirty(s.laya)) {
-      const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
-        remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
-        followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
-        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限',
-        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算',
-        decision_private_context_messages:'私聊决策历史条数上限', decision_group_context_messages:'群聊决策历史条数上限',
-        decision_debounce_context_messages:'私聊防抖补话上下文条数', decision_proactive_context_messages:'主动消息预筛上下文条数',
-        decision_background_context_messages:'后台状态与干预上下文条数'};
+      const labels = {
+        enabled: "启用决策", mode: "运行方式", astrbot_provider_id: "AstrBot 判断提供商",
+        request_format: "接口格式", endpoint: "服务地址", local_model_path: "本地模型路径",
+        remote_model: "判断模型名", api_key: "API Key", clear_api_key: "清除 API Key",
+        proxy: "代理地址", timeout_seconds: "请求超时",
+        multimodal_image_enabled: "允许原生图片多模态判断",
+        lane_isolation_enabled: "前后台车道硬隔离",
+        foreground_max_concurrency: "前台并行决策槽位上限",
+        background_max_concurrency: "后台车道最大并发",
+        max_questions_per_request: "单次判断问题数上限",
+        max_batch_tokens: "单次判断批量总 Token 预算",
+        breaker_failure_threshold: "熔断触发连续失败次数",
+        breaker_cooldown_seconds: "熔断初始冷却秒数",
+        max_retries: "瞬时故障重试次数",
+        fallback_mode: "备用 Laya 容错通道",
+        fallback_astrbot_provider_id: "备用 AstrBot 判断提供商",
+        fallback_endpoint: "备用服务地址",
+        fallback_api_key: "备用 API Key",
+        clear_fallback_api_key: "清除备用 API Key",
+        fallback_remote_model: "备用判断模型名",
+        custom_headers: "自定义 HTTP 请求头",
+      };
       for (const name of Object.keys(layaChanges(s.laya))) {
-        if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
-          s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));
+        if (name === "__custom_headers_error") changed.push("Laya · 自定义 HTTP 请求头");
         else changed.push(`Laya · ${labels[name] || name}`);
       }
+    }
+    if (s.laya && layaOnnxDirty(s.laya)) changed.push("Laya · 本地 ONNX 语义防抖模型目录");
+    if (s.laya && (s.laya.busy || s.laya.onnxBusy) && !layaDirty(s.laya) && !layaOnnxDirty(s.laya)) {
+      changed.push(s.laya.onnxBusy ? "Laya · 正在保存本地 ONNX 目录" : (s.laya.notice || "Laya · 正在执行引擎操作"));
     }
     if (s.search && searchDirty(s.search)) changed.push('联网搜索凭据来源');
     if (s.pricing && pricingWorkbench()?.changedFields) changed.push(...pricingWorkbench().changedFields(s.pricing));
@@ -10874,7 +11477,7 @@ window.CompanionModelsPage = (() => {
   async function saveBeforeLeave() {
     const s = state;
     if (!s || !root) return true;
-    if (s.busy || s.globalBusy || s.groupRepeat?.busy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
+    if (s.busy || s.globalBusy || s.groupRepeat?.busy || s.loading || s.voice?.busy || s.image?.busy || s.image?.configSaving || s.laya?.busy || s.laya?.onnxBusy || s.search?.busy || pricingWorkbench()?.isBusy?.(s.pricing) || quotaWorkbench()?.isBusy?.(s.quota))
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
@@ -10898,6 +11501,7 @@ window.CompanionModelsPage = (() => {
       [s.image && imageDirty(s.image), imageSave, () => imageDirty(s.image), () => s.image.notice],
       [s.image && imageConfigDirty(s.image), imageConfigSave, () => imageConfigDirty(s.image), () => s.image.configNotice],
       [s.laya && layaDirty(s.laya), layaSave, () => layaDirty(s.laya), () => s.laya.notice],
+      [s.laya && layaOnnxDirty(s.laya), layaSaveOnnxModelDir, () => layaOnnxDirty(s.laya), () => s.laya.onnxNotice],
       [s.search && searchDirty(s.search), searchSave, () => searchDirty(s.search), () => s.search.notice],
       [s.pricing && pricingWorkbench()?.isDirty?.(s.pricing), () => pricingWorkbench().save(pricingCtx(s)), () => pricingWorkbench().isDirty(s.pricing), () => s.pricing.notice],
       [s.quota && quotaWorkbench()?.isDirty?.(s.quota), () => quotaWorkbench().save(quotaCtx(s)), () => quotaWorkbench().isDirty(s.quota), () => s.quota.wizard?.error || s.quota.notice],
@@ -10907,10 +11511,14 @@ window.CompanionModelsPage = (() => {
       if (remaining())
         return {error:message() || '保存尚未确认，请回到配置中检查。'};
     }
-    return !isDirty() ? true : {error:'还有配置未保存，改动仍保留。'};
+    if (!isDirty()) {
+      if (layaPendingDualNav) layaPendingDualNav.approved = true;
+      return true;
+    }
+    return {error:'还有配置未保存，改动仍保留。'};
   }
   function discardChanges() {
-    if (state?.busy || state?.globalBusy || state?.groupRepeat?.busy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
+    if (state?.busy || state?.globalBusy || state?.groupRepeat?.busy || state?.voice?.busy || state?.image?.busy || state?.image?.configSaving || state?.laya?.busy || state?.laya?.onnxBusy || state?.search?.busy || pricingWorkbench()?.isBusy?.(state?.pricing) || quotaWorkbench()?.isBusy?.(state?.quota))
       return {error:'正在保存，请等待结果后再切换。'};
     const s = state;
     if (s) {
@@ -10938,6 +11546,9 @@ window.CompanionModelsPage = (() => {
       if (s.laya) {
         s.laya.draft = s.laya.data ? layaDraftFrom(s.laya.data) : null;
         s.laya.stale = false;
+        s.laya.onnxDirDraft = String(s.laya.onnxDirSaved ?? "");
+        s.laya.onnxNotice = "";
+        s.laya.onnxBad = false;
       }
       if (s.search) {
         s.search.draft = s.search.data
@@ -10957,12 +11568,13 @@ window.CompanionModelsPage = (() => {
         s.quota.awarenessDraft = null;
       }
     }
+    if (layaPendingDualNav) layaPendingDualNav.approved = true;
     if (key) states.delete(key);
     if (root && s) render();
     return true;
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.groupRepeat?.busy || state.voice?.busy || state.voice?.ttsBusy
-    || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
+    || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.laya?.onnxBusy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
   window.CompanionSearchRegistry?.register?.("module.models", () => [
     {
       group: "models.surface",
@@ -11061,7 +11673,7 @@ window.CompanionModelsPage = (() => {
       sectionTitle: "模型温度",
       field: "background_temperature_locked",
       label: "后台任务温度锁 0（background_temperature_locked）",
-      help: "记忆总结、角色状态、日程规划与 JSON 抽取等结构化后台请求固定发送 temperature=0，降低格式解析失败率。",
+      help: "开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。",
       aliases: [
         "后台温度锁0", "后台任务温度锁 0", "后台温度锁定", "temperature=0", "background_temperature_locked", "model.background_temperature_locked",
       ],
@@ -11203,6 +11815,149 @@ window.CompanionModelsPage = (() => {
       help: "无需独立部署 Laya 服务，直接复用 AstrBot 已配置的轻量判断模型提供方。",
       aliases: ["AstrBot判断", "AstrBot判断提供商", "AstrBot原生判断", "Laya原生判断", "astrbot_provider_id"],
       location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.fallback_mode",
+      label: "Laya 备用容错通道模式（fallback_mode）",
+      help: "主通道触发熔断或超时时无缝切换至备用通道（AstrBot / SystemOne / OpenAI 兼容 / Gemini Decision）。",
+      aliases: ["备用通道", "备用Laya", "Laya备用通道", "备用容错通道", "故障转移", "fallback_mode", "laya.fallback_mode", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="fallback_mode"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.fallback_astrbot_provider_id",
+      label: "Laya 备用 AstrBot 判断提供商（fallback_astrbot_provider_id）",
+      help: "备用通道选择 AstrBot 时，指定用于主通道故障接管的 AstrBot 判断提供商。",
+      aliases: ["备用AstrBot提供商", "备用判断提供商", "fallback_astrbot_provider_id", "laya.fallback_astrbot_provider_id", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="fallback_astrbot_provider_id"], [data-laya-field="fallback_mode"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.fallback_endpoint",
+      label: "Laya 备用服务地址（fallback_endpoint）",
+      help: "主通道熔断或超时时自动接管的备用服务端点地址（支持末尾 / 原路径直连）。",
+      aliases: ["备用服务地址", "Laya备用地址", "备用端点", "fallback_endpoint", "laya.fallback_endpoint", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="fallback_endpoint"], [data-laya-field="fallback_mode"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.fallback_api_key",
+      label: "Laya 备用 API Key（fallback_api_key）",
+      help: "备用 Laya 服务通道使用的鉴权密钥，留空表示不鉴权。",
+      aliases: ["备用API Key", "备用密钥", "Laya备用密钥", "fallback_api_key", "laya.fallback_api_key", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="fallback_api_key"], [data-laya-field="fallback_mode"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.fallback_remote_model",
+      label: "Laya 备用判断模型名（fallback_remote_model）",
+      help: "备用通道覆盖的判断模型名称，留空则沿用该协议默认模型名。",
+      aliases: ["备用模型名", "备用判断模型", "Laya备用模型", "fallback_remote_model", "laya.fallback_remote_model", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="fallback_remote_model"], [data-laya-field="fallback_mode"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "备用容错与自定义请求头",
+      field: "laya.custom_headers",
+      label: "Laya 自定义 HTTP 请求头（custom_headers）",
+      help: "为需要附加自定义鉴权头或路由标识的中转站配置 JSON 键值对请求头。",
+      aliases: ["自定义请求头", "Laya请求头", "HTTP请求头", "custom_headers", "custom_headers_text", "laya.custom_headers", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="custom_headers_text"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "运行韧性与多模态能力",
+      field: "laya.multimodal_image_enabled",
+      label: "Laya 允许原生图片多模态判断（multimodal_image_enabled）",
+      help: "端点支持图文判断时启用原生内联图片预审；关闭则强制仅发送文本特征。",
+      aliases: ["多模态图片判断", "原生图文判断", "允许图片多模态", "multimodal_image_enabled", "laya.multimodal_image_enabled", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="multimodal_image_enabled"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "运行韧性与多模态能力",
+      field: "laya.breaker_failure_threshold",
+      label: "Laya 熔断触发连续失败次数（breaker_failure_threshold）",
+      help: "连续失败达到此次数后进入熔断冷却（2–10 次，默认 3），防止持续超时拖慢聊天。",
+      aliases: ["熔断阈值", "连续失败次数", "Laya熔断次数", "breaker_failure_threshold", "laya.breaker_failure_threshold", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="breaker_failure_threshold"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "运行韧性与多模态能力",
+      field: "laya.breaker_cooldown_seconds",
+      label: "Laya 熔断初始冷却秒数（breaker_cooldown_seconds）",
+      help: "触发熔断后的首轮退避冷却时长（5–120 秒，默认 15）。",
+      aliases: ["熔断冷却", "熔断冷却秒数", "Laya熔断冷却", "breaker_cooldown_seconds", "laya.breaker_cooldown_seconds", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="breaker_cooldown_seconds"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "运行韧性与多模态能力",
+      field: "laya.max_retries",
+      label: "Laya 瞬时故障重试次数（max_retries）",
+      help: "仅对网络抖动/5xx/429 在总超时预算内重试（0–2 次，默认 0）。",
+      aliases: ["重试次数", "瞬时故障重试", "Laya重试", "max_retries", "laya.max_retries", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="max_retries"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "运行韧性与多模态能力",
+      field: "laya.background_max_concurrency",
+      label: "Laya 后台车道最大并发（background_max_concurrency）",
+      help: "记忆摘要、状态预筛等后台判定最大并发槽位（1–8，默认 2）。",
+      aliases: ["后台并发", "后台车道并发", "Laya后台并发", "background_max_concurrency", "laya.background_max_concurrency", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="background_max_concurrency"], [data-collapsible-id="laya-advanced-resilience"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "本地模型与关联判断提供商",
+      field: "laya.local_onnx_model_dir",
+      label: "本地 ONNX 语义防抖模型目录（Laya 判断）",
+      help: "配置私聊语义补话「本地 ONNX」模式读取 model.onnx 与 tokenizer.json 的本地目录路径。",
+      aliases: ["ONNX模型目录", "本地ONNX目录", "语义防抖模型目录", "semantic_debounce_model_dir", "private_debounce_semantic.model_dir", "laya"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-onnx-dir], [data-collapsible-id="laya-local-onnx-models"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "本地模型与关联判断提供商",
+      field: "laya.related_judgment_providers",
+      label: "全站关联判断与门控模型导航（主动自评 / 复读打断 / 视觉 / 语义 / 生态）",
+      help: "一屏索引并直达全站其他判断模型 Provider 配置，含主动开口人设自评、群复读打断、视觉理解、语义分析与已安装生态插件拓扑。",
+      aliases: ["关联判断模型", "判断模型导航", "生态判断拓扑", "proactive.judge", "laya", "jev"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-related-providers], [data-collapsible-id="laya-local-onnx-models"]' },
     },
     {
       group: "models.surface",

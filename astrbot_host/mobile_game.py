@@ -1265,7 +1265,9 @@ class MobileGameBridge(MobileTogetherBridge):
 
     async def create(self, session_token: str, request_id: str, kind: str,
                      *, via_mobile_gateway: bool = False,
-                     side: str = "", difficulty: str = "") -> dict[str, Any]:
+                     side: str = "", difficulty: str = "",
+                     ai_fill: bool | None = None,
+                     options: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if type(request_id) is not str or not REQUEST_ID.fullmatch(request_id):
             raise TaskError("mobile_request_id_required", "创建游戏需要保持不变的 request_id")
         normalized_kind = str(kind or "").strip().removeprefix("native_v2:")
@@ -1308,6 +1310,12 @@ class MobileGameBridge(MobileTogetherBridge):
                 call_opts["side"] = clean_side
             if clean_difficulty:
                 call_opts["difficulty"] = clean_difficulty
+            merged_options: dict[str, Any] = dict(options) if isinstance(options, Mapping) else {}
+            if isinstance(ai_fill, bool):
+                merged_options.setdefault("fill_ai", ai_fill)
+                call_opts["ai_fill"] = ai_fill
+            if merged_options:
+                call_opts["options"] = merged_options
             identity_opts = self._resolve_bound_identity(session, context)
             raw = await _invoke_with_optional_kwargs(
                 creator,
@@ -1344,6 +1352,9 @@ class MobileGameBridge(MobileTogetherBridge):
         }
         if game_label:
             result_payload["game_label"] = game_label
+        raw_round = raw.get("round_number")
+        if isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round > 0:
+            result_payload["round_number"] = raw_round
         response = {
             "matched": True,
             "state": "succeeded",
@@ -1365,7 +1376,9 @@ class MobileGameBridge(MobileTogetherBridge):
 
     async def rematch(self, session_token: str, room_id: str, *, force: bool = False,
                       via_mobile_gateway: bool = False,
-                      side: str = "", difficulty: str = "") -> dict[str, Any]:
+                      side: str = "", difficulty: str = "",
+                      ai_fill: bool | None = None,
+                      options: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if type(room_id) is not str or not room_id.strip() or len(room_id.strip()) > 128:
             raise TaskError("mobile_game_room_invalid", "游戏房间编号无效")
         cleaned_room_id = room_id.strip()
@@ -1393,6 +1406,12 @@ class MobileGameBridge(MobileTogetherBridge):
                 call_opts["side"] = clean_side
             if clean_difficulty:
                 call_opts["difficulty"] = clean_difficulty
+            merged_options: dict[str, Any] = dict(options) if isinstance(options, Mapping) else {}
+            if isinstance(ai_fill, bool):
+                merged_options.setdefault("fill_ai", ai_fill)
+                call_opts["ai_fill"] = ai_fill
+            if merged_options:
+                call_opts["options"] = merged_options
             identity_opts = self._resolve_bound_identity(session, context)
             raw = await _invoke_with_optional_kwargs(
                 rematcher,
@@ -1431,6 +1450,9 @@ class MobileGameBridge(MobileTogetherBridge):
         }
         if game_label:
             result_payload["game_label"] = game_label
+        raw_round = raw.get("round_number")
+        if isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round > 0:
+            result_payload["round_number"] = raw_round
         response = {
             "matched": True,
             "state": "succeeded",

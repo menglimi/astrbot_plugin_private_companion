@@ -489,6 +489,39 @@ class ActivityEventBus:
                     )
         return expired
 
+    def snapshot_active_activities(
+        self,
+        *,
+        extension_id: str = "",
+        domain: str = "",
+        user_id: str = "",
+        role_id: str = "",
+        window_id: str = "",
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Pure read-only snapshot of active sessions at ``now`` (never mutates or prunes)."""
+        if self._closed:
+            return []
+        now_ts = float(now if now is not None else self._clock())
+        ext_f = extension_id.strip()
+        dom_f = domain.strip().lower()
+        uid_f = user_id.strip()
+        rid_f = role_id.strip()
+        wid_f = window_id.strip()
+        with self._lock:
+            items = [
+                state.to_dict()
+                for state in self._active_states.values()
+                if now_ts < state.expires_at
+                and (not ext_f or state.extension_id == ext_f)
+                and (not dom_f or state.domain == dom_f)
+                and (not uid_f or state.user_id == uid_f)
+                and (not rid_f or state.role_id == rid_f)
+                and (not wid_f or state.window_id == wid_f)
+            ]
+        items.sort(key=lambda item: (-item["updated_at"], item["extension_id"], item["session_id"]))
+        return items
+
     def list_active_activities(
         self,
         *,

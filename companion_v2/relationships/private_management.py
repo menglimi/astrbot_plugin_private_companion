@@ -202,6 +202,7 @@ AFFECT_EDITABLE_FIELDS = frozenset((
     "show_milestone",
     "emotional_spill_enabled",
     "emotional_spill_cooldown_minutes",
+    "relationship_slow_burn_enabled",
     "reset_state",
 ))
 

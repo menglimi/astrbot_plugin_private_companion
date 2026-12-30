@@ -560,6 +560,15 @@ class CoreReplyObservations:
                               and not prepared.get("_life_lease_applied"))
         if should_apply_lease:
             prepared["_life_lease_applied"] = True
+        should_record_chat_load = (
+            state == "send_returned"
+            and context.scope.kind is ScopeKind.PRIVATE
+            and isinstance(state_delta, dict)
+            and bool(state_delta.get("chat_load"))
+            and not prepared.get("_chat_load_recorded")
+        )
+        if should_record_chat_load:
+            prepared["_chat_load_recorded"] = True
         focus_meta = False
         if state == "send_returned" and isinstance(text, str) and text.strip():
             if not prepared.get("_focus_moment_recorded"):
@@ -680,6 +689,12 @@ class CoreReplyObservations:
                     mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                     if callable(mark_stale):
                         turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+                        turn_id_str = str(prepared.get("turn_id") or "")
+                        effective_delta = (
+                            state_delta
+                            if should_record_chat_load or not isinstance(state_delta, dict)
+                            else {k: v for k, v in state_delta.items() if k != "chat_load"}
+                        )
                         try:
                             try:
                                 mark_stale(
@@ -687,12 +702,13 @@ class CoreReplyObservations:
                                     text=combined_text,
                                     source="dialogue",
                                     at=at,
-                                    state_delta=state_delta,
+                                    state_delta=effective_delta,
                                     turn_intent_bundle=turn_bundle,
+                                    turn_id=turn_id_str,
                                 )
                             except TypeError:
                                 try:
-                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=effective_delta)
                                 except TypeError:
                                     mark_stale(context, text=combined_text, source="dialogue", at=at)
                         except Exception as error:
@@ -758,6 +774,19 @@ class CoreReplyObservations:
                             mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                             if callable(mark_stale):
                                 turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+                                turn_id_str = str(prepared.get("turn_id") or "")
+                                allow_silent_chat_load = (
+                                    isinstance(state_delta, dict)
+                                    and bool(state_delta.get("chat_load"))
+                                    and not prepared.get("_chat_load_recorded")
+                                )
+                                if allow_silent_chat_load:
+                                    prepared["_chat_load_recorded"] = True
+                                effective_delta = (
+                                    state_delta
+                                    if allow_silent_chat_load or not isinstance(state_delta, dict)
+                                    else {k: v for k, v in state_delta.items() if k != "chat_load"}
+                                )
                                 try:
                                     try:
                                         mark_stale(
@@ -765,13 +794,14 @@ class CoreReplyObservations:
                                             text=user_text,
                                             source="dialogue",
                                             at=entry["at"],
-                                            state_delta=state_delta,
+                                            state_delta=effective_delta,
                                             turn_intent_bundle=turn_bundle,
+                                            turn_id=turn_id_str,
                                         )
                                     except TypeError:
                                         try:
                                             mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
-                                                       state_delta=state_delta)
+                                                       state_delta=effective_delta)
                                         except TypeError:
                                             mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
                                 except Exception as error:

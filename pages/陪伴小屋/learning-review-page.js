@@ -544,7 +544,15 @@ window.CompanionLearningReviewPage = (() => {
       ? `部分记录归属暂时无法读取（${data.failedLabels.join("、")}），已保留之前显示的记录`
       : "部分记录归属暂时无法读取，已保留之前显示的记录";
     const emptyBody = !data.loading && !visible.length
-      ? `<section class="lh-review-empty-state" role="status">
+      ? (hasMoreReviews()
+        ? `<div class="lh-review-layout"><section class="lh-review-queue">
+            <header class="lh-review-queue-head"><div><h3>待批阅</h3><p>本页已处理完毕，还有更多待批阅记录</p></div><span>0 / ${data.items.length}</span></header>
+            <footer class="lh-review-queue-foot"><span>还有更多待批阅记录</span>
+              ${window.CompanionAutoScroll
+                ? `<div class="lh-review-autoscroll" data-review-autoscroll></div>`
+                : `<button type="button" class="lh-command" data-review-more${data.loading||data.writing?" disabled":""}>加载更多</button>`}</footer>
+          </section>${detail}</div>`
+        : `<section class="lh-review-empty-state" role="status">
           <span class="lh-review-empty-icon" aria-hidden="true"><i data-lucide="${data.items.length ? "filter" : "check-circle-2"}"></i></span>
           <h3>${data.items.length ? "该分类下暂无待批阅记录" : "当前没有待批阅记录"}</h3>
           <p>${data.items.length ? "其他分类中仍有待处理条目，可切回「全部」查看。" : "陪伴中整理出的成长进展、表达候选与每日复盘会出现在这里，随时回来核实与裁决。"}</p>
@@ -554,7 +562,7 @@ window.CompanionLearningReviewPage = (() => {
             <a class="lh-review-empty-btn" href="#manage/learning/expression">表达学习</a>
             <a class="lh-review-empty-btn" href="#manage/learning/reflection">每日复盘</a>
           </div>
-        </section>`
+        </section>`)
       : `<div class="lh-review-layout"><section class="lh-review-queue">
         <header class="lh-review-queue-head"><div><h3>待批阅</h3><p>按记录时间排列 · 逐条读，逐条定</p></div><span>${visible.length} / ${data.items.length}</span></header>
         <div class="lh-review-queue-list">${list}</div>
@@ -589,22 +597,45 @@ window.CompanionLearningReviewPage = (() => {
     { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
 
-  /* 裁决成功后就地把这条从待裁决队列里摘掉：它已经不在 pending 里了。
-     随后的 refresh 会原地更新其余已加载的页，队列不会被打回第一页。 */
+  /* 裁决成功后就地跨来源摘除该条及其同 signal_id 兄弟副本，并平滑衔接相邻条目，告别每次点击 10–30 次 GET 扇出。 */
   function dropItem(item) {
     const key = keyFor(item);
-    pages.forEach(page => {page.items = page.items.filter(row => keyFor(row) !== key);});
-    data.items = data.items.filter(row => keyFor(row) !== key);
+    const sharedStyleId = item?._type === "style" && item.signal_id ? String(item.signal_id) : "";
+    const matchesItem = row =>
+      keyFor(row) === key
+      || (sharedStyleId && row._type === "style" && String(row.signal_id || "") === sharedStyleId);
+    const visibleBefore = data.items.filter(row => data.filter === "all" || row._type === data.filter);
+    const idx = visibleBefore.findIndex(row => keyFor(row) === key);
+    let nextCandidate = null;
+    if (idx >= 0) {
+      for (let i = idx + 1; i < visibleBefore.length; i += 1) {
+        if (!matchesItem(visibleBefore[i])) { nextCandidate = visibleBefore[i]; break; }
+      }
+      if (!nextCandidate) {
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          if (!matchesItem(visibleBefore[i])) { nextCandidate = visibleBefore[i]; break; }
+        }
+      }
+    }
+    const droppedKeys = new Set([key]);
+    for (const row of data.items) if (matchesItem(row)) droppedKeys.add(keyFor(row));
+    pages.forEach(page => {
+      page.items = page.items.filter(row => {
+        if (matchesItem(row)) { droppedKeys.add(keyFor(row)); return false; }
+        return true;
+      });
+    });
+    data.items = data.items.filter(row => !matchesItem(row));
     const checked = new Set(data.checked);
-    checked.delete(key);
+    droppedKeys.forEach(k => checked.delete(k));
     data.checked = checked;
-    if (data.selected === key) data.selected = "";
-    if (data.confirming?.key === key) data.confirming = null;
+    if (droppedKeys.has(data.selected)) data.selected = nextCandidate ? keyFor(nextCandidate) : "";
+    if (data.confirming?.key && droppedKeys.has(data.confirming.key)) data.confirming = null;
   }
   async function decide(item, action) {
     if (data.writing || !item || !actions(item).includes(action)) return;
     const current = ticket;
-    data.writing = true; data.confirming = null; data.notice = ""; data.error=false; render();
+    data.writing = true; data.confirming = null; data.notice = ""; data.error = false; render();
     try {
       const base = item._type === "style" ? relative(item._source.replyApi) : relative(item._source.growthApi || item._source.api);
       let path, body;
@@ -621,15 +652,24 @@ window.CompanionLearningReviewPage = (() => {
       }
       await api("POST",routeFor(item._source,"",path),body);
       if (!live(current)) return;
-      /* 先取消在途读取：那份响应是裁决前的快照，回来时会把刚摘掉的行又 concat 回队列。
-         同时清掉 loading，否则紧接着的 refresh 会被自己的护栏挡掉。 */
+      /* 乐观增量更新：取消在途旧读取、直接从本地移除该条并平滑切到下一条，不再扇出全源 GET 刷新。 */
       readTicket += 1; data.loading = false;
       dropItem(item);
-      data.writing = false; data.notice = action==="reject"?"已驳回。":item._type==="growth"?"已确认申报。":"已采纳。";
-      await read(current, "refresh");
+      data.writing = false;
+      data.notice = action === "reject" ? "已驳回。" : item._type === "growth" ? "已确认申报。" : "已采纳。";
+      window.CompanionToast?.(data.notice);
+      render();
+      const remainingVisible = data.items.filter(row => data.filter === "all" || row._type === data.filter);
+      if (!remainingVisible.length && hasMoreReviews()) {
+        void read(current, {mode: "append"});
+      }
     } catch (error) {
       if (!live(current)) return;
-      data.writing = false; data.error = true; data.notice = ERRORS[error?.code] || "操作未完成，请重新读取。"; render();
+      data.writing = false; data.error = true; data.notice = ERRORS[error?.code] || "操作未完成，请重新读取。";
+      render();
+      if (error?.code === "expression_view_stale") {
+        void read(current, {mode: "refresh"});
+      }
     }
   }
 
@@ -644,30 +684,114 @@ window.CompanionLearningReviewPage = (() => {
     data.writing=true;data.confirming=null;data.notice="";render();
     let completed=0,failed=null;
     const decided=[];
-    for(const {item,command} of requests){
-      if(!live(current))return;
-      try{
-        const base=item._type==="style"?relative(item._source.replyApi):relative(item._source.growthApi||item._source.api);
-        const operation_key=`learning-review-batch-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
-        if(item._type==="growth")await api("POST",routeFor(item._source,base,"/progress/command"),{
-          review_id:item.review_id,action:command,expected_revision:item.base_revision,view_token:item.view_token,operation_key});
-        else if(item._type==="style")await api("POST",routeFor(item._source,base,"/style/command"),{
-          signal_id:item.signal_id,action:command,view_token:item.view_token,operation_key});
-        else await api("POST",routeFor(item._source,base,"/self-review/command"),{
-          item_id:item.item_id,action:command,view_token:item.view_token,operation_key});
-        decided.push(item);
-        completed++;
-      }catch(error){failed=error;break;}
+
+    // Group style items by source (deduping shared signal_id across sibling sources)
+    // so each source executes ONE atomic POST /style/command/batch transaction!
+    const styleGroups = new Map();
+    const seenStyleSignals = new Set();
+    const otherRequests = [];
+    for (const req of requests) {
+      if (req.item._type === "style") {
+        const sigId = String(req.item.signal_id || "");
+        if (sigId && seenStyleSignals.has(sigId)) continue;
+        if (sigId) seenStyleSignals.add(sigId);
+        const sKey = req.item._source?.key || req.item._source?.replyApi || "default";
+        if (!styleGroups.has(sKey)) styleGroups.set(sKey, {source: req.item._source, entries: []});
+        styleGroups.get(sKey).entries.push(req);
+      } else {
+        otherRequests.push(req);
+      }
     }
-    if(!live(current))return;
-    data.writing=false;data.checked.clear();data.confirming=null;
-    /* 同上：批量裁决后先取消在途读取，再原地刷新。 */
+
+    const STYLE_BATCH_CHUNK = 100;
+    for (const {source, entries} of styleGroups.values()) {
+      if (!live(current)) return;
+      const base = relative(source.replyApi);
+      for (let offset = 0; offset < entries.length; offset += STYLE_BATCH_CHUNK) {
+        if (!live(current)) return;
+        const chunk = entries.slice(offset, offset + STYLE_BATCH_CHUNK);
+        const batchOpKey = `learning-review-batch-${Date.now()}-${offset}-${Math.random().toString(36).slice(2,10)}`;
+        let usedBatch = false;
+        if (chunk.length > 1) {
+          try {
+            const resp = await api("POST", routeFor(source, base, "/style/command/batch"), {
+              items: chunk.map(({item, command}) => ({
+                signal_id: item.signal_id, action: command, view_token: item.view_token,
+              })),
+              operation_key: batchOpKey,
+            });
+            if (Array.isArray(resp?.results)) {
+              usedBatch = true;
+              const byId = new Map(chunk.map(e => [e.item.signal_id, e.item]));
+              for (const row of resp.results) {
+                if (row?.ok && byId.has(row.signal_id)) {
+                  decided.push(byId.get(row.signal_id));
+                  completed += 1;
+                } else if (!row?.ok && !failed) {
+                  failed = {code: row?.code || "request_failed"};
+                }
+              }
+            }
+          } catch (err) {
+            // Graceful fallback to single-item command ONLY if backend doesn't support /batch yet.
+            if (err?.code && !["not_found", "invalid_response", "request_failed"].includes(err.code)) {
+              failed = err;
+              usedBatch = true;
+            }
+          }
+        }
+        if (!usedBatch) {
+          for (const {item, command} of chunk) {
+            if (!live(current)) return;
+            try {
+              const operation_key = `learning-review-batch-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
+              await api("POST", routeFor(item._source, base, "/style/command"), {
+                signal_id: item.signal_id, action: command, view_token: item.view_token, operation_key,
+              });
+              decided.push(item);
+              completed += 1;
+            } catch (error) { failed = error; break; }
+          }
+        }
+        if (failed) break;
+      }
+    }
+
+    for (const {item, command} of otherRequests) {
+      if (!live(current)) return;
+      try {
+        const base = relative(item._source.growthApi || item._source.api);
+        const operation_key = `learning-review-batch-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
+        if (item._type === "growth") {
+          await api("POST", routeFor(item._source, base, "/progress/command"), {
+            review_id: item.review_id, action: command, expected_revision: item.base_revision,
+            view_token: item.view_token, operation_key,
+          });
+        } else {
+          await api("POST", routeFor(item._source, base, "/self-review/command"), {
+            item_id: item.item_id, action: command, view_token: item.view_token, operation_key,
+          });
+        }
+        decided.push(item);
+        completed += 1;
+      } catch (error) { failed = error; break; }
+    }
+    if (!live(current)) return;
+    data.writing = false; data.checked.clear(); data.confirming = null;
     readTicket += 1; data.loading = false;
     decided.forEach(dropItem);
-    await read(current, "refresh");
-    if(!live(current))return;
-    data.notice=failed?`已处理 ${completed} 条，其余未提交。${ERRORS[failed?.code]||"请刷新后核对。"}`:`已处理 ${completed} 条。`;
-    data.error=!!failed;render();
+    data.notice = failed ? `已处理 ${completed} 条，其余未提交。${ERRORS[failed?.code] || "请刷新后核对。"}` : `已处理 ${completed} 条。`;
+    data.error = !!failed;
+    if (!failed && completed > 0) window.CompanionToast?.(data.notice);
+    render();
+    if (failed?.code === "expression_view_stale") {
+      void read(current, {mode: "refresh"});
+    } else {
+      const remainingVisible = data.items.filter(row => data.filter === "all" || row._type === data.filter);
+      if (!remainingVisible.length && hasMoreReviews()) {
+        void read(current, {mode: "append"});
+      }
+    }
   }
 
   function isStackedLayout() {
@@ -738,6 +862,19 @@ window.CompanionLearningReviewPage = (() => {
     } else if (key === "k") {
       event.preventDefault?.();
       selectStep(-1);
+    } else if (key === "a") {
+      const item = selectedItem();
+      const acceptAction = item?._type === "style" ? "adopt" : "accept";
+      if (item && actions(item).includes(acceptAction)) {
+        event.preventDefault?.();
+        void decide(item, acceptAction);
+      }
+    } else if (key === "d") {
+      const item = selectedItem();
+      if (item && actions(item).includes("reject")) {
+        event.preventDefault?.();
+        void decide(item, "reject");
+      }
     } else if (key === "escape" && data.confirming) {
       event.preventDefault?.();
       data.confirming = null;

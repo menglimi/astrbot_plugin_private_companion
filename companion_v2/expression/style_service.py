@@ -240,6 +240,13 @@ def _build_existing_pattern_index(rows, forms_by_id, *, covered_ids, sample_text
     return index_payload or None
 
 
+NEUTRAL_EXPRESSION_EXTRACTOR_ROLE = (
+    "你是一名客观、克制的中文对话表达形式分析器。"
+    "只分析输入中人类说话者的句式骨架、节奏停顿、标点与语气习惯，用中性客观语言总结形式，"
+    "严禁代入或模仿任何角色的第一人称人设台词。"
+)
+
+
 def expression_learning_profile(provider, *, max_output_tokens=2048):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "依据当前会话中已授权的文字，提出待审阅的可复用表达形式候选。",
@@ -1588,18 +1595,22 @@ class ExpressionStyleService:
             "sample_window": job["sample_document"],
             "samples": job["catalogue"],
         }
-        request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
-            context.scope, job["at"]), job["instruction"], SealedForegroundContext(
+        # Do NOT attach the character persona prompt (or a character Zone A
+        # shared_system_prefix) to expression extraction: feeding character roleplay
+        # prose to the extractor causes self-learning echo loops where the model
+        # invents first-person persona lines as user habits. Keep the original
+        # host persona only in ``role_guard_instruction`` for native guard checks.
+        return PromptRequest(
+            BackgroundPromptTrigger(job["request_key"], context.actor.principal, context.scope, job["at"]),
+            NEUTRAL_EXPRESSION_EXTRACTOR_ROLE,
+            SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_expression_samples", encode_prompt_ordered(material)),), (), ()),
             learning_instruction(job["policy"].learning_mode, limit),
-            context.role_binding, output_format="role_expression_learning",
+            context.role_binding,
+            output_format="role_expression_learning",
             response_schema_json=encode(material["output_schema"]),
-            response_format="json_object")
-        from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
-        return apply_background_zone_prefix(
-            request,
-            channel=PrefixChannel.STATE_MAINTENANCE,
-            role_instruction=job["instruction"],
+            response_format="json_object",
+            role_guard_instruction=job["instruction"],
         )
 
     def _request_fits(self, run, request):
@@ -1843,7 +1854,7 @@ class ExpressionStyleService:
             # Counters exist only for the parse log line; the accepted list and
             # every write keep exactly the order and conditions they had.
             counters = {"invalid": len(output.rejected_signals), "signature": 0, "form": 0,
-                        "capacity": 0, "support": 0, "confidence": 0}
+                        "capacity": 0, "support": 0, "confidence": 0, "roleplay_echo": 0}
             def _commit_sync():
                 with self.runtime.transaction() as connection:
                     run.validate()
@@ -1906,9 +1917,25 @@ class ExpressionStyleService:
                             forms[identity] = row
                         if stored_form is not None:
                             dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
+                    from .prereview import PrereviewAuditLog, classify_candidate_tier
+                    audit_log = PrereviewAuditLog(self.runtime)
+                    pending_audits_by_scope: dict[str, list[dict]] = {}
                     accepted = []
                     release_before = stamp(now_commit - timedelta(hours=policy.demoted_release_hours))
+                    source_kind = str(job["sample_document"].get("source_kind") or INPUT_SAMPLE_SOURCE)
                     for item in output.signals:
+                        if getattr(item, "is_persona_roleplay_echo", False):
+                            counters["roleplay_echo"] += 1
+                            pending_audits_by_scope.setdefault(current_scope_key, []).append({
+                                "signal_id": "filtered:" + digest([job["request_key"], item.proposal])[:16],
+                                "previous_state": "filtered",
+                                "next_state": "filtered",
+                                "tier": "B",
+                                "actor": "system:anti_self_echo",
+                                "reason": "persona_roleplay_echo",
+                                "summary": item.proposal,
+                            })
+                            continue
                         if item.confidence < confidence_floor:
                             # A one-off form the model itself barely believes is not a
                             # habit worth reviewing; keep the pool to reusable rules.
@@ -1949,12 +1976,22 @@ class ExpressionStyleService:
                                 if (new_support and policy.auto_adopt_enabled
                                         and matched_prior["decided_by"] == "expression_feedback"
                                         and item.confidence >= policy.auto_adopt_min_confidence):
-                                    connection.execute("""UPDATE expression_style_signals
+                                    updated_fb = connection.execute("""UPDATE expression_style_signals
                                         SET state = 'adopted', decided_by = 'auto_adopt', decided_at = ?, decision_key = ?
                                         WHERE signal_id = ? AND state = 'pending' AND decided_by = 'expression_feedback'
                                           AND decided_at <= ? AND confidence >= ?""",
                                         (stamp(now_commit), digest([job["request_key"], matched_prior["signal_id"]]),
                                          matched_prior["signal_id"], release_before, policy.auto_adopt_min_confidence))
+                                    if updated_fb.rowcount == 1:
+                                        pending_audits_by_scope.setdefault(matched_prior["scope_key"], []).append({
+                                            "signal_id": matched_prior["signal_id"],
+                                            "previous_state": "pending",
+                                            "next_state": "adopted",
+                                            "tier": "A",
+                                            "actor": "auto_adopt",
+                                            "reason": "expression_feedback_corroborated",
+                                            "summary": matched_prior["proposal"],
+                                        })
                                 elif (
                                     new_support
                                     and matched_prior["state"] == "pending"
@@ -1966,7 +2003,7 @@ class ExpressionStyleService:
                                     )
                                     trial_min_conf = max(0.82, float(policy.auto_adopt_min_confidence) - 0.03)
                                     if is_low_risk_light_habit_for_auto_trial(item, min_confidence=trial_min_conf):
-                                        connection.execute(
+                                        updated_trial = connection.execute(
                                             """UPDATE expression_style_signals
                                             SET state = 'adopted', decided_by = ?, decided_at = ?, decision_key = ?
                                             WHERE signal_id = ? AND state = 'pending' AND decided_by IS NULL""",
@@ -1977,6 +2014,16 @@ class ExpressionStyleService:
                                                 matched_prior["signal_id"],
                                             ),
                                         )
+                                        if updated_trial.rowcount == 1:
+                                            pending_audits_by_scope.setdefault(matched_prior["scope_key"], []).append({
+                                                "signal_id": matched_prior["signal_id"],
+                                                "previous_state": "pending",
+                                                "next_state": "adopted",
+                                                "tier": "A",
+                                                "actor": AUTO_TRIAL_DECIDED_BY,
+                                                "reason": "corroborated_low_risk_habit",
+                                                "summary": matched_prior["proposal"],
+                                            })
                                 counters["support"] += 1
                             counters["form"] += 1
                             continue
@@ -2025,7 +2072,16 @@ class ExpressionStyleService:
                          job["material_hash"], output.summary, at))
                     counters["adopted"] = 0
                     for ordinal, item in enumerate(accepted):
-                        adopt = policy.auto_adopt_enabled and item.confidence >= policy.auto_adopt_min_confidence
+                        tier_decision = classify_candidate_tier(
+                            item,
+                            source_kind=source_kind,
+                            min_confidence=policy.auto_adopt_min_confidence,
+                        )
+                        adopt = (
+                            policy.auto_adopt_enabled
+                            and tier_decision.tier != "B"
+                            and item.confidence >= policy.auto_adopt_min_confidence
+                        )
                         if adopt:
                             counters["adopted"] += 1
                         signal_id = committed_run_id + ":signal:" + str(ordinal)
@@ -2039,9 +2095,21 @@ class ExpressionStyleService:
                              item.confidence, encode(sorted(item.evidence_handles)), "adopted" if adopt else "pending",
                              at, at if adopt else None, "auto_adopt" if adopt else None,
                              digest(["auto_adopt", signal_id]) if adopt else None, ordinal))
+                        if adopt:
+                            pending_audits_by_scope.setdefault(digest(context.scope), []).append({
+                                "signal_id": signal_id,
+                                "previous_state": "pending",
+                                "next_state": "adopted",
+                                "tier": tier_decision.tier,
+                                "actor": "auto_adopt",
+                                "reason": tier_decision.reason,
+                                "summary": item.proposal,
+                            })
                         if item.expression is not None:
                             rule_details.write(self.runtime, signal_id, item.expression,
                                 at=self.tasks.now(), actor="learning_model", operation_key=committed_run_id)
+                    if pending_audits_by_scope:
+                        audit_log.record_many(owner_key, pending_audits_by_scope, at=now_commit, connection=connection)
                     # The batch slot and the new-message checkpoint are part of the
                     # same commit as the candidates. A run that raised above never
                     # reaches this block, so neither one can be consumed by it.
@@ -2054,7 +2122,9 @@ class ExpressionStyleService:
                     run.record_operation(run.task.task_id)
                     return committed_run_id, accepted
 
-            run_id, accepted_signals = await asyncio.to_thread(_commit_sync)
+            from companion_v2.foundation.async_work import run_sqlite_work_shielded
+
+            run_id, accepted_signals = await run_sqlite_work_shielded(_commit_sync)
             leave_stage(job, "commit")
             self._note_parsed(run.task.task_id, job, len(output.signals), counters)
             self._note_committed(run.task.task_id, job, run_id, usage_known=completion.usage_known,

@@ -20,7 +20,9 @@ def main():
         )
     except Exception as error:
         code = error.code if isinstance(error, TaskError) else "host_video_invalid"
-        sys.stdout.buffer.write(json.dumps({"error": code}).encode("ascii") + b"\n")
+        subcode = str(getattr(error, "subcode", "") or "") if isinstance(error, TaskError) else ""
+        payload = {"error": code, **({"subcode": subcode} if subcode else {})}
+        sys.stdout.buffer.write(json.dumps(payload).encode("ascii") + b"\n")
         return 2
     sys.stdout.buffer.write(json.dumps(asdict(video.descriptor)).encode("ascii") + b"\n")
     for frame in video.frames:

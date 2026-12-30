@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
 import tempfile
@@ -2596,6 +2597,9 @@ def _astrbot_make_text_part(sample_message: Any, text: str) -> Any:
     return TextPart(text=text)
 
 
+astrbot_make_text_part = _astrbot_make_text_part
+
+
 def _astrbot_make_image_part(
     sample_message: Any,
     original_part: Any,
@@ -2629,6 +2633,73 @@ def _astrbot_make_image_part(
             cloned.__pydantic_private__ = dict(private)
         return cloned
     return ImageURLPart(image_url=ImageURLPart.ImageURL(url=data_url, id=image_id or None))
+
+
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?:/|$)")
+_WINDOWS_DRIVE_NETLOC_RE = re.compile(r"^[A-Za-z]:$")
+
+
+def normalize_media_locator(raw: Any, *, fold_long: bool = True) -> str:
+    """Normalize a local path, file URI, or URL into a canonical cross-platform locator."""
+    if not isinstance(raw, str):
+        return ""
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    lowered = stripped.lower()
+    if lowered.startswith(("data:", "base64://")):
+        return ("sha256:" + digest([stripped])) if fold_long else stripped
+    if lowered.startswith(("http://", "https://")):
+        if fold_long and len(stripped) > 256:
+            return "sha256:" + digest([stripped])
+        return stripped
+    candidate = stripped
+    if lowered.startswith("file://"):
+        try:
+            rest = stripped[7:]
+            if rest.startswith("/"):
+                path_part = unquote(rest).replace("\\", "/")
+                if re.match(r"^/[A-Za-z]:(?:/|$)", path_part):
+                    candidate = path_part[1:]
+                else:
+                    candidate = path_part
+            else:
+                rest_slashed = rest.replace("\\", "/")
+                slash_idx = rest_slashed.find("/")
+                host = rest_slashed if slash_idx < 0 else rest_slashed[:slash_idx]
+                tail = "" if slash_idx < 0 else rest_slashed[slash_idx:]
+                host_unq = unquote(host)
+                tail_unq = unquote(tail)
+                if host_unq.lower() == "localhost":
+                    if re.match(r"^/[A-Za-z]:(?:/|$)", tail_unq):
+                        candidate = tail_unq[1:]
+                    else:
+                        candidate = tail_unq
+                elif _WINDOWS_DRIVE_NETLOC_RE.match(host_unq):
+                    candidate = f"{host_unq}{tail_unq}"
+                else:
+                    candidate = f"//{host_unq}{tail_unq}"
+        except Exception:
+            candidate = stripped
+    slashed = candidate.replace("\\", "/")
+    if slashed[:8].lower() == "//?/unc/":
+        slashed = "//" + slashed[8:]
+    elif slashed.startswith("//?/"):
+        slashed = slashed[4:]
+    if slashed.startswith("//") and not slashed.startswith("///"):
+        unc_body = posixpath.normpath(slashed[2:]).lstrip("/")
+        if "/" in unc_body:
+            unc_host, unc_tail = unc_body.split("/", 1)
+            norm = f"//{unc_host.casefold()}/{unc_tail}"
+        else:
+            norm = f"//{unc_body.casefold()}"
+    else:
+        norm = posixpath.normpath(slashed) if slashed else slashed
+    if _WINDOWS_DRIVE_PREFIX_RE.match(norm):
+        norm = norm.casefold()
+    if fold_long and len(norm) > 256:
+        return "sha256:" + digest([norm])
+    return norm
 
 
 def apply_layered_image_budget(

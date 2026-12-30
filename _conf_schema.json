@@ -570,7 +570,7 @@
       },
       "background_temperature_locked": {
         "description": "后台任务温度锁 0",
-        "hint": "默认关闭：非对话请求也不写 temperature，完全听 Provider 默认。开启后，记忆总结、角色状态、日程规划这类请求固定 temperature=0，换取解析稳定性。",
+        "hint": "默认关闭。开启后，记忆总结、日程规划与 JSON 抽取等任务固定使用 temperature=0。日记、主动消息和角色状态等创作任务沿用模型默认温度。",
         "type": "bool",
         "default": false
       },
@@ -737,6 +737,31 @@
           "断句逗号",
           "尾逗号",
           "strip_trailing_bubble_comma"
+        ]
+      },
+      "allow_short_lead_bubble": {
+        "description": "允许首条短反应起手气泡（2–4 字）",
+        "hint": "默认开启（可一键关闭）。开启后当第一条气泡是 2–4 字的自然语气反应起手（如「真的假的？」「哈哈！」「好耶~」）且后面紧接正文时，保留该首条短气泡不再硬合并进后文，让发消息节奏更像真人先接话再展开。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "短首泡",
+          "短反应起手",
+          "2-4字起手",
+          "首条短气泡",
+          "allow_short_lead_bubble"
+        ]
+      },
+      "strip_trailing_bubble_period": {
+        "description": "气泡末尾轻剥句号（仅短口语单行）",
+        "hint": "默认关闭（需手动开启）。开启后对短口语单行气泡（≤35字）去掉末尾单个句号，不触碰代码块、网址、列表、省略号或多行文本，且绝不改动语音朗读原文。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "去尾句号",
+          "气泡句号",
+          "剥离句号",
+          "strip_trailing_bubble_period"
         ]
       }
     }
@@ -1534,7 +1559,7 @@
       },
       "group_auto_quote_policy": {
         "description": "群聊自动引用策略",
-        "hint": "smart_pushed（推荐）：紧挨着对方回复时不刷屏引用，中间被他人插话或隔楼时自动精准引用；auto 沿用原有滚屏/耗时阈值引用；probabilistic 按楼层距离平滑计算概率引用；always 总是引用；never 关闭自动引用。",
+        "hint": "smart_pushed（默认推荐）：紧挨着对方回复时不刷屏引用，中间被他人插话或隔楼时自动精准引用；auto 沿用原有滚屏/耗时阈值引用；probabilistic 按楼层距离平滑计算概率引用；always 总是引用；never 关闭自动引用。",
         "type": "string",
         "options": [
           "auto",
@@ -1543,7 +1568,23 @@
           "always",
           "never"
         ],
-        "default": "auto"
+        "default": "smart_pushed"
+      },
+      "group_peer_bot_ids": {
+        "description": "同群其他机器人账号列表",
+        "hint": "可选填写群里其他机器人的账号（如 QQ 号）。插件会自动识别同宿主其他机器人；若群里有外部机器人，可在此补充其账号，以便自动触发单边退避与去引用断环，避免机器人之间互刷死循环。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "search_aliases": [
+          "其他机器人",
+          "防互刷",
+          "机器人账号白名单",
+          "peer_bot",
+          "group_peer_bot_ids"
+        ]
       },
       "group_zone_c_temporal_elision_enabled": {
         "description": "群聊连续对话精简重复时空提示",
@@ -1767,6 +1808,32 @@
           "conservative_lossless"
         ],
         "default": "off"
+      },
+      "tool_result_epoch_min_chars": {
+        "description": "工具结果检查点批量冻结字符阈值",
+        "hint": "仅在启用超长工具结果折叠时生效。未冻结的历史工具结果累计超过该字符数（默认 24000）或条目数阈值时，一次性向前推进检查点批量折叠，避免每轮原地改动破坏 KV 缓存前缀；填 0 表示每次立即可折叠。",
+        "type": "int",
+        "default": 24000,
+        "min": 0,
+        "max": 500000,
+        "search_aliases": [
+          "工具检查点字符阈值",
+          "KV批量冻结",
+          "tool_result_epoch_min_chars"
+        ]
+      },
+      "tool_result_epoch_min_items": {
+        "description": "工具结果检查点批量冻结条目阈值",
+        "hint": "仅在启用超长工具结果折叠时生效。未冻结的历史超长工具结果累计达到该条数（默认 6）时推进检查点批量折叠，保持检查点之间历史字节级稳定。",
+        "type": "int",
+        "default": 6,
+        "min": 0,
+        "max": 200,
+        "search_aliases": [
+          "工具检查点条数阈值",
+          "KV批量冻结条数",
+          "tool_result_epoch_min_items"
+        ]
       },
       "post_reply_sticker_enabled": {
         "description": "启用群聊回复后零额外轮次表情补片",
@@ -2050,6 +2117,26 @@
           "1024px",
           "640px",
           "layered_image_active_max_edge"
+        ]
+      },
+      "group_vision_thinking_effort": {
+        "description": "群图后台预看图思考档位",
+        "hint": "仅控制群聊后台静音图片/表情预看图通道的推理强度（绝不影响主聊天思考强度）。默认 minimal（极简思考），避免 30 字短图注继承主聊高思考白烧推理 Token；若模型代理不支持 minimal 会自动降级重试。",
+        "type": "string",
+        "options": [
+          "follow",
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
+        "default": "minimal",
+        "search_aliases": [
+          "群图预看图思考",
+          "看图思考档位",
+          "后台识图思考",
+          "group_vision_thinking_effort"
         ]
       }
     }

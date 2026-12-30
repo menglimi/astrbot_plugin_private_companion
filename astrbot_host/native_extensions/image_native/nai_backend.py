@@ -181,12 +181,36 @@ class NAIImageBackend:
         if "characters" in invocation.parameters and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
         effective_references, trimmed_info = self._select_edit_references(invocation.operation, references)
+        dropped_roles = (
+            tuple(
+                getattr(ref, "role", "")
+                for ref in references
+                if not any(ref is kept for kept in effective_references)
+            )
+            if trimmed_info is not None else ()
+        )
         prepared = invocation.envelope.get("nai_prompt") or {}
         prompt = self._sanitize_nai_prompt(prepared.get("positive", invocation.prompt))
         negative = prepared.get("negative", invocation.negative_prompt)
         negative_mode = prepared.get("negative_mode")
         if negative_mode not in ("merge", "replace"):
             negative_mode = "merge" if "negative_mode" not in prepared and not negative else "replace"
+        if trimmed_info is not None or (
+            invocation.operation == "edit" and len(effective_references) == 1
+        ):
+            prompt, negative, adapted = self._adapt_single_reference_prompt(
+                prompt,
+                negative,
+                references_trimmed=trimmed_info is not None,
+            )
+            if adapted:
+                logger.info(
+                    "[CompanionV2][nai] adapted multi-reference prompt for single-reference dispatch "
+                    "trimmed=%s kept_role=%s dropped_roles=%s",
+                    trimmed_info is not None,
+                    trimmed_info.get("kept_role", "") if isinstance(trimmed_info, dict) else "",
+                    list(dropped_roles),
+                )
         roles = [reference.role for reference in effective_references]
         image_intent = invocation.envelope.get("image_intent")
         if not isinstance(image_intent, dict):
@@ -309,6 +333,26 @@ class NAIImageBackend:
         if trimmed_info is not None:
             receipt["references_trimmed"] = trimmed_info
         return BackendResult(images=(image,), receipt=receipt)
+
+    @staticmethod
+    def _adapt_single_reference_prompt(
+        prompt,
+        negative,
+        *,
+        references_trimmed: bool = False,
+    ):
+        """Strip multi-reference pointers and enforce single-frame framing on single-ref NAI dispatch."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            return prompt, negative, False
+        try:
+            from companion_v2.references.prompt_authoring import adapt_prompt_for_single_reference_fallback
+            return adapt_prompt_for_single_reference_fallback(
+                prompt,
+                negative if isinstance(negative, str) else "",
+                references_trimmed=references_trimmed,
+            )
+        except Exception:
+            return prompt, negative, False
 
     @staticmethod
     def _sanitize_nai_prompt(prompt):

@@ -581,6 +581,20 @@ class BackgroundHistory:
                 input_reference = {"event_key": turn_input["turn_id"], "event_hash": turn_input["observed_at"]}
         return {"latest_input": input_reference, "last_input_at": last_at}
 
+    def _has_proactive_contacts_table(self) -> bool:
+        """Check whether ``proactive_contacts`` exists so delivery-only schemas stay decoupled."""
+        cached = getattr(self, "_proactive_contacts_table_present", None)
+        if cached is not None:
+            return cached
+        row = self.runtime.read_one(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proactive_contacts'",
+            (),
+        )
+        present = row is not None
+        if present:
+            self._proactive_contacts_table_present = True
+        return present
+
     def interaction(self, context, at, *, action="conversation.reply", exclude_contact_id: str = ""):
         """Observable communication only; unanswered does not mean unread or unwilling.
 
@@ -595,22 +609,54 @@ class BackgroundHistory:
         unresolved_cutoff = stamp(at - UNRESOLVED_LOOKBACK)
         reset_grace_cutoff = stamp(at - RESET_UNRESOLVED_GRACE)
         excluded_ref = str(exclude_contact_id or "").strip()
-        counts = self.runtime.read_one("""SELECT
-            (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
-             FROM background_deliveries
-             WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
-               AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
-               AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unanswered,
-            (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
-             FROM background_deliveries
-             WHERE origin_key = ? AND owner = 'proactive.contact'
-               AND state IN ('dispatched', 'accepted', 'unknown')
-               AND dispatched_at >= ? AND dispatched_at <= ?
-               AND (rowid > ? OR dispatched_at >= ?)
-               AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unresolved""",
-            (context.key, latest["last_input_at"] or "", at_stamp, reset_sequence, excluded_ref, excluded_ref,
-             context.key, unresolved_cutoff, at_stamp, reset_sequence, reset_grace_cutoff, excluded_ref, excluded_ref))
+        if self._has_proactive_contacts_table():
+            counts = self.runtime.read_one("""SELECT
+                (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+                 FROM background_deliveries
+                 WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
+                   AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
+                   AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unanswered,
+                (SELECT COUNT(DISTINCT COALESCE(
+                     NULLIF(json_extract(c.record_json, '$.burst_round_origin_id'), ''),
+                     NULLIF(json_extract(c.record_json, '$.automatic_origin.burst_event.origin_contact_id'), ''),
+                     json_extract(d.request_json, '$.source_ref')
+                 ))
+                 FROM background_deliveries d
+                 LEFT JOIN proactive_contacts c
+                   ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+                 WHERE d.origin_key = ? AND d.owner = 'proactive.contact' AND d.state = 'delivered'
+                   AND d.delivered_at > ? AND d.delivered_at <= ? AND d.rowid > ?
+                   AND (? = '' OR COALESCE(json_extract(d.request_json, '$.source_ref'), '') != ?)) AS unanswered_rounds,
+                (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+                 FROM background_deliveries
+                 WHERE origin_key = ? AND owner = 'proactive.contact'
+                   AND state IN ('dispatched', 'accepted', 'unknown')
+                   AND dispatched_at >= ? AND dispatched_at <= ?
+                   AND (rowid > ? OR dispatched_at >= ?)
+                   AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unresolved""",
+                (context.key, latest["last_input_at"] or "", at_stamp, reset_sequence, excluded_ref, excluded_ref,
+                 context.key, latest["last_input_at"] or "", at_stamp, reset_sequence, excluded_ref, excluded_ref,
+                 context.key, unresolved_cutoff, at_stamp, reset_sequence, reset_grace_cutoff, excluded_ref, excluded_ref))
+            unanswered_rounds = counts["unanswered_rounds"]
+        else:
+            counts = self.runtime.read_one("""SELECT
+                (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+                 FROM background_deliveries
+                 WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
+                   AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
+                   AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unanswered,
+                (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+                 FROM background_deliveries
+                 WHERE origin_key = ? AND owner = 'proactive.contact'
+                   AND state IN ('dispatched', 'accepted', 'unknown')
+                   AND dispatched_at >= ? AND dispatched_at <= ?
+                   AND (rowid > ? OR dispatched_at >= ?)
+                   AND (? = '' OR COALESCE(json_extract(request_json, '$.source_ref'), '') != ?)) AS unresolved""",
+                (context.key, latest["last_input_at"] or "", at_stamp, reset_sequence, excluded_ref, excluded_ref,
+                 context.key, unresolved_cutoff, at_stamp, reset_sequence, reset_grace_cutoff, excluded_ref, excluded_ref))
+            unanswered_rounds = counts["unanswered"]
         return {**latest, "contacts_since_last_input": counts["unanswered"],
+                "unanswered_rounds_since_last_input": unanswered_rounds,
                 "unresolved_contacts": counts["unresolved"], "recipient_read": "unknown"}
 
     def latest_reply(self, context, at, *, within_minutes, action="proactive.contact", part_id=None, historical=False):

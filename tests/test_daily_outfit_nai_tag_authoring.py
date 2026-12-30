@@ -30,9 +30,11 @@ from companion_v2.references.prompt_authoring import (
     author_daily_outfit_prompt,
     author_scene_image_prompt,
     build_deterministic_daily_outfit_tags,
+    build_deterministic_scene_tags,
     compact_visual_persona,
     detect_image_prompt_mode,
     extract_appearance_tags,
+    extract_persona_character_tag,
     normalize_and_validate_tag_prompt,
     sanitize_polluted_nai_prompt,
 )
@@ -58,6 +60,42 @@ def _bloated_chinese_persona() -> str:
         "性格：安静温柔，喜欢逛美术馆和喝热茶。\n"
         + rules
     )
+
+
+def _persona_with_explicit_tag_past_preview() -> str:
+    """Chinese-only appearance fields, with the explicit role tag beyond the 3,200-char preview."""
+    rules = "系统规则：保持温柔克制的日常交流，不输出格式说明或内部设定。" * 140
+    persona = (
+        "角色档案：林晴，银灰色长发，蓝色眼睛，发尾微卷，日常偏好浅色针织衫。\n"
+        + rules
+        + "\n角色 tag「cloudchaser \\\\(star rail: origin\\\\)」：需要明确角色时使用。\n"
+    )
+    assert persona.index("角色 tag") > 4000
+    return persona
+
+
+def _sample_explicit_tag_daily_outfit_material() -> dict:
+    return {
+        "date": "2026-12-29",
+        "character": {
+            "name": "林晴",
+            "gender": "女",
+            "hair": "银灰色长发",
+            "eyes": "蓝色眼睛",
+            "appearance": "清秀",
+            "clothing": "浅色针织衫",
+            "persona": _persona_with_explicit_tag_past_preview()[:3200],
+        },
+        "agenda": [],
+        "weather": {"condition": "晴", "temperature_c": 18, "wind_kph": 8},
+        "wardrobe": {
+            "suggested_garment": {
+                "name": "light jacket",
+                "details": "knit top, long pants, layered transitional outfit",
+            },
+        },
+        "outfit_prompt": "",
+    }
 
 
 def _sample_daily_outfit_material() -> dict:
@@ -528,6 +566,79 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("warm winter coat", tags)
         self.assertIn("study room", tags)
 
+    def test_explicit_character_tag_is_read_past_visual_persona_truncation(self):
+        persona = _persona_with_explicit_tag_past_preview()
+        self.assertEqual(extract_persona_character_tag(persona), r"cloudchaser \(star rail: origin\)")
+
+    def test_deterministic_scene_tags_prepend_explicit_character_tag(self):
+        persona = _persona_with_explicit_tag_past_preview()
+        tags = build_deterministic_scene_tags(
+            "傍晚在窗边安静看书的日常场景",
+            include_character=True,
+            persona=persona,
+            role_profile={"gender": "女", "hair": "银灰色长发", "eyes": "蓝色眼睛"},
+        )
+        self.assertTrue(tags.startswith(r"cloudchaser \(star rail: origin\), 1girl, solo"), tags)
+        self.assertLessEqual(len(tags), 600)
+
+    async def test_scene_tag_passthrough_prepends_missing_explicit_character_tag(self):
+        authored = await author_scene_image_prompt(
+            app=None,
+            port=_nai_port_stub(),
+            context=None,
+            scene_prompt="1girl, solo, reading book, warm lamp light, cozy room, window, evening, no text",
+            include_character=True,
+            persona=_persona_with_explicit_tag_past_preview(),
+            role_profile={"gender": "女", "hair": "银灰色长发", "eyes": "蓝色眼睛"},
+        )
+        self.assertEqual(authored.strategy, "passthrough_tag")
+        self.assertTrue(authored.prompt.startswith(r"cloudchaser \(star rail: origin\), 1girl, solo"), authored.prompt)
+        self.assertIn("reading book", authored.prompt)
+
+    def test_deterministic_daily_outfit_tags_prepend_explicit_character_tag(self):
+        persona = _persona_with_explicit_tag_past_preview()
+        material = _sample_explicit_tag_daily_outfit_material()
+        # The 3,200-char preview alone has no tag; the pre-extracted field must supply it.
+        self.assertEqual(extract_persona_character_tag(material["character"]["persona"]), "")
+        material["character"]["character_tag"] = extract_persona_character_tag(persona)
+        tags = build_deterministic_daily_outfit_tags(material)
+        self.assertTrue(tags.startswith(r"cloudchaser \(star rail: origin\), 1girl, solo, full body"), tags)
+        self.assertIn("light jacket", tags)
+        self.assertIn("sunny day", tags)
+        self.assertLessEqual(len(tags), 600)
+
+        # Direct callers that pass the full persona without pre-extraction still get the tag.
+        del material["character"]["character_tag"]
+        material["character"]["persona"] = persona
+        direct = build_deterministic_daily_outfit_tags(material)
+        self.assertTrue(direct.startswith(r"cloudchaser \(star rail: origin\), 1girl, solo"), direct)
+
+        # A role without an explicit tag keeps the original output order.
+        plain = _sample_explicit_tag_daily_outfit_material()
+        self.assertTrue(build_deterministic_daily_outfit_tags(plain).startswith("1girl, solo"))
+
+    async def test_daily_outfit_fallback_keeps_explicit_tag_when_authoring_output_is_invalid(self):
+        material = _sample_explicit_tag_daily_outfit_material()
+        material["character"]["character_tag"] = extract_persona_character_tag(
+            _persona_with_explicit_tag_past_preview(),
+        )
+
+        async def invalid_llm(**kwargs):
+            return "一个银灰色长发女孩站在窗边，请画得温柔一些。"
+
+        authored = await author_daily_outfit_prompt(
+            app=None,
+            port=_nai_port_stub(),
+            context=None,
+            material=material,
+            fallback_instruction=DAILY_OUTFIT_PROMPT,
+            author_llm=invalid_llm,
+        )
+        self.assertEqual(authored.strategy, "fallback_tag")
+        self.assertTrue(authored.prompt.startswith(r"cloudchaser \(star rail: origin\), 1girl, solo"), authored.prompt)
+        self.assertLessEqual(len(authored.prompt), 600)
+        self.assertFalse(_CJK_RE.search(authored.prompt))
+
 
 class NAIBackendSanitizerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -785,6 +896,50 @@ class BackgroundImageNAIIntegrationTests(NativeImageFixture, HostFixture, unitte
         self.assertIn("silver hair", sent_prompt)
         self.assertIn("amber eyes", sent_prompt)
 
+    async def test_daily_outfit_e2e_fallback_keeps_explicit_tag_past_persona_preview(self):
+        from companion_v2.references.configuration import configuration_fields as reference_fields
+
+        self._enable_nai_backend()
+        self.profiles += (image_prompt_authoring_profile("primary", max_output_tokens=512),)
+        self.registry = FieldRegistry(version="outfit-nai-explicit-tag-fallback", fields=configuration_fields(self.profiles))
+
+        async def _broken_authoring(envelope):
+            raise RuntimeError("authoring model unavailable")
+
+        self.model_behavior = _broken_authoring
+        host = await self.start(self.host(tool_port=self.native_registry, budget=self._unbudgeted()))
+        app = host.application
+        context = TaskContext(
+            self.important,
+            self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
+            AudienceRef(SCOPE, (self.important.subject,)),
+        )
+        app.state_maintenance.bind(context, _persona_with_explicit_tag_past_preview())
+        settings = app.reference_settings
+        target, fields = settings.target(context), reference_fields()
+        settings.owner.write(
+            target,
+            fields,
+            changes={"photo.reference.daily_outfit_enabled": True},
+            reset=(),
+            expected_revision=settings.owner.read(target, fields).revision,
+            observed_at=NOW,
+        )
+
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+
+        status = app.daily_outfit.status(context, at=NOW)
+        self.assertEqual(status["state"], "succeeded", status)
+        self.assertEqual(len(self.nai_requests), 1)
+        sent_prompt = self.nai_requests[0]["prompt_text"]
+        tag = r"cloudchaser \(star rail: origin\)"
+        self.assertIn(tag, sent_prompt)
+        self.assertLess(sent_prompt.index(tag), sent_prompt.index("1girl"))
+        self.assertFalse(_CJK_RE.search(sent_prompt), f"CJK leaked to NAI fallback: {sent_prompt!r}")
+        self.assertNotIn("{", sent_prompt)
+        self.assertLessEqual(len(sent_prompt), 700)
+
     async def test_qzone_life_images_e2e_with_nai_sends_pure_english_tags(self):
         self._enable_nai_backend()
         host = await self.start(self.host(tool_port=self.native_registry, budget=self._unbudgeted()))
@@ -958,8 +1113,8 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(profile.mode, "natural")
             self.assertEqual(profile.backend, "comfyui")
 
-        # 3. ProactiveImages.generate() on tag-based ComfyUI (ANIMA) converts Chinese pure room/still-life
-        # prompt to pure English Danbooru tags with `no humans` and passes `subject_mode='scene_only'`,
+        # 3. With no authoring model, a tag-based checkpoint needs concrete scene tags.
+        # It must forward only English tags with no humans and subject_mode='scene_only',
         # AND apply_prompts() NEVER forces character text2img_fixed_prompt!
         scene_cn = "夜晚的小房间一角，桌上斜放着画板与铅笔，台灯发出暖光，窗外有夜色"
         tag_calls = []
@@ -994,7 +1149,15 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
             generate_role_image=_fake_comfy_gen,
         )
-        await proactive_tag.generate(fake_run, "contact-comfy-tag", scene_cn, "h-tag", diagnostic=False)
+        skipped, _ = await proactive_tag.generate(
+            fake_run, "contact-no-tags", scene_cn, "h-no-tags", diagnostic=False, visual_worthy=True
+        )
+        self.assertEqual(skipped["code"], "proactive_image_no_visual_subject")
+        self.assertEqual(tag_calls, [])
+        tagged_scene = scene_cn + ", desk, drawing board, pencil, warm light"
+        await proactive_tag.generate(
+            fake_run, "contact-comfy-tag", tagged_scene, "h-tag", diagnostic=False, visual_worthy=True
+        )
         self.assertEqual(len(tag_calls), 1)
         sent_tag = tag_calls[0]["prompt"]
         self.assertFalse(_CJK_RE.search(sent_tag), f"Chinese leaked to ComfyUI ANIMA: {sent_tag!r}")
@@ -1045,7 +1208,9 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
             generate_role_image=_fake_flux_gen,
         )
-        await proactive_nat.generate(fake_run, "contact-comfy-flux", scene_cn, "h-flux", diagnostic=False)
+        await proactive_nat.generate(
+            fake_run, "contact-comfy-flux", scene_cn, "h-flux", diagnostic=False, visual_worthy=True
+        )
         self.assertEqual(len(natural_calls), 1)
         self.assertEqual(natural_calls[0]["prompt"], scene_cn)
         self.assertEqual(natural_calls[0]["subject_mode"], "scene_only")

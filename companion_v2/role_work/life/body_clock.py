@@ -1,9 +1,12 @@
 """Role-owned physical sleep receipts and their derived physiological profile."""
 
+from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import TaskError, digest, stamp
@@ -14,9 +17,43 @@ from companion_v2.role_work.models import RoleSleepReceipt
 from companion_v2.role_work.state.ownership import role_owner
 from companion_v2.storage.read_cache import cached_read
 
-from .physiology import (MANUAL_MAJOR_MIN_SLEPT_MINUTES, SLEEP_DEBT_HORIZON_DAYS,
-                         actual_sleep_seconds, is_nap_activity, oversleep_extension,
-                         sleep_profile, sleep_quality_range)
+from .homeostasis import (
+    CHAT_LOAD_ENGAGEMENT_WEIGHTS,
+    CHAT_LOAD_STRAIN_WEIGHTS,
+    DEFAULT_CHAT_LOAD,
+    HomeostasisConfig,
+    HomeostasisEvent,
+    HomeostasisSnapshot,
+    NEUTRAL_MOOD_TIDE,
+    SharedActivityCredit,
+    TIMELINE_CALENDAR_EFFORT_RATE,
+    TIMELINE_CALENDAR_ENGAGEMENT_RATE,
+    TIMELINE_CALENDAR_RECOVERY_RATE,
+    TIMELINE_GROUP_ENGAGEMENT_IMPULSE,
+    TIMELINE_GROUP_STRAIN_IMPULSE,
+    TIMELINE_READING_ENGAGEMENT_RATE,
+    TIMELINE_READING_STRAIN_RATE,
+    TIMELINE_SHARED_EFFORT_IMPULSE,
+    TIMELINE_SHARED_ENGAGEMENT_IMPULSE,
+    classify_calendar_activity,
+    classify_shared_activity,
+    compute_mood_tide,
+    evaluate_homeostasis_from_timeline,
+    fold_private_bubble_turns,
+    homeostasis_epoch,
+    read_cep_homeostasis_events,
+    read_chat_load_signals,
+)
+from .physiology import (CALENDAR_WORKLOAD_MAX as CALENDAR_WORKLOAD_MAX,
+                         CALENDAR_WORKLOAD_PER_MINUTE as CALENDAR_WORKLOAD_PER_MINUTE,
+                         GROUP_WORKLOAD_MAX as GROUP_WORKLOAD_MAX,
+                         GROUP_WORKLOAD_PER_TURN as GROUP_WORKLOAD_PER_TURN,
+                         MANUAL_MAJOR_MIN_SLEPT_MINUTES,
+                         SLEEP_DEBT_HORIZON_DAYS, actual_sleep_seconds,
+                         combine_workload_channels, is_nap_activity,
+                         latest_workload_recovery_sleep, oversleep_extension,
+                         sleep_profile, sleep_quality_range,
+                         sleep_workload_carryover, workload_channel_scores)
 from .timezone_policy import sleep_receipt_plausible_for_wake
 
 TZ_RECONCILED_CHECKPOINT_PREFIX = "时区或作息策略"
@@ -35,15 +72,13 @@ _WORKLOAD_TABLES = frozenset({
     "conversation_inputs",
     "conversation_batches",
     "conversation_native_observations",
+    "role_state_records",
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 MAX_RESUME_EXTENSION_MINUTES = 45
 MAX_ACTIVE_CHAT_PAUSE_MINUTES = 180
 NAP_CHAT_GRACE = timedelta(minutes=10)
-CALENDAR_WORKLOAD_PER_MINUTE = 0.06
-CALENDAR_WORKLOAD_MAX = 24.0
-GROUP_WORKLOAD_PER_TURN = 0.35
-GROUP_WORKLOAD_MAX = 18.0
+ACTIVE_CHAT_SLEEP_QUIET_MINUTES = 10
 _CALENDAR_ACTIVITY_MAX_DURATION_MINUTES = 360
 
 _WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
@@ -172,27 +207,43 @@ class RoleBodyClock:
                 return True
         return False
 
-    def chat_active_for_nap(self, context, *, now):
+    def chat_active_for_nap(self, context, *, now, private_only: bool = False):
         """A nap can wait for the next tick. Check live work and confirmed sends outside the workload cache."""
         from companion_v2.conversation.native_turns import foreground_busy
         from companion_v2.storage.runtime import table_exists
 
-        if foreground_busy(self.runtime, context, at=now, role_wide=True):
+        if private_only:
+            if self.private_turn_in_flight(context, now=now):
+                return True
+        elif foreground_busy(self.runtime, context, at=now, role_wide=True):
             return True
         since, until = stamp(now - NAP_CHAT_GRACE), stamp(now)
         if table_exists(self.runtime, "conversation_native_observations"):
             # Seek both time indexes. A delayed segment may have been generated well before it was sent.
-            row = self.runtime.read_one("""
-                WITH recent AS (
+            has_sends = table_exists(self.runtime, "conversation_native_sends")
+            if has_sends:
+                recent_cte = """
                     SELECT observation_id FROM conversation_native_observations
                     WHERE observed_at > ?1 AND observed_at <= ?2
                     UNION
                     SELECT observation_id FROM conversation_native_sends
                     WHERE sent_at > ?1 AND sent_at <= ?2
-                )
+                """
+            else:
+                recent_cte = """
+                    SELECT observation_id FROM conversation_native_observations
+                    WHERE observed_at > ?1 AND observed_at <= ?2
+                """
+            obs_cols = {
+                r["name"]
+                for r in self.runtime.read_all("PRAGMA table_info(conversation_native_observations)", ())
+            }
+            time_expr = "COALESCE(NULLIF(effective_at, ''), observed_at)" if "effective_at" in obs_cols else "observed_at"
+            row = self.runtime.read_one(f"""
+                WITH recent AS ({recent_cte})
                 SELECT 1 FROM conversation_native_observations
                 WHERE observation_id IN (SELECT observation_id FROM recent)
-                  AND effective_at > ?1 AND effective_at <= ?2
+                  AND {time_expr} > ?1 AND {time_expr} <= ?2
                   AND ((kind = 'input' AND delivery_state = 'input_observed')
                     OR (kind = 'assistant' AND delivery_state = 'send_returned'))
                   AND scope_kind = 'private' AND role_binding_key <> ''
@@ -216,11 +267,66 @@ class RoleBodyClock:
             (cutoff, until, context.scope.installation_id, context.scope.bot_id, context.role_binding.role.subject_id))
         return int(row["n"] if row else 0)
 
-    def workload(self, context, *, now=None):
-        now = now or self.tasks.now()
+    def _homeostasis_config(self, context) -> HomeostasisConfig:
+        return HomeostasisConfig.from_settings(self.sleep_settings(context))
+
+    def _effective_timezone_name(self, context) -> str:
+        settings = self.sleep_settings(context)
+        return (
+            str(settings.get("sleep_timezone") or settings.get("timezone") or "").strip()
+            if isinstance(settings, dict)
+            else ""
+        ) or "Asia/Shanghai"
+
+    def _local_minutes_for(self, context, now: datetime) -> float:
+        tz_name = self._effective_timezone_name(context)
+        try:
+            local = normalize_utc(now, field="homeostasis clock").astimezone(ZoneInfo(tz_name))
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            local = normalize_utc(now, field="homeostasis clock")
+        return local.hour * 60.0 + local.minute + local.second / 60.0
+
+    def homeostasis(self, context, *, now=None) -> HomeostasisSnapshot:
+        now = normalize_utc(now or self.tasks.now(), field="homeostasis observation")
         owner_key = digest(role_owner(context))
         bucket = int(now.timestamp() // _WORKLOAD_CACHE_BUCKET_SECONDS)
-        cache_key = ("body_clock.workload", owner_key, bucket)
+        sig_epoch = homeostasis_epoch(self.runtime)
+        cfg = self._homeostasis_config(context)
+        tz_name = self._effective_timezone_name(context)
+        sleep_enabled = self._sleep_enabled(context)
+        cfg_key = (
+            cfg.enabled,
+            cfg.bimodal_nap_enabled,
+            cfg.chat_burst_window_seconds,
+            cfg.coregulation_hourly_cap,
+            tz_name,
+            sleep_enabled,
+        )
+        cache_key = ("body_clock.homeostasis", owner_key, bucket, sig_epoch, cfg_key)
+        return cached_read(
+            self.runtime,
+            cache_key,
+            _WORKLOAD_TABLES,
+            lambda: self._compute_homeostasis(context, now),
+        )
+
+    def workload(self, context, *, now=None):
+        now = normalize_utc(now or self.tasks.now(), field="workload observation")
+        owner_key = digest(role_owner(context))
+        bucket = int(now.timestamp() // _WORKLOAD_CACHE_BUCKET_SECONDS)
+        sig_epoch = homeostasis_epoch(self.runtime)
+        cfg = self._homeostasis_config(context)
+        tz_name = self._effective_timezone_name(context)
+        sleep_enabled = self._sleep_enabled(context)
+        cfg_key = (
+            cfg.enabled,
+            cfg.bimodal_nap_enabled,
+            cfg.chat_burst_window_seconds,
+            cfg.coregulation_hourly_cap,
+            tz_name,
+            sleep_enabled,
+        )
+        cache_key = ("body_clock.workload", owner_key, bucket, sig_epoch, cfg_key)
         return cached_read(
             self.runtime,
             cache_key,
@@ -228,13 +334,13 @@ class RoleBodyClock:
             lambda: self._compute_workload(context, now),
         )
 
-    def _compute_workload(self, context, now):
-        cutoff = stamp(now - timedelta(hours=24))
-        now_stamp = stamp(now)
+    def _reading_segments(self, context, *, window_start, window_end, now) -> list[tuple[datetime, datetime]]:
+        if window_end <= window_start:
+            return []
         readings = self._records(context, kind="reading")
-        reading_minutes = 0.0
+        segments: list[tuple[datetime, datetime]] = []
         for activity in readings:
-            if activity.started_at > now or activity.updated_at < now - timedelta(hours=24):
+            if activity.started_at > window_end or activity.updated_at < window_start:
                 continue
             if activity.state is State.ACTIVE:
                 started, end = activity.updated_at, now
@@ -249,15 +355,728 @@ class RoleBodyClock:
                 started, end = active.updated_at, activity.reading.completed_at
             else:
                 continue
-            reading_minutes += min(360.0, max(0.0, (end - started).total_seconds() / 60))
-        inbound_count = self._private_batches(context, cutoff=cutoff, until=now_stamp)
-        inbound_count += self._native_private_inbound_count(context, cutoff=cutoff, until=now_stamp)
+            clamped_start = max(started, window_start)
+            clamped_end = min(end, window_end)
+            if clamped_end > clamped_start:
+                if (clamped_end - clamped_start).total_seconds() > 360 * 60:
+                    clamped_end = clamped_start + timedelta(minutes=360)
+                segments.append((clamped_start, clamped_end))
+        if not segments:
+            return []
+        sleep_intervals: list[tuple[datetime, datetime]] = []
+        for ep in self.episodes(context, now=now, horizon_days=2):
+            if ep.state in (State.CANCELLED, State.PLANNED):
+                continue
+            ep_end = now if ep.state is State.ACTIVE else ep.updated_at
+            if ep_end > window_start and ep.started_at < window_end:
+                c_start = max(ep.started_at, window_start)
+                c_end = min(ep_end, window_end)
+                if c_end > c_start:
+                    sleep_intervals.append((c_start, c_end))
+        if sleep_intervals:
+            segments = self._subtract_intervals(self._merge_intervals(segments), sleep_intervals)
+        return segments
+
+    def _reading_minutes(self, context, *, window_start, window_end, now) -> float:
+        return sum(
+            min(360.0, (end - start).total_seconds() / 60.0)
+            for start, end in self._reading_segments(
+                context, window_start=window_start, window_end=window_end, now=now
+            )
+        )
+
+    def _private_turn_records(
+        self,
+        context,
+        *,
+        cutoff: str,
+        until: str,
+        burst_window_seconds: int | None = None,
+    ) -> list[dict]:
+        """Collect logical merged private turns (V2 batches + native turn/burst folding)."""
+        scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
+        burst = (
+            burst_window_seconds
+            if isinstance(burst_window_seconds, int) and burst_window_seconds > 0
+            else self._homeostasis_config(context).chat_burst_window_seconds
+        )
+        raw_obs: list[dict] = []
+        try:
+            rows = self.runtime.read_all(
+                """SELECT b.batch_id, b.created_at
+                   FROM conversation_inputs i
+                   JOIN conversation_batches b ON b.batch_id = i.batch_id
+                   WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
+                     AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
+                     AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
+                (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id),
+            )
+            batch_agg: dict[str, list] = {}
+            for row in rows:
+                bid = str(row["batch_id"] or "")
+                created = row["created_at"]
+                agg = batch_agg.get(bid)
+                if agg is None:
+                    batch_agg[bid] = [created, 1]
+                else:
+                    if created and (not agg[0] or created < agg[0]):
+                        agg[0] = created
+                    agg[1] += 1
+            for bid, (created, bubbles) in batch_agg.items():
+                # Represent each V2 batch as 1 logical turn while preserving bubble count.
+                raw_obs.append({
+                    "batch_id": bid,
+                    "at": created,
+                    "_v2_bubbles": bubbles,
+                })
+        except Exception:
+            pass
+        native_obs = self._native_private_inbound_observations(context, cutoff=cutoff, until=until)
+        raw_obs.extend(native_obs)
+        turns = fold_private_bubble_turns(raw_obs, burst_window_seconds=burst)
+        # Preserve V2 per-batch bubble counts for burst diagnostics.
+        v2_bubbles = {
+            f"b:{item['batch_id']}": int(item["_v2_bubbles"])
+            for item in raw_obs
+            if item.get("batch_id") and "_v2_bubbles" in item
+        }
+        for turn in turns:
+            if turn["turn_key"] in v2_bubbles:
+                turn["bubble_count"] = v2_bubbles[turn["turn_key"]]
+        return turns
+
+    def _legacy_raw_private_inbound_count(self, context, *, cutoff: str, until: str) -> int:
+        """Count raw unmerged private inputs when homeostasis is disabled."""
+        scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
+        v2_count = 0
+        try:
+            row = self.runtime.read_one(
+                """SELECT COUNT(*) AS cnt
+                   FROM conversation_inputs i
+                   JOIN conversation_batches b ON b.batch_id = i.batch_id
+                   WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
+                     AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
+                     AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
+                (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id),
+            )
+            if row is not None:
+                v2_count = int(row["cnt"] or 0)
+        except Exception:
+            v2_count = 0
+        native_count = len(self._native_private_inbound_observations(context, cutoff=cutoff, until=until))
+        return v2_count + native_count
+
+    def _private_inbound_count(self, context, *, cutoff, until) -> int:
+        cfg = self._homeostasis_config(context)
+        if not cfg.enabled:
+            return self._legacy_raw_private_inbound_count(context, cutoff=cutoff, until=until)
+        return len(
+            self._private_turn_records(
+                context,
+                cutoff=cutoff,
+                until=until,
+                burst_window_seconds=cfg.chat_burst_window_seconds,
+            )
+        )
+
+    def _read_mood_tide(self, context, *, now: datetime):
+        """Pure read-only mood trajectory slope with staleness decay (zero side effects)."""
+        try:
+            owner_key = digest(["role-body.v1", role_owner(context)])
+            row = self.runtime.read_one(
+                "SELECT record_json FROM role_state_records WHERE owner_key = ? AND record_id = 'current'",
+                (owner_key,),
+            )
+            if row is None:
+                return NEUTRAL_MOOD_TIDE
+            record = json.loads(row["record_json"])
+            if not isinstance(record, dict):
+                return NEUTRAL_MOOD_TIDE
+            dynamics = record.get("mood_dynamics")
+            values = record.get("values") if isinstance(record.get("values"), dict) else {}
+            mood_val = values.get("mood")
+            current_axes = None
+            previous_axes = None
+            baseline = 6.0
+            half_life_minutes = 120.0
+            raw_updated = None
+            if isinstance(dynamics, dict):
+                if isinstance(dynamics.get("axes"), dict):
+                    current_axes = dynamics["axes"]
+                if isinstance(dynamics.get("previous_axes"), dict):
+                    previous_axes = dynamics["previous_axes"]
+                if isinstance(dynamics.get("baseline"), (int, float)):
+                    baseline = float(dynamics["baseline"])
+                if isinstance(dynamics.get("half_life_minutes"), (int, float)):
+                    half_life_minutes = float(dynamics["half_life_minutes"])
+                raw_updated = dynamics.get("updated_at")
+            if current_axes is None and isinstance(mood_val, dict):
+                current_axes = mood_val
+                if isinstance(mood_val.get("baseline"), (int, float)):
+                    baseline = float(mood_val["baseline"])
+            if not raw_updated:
+                raw_updated = record.get("updated_at")
+            age_minutes = None
+            if isinstance(raw_updated, str) and raw_updated.strip():
+                text = raw_updated.strip()
+                if text.endswith(("Z", "z")):
+                    text = text[:-1] + "+00:00"
+                try:
+                    updated_at = normalize_utc(datetime.fromisoformat(text), field="mood updated_at")
+                    now_utc = normalize_utc(now, field="mood now")
+                    if updated_at > now_utc:
+                        return NEUTRAL_MOOD_TIDE
+                    age_minutes = (now_utc - updated_at).total_seconds() / 60.0
+                except ValueError:
+                    return NEUTRAL_MOOD_TIDE
+            else:
+                return NEUTRAL_MOOD_TIDE
+            return compute_mood_tide(
+                current_axes,
+                previous_axes,
+                baseline=baseline,
+                age_minutes=age_minutes,
+                half_life_minutes=half_life_minutes,
+                updated_at=updated_at,
+            )
+        except Exception:
+            return NEUTRAL_MOOD_TIDE
+
+    def _read_shared_activity_summary(
+        self,
+        context,
+        *,
+        window_start,
+        window_end,
+        include_live_active: bool = False,
+    ) -> dict:
+        """Aggregate shared_activity_seed, settled CEP v2.5 events, and live active sessions.
+
+        Deduplicates across sources by canonical session/room key (giving priority to richer
+        ``shared_activity_seed`` records over generic ``domain='custom'`` CEP records), reads
+        live in-flight CEP sessions strictly via pure read-only snapshot (never mutating/pruning),
+        isolates by window/bot, and anchors live sessions to ``started_at`` inside the window.
+        """
+        owner_key = digest(role_owner(context))
+        events: list[tuple[datetime, SharedActivityCredit]] = []
+        seen_session_keys: set[str] = set()
+
+        def _norm_session_key(raw_val) -> str:
+            val = str(raw_val or "").strip()
+            return val.lower() if val else ""
+
+        # 1) Shared-activity diary seeds (Together watch/read/call + Native Games) FIRST
+        #    using canonical references.service.owner_key(context) so rich seed semantics
+        #    win over generic CEP domain='custom' records for the same room_id/session_id.
+        try:
+            from companion_v2.references.service import owner_key as references_owner_key
+            from companion_v2.role_work.shared_activity_seed import list_shared_activity_diary_seeds
+
+            seed_owner = references_owner_key(context)
+            settings = self.sleep_settings(context)
+            tz_name = (
+                str(settings.get("sleep_timezone") or settings.get("timezone") or "").strip()
+                if isinstance(settings, dict)
+                else ""
+            ) or "Asia/Shanghai"
+            try:
+                ref_local_date = window_end.astimezone(ZoneInfo(tz_name)).date().isoformat()
+            except (ZoneInfoNotFoundError, KeyError, ValueError):
+                ref_local_date = window_end.date().isoformat()
+            seeds = list_shared_activity_diary_seeds(
+                self.runtime,
+                seed_owner,
+                days=3,
+                reference_date=ref_local_date,
+                limit=64,
+            )
+            for seed in seeds:
+                raw_at = str(seed.created_at or "").strip()
+                if not raw_at:
+                    continue
+                try:
+                    ts_str = raw_at[:-1] + "+00:00" if raw_at.endswith(("Z", "z")) else raw_at
+                    ts = normalize_utc(datetime.fromisoformat(ts_str), field="shared seed time")
+                except ValueError:
+                    continue
+                if not (window_start <= ts <= window_end):
+                    continue
+                meta_dict = dict(seed.metadata) if seed.metadata else {}
+                credit = classify_shared_activity(
+                    str(seed.activity_kind or ""),
+                    metadata=meta_dict or None,
+                    outcome=str(seed.outcome or ""),
+                    mood_tone=str(seed.mood_tone or ""),
+                )
+                if (
+                    credit.engagement_credit <= 0.0
+                    and credit.recovery_dose <= 0.0
+                    and credit.effort_credit <= 0.0
+                ):
+                    continue
+                s_key = _norm_session_key(meta_dict.get("room_id") or meta_dict.get("session_id"))
+                if s_key:
+                    seen_session_keys.add(s_key)
+                events.append((ts, credit))
+        except Exception:
+            pass
+
+        # 2) CEP v2.5 recorded activity.interaction end events (deduped against seeds).
+        for item in read_cep_homeostasis_events(
+            self.runtime, owner_key, window_start=window_start, window_end=window_end
+        ):
+            raw_sid = item.get("room_id") or item.get("session_id") or ""
+            if not raw_sid and isinstance(item.get("id"), str) and ":" in item["id"]:
+                raw_sid = item["id"].rsplit(":", 1)[-1]
+            s_key = _norm_session_key(raw_sid)
+            if s_key and s_key in seen_session_keys:
+                continue
+            credit = classify_shared_activity(
+                str(item.get("domain") or ""),
+                metadata={
+                    "outing_kind": item.get("outing_kind", ""),
+                    "intensity": item.get("intensity", ""),
+                    "mode": item.get("mode", ""),
+                    "activity": item.get("activity", ""),
+                },
+                outcome=str(item.get("outcome") or ""),
+                mood_tone=str(item.get("mood_tone") or ""),
+            )
+            if (
+                credit.engagement_credit <= 0.0
+                and credit.recovery_dose <= 0.0
+                and credit.effort_credit <= 0.0
+            ):
+                continue
+            if s_key:
+                seen_session_keys.add(s_key)
+            events.append((item["_ts"], credit))
+
+        # 3) Live in-flight CEP v2.5 activity.interaction sessions ONLY when evaluating the
+        #    live window (never historical spans), via pure read-only snapshot scoped by
+        #    canonical role owner (matching window_id/bot_id attribution rules used on end
+        #    events so multi-bot installations sharing one role_id never leak across bots).
+        if include_live_active:
+            list_active = getattr(self.runtime, "list_active_cep_activities", None)
+            if not callable(list_active):
+                activity_bus = getattr(self.runtime, "activity_events", None)
+                list_active = getattr(activity_bus, "snapshot_active_activities", None)
+                if not callable(list_active):
+                    list_active = getattr(activity_bus, "list_active_activities", None)
+            if callable(list_active):
+                try:
+                    role_id = context.role_binding.role.subject_id
+                    ctx_bot = str(getattr(context.scope, "bot_id", "") or "").strip()
+                    used_owner_filter = False
+                    try:
+                        active_items = list_active(
+                            owner_key=owner_key, role_id=role_id, now=window_end.timestamp()
+                        )
+                        used_owner_filter = True
+                    except TypeError:
+                        # Direct bus or legacy stub without host owner_key attribution:
+                        # query unfiltered by role_id so window_id-only sessions stay visible,
+                        # then enforce strict role/window/bot isolation locally.
+                        active_items = list_active(role_id="", now=window_end.timestamp())
+                    for item in active_items or ():
+                        if not isinstance(item, dict):
+                            continue
+                        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                        item_bot = str(meta.get("bot_id") or "").strip()
+                        if item_bot and ctx_bot and item_bot != ctx_bot:
+                            continue
+                        if not used_owner_filter:
+                            item_role = str(item.get("role_id") or "").strip()
+                            item_win = str(item.get("window_id") or "").strip()
+                            if item_role and item_role != role_id:
+                                continue
+                            if not item_role and item_win != context.key:
+                                continue
+                            # Direct-bus fallback lacks host window->bot topology: fail closed on
+                            # sibling windows unless item_bot explicitly proves same-bot ownership.
+                            if not item_bot and item_win and item_win != context.key:
+                                continue
+                        credit = classify_shared_activity(
+                            str(item.get("domain") or ""),
+                            metadata=meta or None,
+                        )
+                        if (
+                            credit.engagement_credit <= 0.0
+                            and credit.recovery_dose <= 0.0
+                            and credit.effort_credit <= 0.0
+                        ):
+                            continue
+                        s_key = _norm_session_key(meta.get("room_id") or item.get("session_id"))
+                        if s_key and s_key in seen_session_keys:
+                            continue
+                        raw_started = item.get("started_at")
+                        if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool):
+                            started_f = float(raw_started)
+                            if not math.isfinite(started_f):
+                                continue
+                            try:
+                                ev_ts = datetime.fromtimestamp(started_f, tz=timezone.utc)
+                            except (ValueError, OverflowError, OSError):
+                                continue
+                            if ev_ts < window_start:
+                                continue
+                            if ev_ts > window_end:
+                                if (ev_ts - window_end).total_seconds() <= 5.0:
+                                    ev_ts = window_end
+                                else:
+                                    continue
+                        else:
+                            ev_ts = window_end
+                        if s_key:
+                            seen_session_keys.add(s_key)
+                        events.append((ev_ts, credit))
+                except Exception:
+                    pass
+
+        events.sort(key=lambda pair: pair[0])
+        return {
+            "count": len(events),
+            "events": events,
+            "engagement_credits": sum(c.engagement_credit for _, c in events),
+            "effort_credits": sum(c.effort_credit for _, c in events),
+        }
+
+    def _align_private_turns_with_signals(
+        self,
+        turns: list[dict],
+        load_signals: list[dict],
+    ) -> list[tuple[datetime, str]]:
+        """Align merged private turns with ``chat_load`` signals without double-counting or drops.
+
+        1. Signals carrying a non-empty ``turn_id`` match strictly by ``t:{turn_id}``;
+           unmatched ID signals remain standalone timestamped events (never sliced/dropped).
+        2. Untagged signals (empty ``id``) match to the closest unmatched turn within +/-120s
+           (never blindly pasted onto the oldest morning turn); leftover untagged signals
+           remain standalone timestamped events.
+        """
+        id_signals = {
+            f"t:{sig['id']}": sig for sig in load_signals if str(sig.get("id") or "").strip()
+        }
+        untagged_signals = [
+            sig for sig in load_signals if not str(sig.get("id") or "").strip()
+        ]
+        matched_ids: set[str] = set()
+        used_untagged: set[int] = set()
+        resolved: list[tuple[datetime, str]] = []
+
+        for turn in turns:
+            t_key = turn["turn_key"]
+            sig = id_signals.get(t_key)
+            if sig is not None:
+                matched_ids.add(t_key)
+                resolved.append((sig["_ts"], sig["chat_load"]))
+                continue
+            # Try nearest untagged signal within +/-120s of the turn end time.
+            turn_at = turn["ended_at"]
+            best_idx = None
+            best_dist = 121.0
+            for idx, usig in enumerate(untagged_signals):
+                if idx in used_untagged:
+                    continue
+                dist = abs((usig["_ts"] - turn_at).total_seconds())
+                if dist <= 120.0 and dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            if best_idx is not None:
+                used_untagged.add(best_idx)
+                resolved.append((untagged_signals[best_idx]["_ts"], untagged_signals[best_idx]["chat_load"]))
+            else:
+                resolved.append((turn_at, turn.get("chat_load") or DEFAULT_CHAT_LOAD))
+
+        # Preserve standalone signals emitted without matching DB observation rows.
+        for t_key, sig in id_signals.items():
+            if t_key not in matched_ids:
+                resolved.append((sig["_ts"], sig["chat_load"]))
+        for idx, usig in enumerate(untagged_signals):
+            if idx not in used_untagged:
+                resolved.append((usig["_ts"], usig["chat_load"]))
+
+        resolved.sort(key=lambda pair: pair[0])
+        return resolved
+
+    def _span_timeline_events(
+        self,
+        context,
+        *,
+        window_start: datetime,
+        window_end: datetime,
+        now: datetime,
+        config: HomeostasisConfig,
+        naps: Sequence[tuple[datetime, datetime, float]] = (),
+        sleeps: Sequence[tuple[datetime, datetime, float]] = (),
+    ) -> tuple[list[HomeostasisEvent], bool, dict[str, float]]:
+        """Build chronological ``HomeostasisEvent`` list for piecewise-exact ODE integration."""
+        if window_end <= window_start:
+            return [], False, {}
+
+        cutoff = stamp(window_start)
+        until = stamp(window_end)
+        owner_key = digest(role_owner(context))
+        events: list[HomeostasisEvent] = []
+
+        # 1) Merged private turns + <pc_meta>.state_delta.chat_load piggyback alignment.
+        turns = self._private_turn_records(
+            context, cutoff=cutoff, until=until, burst_window_seconds=config.chat_burst_window_seconds
+        )
+        load_signals = read_chat_load_signals(
+            self.runtime, owner_key, window_start=window_start, window_end=window_end
+        )
+        aligned_turns = self._align_private_turns_with_signals(turns, load_signals)
+
+        for ts, load in aligned_turns:
+            if load == "soothing":
+                events.append(HomeostasisEvent(
+                    at=ts,
+                    kind="chat",
+                    engagement_impulse=CHAT_LOAD_ENGAGEMENT_WEIGHTS["soothing"],
+                    recovery_channel="coreg",
+                    recovery_dose=config.coregulation_turn_dose,
+                    scale_by_headroom=True,
+                ))
+            else:
+                events.append(HomeostasisEvent(
+                    at=ts,
+                    kind="chat",
+                    strain_impulse=CHAT_LOAD_STRAIN_WEIGHTS.get(load, CHAT_LOAD_STRAIN_WEIGHTS[DEFAULT_CHAT_LOAD]),
+                    engagement_impulse=CHAT_LOAD_ENGAGEMENT_WEIGHTS.get(
+                        load, CHAT_LOAD_ENGAGEMENT_WEIGHTS[DEFAULT_CHAT_LOAD]
+                    ),
+                    scale_by_headroom=True,
+                ))
+
+        # 2) Calendar effort / restorative segments (deduplicated against overlaps and sleep).
+        cal = self._completed_calendar_breakdown(
+            context, now, window_start=window_start, window_end=window_end
+        )
+        for seg_start, seg_end, act_profile in cal["segments"]:
+            dur_h = (seg_end - seg_start).total_seconds() / 3600.0
+            if dur_h <= 0.0:
+                continue
+            events.append(HomeostasisEvent(
+                at=seg_start,
+                kind="rest" if act_profile.recovery_weight > 0.0 and act_profile.effort_weight == 0.0 else "effort",
+                duration_hours=dur_h,
+                strain_input_rate=TIMELINE_CALENDAR_EFFORT_RATE * act_profile.effort_weight,
+                engagement_input_rate=TIMELINE_CALENDAR_ENGAGEMENT_RATE * act_profile.engagement_weight,
+                recovery_rate=TIMELINE_CALENDAR_RECOVERY_RATE * act_profile.recovery_weight,
+            ))
+
+        # 3) Timestamped reading segments (already sleep-subtracted; gentle engagement load).
+        read_segs = self._reading_segments(
+            context, window_start=window_start, window_end=window_end, now=now
+        )
+        for seg_start, seg_end in read_segs:
+            dur_h = (seg_end - seg_start).total_seconds() / 3600.0
+            if dur_h <= 0.0:
+                continue
+            events.append(HomeostasisEvent(
+                at=seg_start,
+                kind="reading",
+                duration_hours=dur_h,
+                strain_input_rate=TIMELINE_READING_STRAIN_RATE,
+                engagement_input_rate=TIMELINE_READING_ENGAGEMENT_RATE,
+            ))
+
+        # 4) Timestamped group-chat turns.
+        group_timestamps = self._group_interaction_timestamps(
+            context, cutoff=cutoff, now_stamp=until
+        )
+        for ts in group_timestamps:
+            events.append(HomeostasisEvent(
+                at=ts,
+                kind="group",
+                strain_impulse=TIMELINE_GROUP_STRAIN_IMPULSE,
+                engagement_impulse=TIMELINE_GROUP_ENGAGEMENT_IMPULSE,
+                scale_by_headroom=True,
+            ))
+
+        # 5) CEP v2.5 + active bus (live window only, never historical replays) + shared_activity_seed.
+        wall_now = normalize_utc(self.tasks.now(), field="live cep clock")
+        is_live_window = (
+            window_end == now and abs((wall_now - now).total_seconds()) <= 60.0
+        )
+        shared = self._read_shared_activity_summary(
+            context,
+            window_start=window_start,
+            window_end=window_end,
+            include_live_active=is_live_window,
+        )
+        for ts, credit in shared["events"]:
+            events.append(HomeostasisEvent(
+                at=ts,
+                kind="shared",
+                strain_impulse=TIMELINE_SHARED_EFFORT_IMPULSE * credit.effort_credit if credit.effort_credit > 0.0 else 0.0,
+                engagement_impulse=(
+                    TIMELINE_SHARED_ENGAGEMENT_IMPULSE * credit.engagement_credit
+                    if credit.engagement_credit > 0.0
+                    else 0.0
+                ),
+                recovery_channel="leisure" if credit.recovery_dose > 0.0 else "",
+                recovery_dose=credit.recovery_dose,
+                scale_by_headroom=True,
+            ))
+
+        # 6) Night/manual sleeps and daytime naps inside this span (unified continuous timeline).
+        for sleep_start, sleep_end, qual in sleeps:
+            dur_h = (sleep_end - sleep_start).total_seconds() / 3600.0
+            if dur_h > 0.0:
+                events.append(HomeostasisEvent(
+                    at=sleep_start,
+                    kind="sleep",
+                    duration_hours=dur_h,
+                    sleep_quality=qual,
+                ))
+        for nap_start, nap_end, qual in naps:
+            dur_h = (nap_end - nap_start).total_seconds() / 3600.0
+            if dur_h > 0.0:
+                events.append(HomeostasisEvent(
+                    at=nap_start,
+                    kind="nap",
+                    duration_hours=dur_h,
+                    sleep_quality=qual,
+                ))
+
+        has_structured = bool(load_signals or cal["has_structured"] or shared["count"] > 0)
+        channels = {
+            "private_turns": float(len(aligned_turns)),
+            "calendar_effort_minutes": round(cal["effort_minutes"], 2),
+            "calendar_rest_minutes": round(cal["rest_minutes"], 2),
+            "reading_minutes": round(sum((e - s).total_seconds() / 60.0 for s, e in read_segs), 2),
+            "group_turns": float(len(group_timestamps)),
+            "shared_events": float(shared["count"]),
+            "shared_effort_credits": round(shared["effort_credits"], 2),
+        }
+        return events, has_structured, channels
+
+    def _compute_homeostasis(self, context, now: datetime) -> HomeostasisSnapshot:
+        """Integrate the full 24h physiological timeline continuously across all sleeps and naps."""
+        now = normalize_utc(now, field="homeostasis observation")
         window_start = now - timedelta(hours=24)
-        calendar_minutes = self._completed_calendar_minutes(context, now, window_start=window_start)
-        calendar_score = min(CALENDAR_WORKLOAD_MAX, calendar_minutes * CALENDAR_WORKLOAD_PER_MINUTE)
-        group_turns = self._group_interaction_count(context, cutoff=cutoff, now_stamp=now_stamp)
-        group_score = min(GROUP_WORKLOAD_MAX, group_turns * GROUP_WORKLOAD_PER_TURN)
-        return max(0, min(100, round(inbound_count * 1.0 + reading_minutes * 0.25 + calendar_score + group_score)))
+        config = self._homeostasis_config(context)
+        sleep_enabled = self._sleep_enabled(context)
+        episodes = [
+            ep
+            for ep in self.episodes(context, now=now, horizon_days=3)
+            if normalize_utc(ep.started_at, field="sleep start") <= now
+        ]
+        mood_tide = self._read_mood_tide(context, now=now)
+        local_minutes = self._local_minutes_for(context, now)
+
+        sleeps: list[tuple[datetime, datetime, float]] = []
+        naps: list[tuple[datetime, datetime, float]] = []
+        for ep in episodes:
+            if ep.state in (State.CANCELLED, State.PLANNED):
+                continue
+            raw_end = ep.updated_at
+            ep_end = now if ep.state is State.ACTIVE else min(now, raw_end)
+            if ep_end <= window_start or ep.started_at >= now:
+                continue
+            clamped_start = max(ep.started_at, window_start)
+            clamped_end = min(ep_end, now)
+            overlap_s = (clamped_end - clamped_start).total_seconds()
+            if overlap_s <= 0.0:
+                continue
+            slept_s = actual_sleep_seconds(ep, now)
+            if slept_s <= 0.0:
+                continue
+            if ep.state is State.ACTIVE:
+                full_wall_s = max(1.0, (now - ep.started_at).total_seconds())
+            else:
+                full_wall_s = max(1.0, (raw_end - ep.started_at).total_seconds())
+            eff_s = min(overlap_s, slept_s * min(1.0, overlap_s / full_wall_s))
+            eff_end = min(clamped_end, clamped_start + timedelta(seconds=eff_s))
+            if eff_end <= clamped_start:
+                continue
+            receipt = ep.sleep
+            is_nap = is_nap_activity(ep)
+            qual = (
+                ((receipt.quality_min + receipt.quality_max) / 200.0)
+                if receipt
+                else (0.78 if is_nap else 0.85)
+            )
+            if is_nap:
+                naps.append((clamped_start, eff_end, qual))
+            else:
+                sleeps.append((clamped_start, eff_end, qual))
+
+        events, structured, channels = self._span_timeline_events(
+            context,
+            window_start=window_start,
+            window_end=now,
+            now=now,
+            config=config,
+            naps=naps,
+            sleeps=sleeps,
+        )
+        return evaluate_homeostasis_from_timeline(
+            initial_engagement=0.0,
+            initial_strain=0.0,
+            events=events,
+            start_at=window_start,
+            end_at=now,
+            mood_tide=mood_tide,
+            local_minutes=local_minutes,
+            borbely_episodes=episodes,
+            borbely_now=now,
+            borbely_sleep_enabled=sleep_enabled,
+            has_structured_signals=structured,
+            channel_breakdown=channels,
+            config=config,
+        )
+
+    def _span_workload_channels(self, context, *, window_start, window_end, now) -> dict[str, float]:
+        if window_end <= window_start:
+            return workload_channel_scores()
+        cutoff = stamp(window_start)
+        until = stamp(window_end)
+        return workload_channel_scores(
+            private_inputs=self._private_inbound_count(context, cutoff=cutoff, until=until),
+            reading_minutes=self._reading_minutes(context, window_start=window_start, window_end=window_end, now=now),
+            calendar_minutes=self._completed_calendar_minutes(
+                context, now, window_start=window_start, window_end=window_end
+            ),
+            group_turns=self._group_interaction_count(context, cutoff=cutoff, now_stamp=until),
+        )
+
+    def _compute_workload(self, context, now):
+        config = self._homeostasis_config(context)
+        if config.enabled:
+            return self.homeostasis(context, now=now).workload_score
+        window_start = now - timedelta(hours=24)
+        recovery_sleep = latest_workload_recovery_sleep(
+            self.episodes(context, now=now, horizon_days=2),
+            window_start=window_start,
+            now=now,
+        )
+        if recovery_sleep is None:
+            channels = self._span_workload_channels(context, window_start=window_start, window_end=now, now=now)
+            return combine_workload_channels(channels)
+        ep_end = now if recovery_sleep.state is State.ACTIVE else min(now, recovery_sleep.updated_at)
+        pre_end = min(recovery_sleep.started_at, now)
+        pre_channels = (
+            self._span_workload_channels(context, window_start=window_start, window_end=pre_end, now=now)
+            if pre_end > window_start
+            else None
+        )
+        post_start = max(window_start, ep_end)
+        post_channels = (
+            self._span_workload_channels(context, window_start=post_start, window_end=now, now=now)
+            if now > post_start
+            else workload_channel_scores()
+        )
+        carryover = sleep_workload_carryover(recovery_sleep, now=now)
+        return combine_workload_channels(post_channels, pre_channels, pre_carryover=carryover)
 
     @staticmethod
     def _merge_intervals(intervals):
@@ -295,8 +1114,20 @@ class RoleBodyClock:
                 remaining.append((cursor, end))
         return remaining
 
-    def _completed_calendar_minutes(self, context, now, *, window_start) -> float:
-        """Count non-overlapping completed awake minutes from accepted calendar activities."""
+    def _completed_calendar_breakdown(self, context, now, *, window_start, window_end=None) -> dict:
+        """Split completed awake calendar intervals into effort, recovery, engagement, and legacy minutes."""
+        empty = {
+            "effort_minutes": 0.0,
+            "rest_minutes": 0.0,
+            "engagement_minutes": 0.0,
+            "legacy_minutes": 0.0,
+            "has_structured": False,
+            "last_effort_at": None,
+            "segments": [],
+        }
+        effective_end = now if window_end is None else min(now, window_end)
+        if effective_end <= window_start:
+            return empty
         owner_keys = [digest(["calendar-role.v1", role_owner(context)])]
         actor = getattr(context, "actor", None)
         subject = getattr(actor, "subject", None) if actor is not None else None
@@ -312,8 +1143,10 @@ class RoleBodyClock:
                 tuple(owner_keys),
             )
         except Exception:
-            return 0.0
-        intervals = []
+            return empty
+        tagged_entries = []
+        legacy_intervals = []
+        has_structured = False
         for row in rows:
             try:
                 record = json.loads(row["record_json"])
@@ -331,6 +1164,14 @@ class RoleBodyClock:
             schedule = Schedule.restore(record.get("schedule"))
             if schedule is None:
                 continue
+            act_profile = classify_calendar_activity(
+                activity_kind=planning.get("activity_kind", "") if isinstance(planning, dict) else "",
+                outing_kind=planning.get("outing_kind", "") if isinstance(planning, dict) else "",
+                interruptibility=planning.get("interruptibility", "") if isinstance(planning, dict) else "",
+                routine=planning.get("routine", "") if isinstance(planning, dict) else "",
+            )
+            if act_profile.structured:
+                has_structured = True
             duration = timedelta(minutes=duration_minutes)
             seq = schedule.first_at_or_after(window_start - duration)
             sequences = set()
@@ -362,34 +1203,108 @@ class RoleBodyClock:
                     continue
                 occ_start = due
                 occ_end = due + duration
-                if occ_end <= now and occ_end > window_start:
+                if occ_end <= now and occ_end > window_start and occ_start < effective_end:
                     clamped_start = max(occ_start, window_start)
-                    if clamped_start < occ_end:
-                        intervals.append((clamped_start, occ_end))
-        if not intervals:
-            return 0.0
-        merged = self._merge_intervals(intervals)
+                    clamped_end = min(occ_end, effective_end)
+                    if clamped_start < clamped_end:
+                        tagged_entries.append((clamped_start, clamped_end, act_profile))
+                        if not act_profile.structured or act_profile.effort_weight > 0.0:
+                            legacy_intervals.append((clamped_start, clamped_end))
+        if not tagged_entries:
+            return empty
+
         sleep_intervals = []
-        for ep in self.episodes(context):
-            if ep.state is State.CANCELLED:
+        for ep in self.episodes(context, now=now, horizon_days=2):
+            if ep.state in (State.CANCELLED, State.PLANNED):
                 continue
             ep_end = now if ep.state is State.ACTIVE else ep.updated_at
-            if ep_end > window_start and ep.started_at < now:
+            if ep_end > window_start and ep.started_at < effective_end:
                 clamped_start = max(ep.started_at, window_start)
-                clamped_end = min(ep_end, now)
+                clamped_end = min(ep_end, effective_end)
                 if clamped_start < clamped_end:
                     sleep_intervals.append((clamped_start, clamped_end))
-        awake_intervals = self._subtract_intervals(merged, sleep_intervals)
-        return sum((end - start).total_seconds() / 60.0 for start, end in awake_intervals)
 
-    def _group_interaction_count(self, context, *, cutoff, now_stamp) -> int:
-        """Count bounded group-chat interactions involving this role in the past 24h."""
+        legacy_minutes = 0.0
+        if legacy_intervals:
+            merged_legacy = self._merge_intervals(legacy_intervals)
+            awake_legacy = self._subtract_intervals(merged_legacy, sleep_intervals)
+            legacy_minutes = sum((end - start).total_seconds() / 60.0 for start, end in awake_legacy)
+
+        # Deduplicate overlapping calendar blocks deterministically (higher effort, then
+        # stronger recovery, then richer engagement wins overlapping minutes).
+        tagged_entries.sort(
+            key=lambda item: (
+                -item[2].effort_weight,
+                -item[2].recovery_weight,
+                -item[2].engagement_weight,
+                item[0],
+                item[1],
+            )
+        )
+        claimed_intervals = list(sleep_intervals)
+        effort_minutes = 0.0
+        rest_minutes = 0.0
+        engagement_minutes = 0.0
+        last_effort_at = None
+        segments = []
+        for start, end, act_profile in tagged_entries:
+            unique_spans = self._subtract_intervals([(start, end)], claimed_intervals)
+            if not unique_spans:
+                continue
+            claimed_intervals.extend(unique_spans)
+            for s_start, s_end in unique_spans:
+                if s_end > s_start:
+                    segments.append((s_start, s_end, act_profile))
+            mins = sum((s_end - s_start).total_seconds() / 60.0 for s_start, s_end in unique_spans)
+            if mins <= 0.0:
+                continue
+            if act_profile.effort_weight > 0.0:
+                effort_minutes += mins * act_profile.effort_weight
+                span_end = max(s_end for _, s_end in unique_spans)
+                if last_effort_at is None or span_end > last_effort_at:
+                    last_effort_at = span_end
+            if act_profile.recovery_weight > 0.0:
+                rest_minutes += mins * act_profile.recovery_weight
+            if act_profile.engagement_weight > 0.0:
+                engagement_minutes += mins * act_profile.engagement_weight
+        segments.sort(key=lambda item: (item[0], item[1]))
+
+        return {
+            "effort_minutes": effort_minutes,
+            "rest_minutes": rest_minutes,
+            "engagement_minutes": engagement_minutes,
+            "legacy_minutes": legacy_minutes,
+            "has_structured": has_structured,
+            "last_effort_at": last_effort_at,
+            "segments": segments,
+        }
+
+    def _completed_calendar_minutes(self, context, now, *, window_start, window_end=None) -> float:
+        """Count non-overlapping completed awake minutes from accepted calendar activities."""
+        return self._completed_calendar_breakdown(
+            context, now, window_start=window_start, window_end=window_end
+        )["legacy_minutes"]
+
+    def _group_interaction_timestamps(self, context, *, cutoff, now_stamp) -> list[datetime]:
+        """Collect timestamps of bounded group-chat interactions involving this role."""
         scope = context.scope
         role_subject_id = context.role_binding.role.subject_id
-        total = 0
+        timestamps: list[datetime] = []
+
+        def _parse_ts(raw) -> datetime | None:
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            text = raw.strip()
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            try:
+                return normalize_utc(datetime.fromisoformat(text), field="group interaction time")
+            except ValueError:
+                return None
+
         try:
-            row = self.runtime.read_one(
-                """SELECT COUNT(*) AS n FROM conversation_inputs i
+            rows = self.runtime.read_all(
+                """SELECT b.created_at FROM conversation_inputs i
                 JOIN conversation_batches b ON b.batch_id = i.batch_id
                 WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
                   AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'group'
@@ -398,39 +1313,119 @@ class RoleBodyClock:
                   AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
                 (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id),
             )
-            total += int(row["n"] if row else 0)
+            for row in rows:
+                ts = _parse_ts(row["created_at"])
+                if ts is not None:
+                    timestamps.append(ts)
         except Exception:
             pass
         try:
-            native_row = self.runtime.read_one(
-                """SELECT COUNT(DISTINCT COALESCE(NULLIF(turn_id, ''), observation_id)) AS n
-                FROM conversation_native_observations
-                WHERE scope_kind = 'group' AND role_binding_key <> ''
-                  AND ((kind = 'input' AND delivery_state = 'input_observed')
-                       OR (kind = 'assistant' AND delivery_state IN ('output_observed', 'send_returned')))
-                  AND json_extract(role_binding_key, '$.role.subject_id') = ?
-                  AND json_extract(role_binding_key, '$.scope.bot_id') = ?
-                  AND json_extract(role_binding_key, '$.scope.installation_id') = ?
-                  AND observed_at >= ? AND observed_at <= ?""",
-                (role_subject_id, scope.bot_id, scope.installation_id, cutoff, now_stamp),
-            )
-            total += int(native_row["n"] if native_row else 0)
+            from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
+            from companion_v2.storage.runtime import table_exists
+
+            if table_exists(self.runtime, "conversation_native_observations"):
+                turn_latest: dict[str, datetime] = {}
+
+                def _record_turn_row(turn_id_val, obs_id_val, raw_ts) -> None:
+                    ts = _parse_ts(raw_ts)
+                    if ts is None:
+                        return
+                    key = (turn_id_val or "").strip() or str(obs_id_val or "")
+                    if not key:
+                        return
+                    prev = turn_latest.get(key)
+                    if prev is None or ts > prev:
+                        turn_latest[key] = ts
+
+                hashes = matching_context_hashes(
+                    self.runtime,
+                    """scope_kind = 'group'
+                       AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                       AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                       AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?""",
+                    (role_subject_id, scope.bot_id, scope.installation_id),
+                )
+                if hashes:
+                    for start in range(0, len(hashes), 400):
+                        chunk = hashes[start:start + 400]
+                        marks = ",".join("?" for _ in chunk)
+                        # Split input vs assistant into separate indexed queries (zero MULTI-INDEX OR,
+                        # zero full assistant scan, zero USE TEMP B-TREE FOR GROUP BY).
+                        in_rows = self.runtime.read_all(
+                            f"""SELECT turn_id, observation_id, observed_at
+                                FROM conversation_native_observations
+                                WHERE kind = 'input'
+                                  AND context_hash IN ({marks})
+                                  AND delivery_state = 'input_observed'
+                                  AND observed_at >= ? AND observed_at <= ?""",
+                            (*chunk, cutoff, now_stamp),
+                        )
+                        for r in in_rows:
+                            _record_turn_row(r["turn_id"], r["observation_id"], r["observed_at"])
+                        out_rows = self.runtime.read_all(
+                            f"""SELECT turn_id, observation_id, observed_at
+                                FROM conversation_native_observations
+                                WHERE kind = 'assistant'
+                                  AND context_hash IN ({marks})
+                                  AND observed_at >= ? AND observed_at <= ?
+                                  AND delivery_state IN ('output_observed', 'send_returned')""",
+                            (*chunk, cutoff, now_stamp),
+                        )
+                        for r in out_rows:
+                            _record_turn_row(r["turn_id"], r["observation_id"], r["observed_at"])
+
+                if has_unhashed_context_rows(self.runtime, "conversation_native_observations"):
+                    target_owner = (scope.installation_id, scope.bot_id, role_subject_id)
+                    for hash_pred in ("context_hash = ''", "context_hash IS NULL"):
+                        for kind_val, deliv_sql in (
+                            ("input", "delivery_state = 'input_observed'"),
+                            ("assistant", "delivery_state IN ('output_observed', 'send_returned')"),
+                        ):
+                            leg_rows = self.runtime.read_all(
+                                f"""SELECT turn_id, observation_id, observed_at, scope_kind, role_binding_key
+                                    FROM conversation_native_observations
+                                    WHERE kind = ? AND {hash_pred}
+                                      AND observed_at >= ? AND observed_at <= ?
+                                      AND {deliv_sql}""",
+                                (kind_val, cutoff, now_stamp),
+                            )
+                            for r in leg_rows:
+                                if r["scope_kind"] != "group" or not r["role_binding_key"]:
+                                    continue
+                                try:
+                                    rb = json.loads(r["role_binding_key"])
+                                    rb_scope = rb.get("scope") or {}
+                                    rb_role = rb.get("role") or {}
+                                    if (
+                                        rb_scope.get("installation_id"),
+                                        rb_scope.get("bot_id"),
+                                        rb_role.get("subject_id"),
+                                    ) != target_owner:
+                                        continue
+                                except (TypeError, ValueError, AttributeError):
+                                    continue
+                                _record_turn_row(r["turn_id"], r["observation_id"], r["observed_at"])
+
+                timestamps.extend(turn_latest.values())
         except Exception:
             pass
-        return total
+        timestamps.sort()
+        return timestamps
 
-    def _native_private_inbound_count(self, context, *, cutoff, until):
-        """Count one unit per active private window per minute, including rapid split messages."""
+    def _group_interaction_count(self, context, *, cutoff, now_stamp) -> int:
+        """Count bounded group-chat interactions involving this role in the past 24h."""
+        return len(self._group_interaction_timestamps(context, cutoff=cutoff, now_stamp=now_stamp))
+
+    def _native_private_inbound_observations(self, context, *, cutoff, until) -> list[dict]:
+        """Fetch private native input (turn_id, observed_at) via covering context_hash indexes."""
         from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
         from companion_v2.storage.runtime import table_exists
 
         if not table_exists(self.runtime, "conversation_native_observations"):
-            return 0
+            return []
         scope = context.scope
         role_subject_id = context.role_binding.role.subject_id
-        # Deduplication may migrate only part of a window. Merge the minute keys across
-        # hash chunks and legacy rows so migration never changes its score.
-        active_minutes = set()
+        collected: list[dict] = []
         try:
             hashes = matching_context_hashes(
                 self.runtime,
@@ -445,14 +1440,15 @@ class RoleBodyClock:
                     chunk = hashes[start : start + 400]
                     marks = ",".join("?" for _ in chunk)
                     rows = self.runtime.read_all(
-                        f"""SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
+                        f"""SELECT turn_id, observed_at FROM conversation_native_observations
                             WHERE kind = 'input'
                               AND context_hash IN ({marks})
                               AND observed_at >= ? AND observed_at <= ?
                               AND delivery_state = 'input_observed'""",
                         (*chunk, cutoff, until),
                     )
-                    active_minutes.update((row["context_key"], row["minute"]) for row in rows)
+                    for row in rows:
+                        collected.append({"turn_id": row["turn_id"] or "", "at": row["observed_at"]})
             if has_unhashed_context_rows(self.runtime, "conversation_native_observations", kind="input"):
                 legacy_filters = """
                              AND (scope_kind = 'private'
@@ -473,17 +1469,18 @@ class RoleBodyClock:
                 try:
                     for hash_predicate in ("context_hash = ''", "context_hash IS NULL"):
                         rows = self.runtime.read_all(
-                            f"""SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
+                            f"""SELECT turn_id, observed_at FROM conversation_native_observations
                                WHERE kind = 'input' AND {hash_predicate}
                                  AND observed_at >= ? AND observed_at <= ?
                                  AND delivery_state = 'input_observed'"""
                             + legacy_filters,
                             legacy_params,
                         )
-                        active_minutes.update((row["context_key"], row["minute"]) for row in rows)
+                        for row in rows:
+                            collected.append({"turn_id": row["turn_id"] or "", "at": row["observed_at"]})
                 except Exception:
                     rows = self.runtime.read_all(
-                        """SELECT DISTINCT context_key, substr(observed_at, 1, 16) AS minute FROM conversation_native_observations
+                        """SELECT turn_id, observed_at FROM conversation_native_observations
                            WHERE kind = 'input' AND delivery_state = 'input_observed'
                              AND observed_at >= ? AND observed_at <= ?
                              AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'
@@ -492,10 +1489,161 @@ class RoleBodyClock:
                              AND json_extract(context_json, '$.role_binding.role.subject_id') = ?""",
                         legacy_params,
                     )
-                    active_minutes.update((row["context_key"], row["minute"]) for row in rows)
+                    for row in rows:
+                        collected.append({"turn_id": row["turn_id"] or "", "at": row["observed_at"]})
         except Exception:
-            return len(active_minutes)
-        return len(active_minutes)
+            return collected
+        return collected
+
+    def _native_private_inbound_count(self, context, *, cutoff, until):
+        """Count private native inputs (burst-folded when homeostasis is enabled, raw when paused)."""
+        cfg = self._homeostasis_config(context)
+        obs = self._native_private_inbound_observations(context, cutoff=cutoff, until=until)
+        if not cfg.enabled:
+            return len(obs)
+        return len(fold_private_bubble_turns(obs, burst_window_seconds=cfg.chat_burst_window_seconds))
+
+    def _has_recent_private_inbound(self, context, *, cutoff: str, until: str) -> bool:
+        """Fast covering-index existence check for recent private inbound messages."""
+        scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
+        try:
+            if self.runtime.read_one(
+                """SELECT 1 FROM conversation_inputs i
+                   JOIN conversation_batches b ON b.batch_id = i.batch_id
+                   WHERE b.created_at >= ? AND b.created_at <= ? AND i.withdrawn = 0
+                     AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
+                     AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?
+                   LIMIT 1""",
+                (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id),
+            ) is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
+            from companion_v2.storage.runtime import table_exists
+
+            if not table_exists(self.runtime, "conversation_native_observations"):
+                return False
+            hashes = matching_context_hashes(
+                self.runtime,
+                """json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                   AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                   AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                   AND scope_kind = 'private'""",
+                (role_subject_id, scope.bot_id, scope.installation_id),
+            )
+            if hashes:
+                for start in range(0, len(hashes), 400):
+                    chunk = hashes[start:start + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    if self.runtime.read_one(
+                        f"""SELECT 1 FROM conversation_native_observations
+                            WHERE kind = 'input'
+                              AND context_hash IN ({marks})
+                              AND observed_at >= ? AND observed_at <= ?
+                              AND delivery_state = 'input_observed'
+                            LIMIT 1""",
+                        (*chunk, cutoff, until),
+                    ) is not None:
+                        return True
+            if has_unhashed_context_rows(self.runtime, "conversation_native_observations", kind="input"):
+                if self.runtime.read_one(
+                    """SELECT 1 FROM conversation_native_observations
+                       WHERE kind = 'input' AND (context_hash = '' OR context_hash IS NULL)
+                         AND observed_at >= ? AND observed_at <= ?
+                         AND delivery_state = 'input_observed'
+                         AND (scope_kind = 'private'
+                              OR (scope_kind = '' AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'))
+                         AND json_extract(
+                             CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                  ELSE json_extract(context_json, '$.role_binding') END,
+                             '$.scope.installation_id') = ?
+                         AND json_extract(
+                             CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                  ELSE json_extract(context_json, '$.role_binding') END,
+                             '$.scope.bot_id') = ?
+                         AND json_extract(
+                             CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                  ELSE json_extract(context_json, '$.role_binding') END,
+                             '$.role.subject_id') = ?
+                       LIMIT 1""",
+                    (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id),
+                ) is not None:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def private_turn_in_flight(self, context, *, now=None) -> bool:
+        """True when a private reply turn for this role is actively in flight (group chats ignored)."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return False
+        at = normalize_utc(now or self.tasks.now(), field="active chat observation")
+        try:
+            from companion_v2.conversation import native_turns
+
+            if native_turns.foreground_busy(self.runtime, context, at=at, role_wide=False):
+                return True
+            if native_turns.has_open_private_turn_for_role(self.runtime, context, at=at):
+                return True
+        except Exception:
+            pass
+        try:
+            scope = context.scope
+            role_subject_id = context.role_binding.role.subject_id
+            if self.runtime.read_one(
+                """SELECT 1 FROM conversation_flows f
+                   JOIN conversation_batches b USING(batch_id)
+                   WHERE f.state IN ('collecting', 'generating', 'delivering')
+                     AND f.deadline_at > ?
+                     AND json_extract(b.context_json, '$.role_binding.scope.kind') = 'private'
+                     AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
+                     AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?
+                   LIMIT 1""",
+                (stamp(at), scope.installation_id, scope.bot_id, role_subject_id),
+            ) is not None:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def private_chat_recently_active(
+        self,
+        context,
+        *,
+        now=None,
+        quiet_minutes: int = ACTIVE_CHAT_SLEEP_QUIET_MINUTES,
+    ) -> bool:
+        """True when a private chat turn for this role is in flight or ended within ``quiet_minutes``."""
+        if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return False
+        at = normalize_utc(now or self.tasks.now(), field="active chat observation")
+        if self.private_turn_in_flight(context, now=at):
+            return True
+        quiet = max(0, int(quiet_minutes))
+        if quiet <= 0:
+            return False
+        cutoff_at = at - timedelta(minutes=quiet)
+        try:
+            from companion_v2.conversation import native_turns
+
+            if native_turns.has_recent_private_turn_for_role(
+                self.runtime, context, cutoff_at=cutoff_at, now_at=at
+            ):
+                return True
+        except Exception:
+            pass
+        try:
+            if self._has_recent_private_inbound(context, cutoff=stamp(cutoff_at), until=stamp(at)):
+                return True
+        except Exception:
+            pass
+        return False
 
     def sleep_settings(self, context):
         """Best-effort read of the role's effective sleep schedule configuration."""
@@ -577,7 +1725,12 @@ class RoleBodyClock:
             str(settings_doc.get("sleep_timezone") or "").strip()
             if isinstance(settings_doc, dict) else ""
         ) or "Asia/Shanghai"
-        profile = sleep_profile(episodes, workload_score=self.workload(context, now=now), now=now, sleep_enabled=enabled)
+        profile = sleep_profile(
+            episodes,
+            workload_score=self.workload(context, now=now),
+            now=now,
+            sleep_enabled=enabled,
+        )
         if activity.state is State.PAUSED and is_nap_activity(activity):
             profile = {
                 **profile,
@@ -620,8 +1773,14 @@ class RoleBodyClock:
         interruptions = receipt.interruptions + 1
         early_interruptions = receipt.early_interruptions + int(early)
         debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
-        quality_min, quality_max = sleep_quality_range(receipt.workload_score, debt,
-                                                        interruptions, early_interruptions)
+        quality_min, quality_max = sleep_quality_range(
+            receipt.workload_score,
+            debt,
+            interruptions,
+            early_interruptions,
+            activity_engagement=receipt.activity_engagement,
+            allostatic_strain=receipt.allostatic_strain,
+        )
         updated = replace(receipt, slept_seconds=min(172800, receipt.slept_seconds + segment_seconds),
                           interruptions=interruptions, early_interruptions=early_interruptions,
                           quality_min=quality_min, quality_max=quality_max,
@@ -707,8 +1866,14 @@ class RoleBodyClock:
         # validation and the UI can never end the sleep.
         total = min(172800, receipt.slept_seconds + elapsed)
         debt = self.profile(context, now=observed_at, sleep_enabled=True)["sleep_debt_minutes"]
-        low, high = sleep_quality_range(receipt.workload_score, debt,
-                                         receipt.interruptions, receipt.early_interruptions)
+        low, high = sleep_quality_range(
+            receipt.workload_score,
+            debt,
+            receipt.interruptions,
+            receipt.early_interruptions,
+            activity_engagement=receipt.activity_engagement,
+            allostatic_strain=receipt.allostatic_strain,
+        )
         receipt = replace(receipt, slept_seconds=total, wake_until=None,
                           quality_min=low, quality_max=high)
         return self.life.transition_activity(activity.activity_id, owner=owner,
@@ -737,8 +1902,12 @@ class RoleBodyClock:
                 if remaining <= 0 or at >= wake_cap:
                     debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
                     low, high = sleep_quality_range(
-                        cleared.workload_score, debt,
-                        cleared.interruptions, cleared.early_interruptions,
+                        cleared.workload_score,
+                        debt,
+                        cleared.interruptions,
+                        cleared.early_interruptions,
+                        activity_engagement=cleared.activity_engagement,
+                        allostatic_strain=cleared.allostatic_strain,
                     )
                     finished_receipt = replace(cleared, quality_min=low, quality_max=high)
                     checkpoint = (
@@ -751,6 +1920,8 @@ class RoleBodyClock:
                         operation_id="sleep-finish-short-" + digest([activity.activity_id, activity.revision]),
                         observed_at=at, checkpoint=checkpoint, sleep=finished_receipt)
                 else:
+                    if self.private_turn_in_flight(context, now=at):
+                        continue
                     capped_due = min(at + timedelta(seconds=remaining), wake_cap)
                     work = replace(activity.work, due_at=capped_due)
                     changed = self.life.transition_activity(activity.activity_id, owner=role_owner(context),
@@ -799,8 +1970,14 @@ class RoleBodyClock:
                         operation_id="sleep-oversleep-" + digest([activity.activity_id, activity.revision]),
                         observed_at=at, checkpoint="睡眠延长片刻，稍后自然醒来", work=work, sleep=slept)
                     continue
-                low, high = sleep_quality_range(receipt.workload_score, debt,
-                                                 receipt.interruptions, receipt.early_interruptions)
+                low, high = sleep_quality_range(
+                    receipt.workload_score,
+                    debt,
+                    receipt.interruptions,
+                    receipt.early_interruptions,
+                    activity_engagement=receipt.activity_engagement,
+                    allostatic_strain=receipt.allostatic_strain,
+                )
                 completed = replace(receipt, slept_seconds=total, wake_until=None,
                                      quality_min=low, quality_max=high)
                 finished.append(self.life.transition_activity(activity.activity_id, owner=role_owner(context),

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import asyncio
 import json
 import logging
+from pathlib import Path
 import re
 import threading
 from typing import Any
@@ -399,7 +400,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "memory"
     if owner in ("source", "growth", "relationships", "timeline", "acquaintance", "bookshelf"):
         return "records"
-    if owner in ("interaction", "semantic", "weather", "news"):
+    if owner in ("interaction", "semantic", "weather", "news", "self_profile"):
         return "interaction"
     if owner == "diagnostics":
         return "diagnostics"
@@ -448,23 +449,28 @@ def private_tool_manifest(offered, profile: str, groups=PRIVATE_TOOL_GROUPS):
     return tuple(filtered)
 
 
-def group_tool_manifest(offered, profile, *, allow_camera=False):
+def group_tool_manifest(offered, profile, *, allow_camera=False, allow_self_profile=False):
     """Return the fixed group manifest for one window-level profile.
 
     ``full`` keeps the ordinary catalogue.  ``lean`` and ``standard`` filter to
     the same ordered allowlist on every turn, so the provider's cached tool
     prefix does not change when a message happens to carry an image, mention,
-    or a different group speaker.  ``allow_camera`` reflects window/role
-    camera availability; execution-time admission enforces core-admin access.
+    or a different group speaker.  ``allow_camera`` and ``allow_self_profile``
+    reflect window/role opt-in availability; execution-time admission strictly
+    enforces core-admin access.
     """
     if profile not in ("lean", "standard"):
         return tuple(offered)
     allowed = LEAN_GROUP_ACTIONS if profile == "lean" else STANDARD_GROUP_ACTIONS
     if allow_camera:
         allowed = allowed | {"reality.camera.observe"}
+    if allow_self_profile:
+        allowed = allowed | {SELF_PROFILE_ACTION}
     order = {action: index for index, action in enumerate(LEAN_GROUP_TOOL_ORDER)}
     if allow_camera:
         order["reality.camera.observe"] = len(order)
+    if allow_self_profile:
+        order[SELF_PROFILE_ACTION] = len(order)
     filtered, seen = [], set()
     for item in offered:
         action = item.spec.action
@@ -544,6 +550,28 @@ GROUP_PEOPLE_SPEC = ToolSpec(
 
 EVIDENCE_SPEC = ToolSpec("turn.evidence", "读取本轮已认证发言的证据句柄，供记忆、日历、成长和关系提案使用。",
                         encode({"type": "object", "properties": {}, "additionalProperties": False}))
+
+SELF_PROFILE_ACTION = "self_profile.update"
+SELF_PROFILE_SPEC = ToolSpec(
+    SELF_PROFILE_ACTION,
+    "主动更新角色自己的 QQ 头像、个性签名、QQ 昵称或某群群名片（需主人开启对应自主开关）。"
+    "换头像可自由选用头像衣橱（wardrobe）、自拍生图（selfie）或对话中共同挑中的图（user_image）。",
+    encode({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["avatar", "signature", "nickname", "group_card"]},
+            "value": {"type": "string", "minLength": 1, "maxLength": 2048,
+                      "description": "新头像文件/URL、新签名、新昵称或新群名片"},
+            "source_kind": {"type": "string", "enum": ["wardrobe", "selfie", "user_image"]},
+            "group_id": {"type": "string", "maxLength": 64,
+                         "description": "仅 action=group_card 时填写目标群号"},
+            "reason": {"type": "string", "maxLength": 180,
+                       "description": "简短说明想换资料的心境或契机"},
+        },
+        "required": ["action", "value"],
+        "additionalProperties": False,
+    }),
+)
 
 PHONE_QUEUED_NEXT_STEP = (
     "这次登记还没有返回新画面或查询结果。本轮对手机请求只用角色口吻简短回应已接到请求，到此为止。"
@@ -1062,6 +1090,257 @@ class CoreReplyToolSession:
         from .core_reply_background_research import is_background_research_enabled
         return is_background_research_enabled(self.application, self.prepared)
 
+    def _self_profile_account_id(self) -> str:
+        """Unified QQ account extraction shared between catalog gating and execution."""
+        scope = getattr(self.context, "scope", None)
+        ev = getattr(self, "event", None)
+        ev_msg_self_id = str(getattr(getattr(ev, "message_obj", None), "self_id", "") or "").strip()
+        return str(
+            getattr(scope, "account_id", "") or ev_msg_self_id or getattr(scope, "bot_id", "") or ""
+        ).strip()
+
+    def _self_profile_policy_token(self) -> tuple[int, int]:
+        """Lock-free dedicated revision token avoiding global write_epoch churn."""
+        runtime = getattr(self.application, "runtime", None)
+        if runtime is None:
+            return (0, 0)
+        from companion_v2.capabilities.privacy import group_sensitive_tools_epoch
+        from companion_v2.ports.self_profile import self_profile_policy_epoch
+        return (
+            self_profile_policy_epoch(runtime),
+            group_sensitive_tools_epoch(runtime),
+        )
+
+    def _self_profile_enabled(self) -> bool:
+        """Per-(role, account, scope) switch for mounting ``self_profile.update``.
+
+        - Private chat: requires ``AuthorizationTier.CORE`` on the unique peer so
+          non-core contacts never see or invoke account-wide profile mutations.
+        - Group chat: reflects only window/role configuration (``group_sensitive_tools_allowed``
+          and ``self_profile_allow_group_card``) — never current speaker — matching
+          ``reality.camera.observe`` to keep an invariant ``tools_hash`` across alternating
+          admin/member turns. Execution in ``_execute_self_profile`` strictly enforces ``is_core``.
+        """
+        runtime = getattr(self.application, "runtime", None)
+        if runtime is None or self.context is None or not callable(getattr(runtime, "read_one", None)):
+            return False
+        role_id = str(getattr(getattr(getattr(self.context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
+        scope = getattr(self.context, "scope", None)
+        account_id = self._self_profile_account_id()
+        if not role_id or not account_id:
+            return False
+        from companion_v2.ports.self_profile import SelfProfileLedger
+
+        if getattr(scope, "kind", None) is ScopeKind.GROUP:
+            if not group_sensitive_tools_allowed(runtime, self.context):
+                return False
+            policy = SelfProfileLedger(runtime).read_policy(role_id, account_id)
+            return bool(policy.self_profile_allow_group_card)
+        actor_subject = getattr(getattr(self.context, "actor", None), "subject", None)
+        if actor_subject is None:
+            return False
+        from companion_v2.capabilities.privacy import is_core
+        if not is_core(runtime, actor_subject):
+            return False
+        policy = SelfProfileLedger(runtime).read_policy(role_id, account_id)
+        return bool(
+            policy.self_profile_allow_avatar
+            or policy.self_profile_allow_signature
+            or policy.self_profile_allow_nickname
+        )
+
+    @staticmethod
+    def _self_profile_media_segment(prefix: str, raw_value: str, *, hex_len: int = 16) -> str:
+        """Derive a collision-free, OS-safe directory segment (never embeds raw characters)."""
+        import hashlib
+        clean = str(raw_value or "").strip()
+        if not clean or set(clean) <= {"."}:
+            return ""
+        digest_hex = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:hex_len]
+        return f"{prefix}_{digest_hex}"
+
+    def _self_profile_allowed_media_roots(self, role_id: str, account_id: str = "") -> list[Path]:
+        """Return strictly account+role-scoped avatar directories (fail-closed, never raw ``data_root``)."""
+        effective_account = str(account_id or self._self_profile_account_id() or "").strip()
+        acct_seg = self._self_profile_media_segment("acct", effective_account, hex_len=12)
+        role_seg = self._self_profile_media_segment("role", role_id, hex_len=16)
+        if not acct_seg or not role_seg:
+            return []
+        roots: list[Path] = []
+        explicit = getattr(self.application, "self_profile_media_roots", None)
+        if explicit:
+            for item in explicit:
+                if item:
+                    try:
+                        p = Path(item).resolve(strict=False)
+                        if p not in roots:
+                            roots.append(p)
+                    except (OSError, TypeError, ValueError):
+                        pass
+        base = (
+            getattr(self.application, "data_root", None)
+            or getattr(getattr(self.application, "runtime", None), "data_root", None)
+        )
+        if base:
+            try:
+                base_path = Path(base).resolve(strict=False)
+                for sub in ("self_profile_avatars", "role_avatars", "role_media"):
+                    sub_dir = (base_path / sub).resolve(strict=False)
+                    acct_dir = (sub_dir / acct_seg).resolve(strict=False)
+                    scoped = (acct_dir / role_seg).resolve(strict=False)
+                    if (
+                        acct_dir.parent == sub_dir
+                        and scoped.parent == acct_dir
+                        and scoped != acct_dir
+                        and scoped != sub_dir
+                        and scoped not in roots
+                    ):
+                        roots.append(scoped)
+            except (OSError, TypeError, ValueError):
+                pass
+        return roots
+
+    async def _execute_self_profile(self, arguments: Mapping) -> dict:
+        """Execute an authorized ``self_profile.update`` call via SelfProfileService."""
+        try:
+            from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        except ImportError:
+            async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        from companion_v2.ports.self_profile import SelfProfileLedger, SelfProfileService
+        from .onebot_self_profile import OneBotSelfProfilePort
+
+        runtime = getattr(self.application, "runtime", None)
+        if runtime is None:
+            return {"state": "failed", "effect": "none", "code": "self_profile_unavailable", "detail": "runtime unavailable"}
+        role_id = str(getattr(getattr(getattr(self.context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
+        scope = getattr(self.context, "scope", None)
+        action = str(arguments.get("action") or "").strip()
+        is_group = getattr(scope, "kind", None) is ScopeKind.GROUP
+        default_group = str(getattr(scope, "native_scope_id", "") or "").strip() if is_group else ""
+        from companion_v2.capabilities.privacy import is_core
+        actor_subject = getattr(getattr(self.context, "actor", None), "subject", None)
+
+        def _check_self_profile_auth():
+            core_ok = actor_subject is not None and is_core(runtime, actor_subject)
+            group_ok = group_sensitive_tools_allowed(runtime, self.context) if is_group else True
+            return core_ok, group_ok
+
+        core_admin, group_allowed = await run_sqlite_work_shielded(_check_self_profile_auth)
+        if not core_admin:
+            return {
+                "state": "failed",
+                "effect": "none",
+                "status": "denied",
+                "action": action,
+                "detail": "self-profile updates require core administrator permission",
+            }
+        if is_group:
+            if not group_allowed:
+                return {
+                    "state": "failed",
+                    "effect": "none",
+                    "status": "denied",
+                    "action": action,
+                    "detail": "group sensitive tools are disabled for this group",
+                }
+            if action != "group_card":
+                return {
+                    "state": "failed",
+                    "effect": "none",
+                    "status": "denied",
+                    "action": action,
+                    "detail": "global self-profile updates (avatar/signature/nickname) are only allowed in private chat",
+                }
+            requested_group = str(arguments.get("group_id") or "").strip()
+            if requested_group and requested_group != default_group:
+                return {
+                    "state": "failed",
+                    "effect": "none",
+                    "status": "invalid",
+                    "action": action,
+                    "detail": "group_card in group chat may only target the current group",
+                }
+            effective_group_id = default_group
+        else:
+            if action == "group_card":
+                return {
+                    "state": "failed",
+                    "effect": "none",
+                    "status": "denied",
+                    "action": action,
+                    "detail": "group_card updates are only allowed inside the target group chat",
+                }
+            effective_group_id = ""
+
+        ev = getattr(self, "event", None)
+        ev_msg_self_id = str(getattr(getattr(ev, "message_obj", None), "self_id", "") or "").strip()
+        scope_account = str(getattr(scope, "account_id", "") or "").strip()
+        account_id = self._self_profile_account_id()
+        platform_meta = getattr(ev, "platform_meta", None)
+        # In cross-account linked windows, the inbound event belongs to the secondary account while
+        # scope targets the primary account. Never pass a mismatched event, platform_meta.id, or
+        # secondary platform_meta.name!
+        event_matches_scope = not (scope_account and ev_msg_self_id and scope_account != ev_msg_self_id)
+        if event_matches_scope:
+            matched_event = ev
+            platform = str(getattr(platform_meta, "name", "") or "onebot")
+            platform_id = str(
+                getattr(scope, "platform", "")
+                or getattr(platform_meta, "id", "")
+                or getattr(scope, "bot_id", "")
+                or ""
+            ).strip()
+        else:
+            matched_event = None
+            platform = ""
+            platform_id = str(
+                getattr(scope, "platform", "")
+                or getattr(scope, "bot_id", "")
+                or ""
+            ).strip()
+        astr_ctx = (
+            (self.state.get("astrbot_context") if isinstance(getattr(self, "state", None), Mapping) else None)
+            or getattr(self, "native_context", None)
+            or getattr(self.application, "context", None)
+        )
+        from companion_v2.ports.self_profile import default_avatar_http_get_probe
+        media_roots = self._self_profile_allowed_media_roots(role_id, account_id)
+        port = OneBotSelfProfilePort(
+            context=astr_ctx,
+            event=matched_event,
+            platform_id=platform_id,
+            allowed_media_roots=media_roots,
+            http_redirect_probe=default_avatar_http_get_probe,
+        )
+        service = SelfProfileService(
+            port,
+            SelfProfileLedger(runtime),
+            allowed_media_roots=media_roots,
+            http_redirect_probe=default_avatar_http_get_probe,
+        )
+        res = await service.apply_change(
+            role_id=role_id,
+            account_id=account_id,
+            action=action,
+            value=str(arguments.get("value") or ""),
+            source_kind=str(arguments.get("source_kind") or ("wardrobe" if action == "avatar" else "")),
+            group_id=effective_group_id,
+            reason=str(arguments.get("reason") or ""),
+            platform=platform,
+            at=self.application.tasks.now(),
+        )
+        return {
+            "state": "succeeded" if res.ok else "failed",
+            "effect": "committed" if res.ok else "none",
+            "status": res.status,
+            "action": res.action,
+            "new_value": res.new_value,
+            "rollback_id": res.rollback_id,
+            "cooldown_remaining_seconds": res.cooldown_remaining_seconds,
+            "detail": res.detail,
+        }
+
     def _group_poke_allowed(self) -> bool:
         """Honor frozen group capability guardrail (``allow_group_pokes_and_proactive``)."""
         if self.context.scope.kind is not ScopeKind.GROUP:
@@ -1215,10 +1494,38 @@ class CoreReplyToolSession:
             grp_external,
             grp_people_external,
             self._background_research_enabled(),
+            self._self_profile_enabled(),
             self._group_poke_allowed(),
             self._ephemeral_non_persistent_group(),
             _field(self.prepared, "native_input") is not None,
             self._semantic_manifest_token(),
+        )
+
+    def _cached_catalog_if_fresh(self, *, include_folded_capabilities: bool = False):
+        app = self.application
+        revision = capability_config_epoch_token(getattr(app, "runtime", None))
+        if revision is None:
+            return None
+        turn_token = (revision, self._semantic_manifest_token(), self._self_profile_policy_token())
+        cached_turn = self._catalog_cache.get(bool(include_folded_capabilities))
+        if cached_turn is not None and cached_turn[0] == turn_token:
+            return cached_turn[1]
+        return None
+
+    async def _catalog_async(self, *, include_folded_capabilities: bool = False):
+        catalog_fn = self.catalog
+        if getattr(catalog_fn, "__func__", None) is CoreReplyToolSession.catalog:
+            cached = self._cached_catalog_if_fresh(include_folded_capabilities=include_folded_capabilities)
+            if cached is not None:
+                return cached
+        try:
+            from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        except ImportError:
+            async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        return await run_sqlite_work_shielded(
+            catalog_fn,
+            include_folded_capabilities=include_folded_capabilities,
         )
 
     def catalog(self, *, include_folded_capabilities: bool = False):
@@ -1226,7 +1533,8 @@ class CoreReplyToolSession:
         # A private grant can change while a tool is awaiting a model response.
         revision = capability_config_epoch_token(getattr(app, "runtime", None))
         semantic_token = self._semantic_manifest_token()
-        turn_token = (revision, semantic_token) if revision is not None else None
+        self_profile_token = self._self_profile_policy_token()
+        turn_token = (revision, semantic_token, self_profile_token) if revision is not None else None
         cache_slot = bool(include_folded_capabilities)
         cached_turn = self._catalog_cache.get(cache_slot)
         if turn_token is not None and cached_turn is not None and cached_turn[0] == turn_token:
@@ -1412,13 +1720,26 @@ class CoreReplyToolSession:
             and self._group_poke_allowed()
         ):
             offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))
+        if (
+            context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
+            and poke_platform in ("", "aiocqhttp")
+            and not ephemeral_non_persistent
+            and self._self_profile_enabled()
+        ):
+            offered.append(_OfferedTool(SELF_PROFILE_SPEC, "self_profile"))
         if self.context.scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"):
             # Expose camera strictly by window/role configuration (already
             # filtered by external.catalog_for), never by current speaker, so
             # alternating admin/member turns keep an invariant tools_hash.
             # Execution-time admission strictly enforces core-admin permission.
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
-            return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
+            allow_self_profile = any(item.spec.action == SELF_PROFILE_ACTION for item in offered)
+            return group_tool_manifest(
+                offered,
+                self.group_tool_profile,
+                allow_camera=allow_camera,
+                allow_self_profile=allow_self_profile,
+            )
         if self.context.scope.kind is ScopeKind.PRIVATE:
             from .core_reply_bookshelf import bookshelf_catalog
             offered.extend(_OfferedTool(spec, "bookshelf") for spec in bookshelf_catalog(app, context))
@@ -2002,13 +2323,13 @@ class CoreReplyToolSession:
             if (self.state.get("group_participation", {}).get("mode") == "skip"
                     and action not in ANNOTATIONS and action != "group.participation.choose"):
                 raise TaskError("group_participation_skipped", "this group turn chose to keep listening")
-            offered = next((item for item in self.catalog() if item.spec.action == action), None)
+            offered = next((item for item in await self._catalog_async() if item.spec.action == action), None)
             if offered is None:
                 if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
                     offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
                 elif is_low_freq_private_capability(action) and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
                     offered = next(
-                        (item for item in self.catalog(include_folded_capabilities=True)
+                        (item for item in await self._catalog_async(include_folded_capabilities=True)
                          if item.spec.action == action),
                         None,
                     )
@@ -2027,11 +2348,15 @@ class CoreReplyToolSession:
                 if isinstance(raw_caption, str):
                     hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
             await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
+            requested_action = action
             image_call_id = native_call_id(wrapper, action, native_arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
-                action, arguments = resolve_identity_reference_call(self, action, arguments)
-                offered = next((item for item in self.catalog() if item.spec.action == action), None)
+                current_catalog = await self._catalog_async()
+                action, arguments = resolve_identity_reference_call(
+                    self, action, arguments, catalog=current_catalog,
+                )
+                offered = next((item for item in current_catalog if item.spec.action == action), None)
                 if offered is None:
                     raise TaskError("core_tool_unavailable", "the identity-reference image route is unavailable")
                 await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
@@ -2067,6 +2392,8 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "self_profile":
+                result = await self._execute_self_profile(arguments)
             elif offered.owner == "background_research":
                 from .core_reply_background_research import execute_core_background_research
                 try:
@@ -2104,7 +2431,7 @@ class CoreReplyToolSession:
                 await self.authorize(wrapper)
                 return encode(result)
             elif offered.owner == "capability_dispatch":
-                full_offered = self.catalog(include_folded_capabilities=True)
+                full_offered = await self._catalog_async(include_folded_capabilities=True)
                 allowed_actions = frozenset(
                     item.spec.action for item in full_offered
                     if is_low_freq_private_capability(item.spec.action)
@@ -2161,10 +2488,9 @@ class CoreReplyToolSession:
                         if not self.state.get("_image_scene_context"):
                             await prepare_image_scene_context(self)
                         append_image_scene_context(self, action, arguments)
-                if action == "qzone.post.publish":
-                    from .core_reply_image_delivery import observe_generated_image_publication
-                    observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
+                    if isinstance(arguments, dict):
+                        arguments.pop("explicit_scene_override", None)
                     from .core_reply_followup_guard import mark_active_turn_heavy
                     mark_active_turn_heavy(self.event, reason=action)
                     from .native_extensions.image_enrichment import image_enrichment_context
@@ -2172,6 +2498,13 @@ class CoreReplyToolSession:
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)
                 else:
                     result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                    if (
+                        action == "qzone.post.publish"
+                        and isinstance(result, Mapping)
+                        and result.get("state") in {"succeeded", "unknown"}
+                    ):
+                        from .core_reply_image_delivery import observe_generated_image_publication
+                        observe_generated_image_publication(self, arguments)
             elif offered.owner == "authoring":
                 from .core_reply_authoring import execute_core_authoring
                 result = await execute_core_authoring(self, wrapper, native_call_id(wrapper, action, arguments),
@@ -2286,7 +2619,12 @@ class CoreReplyToolSession:
                     from .core_reply_image_delivery import offer_generated_images_async
                     artifact_ids = result.get("artifact_ids", ())
                     if len(artifact_ids) == len(images):
-                        await offer_generated_images_async(self, native_tool_name(action), call_id, artifact_ids)
+                        await offer_generated_images_async(
+                            self,
+                            native_tool_name(requested_action),
+                            call_id,
+                            artifact_ids,
+                        )
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -2476,6 +2814,10 @@ class CoreReplyToolSession:
                 result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
                 return encode(result)
 
+        from .core_reply import (
+            is_ambiguous_onebot_send_error,
+            is_definite_platform_rejection,
+        )
         from .core_reply_steering import (
             claim_steering_first_bubble,
             mark_steering_side_effect_executed,
@@ -2495,19 +2837,103 @@ class CoreReplyToolSession:
         )
         if "send_attempts" in self.state:
             self.state["send_attempts"] += 1
+        notify = self.state.get("_notify_part") or self.state.get("_notify_delivery")
+        if callable(notify):
+            notify("started")
         try:
             send_result = await send_fn(outbound)
-        except BaseException:
-            if "send_unknown" in self.state:
-                self.state["send_unknown"] += 1
-            raise
+        except BaseException as error:
+            if is_definite_platform_rejection(error):
+                send_result = False
+            elif is_ambiguous_onebot_send_error(error):
+                self.state["send_ambiguous_ack"] = self.state.get("send_ambiguous_ack", 0) + 1
+                if callable(notify):
+                    try:
+                        notify("unknown", continuing=True, ambiguous=True)
+                    except TypeError:
+                        try:
+                            notify("unknown", continuing=True)
+                        except TypeError:
+                            notify("unknown")
+                record_qq = self.state.get("_record_qq_send")
+                if callable(record_qq):
+                    try:
+                        record_qq(had_record=False)
+                    except TypeError:
+                        record_qq()
+                from .core_reply_idempotency import record_turn_delivery
+                record_turn_delivery(
+                    self.event,
+                    tool=f"companion_v2_{action.replace('.', '_')}",
+                    target_session=getattr(self.event, "unified_msg_origin", ""),
+                    current_session=getattr(self.event, "unified_msg_origin", ""),
+                    modality="media_and_text" if clean_caption else "media_only",
+                    has_text=bool(clean_caption),
+                    has_mention=False,
+                    has_media=True,
+                    has_generated_image=True,
+                    finish_turn=False,
+                    confirmed=False,
+                )
+                if clean_caption:
+                    from .core_reply_native_send import _remember_sent_text
+                    _remember_sent_text(self.event, MessageChain(chain=[_AstrPlain(clean_caption)]))
+                ambiguous_summary = (
+                    "图片与配文已同气泡发送，平台返回了模糊回执（大概率已送达，请勿重画或重复发送相同配文）；"
+                    "如无必须补充的新内容，请仅输出 <pc_turn_done/> 静默结束本轮。"
+                    if clean_caption
+                    else "图片已发送，平台返回了模糊回执（大概率已送达，请勿重画或重发），请直接自然配文回应。"
+                )
+                ambiguous_payload = {
+                    **result,
+                    "delivery_status": "ambiguous_ack",
+                    "delivered": None,
+                    "delivered_image_count": 0,
+                    "delivery_mode": "auto_send",
+                    "non_fatal_ambiguous_ack": True,
+                    "status_summary": ambiguous_summary,
+                    "retry_disposition": "stop",
+                }
+                if prefs.get("inspect_generated_image", False):
+                    allowed_contents = [
+                        ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
+                        for comp, img, b64 in image_pairs
+                        if id(comp) in allowed_ids
+                    ]
+                    if allowed_contents:
+                        return CallToolResult(
+                            content=[TextContent(type="text", text=encode(ambiguous_payload)), *allowed_contents]
+                        )
+                return encode(ambiguous_payload)
+            else:
+                self.state["send_unknown"] = self.state.get("send_unknown", 0) + 1
+                if callable(notify):
+                    notify("unknown")
+                if not isinstance(error, Exception):
+                    raise
+                return encode({
+                    **result,
+                    "delivery_status": "unknown",
+                    "delivered": None,
+                    "delivered_image_count": 0,
+                    "delivery_mode": "auto_send",
+                    "status_summary": "图片已生成，平台发送结果待核对。不要重复生图或投递。",
+                    "retry_disposition": "stop",
+                })
         if send_result is False:
             if "send_failed" in self.state:
                 self.state["send_failed"] += 1
+            if callable(notify):
+                notify("failed")
             failed_artifacts = [aid for aid in (result.get("artifact_ids") or ()) if aid]
             if failed_artifacts:
                 self.state.setdefault("_auto_send_failed_artifacts", set()).update(failed_artifacts)
             return None
+        if callable(notify):
+            try:
+                notify("returned", result=send_result, part=outbound)
+            except TypeError:
+                notify("returned", part=outbound)
         record_qq = self.state.get("_record_qq_send")
         if callable(record_qq):
             record_qq(had_record=False)
@@ -2522,6 +2948,7 @@ class CoreReplyToolSession:
             has_text=bool(clean_caption),
             has_mention=False,
             has_media=True,
+            has_generated_image=True,
             finish_turn=False,
             confirmed=True,
         )
@@ -2704,6 +3131,7 @@ class PrefetchedCoreReplyTools:
     image_reference_material: Any = _UNSET
     reaction_inputs: Any = _UNSET
     group_pre_gate: Any = _UNSET
+    unfolded_offered: tuple[Any, ...] | None = None
 
 
 def inject_core_reply_tools(event, req, *, application, provision_image_access: bool = True,
@@ -2724,6 +3152,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     else:
         state["_turn_notes"] = {}
     from .core_reply_image_prompt import apply_image_scene_context, core_image_tools, inject_core_image_prompt
+    precomputed_unfolded = None
     if isinstance(prefetched, PrefetchedCoreReplyTools):
         session = prefetched.session
         state["_tool_session"] = session
@@ -2736,6 +3165,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         precomputed_image_reference_material = prefetched.image_reference_material
         precomputed_reaction_inputs = prefetched.reaction_inputs
         precomputed_group_pre_gate = prefetched.group_pre_gate
+        precomputed_unfolded = prefetched.unfolded_offered
     else:
         session = state.get("_tool_session")
         if (not isinstance(session, CoreReplyToolSession) or session.application is not application
@@ -2858,7 +3288,11 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         if any(item.spec.action == "qzone.post.publish" for item in offered):
             live_families.add("qzone")
         if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered):
-            unfolded = session.catalog(include_folded_capabilities=True)
+            unfolded = (
+                precomputed_unfolded
+                if precomputed_unfolded is not None
+                else session.catalog(include_folded_capabilities=True)
+            )
             if any(item.owner == "authoring" for item in unfolded):
                 live_families.add("authoring")
             if any(item.owner == "diagnostics" for item in unfolded):
@@ -2889,8 +3323,34 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
         if "qzone" in prompt_families:
-            from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
-            if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
+            from companion_v2.qzone.topic_prompt import (
+                CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE,
+                DEFERRED_CONVERSATION_GUIDANCE as QZONE_DEFERRED_GUIDANCE,
+            )
+            _mounted_for_qzone = getattr(getattr(req, "func_tool", None), "tools", ())
+            _deferred_mode = (
+                _field(session.prepared, "tool_schema_mode", None) == "deferred_tool_search"
+                or getattr(req, "tool_schema_mode", None) == "deferred_tool_search"
+                or any(getattr(tool, "name", "") == "astrbot_tool_search" for tool in _mounted_for_qzone)
+            )
+            if not _deferred_mode:
+                _ctx_cfg_fn = getattr(getattr(session, "native_context", None), "get_config", None)
+                if callable(_ctx_cfg_fn):
+                    try:
+                        _umo = getattr(event, "unified_msg_origin", None)
+                        _host_cfg = _ctx_cfg_fn(_umo) if _umo else _ctx_cfg_fn()
+                        _ps = _host_cfg.get("provider_settings") if isinstance(_host_cfg, Mapping) else None
+                        if isinstance(_ps, Mapping) and _ps.get("tool_schema_mode") == "deferred_tool_search":
+                            _deferred_mode = True
+                    except Exception:
+                        pass
+            if _deferred_mode:
+                if (
+                    QZONE_DEFERRED_GUIDANCE not in req.system_prompt
+                    and QZONE_CONVERSATION_GUIDANCE not in req.system_prompt
+                ):
+                    req.system_prompt += "\n\n" + QZONE_DEFERRED_GUIDANCE
+            elif QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
                 req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))
@@ -2970,7 +3430,18 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         group_pre_gate = _UNSET
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
             group_pre_gate = session._group_pre_gate_configured()
-        return session, offered, image_values, image_ref_material, reaction_inputs, group_pre_gate
+        unfolded_offered = (
+            tuple(session.catalog(include_folded_capabilities=True))
+            if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered)
+            else None
+        )
+        return session, offered, image_values, image_ref_material, reaction_inputs, group_pre_gate, unfolded_offered
+
+    try:
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+    except ImportError:
+        async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+            return await asyncio.to_thread(fn, *args, **kwargs)
 
     (
         session,
@@ -2979,7 +3450,8 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         image_ref_material,
         reaction_inputs,
         group_pre_gate,
-    ) = await asyncio.to_thread(_provision_and_build_catalog)
+        unfolded_offered,
+    ) = await run_sqlite_work_shielded(_provision_and_build_catalog)
     image_scene_context = None
     if any(item.spec.action in IMAGE_ACTIONS for item in offered):
         from .core_reply_image_prompt import image_scene_context_requested, prefetch_image_scene_context
@@ -2993,6 +3465,7 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         image_reference_material=image_ref_material,
         reaction_inputs=reaction_inputs,
         group_pre_gate=group_pre_gate,
+        unfolded_offered=unfolded_offered,
     )
 
 

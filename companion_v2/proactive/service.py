@@ -13,6 +13,7 @@ from difflib import SequenceMatcher
 import inspect
 import json
 import logging
+import math
 import re
 from zoneinfo import ZoneInfo
 
@@ -67,9 +68,17 @@ from companion_v2.conversation.native_turns import private_window_input_after
 
 from .configuration import GROUP, PURPOSES
 from .afterglow import (
+    ACTIVE_AFTERGLOW_SIGNALS,
+    AfterglowStateStore,
+    ForegroundTurnSignals,
     PROACTIVE_SHARED_TASK_PROMPT,
+    STAGE1_DELAY_MIN_MINUTES,
+    STAGE2_DELAY_MIN_MINUTES,
+    afterglow_stage_of,
     analyze_persona_proactive_profile,
+    classify_foreground_turn_signals,
     is_unanswered_afterglow,
+    reset_boundary_at,
     should_decoupled_pre_poke,
 )
 from .cache_sharing import (
@@ -135,6 +144,29 @@ PLAN_PROVIDER_TIMEOUT_SECONDS = PLAN_BUDGET_SECONDS - PLAN_MARGIN_SECONDS
 INFLIGHT_PROACTIVE_KINDS = (PLAN_KIND, CONTACT_KIND, JUDGE_KIND)
 
 
+def _admitted_contact_deadline(
+    opportunity_expires_at: datetime,
+    *,
+    at: datetime,
+    two_stage: bool = False,
+) -> datetime:
+    """Guarantee an already-admitted proactive task a viable execution window.
+
+    ``opportunity.expires_at`` bounds when an opportunity may be admitted. Once
+    admitted near the tail of that window (e.g. ~50s before expiry), extending
+    the task execution deadline to at least the configured stage budget keeps
+    pre-compose checks and large-context primary calls from being starved while
+    preserving the 7-day upper cap.
+    """
+    min_budget_seconds = (
+        PLAN_BUDGET_SECONDS + CONTACT_BUDGET_SECONDS
+        if two_stage
+        else CONTACT_BUDGET_SECONDS
+    )
+    floored = max(opportunity_expires_at, at + timedelta(seconds=min_budget_seconds))
+    return min(floored, at + timedelta(days=7))
+
+
 def is_cooldown_exempt_origin(origin):
     """True only for time-critical reminders/alerts or explicit burst continuations."""
     if not isinstance(origin, dict):
@@ -143,7 +175,7 @@ def is_cooldown_exempt_origin(origin):
         return True
     if "official_alert_event" in origin or "official_alert_pending" in origin:
         return True
-    if "burst_event" in origin:
+    if "burst_event" in origin or "micro_continuation_event" in origin:
         return True
     calendar_marker = origin.get("calendar_event")
     if isinstance(calendar_marker, dict) and calendar_marker.get("purpose", "reminder") == "reminder":
@@ -155,6 +187,13 @@ def cross_trigger_cooldown(preferences, origin=None):
     """Mutual cooldown window between non-urgent proactive triggers."""
     base = timedelta(seconds=proactive_rhythm.base_interval_seconds(preferences))
     if isinstance(origin, dict):
+        stage = afterglow_stage_of(origin)
+        if stage == 1:
+            return min(base, timedelta(minutes=STAGE1_DELAY_MIN_MINUTES))
+        if stage == 2:
+            return min(base, timedelta(minutes=STAGE2_DELAY_MIN_MINUTES))
+        if isinstance(origin.get("followup_event"), dict):
+            return min(base, timedelta(minutes=proactive_rhythm.followup_after_minutes(preferences)))
         morning = origin.get("morning_event")
         if isinstance(morning, dict) and morning.get("action") == "wake_nudge":
             nudge_minutes = max(1, int(preferences.values.get("morning_nudge_delay_minutes", 25)))
@@ -867,6 +906,372 @@ class ProactiveContacts:
             context, role_instruction=role_instruction,
         )
         return prefix
+    def resolve_proactive_persona_profile(
+        self,
+        context,
+        role_instruction: str | None = None,
+        *,
+        soul_card=None,
+        allow_write: bool = True,
+    ):
+        """Resolve ``PersonaProactiveProfile`` across ``SoulCardCache`` and ``PersonaSoulProfileStore``.
+
+        Fixes the bug where an empty ``SoulCardCache`` caused expressive/tsundere
+        personas to silently degrade to ``warm`` (``prefers_pre_poke=False``).
+        """
+        resolved_card = soul_card
+        role_id = ""
+        if context is not None:
+            role_ref = getattr(getattr(context, "role_binding", None), "role", None)
+            role_id = str(getattr(role_ref, "subject_id", "") or "")
+        if resolved_card is None and role_instruction and self.runtime is not None:
+            from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
+            resolved_card = SoulCardCache(self.runtime).get(
+                persona_fingerprint(role_instruction),
+                owner_key=role_id,
+            )
+        if resolved_card is not None:
+            return analyze_persona_proactive_profile(role_instruction, soul_card=resolved_card), resolved_card
+        stored_profile = None
+        if self.soul_profiles is not None and context is not None:
+            import sqlite3
+            from companion_v2.storage.runtime import StorageOpenError
+
+            try:
+                owner_key = soul_owner_key(context=context)
+                stored_profile = self.soul_profiles.get(owner_key)
+                if allow_write and stored_profile is None and role_instruction and str(role_instruction).strip():
+                    stored_profile = self.soul_profiles.resolve(
+                        owner_key, role_instruction, role_id=role_id,
+                        observed_at=self.tasks.now() if self.tasks is not None else None,
+                    )
+            except (StorageOpenError, sqlite3.Error):
+                raise
+            except (AttributeError, TypeError, ValueError, KeyError):
+                stored_profile = None
+        return analyze_persona_proactive_profile(
+            role_instruction, soul_card=None, soul_profile=stored_profile,
+        ), None
+
+    async def _call_routed_soul_card_llm(
+        self,
+        context,
+        system_prompt: str,
+        user_payload: str,
+        *,
+        at: datetime | None = None,
+        timeout_seconds: float = LLM_ASSIST_TIMEOUT_SECONDS,
+    ) -> str:
+        """Governed Task Model Router caller for one-shot SoulCompiledCard compilation."""
+        if context is None or self.gateway is None or self.gateway.router is None:
+            return ""
+        router = self.gateway.router
+        selected_kind = next(
+            (kind for kind in (JUDGE_KIND, PLAN_KIND, CONTACT_KIND) if kind in router.profiles),
+            None,
+        )
+        if selected_kind is None:
+            return ""
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
+            adapt_aux_llm_timeout,
+            build_live_aux_fence,
+            prefer_fast_non_thinking_providers,
+            resolve_aux_reasoning_policy,
+            resolve_aux_thinking_output_cap,
+        )
+        from companion_v2.role_work.soul_compiled_card import SOUL_CARD_SCHEMA
+
+        now_at = at if at is not None else (self.tasks.now() if self.tasks is not None else datetime.now(timezone.utc))
+        compile_request = PromptRequest(
+            BackgroundPromptTrigger(
+                "soul-card-" + digest([context.key, user_payload[:160]]),
+                context.actor.principal,
+                context.scope,
+                now_at,
+            ),
+            system_prompt,
+            SealedForegroundContext(
+                (PromptMaterial(GROUP, "soul_card_input", user_payload),),
+                (),
+                (),
+            ),
+            "只输出符合 schema 的紧凑 JSON 对象，不添加 Markdown 围栏或解释。",
+            context.role_binding,
+            output_format="proactive_contact",
+            response_schema_json=json.dumps(SOUL_CARD_SCHEMA),
+        )
+        def _resolve_route_sync():
+            pid, m_override, provs = router.selected_route(
+                context, selected_kind, compile_request, at=now_at,
+            )
+            eff_policy = resolve_aux_reasoning_policy(
+                router, context, selected_kind, selected_provider_id=pid, at=now_at,
+            )
+            think_cap = resolve_aux_thinking_output_cap(router, context, selected_kind)
+            return pid, m_override, provs, eff_policy, think_cap
+
+        try:
+            provider_id, model_override, providers, effective_reasoning_policy, thinking_output_cap = (
+                await asyncio.to_thread(_resolve_route_sync)
+            )
+        except Exception as err:
+            logger.debug("[CompanionV2] SoulCard 编译路由不可用 kind=%s error_type=%s",
+                         selected_kind, type(err).__name__)
+            return ""
+        task_prompt = "按 JSON schema 输出角色编译卡，仅输出 JSON 对象。"
+        config_token = digest([selected_kind, provider_id, "soul_card", task_prompt])
+        live_fence = build_live_aux_fence(runtime=self.runtime, tasks=self.tasks)
+        ordered = prefer_fast_non_thinking_providers(
+            providers, primary_model=model_override, reasoning_policy=effective_reasoning_policy,
+        )
+        for provider, cand_model in ordered:
+            target_model = cand_model or getattr(provider, "model", "")
+            budget = adapt_aux_llm_output_tokens(
+                320, provider, model_name=target_model,
+                reasoning_policy=effective_reasoning_policy,
+                thinking_output_cap=thinking_output_cap,
+            )
+            effective_override = cand_model if cand_model != getattr(provider, "model", "") else ""
+            envelope = ModelEnvelope(
+                compile_request, task_prompt, budget, config_token,
+                model_override=effective_override,
+                provider_capabilities=getattr(provider, "capabilities", ()),
+                before_dispatch=live_fence,
+                reasoning_policy=effective_reasoning_policy,
+            )
+            effective_timeout = adapt_aux_llm_timeout(
+                timeout_seconds, provider, model_name=target_model, thinking_floor=25.0,
+            )
+            try:
+                response = await asyncio.wait_for(provider.generate(envelope), timeout=effective_timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                logger.debug("[CompanionV2] SoulCard 编译模型调用失败 kind=%s error_type=%s",
+                             selected_kind, type(err).__name__)
+                continue
+            if getattr(response, "status", None) == "generated" and getattr(response, "draft", None) is not None:
+                text = getattr(response.draft, "text", "")
+                if isinstance(text, str) and text.strip():
+                    return text.strip()
+        return ""
+
+    _SOUL_CARD_RETRY = timedelta(minutes=30)
+
+    async def ensure_soul_card_compiled(self, context, role_instruction: str | None = None):
+        """One-shot SHA-256 cached SoulCompiledCard compilation on cache miss (0ms on hit).
+
+        Every SQLite read and write stays off the event loop. Only a real, schema-valid
+        card is persisted; a failed routed compile backs off for ``_SOUL_CARD_RETRY``
+        instead of locking the persona out for the whole process lifetime.
+        """
+        cleaned_role = str(role_instruction or "").strip()
+        if not cleaned_role or self.runtime is None:
+            return None
+        from companion_v2.role_work.soul_compiled_card import (
+            SOUL_CARD_COMPILE_PROMPT,
+            SoulCardCache,
+            coerce_soul_compiled_card,
+            persona_fingerprint,
+        )
+        role_ref = getattr(getattr(context, "role_binding", None), "role", None) if context is not None else None
+        owner_key = str(getattr(role_ref, "subject_id", "") or "")
+        cache = SoulCardCache(self.runtime)
+        digest_hex = persona_fingerprint(cleaned_role)
+        cached = await asyncio.to_thread(cache.get, digest_hex, owner_key=owner_key)
+        if cached is not None:
+            return cached
+        llm_caller = getattr(self, "soul_card_llm_caller", None)
+        retry_after = None
+        attempt_key = (owner_key, digest_hex)
+        if not callable(llm_caller):
+            # Production default: the governed Task Model Router (judge / plan / compose)
+            # for real persona prompts (>= 24 chars), with a bounded retry backoff.
+            if (
+                context is None
+                or len(cleaned_role) < 24
+                or self.gateway is None
+                or self.gateway.router is None
+            ):
+                return None
+            retry_after = getattr(self, "_soul_card_retry_after", None)
+            if retry_after is None:
+                retry_after = self._soul_card_retry_after = OrderedDict()
+            now_at = self.tasks.now() if self.tasks is not None else datetime.now(timezone.utc)
+            blocked_until = retry_after.get(attempt_key)
+            if blocked_until is not None and now_at < blocked_until:
+                return None
+            retry_after[attempt_key] = now_at + self._SOUL_CARD_RETRY
+            retry_after.move_to_end(attempt_key)
+            while len(retry_after) > 256:
+                retry_after.popitem(last=False)
+
+            async def _default_caller(sys_prompt: str, usr_payload: str) -> str:
+                return await self._call_routed_soul_card_llm(context, sys_prompt, usr_payload)
+
+            llm_caller = _default_caller
+        payload = json.dumps({"persona": cleaned_role[:4000], "role_profile": {}}, ensure_ascii=False)
+        try:
+            raw = await llm_caller(SOUL_CARD_COMPILE_PROMPT, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            logger.debug("SoulCardCache auto-compile skipped: %s", type(err).__name__)
+            return None
+        card = coerce_soul_compiled_card(raw, persona_sha256=digest_hex)
+        if card is None:
+            return None
+        if retry_after is not None:
+            retry_after.pop(attempt_key, None)
+
+        def _persist_card_sync():
+            cache.put(card, owner_key=owner_key)
+            if self.soul_profiles is None or context is None:
+                return
+            profile_owner = soul_owner_key(context=context)
+            existing = self.soul_profiles.get(profile_owner)
+            if existing is None or not getattr(existing, "manual_override_lock", False):
+                self.soul_profiles.resolve(
+                    profile_owner,
+                    cleaned_role,
+                    role_id=owner_key,
+                    observed_at=self.tasks.now() if self.tasks is not None else None,
+                )
+
+        try:
+            await asyncio.to_thread(_persist_card_sync)
+        except Exception as err:
+            logger.warning("SoulProfile sync after SoulCard compile failed: %s: %s", type(err).__name__, err)
+        return card
+
+    _TURN_CLASSIFY_MAX_ATTEMPTS = 3
+    _TURN_CLASSIFY_RETRY = timedelta(minutes=2)
+
+    async def observe_foreground_turn(
+        self,
+        context,
+        *,
+        turn_id: str,
+        user_text: str,
+        assistant_text: str,
+        completed_at: datetime,
+        event_key: str = "",
+    ) -> ForegroundTurnSignals:
+        """Classify a completed private turn once via JEV/DecisionProvider without static wordlists.
+
+        Synchronizes both ``AfterglowStateStore`` (Stage-1 12-20m light knock) and
+        ``RelationshipSignalStore`` (grounded ``play`` / ``repair`` anchors) so both
+        pipelines stay live in production without any static keyword tables. Only a
+        real classification is cached or allowed to replace earlier signals; a
+        disabled/failed classifier retries with backoff and gives up after a few
+        attempts without erasing what other paths recorded.
+        """
+        if context is None or self.runtime is None or not turn_id:
+            return ForegroundTurnSignals()
+        store = AfterglowStateStore(self.runtime)
+        previous = await asyncio.to_thread(store.last_classified_turn, context.key)
+        if previous is not None and previous[0] == turn_id:
+            return ForegroundTurnSignals(afterglow=previous[1], classified=True)
+        now_at = self.tasks.now() if self.tasks is not None else datetime.now(timezone.utc)
+        failures = getattr(self, "_turn_classify_failures", None)
+        if failures is None:
+            failures = self._turn_classify_failures = OrderedDict()
+        attempt_key = (context.key, turn_id)
+        failed = failures.get(attempt_key)
+        if failed is not None and now_at < failed[1]:
+            return ForegroundTurnSignals()
+
+        laya_service = await asyncio.to_thread(self._resolve_cadence_laya_service, context)
+        decision_provider = self._resolve_cadence_decision_provider()
+        if laya_service is None and decision_provider is None:
+            return ForegroundTurnSignals()
+
+        signals = await classify_foreground_turn_signals(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            laya_service=laya_service,
+            decision_provider=decision_provider,
+        )
+        if not signals.classified:
+            attempts = (failed[0] if failed is not None else 0) + 1
+            if attempts < self._TURN_CLASSIFY_MAX_ATTEMPTS:
+                failures[attempt_key] = (attempts, now_at + self._TURN_CLASSIFY_RETRY * (2 ** (attempts - 1)))
+                while len(failures) > 256:
+                    failures.popitem(last=False)
+            else:
+                failures.pop(attempt_key, None)
+                await asyncio.to_thread(store.mark_turn_classified, context.key, turn_id, "none")
+            return signals
+        failures.pop(attempt_key, None)
+
+        def _persist_signals_sync():
+            from .relationship_events import RelationshipSignalStore
+
+            completed_utc = normalize_utc(completed_at, field="afterglow completed time")
+            reset_at = reset_boundary_at(self.runtime, getattr(context, "scope", None))
+            if reset_at is not None:
+                reset_dt = self._parse_utc_iso(reset_at)
+                if reset_dt is not None and reset_dt >= completed_utc:
+                    return
+
+            store.mark_turn_classified(context.key, turn_id, signals.afterglow)
+            existing = store.get(context.key)
+            existing_anchor = self._parse_utc_iso(existing.anchor_at) if existing is not None else None
+            if existing_anchor is None or existing_anchor <= completed_utc:
+                if signals.afterglow in ACTIVE_AFTERGLOW_SIGNALS:
+                    store.record_foreground_signal(
+                        context.key,
+                        anchor_id=turn_id,
+                        anchor_at=completed_utc,
+                        signal=signals.afterglow,
+                        anchor_excerpt=assistant_text[:120],
+                    )
+                elif existing is not None and existing.is_superseded_by(completed_utc):
+                    store.clear(context.key)
+
+            rel_store = RelationshipSignalStore(self.runtime)
+            latest_rel = rel_store.latest_recorded_at(context.key)
+            latest_rel_utc = (
+                normalize_utc(latest_rel, field="relationship signal time")
+                if latest_rel is not None
+                else None
+            )
+            if signals.relationship_signals:
+                if latest_rel_utc is None or latest_rel_utc <= completed_utc:
+                    rel_store.record(
+                        context.key,
+                        signals=signals.relationship_signals,
+                        event_key=event_key,
+                        source="jev",
+                        at=completed_utc,
+                    )
+            elif latest_rel_utc is not None and latest_rel_utc < completed_utc:
+                rel_store.clear(context.key)
+
+        await asyncio.to_thread(_persist_signals_sync)
+        return signals
+
+    def record_foreground_afterglow(
+        self,
+        context,
+        *,
+        anchor_id: str,
+        anchor_at,
+        signal: str,
+        anchor_excerpt: str = "",
+    ):
+        """Pure-domain entry point to record a foreground JEV/piggyback emotional afterglow."""
+        if context is None or self.runtime is None:
+            return None
+        return AfterglowStateStore(self.runtime).record_foreground_signal(
+            context.key,
+            anchor_id=anchor_id,
+            anchor_at=anchor_at,
+            signal=signal,
+            anchor_excerpt=anchor_excerpt,
+        )
+
     def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
         """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
         at = self.tasks.now() if self.tasks is not None else None
@@ -1519,10 +1924,21 @@ class ProactiveContacts:
             WHERE origin_key = ? AND created_at >= ? AND json_extract(record_json, '$.poke') IS NOT NULL""",
             (context.key, stamp(start)))[0]
 
-    def _voice_available(self, context, preferences, at):
+    def _voice_available(self, context, preferences, at, *, always_voice: bool = False, voice_policy=None):
         if not preferences.values["voice_action_enabled"]:
             return False
         minutes = preferences.values["voice_action_cooldown_minutes"]
+        if always_voice:
+            # Always-voice roles (e.g. every-turn Japanese TTS with cooldown_seconds=0)
+            # align proactive voice cooldown downward to the role's reply voice policy so
+            # the 60m default proactive cooldown never starves their signature voice.
+            if voice_policy is not None and callable(getattr(voice_policy, "cooldown", None)):
+                scope_kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", "private")
+                policy_seconds = max(0, int(voice_policy.cooldown(scope_kind)))
+                policy_minutes = math.ceil(policy_seconds / 60.0) if policy_seconds > 0 else 0
+                minutes = min(minutes, policy_minutes)
+            else:
+                minutes = 0
         last = self._last_plan_at(context, "voice", since=at - timedelta(minutes=minutes)) if minutes > 0 else None
         return last is None or at >= last + timedelta(minutes=minutes)
 
@@ -1542,13 +1958,15 @@ class ProactiveContacts:
         *,
         administrator_test: bool = False,
         is_official_alert: bool = False,
+        always_voice: bool = False,
     ) -> bool:
         """Return True when proactive voice synthesis is allowed for this purpose."""
         if is_official_alert:
             return False
         if administrator_test:
             return True
-        return str(purpose or "").strip().lower() not in _NON_VOICE_PROACTIVE_PURPOSES
+        clean = str(purpose or "").strip().lower()
+        return clean not in _NON_VOICE_PROACTIVE_PURPOSES
 
     def _expression_plans(
         self,
@@ -1578,12 +1996,12 @@ class ProactiveContacts:
         voice = poke = None
         instructions = voice_instructions.strip()[:500] if isinstance(voice_instructions, str) else ""
         voice_worthy = decision.get("voice_worthy")
-        non_voice_purpose = bool(is_official_alert or purpose in _NON_VOICE_PROACTIVE_PURPOSES)
         always_flag = (
             bool(always_voice)
             if always_voice is not None
             else getattr(policy, "trigger_mode", None) == "always"
         )
+        non_voice_purpose = bool(is_official_alert or purpose in _NON_VOICE_PROACTIVE_PURPOSES)
         always_enforced = (
             always_flag
             and not non_voice_purpose
@@ -1604,6 +2022,7 @@ class ProactiveContacts:
                 purpose,
                 administrator_test=administrator_test,
                 is_official_alert=is_official_alert,
+                always_voice=always_flag,
             )
             if enforce_purpose_voice_guard
             else not is_official_alert
@@ -1611,7 +2030,10 @@ class ProactiveContacts:
         if (
             wants_voice
             and purpose_voice_ok
-            and self._voice_available(context, preferences, at)
+            and self._voice_available(
+                context, preferences, at,
+                always_voice=always_flag, voice_policy=policy,
+            )
         ):
             policy = policy or VoiceReplyPolicy(position="after_text")
             # Foreign speech must be authored in the same model call. Never
@@ -1664,7 +2086,7 @@ class ProactiveContacts:
         return result.failure.code in REVOCABLE_ABSENCE_CODES
 
     def _policy(self, context, purpose, at, *, token=None, contact_id="", administrator_test=False,
-                explicit_reminder=False):
+                explicit_reminder=False, burst_round_id=""):
         preferences = require(self.preferences.read(context, observed_at=at))
         if not explicit_reminder:
             preferences.require_contact(purpose, ignore_time_restrictions=administrator_test,
@@ -1672,12 +2094,23 @@ class ProactiveContacts:
         if token is not None and preferences.snapshot.resolution_token != token:
             raise TaskError("contact_preferences_changed", "prepared contact belongs to earlier preferences")
         if not administrator_test and not explicit_reminder:
+            # A burst continuation belongs to an already counted round, so the final
+            # round of the day can still finish its 2-3 bubbles.
             _coord, linked_group, group_contexts = self._linked_group_contexts(context)
             if linked_group is not None:
-                self.budget.group_contacts(group_contexts, preferences, at, exclude_contact_id=contact_id)
+                self.budget.group_contacts(group_contexts, preferences, at, exclude_contact_id=contact_id,
+                                           exclude_round_id=burst_round_id)
             else:
-                self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id)
+                self.budget.contacts(context, preferences, at, exclude_contact_id=contact_id,
+                                     exclude_round_id=burst_round_id)
         return preferences
+
+    def _burst_round_id(self, job) -> str:
+        """The counted round root of a burst continuation job (``""`` for any other contact)."""
+        origin = getattr(job, "automatic_origin", None)
+        burst = origin.get("burst_event") if isinstance(origin, Mapping) else None
+        parent = burst.get("origin_contact_id") if isinstance(burst, Mapping) else None
+        return self._resolve_burst_round_origin_id(parent) if isinstance(parent, str) and parent else ""
 
     @staticmethod
     def task_id(context, opportunity, *, administrator_test=False):
@@ -1822,7 +2255,8 @@ class ProactiveContacts:
         Persona-adaptive ``unanswered_afterglow`` follow-ups are explicitly
         exempt so soft callbacks to an unanswered message are never dropped.
         """
-        if is_unanswered_afterglow(getattr(job, "automatic_origin", None)):
+        origin = getattr(job, "automatic_origin", None)
+        if is_unanswered_afterglow(origin) or (isinstance(origin, dict) and "micro_continuation_event" in origin):
             return False
         if not segments or not cls._awaiting_user_reply(job.last_reply, job.interaction):
             return False
@@ -1932,10 +2366,10 @@ class ProactiveContacts:
         delivery_sql = """SELECT c.contact_id FROM proactive_contacts c
             JOIN background_deliveries d
               ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            WHERE c.origin_key = ? AND d.owner = ?
+            WHERE d.origin_key = ? AND c.origin_key = ? AND d.owner = ?
               AND d.state IN ('pending', 'dispatched', 'accepted', 'unknown')
               AND json_extract(d.request_json, '$.deadline_at') > ?"""
-        delivery_params = [context.key, GROUP, stamp(at)]
+        delivery_params = [context.key, context.key, GROUP, stamp(at)]
         if exclude_contact_id:
             delivery_sql += " AND c.contact_id != ?"
             delivery_params.append(exclude_contact_id)
@@ -1948,6 +2382,31 @@ class ProactiveContacts:
             return "delivery_in_flight"
         return None
 
+    def _window_reset_watermark(self, context) -> tuple[int, str]:
+        """Return ``(background_sequence, reset_at_iso)`` for one window context."""
+        scope = getattr(context, "scope", None)
+        if self.runtime is None or scope is None:
+            return 0, ""
+        from companion_v2.conversation.reset import boundary
+        from companion_v2.storage.runtime import StorageOpenError
+
+        try:
+            saved = boundary(self.runtime, scope)
+        except (StorageOpenError, TaskError):
+            raise
+        except (AttributeError, TypeError, ValueError):
+            return 0, ""
+        if not isinstance(saved, Mapping):
+            return 0, ""
+        return int(saved.get("background_sequence") or 0), str(saved.get("reset_at") or "")
+
+    @staticmethod
+    def _reset_floor_predicate(cutoff_iso: str, reset_at: str) -> tuple[str, str]:
+        """Return ``('>', reset_at)`` when ``/reset`` supersedes ``cutoff_iso``, else ``('>=', cutoff_iso)``."""
+        if reset_at and reset_at >= cutoff_iso:
+            return ">", reset_at
+        return ">=", cutoff_iso
+
     def recent_contact_cooldown_blocking(
         self,
         context,
@@ -1955,14 +2414,21 @@ class ProactiveContacts:
         cooldown,
         *,
         include_skips=False,
+        skip_cooldown=None,
         exclude_task_id=None,
         exclude_contact_id=None,
     ):
-        """True when a recent proactive task or confirmed delivery sits inside ``cooldown``."""
+        """True when a recent proactive task or confirmed delivery sits inside ``cooldown``.
+
+        A new user reply strictly after that proactive delivery (or skip) immediately
+        clears its stale proactive cooldown so post-reply timing is governed purely by
+        the normal post-conversation idle gate. Pre-``/reset`` rows are always ignored.
+        """
         if cooldown <= timedelta(0):
             return False
         cutoff = stamp(at - cooldown)
         now_stamp = stamp(at)
+        reset_seq, reset_at = self._window_reset_watermark(context)
         excluded_tasks = set()
         if exclude_task_id:
             excluded_tasks.add(exclude_task_id)
@@ -1972,14 +2438,17 @@ class ProactiveContacts:
                 excluded_tasks.add(exclude_task_id + "-plan")
         excluded_tasks = tuple(sorted(excluded_tasks))
 
-        # Cache timestamps so advancing the clock does not invalidate the lookup.
-        delivered_sql = """SELECT d.delivered_at AS at FROM proactive_contacts c
-            JOIN background_deliveries d
-              ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-            WHERE c.origin_key = ? AND d.owner = ?
+        # Cache timestamps keyed by reset watermark so advancing the clock does not
+        # invalidate the lookup while any /reset immediately switches keys.
+        delivered_sql = """SELECT d.delivered_at AS at FROM background_deliveries d
+            JOIN proactive_contacts c
+              ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+            WHERE d.origin_key = ? AND c.origin_key = ? AND d.owner = ?
               AND d.state = 'delivered'
+              AND d.rowid > ?
+              AND d.delivered_at > ?
               AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0"""
-        delivered_params = [context.key, GROUP]
+        delivered_params = [context.key, context.key, GROUP, reset_seq, reset_at]
         if exclude_contact_id:
             delivered_sql += " AND c.contact_id != ?"
             delivered_params.append(exclude_contact_id)
@@ -1989,35 +2458,49 @@ class ProactiveContacts:
             delivered_params.extend(excluded_tasks)
         latest_delivery = cached_read(
             self.runtime,
-            ("proactive.cooldown_delivery", context.key, exclude_contact_id, excluded_tasks),
+            ("proactive.cooldown_delivery", context.key, reset_seq, reset_at, exclude_contact_id, excluded_tasks),
             frozenset({"proactive_contacts", "background_deliveries"}),
             lambda: self.runtime.read_one(delivered_sql + " ORDER BY d.delivered_at DESC LIMIT 1",
                                           tuple(delivered_params)),
         )
         delivery_at = latest_delivery["at"] if latest_delivery is not None else None
-        if delivery_at is not None and delivery_at > cutoff:
+        matched_delivery_at = None
+        effective_delivery_cutoff = max(cutoff, reset_at) if reset_at else cutoff
+        if delivery_at is not None and delivery_at > effective_delivery_cutoff:
             if delivery_at <= now_stamp:
-                return True
-            # A future delivery can coexist with an earlier, eligible one.
-            if self.runtime.read_one(delivered_sql + " AND d.delivered_at > ? AND d.delivered_at <= ? LIMIT 1",
-                                     (*delivered_params, cutoff, now_stamp)) is not None:
-                return True
+                matched_delivery_at = delivery_at
+            else:
+                # A future delivery can coexist with an earlier, eligible one.
+                earlier = self.runtime.read_one(
+                    delivered_sql + " AND d.delivered_at > ? AND d.delivered_at <= ? ORDER BY d.delivered_at DESC LIMIT 1",
+                    (*delivered_params, effective_delivery_cutoff, now_stamp),
+                )
+                if earlier is not None:
+                    matched_delivery_at = earlier["at"]
+        if matched_delivery_at is not None and not self._has_group_user_input_after(
+            context, matched_delivery_at, at=at,
+        ):
+            return True
 
-        # 2. Only when ``include_skips=True`` (ordinary slot base-interval pacing after
-        # a clean model ``skip``), also pace cleanly succeeded skipped drafts.
-        # Crashed, failed, cancelled, expired, or undelivered proactive tasks NEVER
-        # occupy cross-trigger or cross-plugin cooldown: only confirmed deliveries
-        # (checked above) trigger ``contact_recent_cooldown``.
+        # 2. Only when ``include_skips=True`` (ordinary slot pacing after a clean
+        # model ``skip``), pace cleanly succeeded non-transient skipped drafts using
+        # ``skip_cooldown`` (capped to avoid locking out an entire 24-60m interval).
         if not include_skips:
             return False
+        effective_skip_cooldown = min(cooldown, skip_cooldown) if skip_cooldown is not None else cooldown
+        if effective_skip_cooldown <= timedelta(0):
+            return False
+        skip_cutoff = max(stamp(at - effective_skip_cooldown), reset_at) if reset_at else stamp(at - effective_skip_cooldown)
         diag_like = f"{DIAGNOSTIC_TASK_PREFIX}%"
         task_sql = """SELECT t.created_at AS at FROM execution_tasks t
             JOIN proactive_contacts c ON c.task_id = t.task_id
             WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
               AND t.state = 'succeeded'
+              AND t.created_at > ?
               AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+              AND COALESCE(json_extract(c.record_json, '$.transient_model_failure'), 0) = 0
               AND json_extract(c.record_json, '$.decision') = 'skip'"""
-        task_params = [context.key, CONTACT_KIND, diag_like]
+        task_params = [context.key, CONTACT_KIND, diag_like, reset_at]
         if exclude_contact_id:
             task_sql += " AND COALESCE(c.contact_id, '') != ?"
             task_params.append(exclude_contact_id)
@@ -2027,38 +2510,92 @@ class ProactiveContacts:
             task_params.extend(excluded_tasks)
         latest_skip = cached_read(
             self.runtime,
-            ("proactive.cooldown_skip_task", context.key, exclude_contact_id, excluded_tasks),
+            ("proactive.cooldown_skip_task", context.key, reset_at, exclude_contact_id, excluded_tasks),
             frozenset({"execution_tasks", "proactive_contacts"}),
             lambda: self.runtime.read_one(task_sql + " ORDER BY t.created_at DESC LIMIT 1", tuple(task_params)),
         )
-        return latest_skip is not None and latest_skip["at"] > cutoff
+        if latest_skip is None or latest_skip["at"] <= skip_cutoff:
+            return False
+        skip_at = latest_skip["at"]
+        if skip_at > now_stamp:
+            earlier_skip = self.runtime.read_one(
+                task_sql + " AND t.created_at > ? AND t.created_at <= ? ORDER BY t.created_at DESC LIMIT 1",
+                (*task_params, skip_cutoff, now_stamp),
+            )
+            if earlier_skip is None:
+                return False
+            skip_at = earlier_skip["at"]
+        return not self._has_group_user_input_after(context, skip_at, at=at)
 
     def other_contact_sent_since(self, context, created_at, at, *, exclude_contact_id, cooldown):
         """True if another proactive contact delivered or won dispatch within ``cooldown``."""
         if cooldown <= timedelta(0):
             return False
+        reset_seq, reset_at = self._window_reset_watermark(context)
+        now_stamp = stamp(at)
         cutoff = stamp(at - cooldown)
-        rows = self.runtime.read_all(
-            """SELECT c.contact_id, c.created_at, d.state, d.delivered_at
-               FROM proactive_contacts c
-               JOIN background_deliveries d
-                 ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-               WHERE c.origin_key = ? AND c.contact_id != ? AND d.owner = ?
+        effective_cutoff = max(cutoff, reset_at) if reset_at else cutoff
+
+        # 1. Latest confirmed delivery inside cooldown (DESC LIMIT 1): monotonic — if the
+        # newest delivery already has a later user reply, every earlier delivery does too.
+        latest_delivered = self.runtime.read_one(
+            """SELECT d.delivered_at
+               FROM background_deliveries d
+               JOIN proactive_contacts c
+                 ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+               WHERE d.origin_key = ? AND c.origin_key = ? AND d.owner = ?
+                 AND d.state = 'delivered'
+                 AND d.delivered_at > ? AND d.delivered_at <= ?
+                 AND d.rowid > ?
+                 AND c.contact_id != ?
                  AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-                 AND ((d.state = 'delivered' AND d.delivered_at > ? AND d.delivered_at <= ?)
-                   OR (d.state IN ('dispatched', 'accepted', 'unknown')
-                       AND json_extract(d.request_json, '$.deadline_at') > ?)
-                   OR (d.state = 'pending' AND c.created_at > ?
-                       AND json_extract(d.request_json, '$.deadline_at') > ?))
-               ORDER BY c.created_at ASC, c.contact_id ASC LIMIT 8""",
-            (context.key, exclude_contact_id, GROUP, cutoff, stamp(at), stamp(at), cutoff, stamp(at)),
+               ORDER BY d.delivered_at DESC LIMIT 1""",
+            (context.key, context.key, GROUP, effective_cutoff, now_stamp, reset_seq, exclude_contact_id),
         )
-        for other in rows:
-            if other["state"] in ("delivered", "dispatched", "accepted", "unknown"):
+        if latest_delivered is not None:
+            delivered_at = latest_delivered["delivered_at"]
+            if not (delivered_at and self._has_group_user_input_after(context, delivered_at, at=at)):
                 return True
-            if (other["created_at"], other["contact_id"]) < (created_at, exclude_contact_id):
-                return True
-        return False
+
+        # 2. Any live in-flight unresolved contact (dispatched / accepted / unknown).
+        unresolved_row = self.runtime.read_one(
+            """SELECT 1
+               FROM background_deliveries d
+               JOIN proactive_contacts c
+                 ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+               WHERE d.origin_key = ? AND c.origin_key = ? AND d.owner = ?
+                 AND d.state IN ('dispatched', 'accepted', 'unknown')
+                 AND d.rowid > ?
+                 AND json_extract(d.request_json, '$.deadline_at') > ?
+                 AND c.contact_id != ?
+                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+               LIMIT 1""",
+            (context.key, context.key, GROUP, reset_seq, now_stamp, exclude_contact_id),
+        )
+        if unresolved_row is not None:
+            return True
+
+        # 3. Any earlier pending contact within cooldown that won creation tie-break.
+        earlier_pending = self.runtime.read_one(
+            """SELECT 1
+               FROM background_deliveries d
+               JOIN proactive_contacts c
+                 ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+               WHERE d.origin_key = ? AND c.origin_key = ? AND d.owner = ?
+                 AND d.state = 'pending'
+                 AND d.rowid > ?
+                 AND json_extract(d.request_json, '$.deadline_at') > ?
+                 AND c.contact_id != ?
+                 AND c.created_at > ?
+                 AND (c.created_at < ? OR (c.created_at = ? AND c.contact_id < ?))
+                 AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+               LIMIT 1""",
+            (
+                context.key, context.key, GROUP, reset_seq, now_stamp,
+                exclude_contact_id, effective_cutoff, created_at, created_at, exclude_contact_id,
+            ),
+        )
+        return earlier_pending is not None
 
     async def contact(self, context, opportunity, intents, *, role_instruction, selection_seed,
                       automatic_origin=None, administrator_test=False, diagnostic_source_backed=False,
@@ -2229,11 +2766,16 @@ class ProactiveContacts:
                                     kill_reason = preferences.kill_switch_reason()
                                     if kill_reason:
                                         raise TaskError(kill_reason, "proactive contact is disabled")
+                                burst_round_id = ""
+                                if isinstance(automatic_origin, Mapping) and isinstance(automatic_origin.get("burst_event"), Mapping):
+                                    bp = automatic_origin["burst_event"].get("origin_contact_id")
+                                    if isinstance(bp, str) and bp:
+                                        burst_round_id = self._resolve_burst_round_origin_id(bp)
                                 if linked_group is not None:
                                     _, _, group_contexts = self._linked_group_contexts(context)
-                                    self.budget.group_contacts(group_contexts, preferences, at)
+                                    self.budget.group_contacts(group_contexts, preferences, at, exclude_round_id=burst_round_id)
                                 else:
-                                    self.budget.contacts(context, preferences, at)
+                                    self.budget.contacts(context, preferences, at, exclude_round_id=burst_round_id)
                                 if automatic_origin is not None:
                                     if has_xplat_peers:
                                         if coordinator.group_has_inflight_contact(
@@ -2369,7 +2911,11 @@ class ProactiveContacts:
                                         segmentation_settings["role_energy"] = state_summary["energy"]
                                     if humanized.is_sleepy(state_summary):
                                         segmentation_settings.setdefault("role_sleepy", True)
-                            deadline = min(opportunity.expires_at, at + timedelta(days=7))
+                            deadline = _admitted_contact_deadline(
+                                opportunity.expires_at,
+                                at=at,
+                                two_stage=two_stage,
+                            )
                             proactive_policy, voice_reply_always = _build_proactive_voice_policy(presentation)
                             job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
                                           voice_policy=proactive_policy,
@@ -2404,7 +2950,10 @@ class ProactiveContacts:
                         return planning
                     plan_attempt = planning.unwrap()
                     if plan_attempt.stop_code:
-                        return Outcome.failed(plan_attempt.stop_code, "contact planning did not complete")
+                        return Outcome.failed(
+                            plan_attempt.failure_code or plan_attempt.stop_code,
+                            "contact planning did not complete",
+                        )
                     result_data = self._plan_results.pop(plan_task_id, None)
                     if result_data is None:
                         return Outcome.failed("contact_plan_unavailable", "completed planning brief is unavailable")
@@ -2423,7 +2972,8 @@ class ProactiveContacts:
                                 self._policy(context, planned_job.intent.purpose, now_at,
                                              token=planned_job.preference_token,
                                              administrator_test=administrator_test,
-                                             explicit_reminder=explicit_reminder)
+                                             explicit_reminder=explicit_reminder,
+                                             burst_round_id=self._burst_round_id(planned_job))
                                 self._records(context, planned_job.intent.thought.evidence.sources, now_at,
                                               hashes=planned_job.source_hashes)
                                 self._pending[task_id] = planned_job
@@ -2525,6 +3075,52 @@ class ProactiveContacts:
         if receipt.status == "delivered" and receipt.delivered_at is not None:
             self._record_open_loop_receipt(request, receipt.delivered_at)
             self._record_prospective_delivery_receipt(request, receipt.delivered_at)
+            self._advance_afterglow_on_delivery(request, receipt.delivered_at)
+
+    def _advance_afterglow_on_delivery(self, request, delivered_at) -> None:
+        """Advance Stage 1 -> Stage 2 (+25-45m) upon confirmed delivery; clear after Stage 2."""
+        if self.runtime is None or request.context.scope.kind is not ScopeKind.PRIVATE:
+            return
+        try:
+            row = self.runtime.read_one(
+                "SELECT record_json, body FROM proactive_contacts WHERE contact_id = ?",
+                (request.source_ref,),
+            )
+            if row is None:
+                return
+            doc = json.loads(row["record_json"])
+            if not isinstance(doc, dict) or doc.get("administrator_test"):
+                return
+            if getattr(request, "sequence", 0) + 1 < getattr(request, "part_count", 1):
+                return
+            origin = doc.get("automatic_origin")
+            followup = origin.get("followup_event") if isinstance(origin, Mapping) else None
+            owner_key = (
+                str(followup.get("afterglow_owner_key") or "").strip()
+                if isinstance(followup, Mapping)
+                else ""
+            ) or request.context.key
+            store = AfterglowStateStore(self.runtime)
+            # If the user replied on this or any linked account while Stage 1 was in flight,
+            # clear instead of minting a stale Stage 2 whose anchor_at would mask that reply.
+            anchor_at_raw = followup.get("anchor_at") if isinstance(followup, Mapping) else None
+            if (
+                afterglow_stage_of(origin) == 1
+                and isinstance(anchor_at_raw, str)
+                and anchor_at_raw
+                and self._has_group_user_input_after(request.context, anchor_at_raw, at=delivered_at)
+            ):
+                store.clear(owner_key)
+                return
+            store.advance_after_delivery(
+                owner_key,
+                contact_id=request.source_ref,
+                delivered_at=delivered_at,
+                origin=origin if isinstance(origin, Mapping) else None,
+                body_excerpt=str(row["body"] or "")[:120],
+            )
+        except Exception as err:
+            logger.debug("Afterglow delivery transition skipped: %s", type(err).__name__)
 
     def record_delivery_terminal_failure(self, request, *, reason: str = "delivery_failed"):
         if request.owner != GROUP:
@@ -2665,10 +3261,11 @@ class ProactiveContacts:
             raise TaskError("contact_request_unavailable", "original contact inputs are no longer held")
         self._require_current_input(job)
         explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
-        preferences = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                                   contact_id="contact-" + digest(spec.task_id),
-                                   administrator_test=job.administrator_test,
-                                   explicit_reminder=explicit_reminder)
+        self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
+                     contact_id="contact-" + digest(spec.task_id),
+                     administrator_test=job.administrator_test,
+                     explicit_reminder=explicit_reminder,
+                     burst_round_id=self._burst_round_id(job))
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          last_reply=job.last_reply, dialogue_history=job.dialogue_history,
@@ -2688,7 +3285,8 @@ class ProactiveContacts:
         self._require_current_input(job)
         explicit_reminder = reminder_voice_marker(job.automatic_origin) is not None
         self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
-                     administrator_test=job.administrator_test, explicit_reminder=explicit_reminder)
+                     administrator_test=job.administrator_test, explicit_reminder=explicit_reminder,
+                     burst_round_id=self._burst_round_id(job))
         self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
         self._continuity(job.context, job.history, job.interaction, job.automatic_origin, at,
                          diagnostic_origin=job.diagnostic_origin,
@@ -2738,31 +3336,115 @@ class ProactiveContacts:
         raise TaskError("contact_model_profile_exceeded",
                         "contact request exceeds the selected model's input or output limit", details=detail)
 
-    def _has_user_input_after(self, context, since_stamp: str) -> bool:
+    def _has_user_input_after(self, context, since_stamp: str, *, at=None) -> bool:
         """True if this window received any non-withdrawn user message strictly after ``since_stamp``."""
         from companion_v2.storage.runtime import table_exists
 
-        row = self.runtime.read_one(
-            """SELECT 1 FROM conversation_inputs i
-               JOIN conversation_batches b USING(batch_id)
-               WHERE b.origin_key = ? AND i.withdrawn = 0
-                 AND json_extract(i.event_json, '$.received_at') > ?
-               LIMIT 1""",
-            (context.key, since_stamp),
-        )
-        if row is not None:
-            return True
-        if table_exists(self.runtime, "conversation_native_observations"):
-            native_row = self.runtime.read_one(
-                """SELECT 1 FROM conversation_native_observations
-                   WHERE context_key = ? AND kind = 'input'
-                     AND delivery_state = 'input_observed'
-                     AND observed_at > ?
+        at_stamp = stamp(at) if at is not None else None
+        if at_stamp is not None:
+            row = self.runtime.read_one(
+                """SELECT 1 FROM conversation_inputs i
+                   JOIN conversation_batches b USING(batch_id)
+                   WHERE b.origin_key = ? AND i.withdrawn = 0
+                     AND json_extract(i.event_json, '$.received_at') > ?
+                     AND json_extract(i.event_json, '$.received_at') <= ?
+                   LIMIT 1""",
+                (context.key, since_stamp, at_stamp),
+            )
+        else:
+            row = self.runtime.read_one(
+                """SELECT 1 FROM conversation_inputs i
+                   JOIN conversation_batches b USING(batch_id)
+                   WHERE b.origin_key = ? AND i.withdrawn = 0
+                     AND json_extract(i.event_json, '$.received_at') > ?
                    LIMIT 1""",
                 (context.key, since_stamp),
             )
+        if row is not None:
+            return True
+        if table_exists(self.runtime, "conversation_native_observations"):
+            if at_stamp is not None:
+                native_row = self.runtime.read_one(
+                    """SELECT 1 FROM conversation_native_observations
+                       WHERE context_key = ? AND kind = 'input'
+                         AND delivery_state = 'input_observed'
+                         AND observed_at > ? AND observed_at <= ?
+                       LIMIT 1""",
+                    (context.key, since_stamp, at_stamp),
+                )
+            else:
+                native_row = self.runtime.read_one(
+                    """SELECT 1 FROM conversation_native_observations
+                       WHERE context_key = ? AND kind = 'input'
+                         AND delivery_state = 'input_observed'
+                         AND observed_at > ?
+                       LIMIT 1""",
+                    (context.key, since_stamp),
+                )
             if native_row is not None:
                 return True
+        if table_exists(self.runtime, "conversation_native_turns"):
+            if at_stamp is not None:
+                turn_row = self.runtime.read_one(
+                    """SELECT 1 FROM conversation_native_turns
+                       WHERE context_key = ? AND observed_at > ? AND observed_at <= ?
+                       LIMIT 1""",
+                    (context.key, since_stamp, at_stamp),
+                )
+            else:
+                turn_row = self.runtime.read_one(
+                    """SELECT 1 FROM conversation_native_turns
+                       WHERE context_key = ? AND observed_at > ?
+                       LIMIT 1""",
+                    (context.key, since_stamp),
+                )
+            if turn_row is not None:
+                return True
+        since_dt = self._parse_utc_iso(since_stamp)
+        if since_dt is not None:
+            from .linked_group import private_window_latest_input
+            mem_in = private_window_latest_input(self.runtime, getattr(context, "scope", None))
+            if mem_in is not None:
+                mem_dt = self._parse_utc_iso(mem_in)
+                at_dt = self._parse_utc_iso(at) if at is not None else None
+                if mem_dt is not None and mem_dt > since_dt and (at_dt is None or mem_dt <= at_dt):
+                    return True
+        return False
+
+    def _has_group_user_input_after(self, context, since_stamp: str, *, at=None) -> bool:
+        """True if this window or any cross-platform suppression peer received user input after ``since_stamp``."""
+        if self._has_user_input_after(context, since_stamp, at=at):
+            return True
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return False
+        try:
+            coordinator, _rg, peers = self._suppression_contexts(context, at=at)
+        except Exception:
+            return False
+        if len(peers) <= 1:
+            return False
+        for peer in peers:
+            if peer.key == context.key:
+                continue
+            if self._has_user_input_after(peer, since_stamp, at=at):
+                return True
+        try:
+            since_dt = normalize_utc(datetime.fromisoformat(since_stamp), field="defer input cutoff")
+            rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
+            snap = coordinator.group_latest_activity(
+                context, peers, at=at or self.tasks.now(), rhythm=rhythm, history=self.history,
+            )
+            latest_input_raw = (
+                snap.get("latest_input_at")
+                if isinstance(snap, Mapping)
+                else getattr(snap, "latest_input_at", None)
+            )
+            latest_dt = self._parse_utc_iso(latest_input_raw)
+            at_dt = self._parse_utc_iso(at) if at is not None else None
+            if latest_dt is not None and latest_dt > since_dt and (at_dt is None or latest_dt <= at_dt):
+                return True
+        except Exception:
+            pass
         return False
 
     @staticmethod
@@ -2824,41 +3506,6 @@ class ProactiveContacts:
                 break
         return tuple(facts)
 
-    def _has_group_user_input_after(self, context, since_stamp: str, *, at=None) -> bool:
-        """True if this window or any cross-platform suppression peer received user input after ``since_stamp``."""
-        if self._has_user_input_after(context, since_stamp):
-            return True
-        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
-            return False
-        try:
-            coordinator, _rg, peers = self._suppression_contexts(context, at=at)
-        except Exception:
-            return False
-        if len(peers) <= 1:
-            return False
-        for peer in peers:
-            if peer.key == context.key:
-                continue
-            if self._has_user_input_after(peer, since_stamp):
-                return True
-        try:
-            since_dt = normalize_utc(datetime.fromisoformat(since_stamp), field="defer input cutoff")
-            rhythm = getattr(getattr(self, "schedule", None), "rhythm", None)
-            snap = coordinator.group_latest_activity(
-                context, peers, at=at or self.tasks.now(), rhythm=rhythm, history=self.history,
-            )
-            latest_input_raw = (
-                snap.get("latest_input_at")
-                if isinstance(snap, Mapping)
-                else getattr(snap, "latest_input_at", None)
-            )
-            latest_dt = self._parse_utc_iso(latest_input_raw)
-            if latest_dt is not None and latest_dt > since_dt:
-                return True
-        except Exception:
-            pass
-        return False
-
     def skip_cooldown_state(self, context, *, purpose, thought_id=None, automatic_origin=None, at=None):
         """Return cooldown details when repeated skips should pause new attempts.
 
@@ -2874,23 +3521,25 @@ class ProactiveContacts:
         if automatic_origin is None or not purpose or is_cooldown_exempt_origin(automatic_origin):
             return None
         at_utc = normalize_utc(at or self.tasks.now(), field="skip cooldown clock")
+        _, reset_at = self._window_reset_watermark(context)
         window = timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES)
         cutoff_at = at_utc - window
         # Newest qualifying skip must be >= cutoff_at and span <= window, so no
         # qualifying skip can predate at_utc - 2 * window.
         search_cutoff = stamp(at_utc - window * 2)
+        search_op, search_floor = self._reset_floor_predicate(search_cutoff, reset_at)
 
         if isinstance(thought_id, str) and thought_id:
             review_rows = self.runtime.read_all(
-                """SELECT record_json, created_at FROM proactive_contacts
+                f"""SELECT record_json, created_at FROM proactive_contacts
                    WHERE origin_key = ?
                      AND json_extract(record_json, '$.purpose') = ?
-                     AND created_at >= ?
+                     AND created_at {search_op} ?
                      AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
                      AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
                      AND json_extract(record_json, '$.thought_id') = ?
                    ORDER BY created_at DESC LIMIT ?""",
-                (context.key, purpose, search_cutoff, thought_id, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+                (context.key, purpose, search_floor, thought_id, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
             )
             if len(review_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
                 review_stamps = []
@@ -2919,7 +3568,7 @@ class ProactiveContacts:
                     )
                     if (newest_at >= cutoff_at
                             and (newest_at - oldest_at) <= window
-                            and not self._has_user_input_after(context, stamp(newest_at))):
+                            and not self._has_group_user_input_after(context, stamp(newest_at), at=at_utc)):
                         return {
                             "gate": "persona_review_skip_cooldown",
                             "skip_reason": "pre_compose_skip_cooldown",
@@ -2935,29 +3584,38 @@ class ProactiveContacts:
             for key, value in automatic_origin.items()
         )
         # Honor an explicit Stage-1 short deferral (defer_minutes 15..180) on voluntary
-        # contacts; clears immediately once fresh user input arrives and never blocks urgent events.
+        # contacts; clears immediately once fresh user input or /reset arrives and never blocks urgent events.
         if not has_event_trigger and not is_explicit_reminder:
             defer_scan_cutoff = stamp(at_utc - timedelta(minutes=185))
-            peer_keys = [context.key]
+            peer_contexts = [context]
+            seen_peer_keys = {context.key}
             try:
                 _coord, _rg, peers = self._suppression_contexts(context, at=at_utc)
                 for peer in peers:
                     pkey = getattr(peer, "key", None)
-                    if pkey and pkey not in peer_keys:
-                        peer_keys.append(pkey)
+                    if pkey and pkey not in seen_peer_keys:
+                        seen_peer_keys.add(pkey)
+                        peer_contexts.append(peer)
             except Exception:
                 pass
-            placeholders = ",".join("?" for _ in peer_keys)
-            latest_defer_row = self.runtime.read_one(
-                f"""SELECT record_json, created_at FROM proactive_contacts
-                   WHERE origin_key IN ({placeholders})
-                     AND created_at >= ?
-                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
-                     AND json_extract(record_json, '$.decision') = 'skip'
-                     AND json_extract(record_json, '$.defer_until') IS NOT NULL
-                   ORDER BY created_at DESC LIMIT 1""",
-                (*peer_keys, defer_scan_cutoff),
-            )
+            latest_defer_row = None
+            for peer_ctx in peer_contexts:
+                _, peer_reset_at = self._window_reset_watermark(peer_ctx)
+                defer_op, defer_floor = self._reset_floor_predicate(defer_scan_cutoff, peer_reset_at)
+                cand_row = self.runtime.read_one(
+                    f"""SELECT record_json, created_at FROM proactive_contacts
+                       WHERE origin_key = ?
+                         AND created_at {defer_op} ?
+                         AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                         AND json_extract(record_json, '$.decision') = 'skip'
+                         AND json_extract(record_json, '$.defer_until') IS NOT NULL
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (peer_ctx.key, defer_floor),
+                )
+                if cand_row is not None and (
+                    latest_defer_row is None or cand_row["created_at"] > latest_defer_row["created_at"]
+                ):
+                    latest_defer_row = cand_row
             if latest_defer_row is not None:
                 try:
                     defer_doc = json.loads(latest_defer_row["record_json"])
@@ -2982,15 +3640,17 @@ class ProactiveContacts:
         hourly_cap = getattr(self, "hourly_window_cap", PROACTIVE_WINDOW_HOURLY_CAP)
         if not is_explicit_reminder and isinstance(hourly_cap, int) and hourly_cap > 0:
             hour_cutoff = at_utc - timedelta(hours=1)
+            hour_op, hour_floor = self._reset_floor_predicate(stamp(hour_cutoff), reset_at)
             hourly_rows = self.runtime.read_all(
-                """SELECT record_json, created_at FROM proactive_contacts
+                f"""SELECT record_json, created_at FROM proactive_contacts
                    WHERE origin_key = ?
-                     AND created_at >= ?
+                     AND created_at {hour_op} ?
                      AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.transient_model_failure'), 0) = 0
                      AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
                      AND json_extract(record_json, '$.automatic_origin') IS NOT NULL
                    ORDER BY created_at DESC LIMIT ?""",
-                (context.key, stamp(hour_cutoff), hourly_cap + 1),
+                (context.key, hour_floor, hourly_cap + 1),
             )
             counted_stamps = []
             for row in hourly_rows:
@@ -3021,6 +3681,7 @@ class ProactiveContacts:
             # Bound the SQL scan on the indexed ``created_at`` column so
             # ``proactive_contacts_origin_recent_idx`` avoids full-history scans.
             event_scan_cutoff = at_utc - (max_backoff_window * 2)
+            event_op, event_floor = self._reset_floor_predicate(stamp(event_scan_cutoff), reset_at)
             active_event_keys = sorted({
                 key for key, value in automatic_origin.items()
                 if isinstance(key, str)
@@ -3034,12 +3695,12 @@ class ProactiveContacts:
                 event_rows = self.runtime.read_all(
                     f"""SELECT record_json, created_at FROM proactive_contacts
                         WHERE origin_key = ?
-                          AND created_at >= ?
+                          AND created_at {event_op} ?
                           AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
                           AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
                           AND json_extract(record_json, '$.automatic_origin.{event_key}') IS NOT NULL
                         ORDER BY created_at DESC LIMIT ?""",
-                    (context.key, stamp(event_scan_cutoff), max_streak_rows),
+                    (context.key, event_floor, max_streak_rows),
                 )
                 if len(event_rows) < PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
                     continue
@@ -3068,12 +3729,12 @@ class ProactiveContacts:
                         datetime.fromisoformat(event_stamps[0]),
                         field="skip cooldown timestamp",
                     )
-                    if self._has_user_input_after(context, stamp(newest_at)):
+                    if self._has_group_user_input_after(context, stamp(newest_at), at=at_utc):
                         continue
                     consecutive_stamps = [newest_at]
                     for raw_ts in event_stamps[1:]:
                         ts = normalize_utc(datetime.fromisoformat(raw_ts), field="skip cooldown timestamp")
-                        if self._has_user_input_after(context, stamp(ts)):
+                        if self._has_group_user_input_after(context, stamp(ts), at=at_utc):
                             break
                         consecutive_stamps.append(ts)
                     effective_streak = len(consecutive_stamps)
@@ -3097,14 +3758,14 @@ class ProactiveContacts:
                         }
         if not has_event_trigger and purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES:
             recent_rows = self.runtime.read_all(
-                """SELECT record_json, created_at FROM proactive_contacts
+                f"""SELECT record_json, created_at FROM proactive_contacts
                    WHERE origin_key = ?
                      AND json_extract(record_json, '$.purpose') = ?
-                     AND created_at >= ?
+                     AND created_at {search_op} ?
                      AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
                      AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
                    ORDER BY created_at DESC LIMIT ?""",
-                (context.key, purpose, search_cutoff, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+                (context.key, purpose, search_floor, PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
             )
             if len(recent_rows) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
                 matched_stamps = []
@@ -3129,7 +3790,7 @@ class ProactiveContacts:
                     )
                     if (newest_at >= cutoff_at
                             and (newest_at - oldest_at) <= window
-                            and not self._has_user_input_after(context, stamp(newest_at))):
+                            and not self._has_group_user_input_after(context, stamp(newest_at), at=at_utc)):
                         return {
                             "gate": "recent_skip_cooldown",
                             "skip_reason": "pre_compose_skip_cooldown",
@@ -3349,8 +4010,7 @@ class ProactiveContacts:
                         reason="主动人格判定模型档未注册，本次不发送",
                     ),
                 }
-            judge_deadline = min(job.intent.thought.opportunity.expires_at,
-                                 at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+            judge_deadline = min(deadline, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
             if judge_deadline <= at:
                 pre_sig = signature_for(job.intent.purpose, "", review_context={
                     "role_instruction": job.role_instruction,
@@ -3389,7 +4049,8 @@ class ProactiveContacts:
             with self.runtime.read_snapshot():
                 prefs = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                      administrator_test=job.administrator_test,
-                                     explicit_reminder=explicit_reminder)
+                                     explicit_reminder=explicit_reminder,
+                                     burst_round_id=self._burst_round_id(job))
                 pre_skip_val = self._pre_compose_skip_reason(job, prefs, at)
                 if pre_skip_val is not None:
                     run.validate()
@@ -3528,6 +4189,7 @@ class ProactiveContacts:
             job.intent.purpose,
             administrator_test=bool(job.administrator_test),
             is_official_alert=plan_official_alert,
+            always_voice=bool(getattr(job, "voice_reply_always", False)),
         )
 
         def _plan_capabilities_sync():
@@ -3535,7 +4197,11 @@ class ProactiveContacts:
             if not plan_use_reactive:
                 return voice_ok, poke_ok, rx_ok, img_ok
             try:
-                voice_ok = plan_voice_allowed and self._voice_available(job.context, preferences, at)
+                voice_ok = plan_voice_allowed and self._voice_available(
+                    job.context, preferences, at,
+                    always_voice=bool(getattr(job, "voice_reply_always", False)),
+                    voice_policy=getattr(job, "voice_policy", None),
+                )
                 poke_ok = self._poke_available(job.context, preferences, at)
             except Exception:
                 voice_ok = poke_ok = False
@@ -3629,7 +4295,36 @@ class ProactiveContacts:
                 self._contact_profile_failure(run, detail)
         completion = None
         try:
-            completion = await self.gateway.generate(run, request)
+            try:
+                completion = await self.gateway.generate(run, request)
+            except TaskError as error:
+                if (
+                    job.automatic_origin is not None
+                    and not job.administrator_test
+                    and not explicit_reminder
+                    and error.code in ("model_usage_unknown", "model_not_started")
+                ):
+                    logger.warning(
+                        "[CompanionV2] 主动规划模型暂不可用，本轮按瞬态跳过处理且不触发冷却 "
+                        "task=%s purpose=%s code=%s details=%s",
+                        run.task.task_id, job.intent.purpose, error.code,
+                        getattr(error, "details", None) or {},
+                    )
+                    self._plan_results[run.task.task_id] = {
+                        "brief": {
+                            "decision": "skip",
+                            "decision_confidence": 0.0,
+                            "skip_reason": "other",
+                            "_transient_model_error": {
+                                "code": error.code,
+                                "details": dict(getattr(error, "details", None) or {}),
+                            },
+                        },
+                        "call_id": None,
+                        "usage_known": False,
+                    }
+                    return TaskResult("succeeded", result_ref="plan-transient-skip:" + error.code)
+                raise
             if completion.draft is None:
                 raise TaskError("contact_plan_invalid", "planning model returned no brief")
             try:
@@ -3668,8 +4363,11 @@ class ProactiveContacts:
             }
             return TaskResult("succeeded", result_ref=completion.call_id)
         except BaseException:
-            if completion is not None:
-                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+            if completion is not None and isinstance(completion.call_id, str) and completion.call_id:
+                try:
+                    await asyncio.shield(asyncio.to_thread(self.gateway.ledger.discard, completion.call_id))
+                except Exception:
+                    pass
             raise
 
     async def _generate(self, run):
@@ -3687,7 +4385,8 @@ class ProactiveContacts:
                 with self.runtime.read_snapshot():
                     prefs = self._policy(job.context, job.intent.purpose, at, token=job.preference_token,
                                          administrator_test=job.administrator_test,
-                                         explicit_reminder=explicit_reminder)
+                                         explicit_reminder=explicit_reminder,
+                                         burst_round_id=self._burst_round_id(job))
                     overrides = self.system_prompts.overrides(job.context)
                     recs = self._records(job.context, job.intent.thought.evidence.sources, at, hashes=job.source_hashes)
                     pre = (
@@ -3698,6 +4397,19 @@ class ProactiveContacts:
                     return prefs, overrides, recs, pre
 
             preferences, prompt_overrides, records, pre_skip = await asyncio.to_thread(_prepare_generate_head_sync)
+            plan_transient_error = (
+                job.plan.get("_transient_model_error")
+                if isinstance(job.plan, dict) and isinstance(job.plan.get("_transient_model_error"), dict)
+                else None
+            )
+            if plan_transient_error is not None:
+                transient_outcome = await self._commit_transient_model_skip(
+                    run, job, contact_id, preferences, at,
+                    error_code=str(plan_transient_error.get("code") or "model_usage_unknown"),
+                    error_details=dict(plan_transient_error.get("details") or {}),
+                )
+                committed = True
+                return transient_outcome
             if pre_skip is not None:
                 logger.info("[CompanionV2] 主动联系前置门控跳过生成 task=%s purpose=%s gate=%s",
                             run.task.task_id, job.intent.purpose, pre_skip["gate"])
@@ -3796,7 +4508,11 @@ class ProactiveContacts:
                                 raise
                             img_preflight = {"state": "skipped", "code": error.code}
                     try:
-                        v_avail = self._voice_available(job.context, preferences, at)
+                        v_avail = self._voice_available(
+                            job.context, preferences, at,
+                            always_voice=bool(getattr(job, "voice_reply_always", False)),
+                            voice_policy=getattr(job, "voice_policy", None),
+                        )
                         p_avail = self._poke_available(job.context, preferences, at)
                     except Exception:
                         v_avail = p_avail = False
@@ -3975,8 +4691,14 @@ class ProactiveContacts:
 
             if not job.administrator_test:
                 interaction_info = job.interaction if isinstance(job.interaction, dict) else {}
-                unanswered_count = int(interaction_info.get("contacts_since_last_input") or 0)
+                unanswered_count = int(
+                    interaction_info.get(
+                        "unanswered_rounds_since_last_input",
+                        interaction_info.get("contacts_since_last_input") or 0,
+                    )
+                )
                 afterglow_turn = is_unanswered_afterglow(source_origin)
+                stage_val = afterglow_stage_of(source_origin)
                 idle_mins = None
                 last_input_dt = self._parse_utc_iso(interaction_info.get("last_input_at"))
                 if isinstance(linked_activity, Mapping):
@@ -4007,13 +4729,25 @@ class ProactiveContacts:
                     role_energy=role_energy,
                     unanswered_streak=unanswered_count,
                     unanswered_afterglow=afterglow_turn,
+                    afterglow_stage=stage_val,
                     idle_minutes=idle_mins,
                     minutes_since_latest_dialogue=latest_dialogue_mins,
                 )
-                if casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
-                    if cadence_engine == "auto_jev":
-                        laya_service = self._resolve_cadence_laya_service(job.context)
-                        decision_provider = self._resolve_cadence_decision_provider()
+                if (
+                    casual_cadence
+                    and not is_official_alert
+                    and cadence_engine == "auto_jev"
+                    and (job.plan is None or job.plan["decision"] == "send")
+                ):
+                    laya_service = await asyncio.to_thread(self._resolve_cadence_laya_service, job.context)
+                    decision_provider = self._resolve_cadence_decision_provider()
+                if stage_val == 1:
+                    selected_posture = "gentle_call"
+                    posture_source = "afterglow_stage1"
+                elif stage_val == 2:
+                    selected_posture = "afterglow_rejoin"
+                    posture_source = "afterglow_stage2"
+                elif casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
                     local_fields = local_time_fields(
                         preferences.observed_at,
                         preferences.values["quiet_timezone"],
@@ -4035,6 +4769,14 @@ class ProactiveContacts:
                 if cadence_telemetry.sample_count > 0 or selected_posture is not None or cadence_telemetry.directives:
                     cadence_payload = cadence_telemetry.to_payload(posture=selected_posture)
 
+            if (
+                getattr(job, "soul_card", None) is None
+                and not job.administrator_test
+                and (job.plan is None or job.plan["decision"] == "send")
+            ):
+                compiled_card = await self.ensure_soul_card_compiled(job.context, job.role_instruction)
+                if compiled_card is not None:
+                    job = replace(job, soul_card=compiled_card)
             tz_policy = resolve_role_timezone_policy(
                 self.runtime, job.context, user_timezone=preferences.values["quiet_timezone"])
             request = request_for(job, records, preferences, history,
@@ -4086,6 +4828,7 @@ class ProactiveContacts:
                     job.intent.purpose,
                     administrator_test=bool(job.administrator_test),
                     is_official_alert=is_official_alert,
+                    always_voice=bool(getattr(job, "voice_reply_always", False)),
                 )
             )
             raw_plan_media = (job.plan or {}).get("media_plan") if isinstance(job.plan, dict) else None
@@ -4163,6 +4906,24 @@ class ProactiveContacts:
                     if is_news_contact
                     else ""
                 )
+                moment_arc_hint = ""
+                if history:
+                    arc_cutoff_utc = at.astimezone(timezone.utc) - timedelta(minutes=90)
+                    # A user reply after the own message closes that thread: never pull the
+                    # model back to a superseded topic.
+                    arc_input_raw = (job.interaction or {}).get("last_input_at") if isinstance(job.interaction, Mapping) else None
+                    arc_input_dt = self._parse_utc_iso(arc_input_raw) if isinstance(arc_input_raw, str) else None
+                    if arc_input_dt is not None and arc_input_dt > arc_cutoff_utc:
+                        arc_cutoff_utc = arc_input_dt
+                    for item in reversed(history):
+                        if not isinstance(item, Mapping) or item.get("owner") != GROUP:
+                            continue
+                        raw_del = item.get("delivered_at")
+                        del_dt = self._parse_utc_iso(raw_del) if isinstance(raw_del, str) else None
+                        text_snip = str(item.get("text") or "").strip()
+                        if del_dt is not None and del_dt > arc_cutoff_utc and text_snip:
+                            moment_arc_hint = text_snip[:48]
+                            break
                 moment_tail = ReactiveContinuationBuilder.build_proactive_moment_tail(
                     local_weekday=local_fields.get("weekday", ""),
                     local_time=local_fields.get("local_time", ""),
@@ -4190,6 +4951,7 @@ class ProactiveContacts:
                     voice_language=getattr(job.voice_policy, "language", "zh") if job.voice_policy else "zh",
                     allow_split=bool(segmentation.enabled and segmentation.llm_controlled),
                     afterglow=is_unanswered_afterglow(source_origin),
+                    arc_hint=moment_arc_hint,
                     emotional_spill_hint=moment_spill_hint,
                     external_scene_hint=moment_ext_scene_hint,
                     news_hint=moment_news_hint,
@@ -4341,7 +5103,29 @@ class ProactiveContacts:
                         )
                     except Exception as error:
                         logger.warning("V2 proactive expression feedback staging failed: %s", type(error).__name__)
-                completion = await self.gateway.generate(run, request)
+                try:
+                    completion = await self.gateway.generate(run, request)
+                except TaskError as error:
+                    if (
+                        job.automatic_origin is not None
+                        and not job.administrator_test
+                        and not explicit_reminder
+                        and error.code in ("model_usage_unknown", "model_not_started")
+                    ):
+                        logger.warning(
+                            "[CompanionV2] 主动联系模型暂不可用，优雅跳过本轮且不触发冷却惩罚 "
+                            "task=%s purpose=%s code=%s details=%s",
+                            run.task.task_id, job.intent.purpose, error.code,
+                            getattr(error, "details", None) or {},
+                        )
+                        transient_outcome = await self._commit_transient_model_skip(
+                            run, job, contact_id, preferences, at,
+                            error_code=error.code,
+                            error_details=dict(getattr(error, "details", None) or {}),
+                        )
+                        committed = True
+                        return transient_outcome
+                    raise
                 if completion.draft is None:
                     raise TaskError("contact_output_invalid", "contact generation requires a final decision or body")
                 if use_reactive_prose:
@@ -4714,6 +5498,9 @@ class ProactiveContacts:
                 document["request_hash"] = job.request_hash
             if spill_signal is not None and spill_signal.active and body is not None:
                 document["emotional_spill_used"] = True
+            burst_parent_id = None
+            if isinstance(job.automatic_origin, dict) and isinstance(job.automatic_origin.get("burst_event"), dict):
+                burst_parent_id = job.automatic_origin["burst_event"].get("origin_contact_id")
             document["compose_protocol"] = "reactive_continuation_v2" if use_reactive_prose else "legacy_json"
             if reactive_prefix_source is not None:
                 document["reactive_prefix_source"] = reactive_prefix_source
@@ -4724,6 +5511,9 @@ class ProactiveContacts:
                     document["defer_until"] = stamp(at + timedelta(minutes=raw_defer))
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
+                if isinstance(burst_parent_id, str) and burst_parent_id:
+                    # Burst-chain root lookup reads SQLite, so it runs here off the event loop.
+                    document["burst_round_origin_id"] = self._resolve_burst_round_origin_id(burst_parent_id)
                 # Resolve persona soul profile before opening any read-only
                 # validation_batch snapshot or write transaction: soul_profiles.resolve()
                 # may persist a newly derived profile in its own write transaction, and
@@ -4779,25 +5569,6 @@ class ProactiveContacts:
                             diagnostic=job.diagnostic_image_intent is not None,
                         )
                     )
-                    outfit_voice_cue = (
-                        outfit_event.get("voice_cue", "")
-                        if isinstance(outfit_event, dict) else ""
-                    )
-                    effective_voice_instructions = prose_voice_instructions or outfit_voice_cue
-                    voice, poke = self._expression_plans(
-                        job.context, preferences, body, decision_data, self.tasks.now(),
-                        policy=job.voice_policy, voice_instructions=effective_voice_instructions,
-                        always_voice=job.voice_reply_always, purpose=job.intent.purpose,
-                        administrator_test=bool(job.administrator_test),
-                        is_official_alert=is_official_alert,
-                        enforce_purpose_voice_guard=bool(use_reactive_prose or job.voice_reply_always),
-                    )
-                    if (poke is None and body is not None and not job.administrator_test
-                            and is_unanswered_afterglow(source_origin)
-                            and self._poke_available(job.context, preferences, pre_at)):
-                        profile = analyze_persona_proactive_profile(job.role_instruction)
-                        if should_decoupled_pre_poke(profile, contact_seed=contact_id, afterglow=True):
-                            poke = PokePlan(1)
                 with self.runtime.transaction() as connection:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
@@ -4835,7 +5606,11 @@ class ProactiveContacts:
                         if (voice is None and body is not None and soul_profile is not None
                                 and decision_data.get("voice_intent") is not False
                                 and decision_data.get("voice_worthy") is not False
-                                and self._voice_available(job.context, preferences, now_at)
+                                and self._voice_available(
+                                    job.context, preferences, now_at,
+                                    always_voice=bool(getattr(job, "voice_reply_always", False)),
+                                    voice_policy=getattr(job, "voice_policy", None),
+                                )
                                 and should_decoupled_auto_voice(
                                     soul_profile,
                                     body=body,
@@ -4874,16 +5649,16 @@ class ProactiveContacts:
                                     position=policy.position,
                                 )
                         if (poke is None and body is not None and not job.administrator_test
+                                and decision_data.get("poke_intent") is not False
                                 and is_unanswered_afterglow(source_origin)
+                                and afterglow_stage_of(source_origin) != 1
                                 and self._poke_available(job.context, preferences, now_at)):
-                            soul_card = getattr(job, "soul_card", None)
-                            if soul_card is None and job.role_instruction:
-                                from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
-                                soul_card = SoulCardCache(self.runtime).get(
-                                    persona_fingerprint(job.role_instruction),
-                                    owner_key=job.context.role_binding.role.subject_id,
-                                )
-                            profile = analyze_persona_proactive_profile(job.role_instruction, soul_card=soul_card)
+                            profile, _resolved_card = self.resolve_proactive_persona_profile(
+                                job.context,
+                                job.role_instruction,
+                                soul_card=getattr(job, "soul_card", None),
+                                allow_write=False,
+                            )
                             if should_decoupled_pre_poke(profile, contact_seed=contact_id, afterglow=True):
                                 poke = PokePlan(1)
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
@@ -4995,12 +5770,125 @@ class ProactiveContacts:
                     await asyncio.shield(asyncio.to_thread(self._release_open_loop_standalone, job.automatic_origin))
                 except BaseException:
                     self._release_open_loop_standalone(job.automatic_origin)
-            if completion is not None:
+            if completion is not None and isinstance(completion.call_id, str) and completion.call_id:
                 try:
                     await asyncio.shield(asyncio.to_thread(self.gateway.ledger.discard, completion.call_id))
-                except BaseException:
-                    self.gateway.ledger.discard(completion.call_id)
+                except Exception:
+                    try:
+                        self.gateway.ledger.discard(completion.call_id)
+                    except Exception:
+                        pass
             raise
+
+    def _resolve_burst_round_origin_id(self, parent_contact_id: str) -> str:
+        """Follow a burst parent back to the root contact_id so multi-bubble rounds count once."""
+        row = self.runtime.read_one(
+            """SELECT COALESCE(
+                   NULLIF(json_extract(record_json, '$.burst_round_origin_id'), ''),
+                   NULLIF(json_extract(record_json, '$.automatic_origin.burst_event.origin_contact_id'), ''),
+                   contact_id
+               ) AS root_id
+               FROM proactive_contacts WHERE contact_id = ?""",
+            (parent_contact_id,),
+        )
+        if row is not None and isinstance(row["root_id"], str) and row["root_id"]:
+            return row["root_id"]
+        return parent_contact_id
+
+    async def _commit_transient_model_skip(
+        self,
+        run,
+        job,
+        contact_id: str,
+        preferences,
+        at,
+        *,
+        error_code: str,
+        error_details: dict | None = None,
+    ):
+        """Record a transient model failure cleanly without unhandled worker crashes or cooldown penalties."""
+        operation = OperationRef(
+            "save-" + contact_id, GROUP, job.context.scope, VersionRef(contact_id, 1), contact_id,
+        )
+        document = {
+            "decision": "skip",
+            "purpose": job.intent.purpose,
+            "preference_token": job.preference_token,
+            "sources": job.intent.thought.evidence.sources,
+            "source_hashes": job.source_hashes,
+            "administrator_test": job.administrator_test,
+            "diagnostic_allow_linked_accounts": job.diagnostic_allow_linked_accounts,
+            "diagnostic_image": job.diagnostic_image_intent is not None,
+            "diagnostic_generated_image": job.diagnostic_generated_image,
+            "opened_at": job.intent.thought.opportunity.opened_at,
+            "input_checked_at": job.intent.thought.evidence.captured_at,
+            "expires_at": job.deadline_at or job.intent.thought.opportunity.expires_at,
+            "thought_id": job.intent.thought.thought_id,
+            "feasible_count": job.feasible_count,
+            "thought_summary": job.intent.thought.summary,
+            "weight_used": job.weight_used,
+            "call_id": None,
+            "generation_mode": "two_stage" if job.plan is not None else "single",
+            "plan_task_id": run.task.task_id + "-plan" if job.plan is not None else None,
+            "plan_call_id": job.plan_call_id,
+            "plan": (
+                {k: v for k, v in job.plan.items() if k != "_transient_model_error"}
+                if isinstance(job.plan, dict) else job.plan
+            ),
+            "history": job.history,
+            "interaction": job.interaction,
+            "automatic_origin": job.automatic_origin,
+            "dialogue_history": job.dialogue_history,
+            "diagnostic_origin": job.diagnostic_origin,
+            "last_reply": job.last_reply,
+            "dedup_reason": None,
+            "skip_reason": error_code,
+            "model_skip_reason": None,
+            "transient_model_failure": True,
+            "model_error_details": dict(error_details or {}),
+            "decision_confidence": 0.0,
+            "silence_threshold": preferences.values["silence_min_confidence"],
+            "judge": None,
+            "silence_feedback": {"confident_skip": False},
+            "silence_reason": None,
+            "presentation_settings": job.presentation_settings,
+            "segmentation_settings": job.segmentation_settings,
+            "voice_language": job.voice_policy.language if job.voice_policy is not None else "zh",
+            "expression_style": job.expression_style,
+            "presentation_reason": None,
+        }
+
+        def _commit_sync():
+            with self.runtime.transaction() as connection:
+                task_record = run.validate()
+                payload_hash = self._seal_parts(document, None, (), generated=None, reaction=None)
+                if task_record.effect != "unknown":
+                    run.begin_effect()
+                parameters = [job.request_hash, payload_hash]
+                require(self.operations.reserve(
+                    operation, parameter_hash=digest(parameters), observed_at=self.tasks.now(),
+                ))
+                connection.execute(
+                    "INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (contact_id, run.task.task_id, job.context.key, encode(document), "", payload_hash,
+                     operation.operation_id, stamp(self.tasks.now())),
+                )
+                self._release_open_loop_in_tx(connection, job.automatic_origin)
+                require(self.operations.transition(
+                    operation.operation_id, expected_state=OperationState.ACCEPTED,
+                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now(),
+                ))
+                run.record_operation(operation.operation_id)
+
+        await asyncio.to_thread(_commit_sync)
+        self.notify()
+        return TaskResult(
+            "succeeded",
+            effect="committed",
+            result_ref=f"contact-transient-skip:{error_code}:{contact_id}",
+            operation_id=operation.operation_id,
+            receipt_ref=operation.operation_id,
+        )
 
     @staticmethod
     def _finalize_reviewed_body(reviewed, *, presentation, segmentation, statements, suffix, scope_kind):
@@ -5346,7 +6234,8 @@ class ProactiveContacts:
         if JUDGE_KIND not in self.gateway.router.profiles:
             return PersonaJudge.denied(signature, "judge_profile_unavailable",
                 reason="主动人格判定模型档未注册，本次不发送"), None
-        deadline = min(job.intent.thought.opportunity.expires_at, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+        effective_expiry = job.deadline_at or job.intent.thought.opportunity.expires_at
+        deadline = min(effective_expiry, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
         if deadline <= at:
             return PersonaJudge.denied(signature, "judge_window_closed",
                 reason="本次机会已无可判定时间，不发送未判定的正文"), None
@@ -5657,7 +6546,12 @@ class ProactiveContacts:
                 dialogue=dialogue,
             )
         interaction_doc = data.get("interaction") if isinstance(data.get("interaction"), dict) else {}
-        unanswered_streak = int(interaction_doc.get("contacts_since_last_input") or 0)
+        unanswered_streak = int(
+            interaction_doc.get(
+                "unanswered_rounds_since_last_input",
+                interaction_doc.get("contacts_since_last_input") or 0,
+            )
+        )
         afterglow_active = not data.get("administrator_test") and is_unanswered_afterglow(origin)
         history_anchor_at = None
         if isinstance(row["created_at"], str) and row["created_at"]:
@@ -5736,7 +6630,7 @@ class ProactiveContacts:
         model_call_id = ""
         prescreen_engine = ""
         passthrough_failure = None
-        if prescreen_verdict is not None and prescreen_verdict.resolved:
+        if prescreen_verdict is not None and prescreen_verdict.resolved and prescreen_verdict.triage == "send":
             decision = prescreen_verdict.triage
             score = prescreen_verdict.score
             reason = prescreen_verdict.reason
@@ -5744,6 +6638,15 @@ class ProactiveContacts:
             revision = None
             prescreen_engine = prescreen_verdict.engine
         else:
+            if prescreen_verdict is not None and prescreen_verdict.triage != "unavailable":
+                entry["prescreen_soft_signal"] = {
+                    "triage": prescreen_verdict.triage,
+                    "score": prescreen_verdict.score,
+                    "reason": prescreen_verdict.reason,
+                    "is_duplicate_prob": prescreen_verdict.is_duplicate_prob,
+                    "timing_ok_prob": prescreen_verdict.timing_ok_prob,
+                    "quality_score": prescreen_verdict.quality_score,
+                }
             judge_official_alert = (
                 origin is not None and "official_alert_event" in origin
                 or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
@@ -5809,8 +6712,11 @@ class ProactiveContacts:
                 revision = None
                 passthrough_failure = error.code
             except (TypeError, ValueError) as error:
-                if completion is not None:
-                    await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+                if completion is not None and isinstance(completion.call_id, str) and completion.call_id:
+                    try:
+                        await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+                    except Exception:
+                        pass
                 if not passthrough_eligible:
                     raise
                 logger.warning(
@@ -6576,10 +7482,18 @@ class ProactiveContacts:
                 self._note_foreground_busy(request.context, at=at)
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
             self._clear_foreground_busy_streak(request.context)
+        delivery_burst_round = str(data.get("burst_round_origin_id") or "").strip()
+        if not delivery_burst_round:
+            origin_doc = data.get("automatic_origin")
+            b_ev = origin_doc.get("burst_event") if isinstance(origin_doc, Mapping) else None
+            b_par = b_ev.get("origin_contact_id") if isinstance(b_ev, Mapping) else None
+            if isinstance(b_par, str) and b_par:
+                delivery_burst_round = self._resolve_burst_round_origin_id(b_par)
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],
                                    administrator_test=administrator_test,
-                                   explicit_reminder=explicit_reminder)
+                                   explicit_reminder=explicit_reminder,
+                                   burst_round_id=delivery_burst_round)
         self._continuity(request.context, data.get("history"), data.get("interaction"), data.get("automatic_origin"), at,
                          last_reply=data.get("last_reply"), dialogue_history=data.get("dialogue_history"),
                          diagnostic_origin=data.get("diagnostic_origin"),

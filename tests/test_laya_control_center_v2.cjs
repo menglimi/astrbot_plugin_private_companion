@@ -475,14 +475,19 @@ test("Single-Source Contract: 22 intent heads parity, zero stale '4â€“16'/'16 ä¸
   ]) {
     assert.ok(switchIds.has(requiredSwitch), `Missing switch "${requiredSwitch}"`);
   }
+  // Engine-room infrastructure knobs belong exclusively in models-page.js (Dual-Zone SSOT)
+  assert.equal(advIds.has("laya.timeout_seconds"), false, "laya.timeout_seconds must live solely in models-page.js");
   for (const requiredAdv of [
-    "laya.timeout_seconds",
+    "followup_confidence_threshold",
     "private_debounce_semantic.maximum_wait_ms",
     "private_debounce_semantic.threshold",
     "private_debounce_semantic.inference_timeout_ms",
     "runtime.post_reply_sticker_min_score",
     "runtime.post_reply_sticker_probability",
     "proactive_persona_judge_threshold",
+    "proactive_persona_judge_exempt_purposes",
+    "proactive_persona_judge_cache_minutes",
+    "runtime.group_banter_fast_path_max_turns",
     "group_nsfw_image_review_min_confidence",
     "group_nsfw_image_review_timeout_seconds",
   ]) {
@@ -637,7 +642,7 @@ test("Group cadence & sticker controls, 13 pre-existing thresholds, ASMR card, M
   h.root.click("[data-laya-hub-switch]", { layaHubSwitch: "qq_pre_reply_reaction.semantics_mode", layaHubValue: "emotional_keep" });
   h.root.click("[data-laya-sub-toggle]", { layaSubToggle: "qq_pre_reply_reaction.channel_scope", layaSubNext: "all" });
   h.root.click("[data-laya-hub-switch]", { layaHubSwitch: "poke.context_reply_enabled", layaHubValue: "true" });
-  h.root.change("[data-laya-adv-number]", "30", { layaAdvNumber: "laya.timeout_seconds" });
+  h.root.change("[data-laya-adv-number]", "55", { layaAdvNumber: "followup_confidence_threshold" });
   h.root.change("[data-laya-adv-number]", "22000", { layaAdvNumber: "private_debounce_semantic.maximum_wait_ms" });
   h.root.change("[data-laya-adv-number]", "0.68", { layaAdvNumber: "runtime.post_reply_sticker_min_score" });
   h.root.change("[data-laya-adv-number]", "72", { layaAdvNumber: "proactive_persona_judge_threshold" });
@@ -655,7 +660,7 @@ test("Group cadence & sticker controls, 13 pre-existing thresholds, ASMR card, M
   assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.semantics_mode, "emotional_keep");
   assert.equal(h.stateStore["host-options"].qq_pre_reply_reaction.channel_scope, "all");
   assert.equal(h.stateStore["host-options"].poke.context_reply_enabled, true);
-  assert.equal(h.stateStore["targets/t1/roles/r1/model/laya"].timeout_seconds, 30);
+  assert.equal(h.stateStore["targets/t1/roles/r1/model/laya"].followup_confidence_threshold, 55);
   assert.equal(h.stateStore["config?sections=proactive.contact"].sections["proactive.contact"].settings.proactive_persona_judge_threshold, 72);
   assert.equal(h.stateStore["targets/t1/roles/r1/config?sections=qzone,group_participation,image_review"].sections.image_review.settings.group_nsfw_image_review_min_confidence, 0.85);
   assert.equal(h.stateStore["targets/t1/roles/r1/config?sections=qzone,group_participation,image_review"].sections.image_review.settings.group_nsfw_image_review_timeout_seconds, 12.5);

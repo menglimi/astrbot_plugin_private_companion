@@ -629,3 +629,163 @@ test("进展核实因目标升版过期时展示真实标题与清晰版本提�
 
   h.page.unmount();
 });
+
+test("审阅中心单击乐观增量更新 0 次 GET 扇出，批量风格裁决合并为单次 /style/command/batch 请求", async () => {
+  const now = "2026-12-29T10:00:00+08:00";
+  const getCalls = [];
+  const postCalls = [];
+  const styleItems = [
+    {signal_id: "s1", dimension: "punctuation", source_kind: "conversation_input", proposal: "句尾轻停顿",
+      observation: "轻松回复时常用波浪号", confidence: 0.9, prereview_tier: "A",
+      expression: {kind: "style", pattern: "好呀~", situation: "轻松回应"},
+      created_at: now, actions: ["adopt", "reject"], view_token: "tok-1", evidence: ["好呀~", "行呀~"]},
+    {signal_id: "s2", dimension: "diction", source_kind: "conversation_input", proposal: "口语确认",
+      observation: "确认时简洁说行", confidence: 0.88, prereview_tier: "A",
+      expression: {kind: "style", pattern: "行吧", situation: "确认小事"},
+      created_at: "2026-12-29T09:50:00+08:00", actions: ["adopt", "reject"], view_token: "tok-2", evidence: ["行吧", "行吧行吧"]},
+    {signal_id: "s3", dimension: "sentence_rhythm", source_kind: "conversation_input", proposal: "短句接话",
+      observation: "简短自然接话", confidence: 0.86, prereview_tier: "C",
+      expression: {kind: "grammar", pattern: "先确认再补一句", situation: "日常聊天"},
+      created_at: "2026-12-29T09:40:00+08:00", actions: ["adopt", "reject"], view_token: "tok-3", evidence: ["嗯，我看看"]},
+  ];
+  const bridge = {
+    apiGet: async route => {
+      getCalls.push(route);
+      return {status: "ok", data: {items: route.endsWith("/style") ? styleItems.slice() : [], next_cursor: null}};
+    },
+    apiPost: async (route, body) => {
+      postCalls.push({route, body});
+      if (route.endsWith("/style/command/batch")) {
+        return {status: "ok", data: {
+          results: body.items.map(it => ({signal_id: it.signal_id, ok: true, state: it.action === "adopt" ? "adopted" : "rejected"})),
+          succeeded: body.items.length, failed: 0,
+        }};
+      }
+      return {status: "ok", data: {signal_id: body.signal_id, state: "adopted", counts_delta: {pending: -1, adopted: 1}}};
+    },
+  };
+  const listeners = new Map();
+  const winListeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "",
+    ownerDocument: {querySelector: () => null},
+    addEventListener: (k, cb) => listeners.set(k, cb),
+    removeEventListener: k => listeners.delete(k),
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    CompanionProduct: {bridgeNow: () => bridge, unwrap: v => v},
+    lucide: {createIcons() {}},
+    addEventListener: (k, cb) => winListeners.set(k, cb),
+    removeEventListener: k => winListeners.delete(k),
+  };
+  const ctx = vm.createContext({window: win, setTimeout, clearTimeout, Date, Math, Number, Object, Array, String, Set, Map});
+  vm.runInContext(reviewSource, ctx);
+  const page = ctx.window.CompanionLearningReviewPage;
+  page.mount(root, {sources: [SOURCE]});
+  for (let i = 0; i < 60 && page.state?.loading; i += 1) await flush();
+  assert.equal(page.state.items.length, 3);
+  const getsAfterMount = getCalls.length;
+
+  // 1. Single click decide via keyboard shortcut 'a' -> 1 POST /style/command, ZERO follow-up GET fanout!
+  winListeners.get("keydown")({
+    key: "a", metaKey: false, ctrlKey: false, altKey: false, defaultPrevented: false,
+    target: {tagName: "BODY", isContentEditable: false, getAttribute: () => null, closest: () => null},
+    preventDefault() {},
+  });
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 2);
+  assert.equal(getCalls.length, getsAfterMount, "单击审阅不得触发任何全源 GET 扇出刷新");
+  assert.equal(postCalls.length, 1);
+  assert.match(postCalls[0].route, /\/style\/command$/);
+
+  // 2. Batch select remaining 2 items and accept -> ONE POST /style/command/batch, ZERO follow-up GETs!
+  for (const item of page.state.items) {
+    const k = `${item._source.key}::style::${item.signal_id}`;
+    listeners.get("change")({
+      target: {checked: true, closest: s => s === "[data-review-check]" ? {checked: true, dataset: {reviewCheck: k}} : null},
+    });
+  }
+  listeners.get("click")({target: {closest: s => s === "[data-review-bulk]" ? {dataset: {reviewBulk: "accept"}} : null}});
+  listeners.get("click")({target: {closest: s => s === "[data-review-confirm]" ? {dataset: {reviewConfirm: "yes"}} : null}});
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 0);
+  assert.equal(getCalls.length, getsAfterMount, "批量审阅不得触发任何全源 GET 扇出刷新");
+  assert.equal(postCalls.length, 2);
+  assert.match(postCalls[1].route, /\/style\/command\/batch$/);
+  assert.equal(postCalls[1].body.items.length, 2);
+  page.unmount();
+});
+
+test("多来源共享同一待审 style signal_id 时，单击与批量裁决跨来源去重且同步摘除兄弟副本", async () => {
+  const dualSources = [
+    {key: "src-1", label: "来源甲", growthApi: `${PREFIX}targets/profile-a/roles/role-a/growth`, replyApi: `${PREFIX}targets/profile-a/roles/role-a/reply`},
+    {key: "src-2", label: "来源乙", growthApi: `${PREFIX}targets/profile-b/roles/role-a/growth`, replyApi: `${PREFIX}targets/profile-b/roles/role-a/reply`},
+  ];
+  const postCalls = [];
+  const styleRows = [
+    {signal_id: "sig-shared-1", proposal: "共享待审规则一", created_at: "2026-12-01T12:00:00Z", actions: ["adopt", "reject"], view_token: "tv-1", evidence: []},
+    {signal_id: "sig-shared-2", proposal: "共享待审规则二", created_at: "2026-12-01T11:00:00Z", actions: ["adopt", "reject"], view_token: "tv-2", evidence: []},
+    {signal_id: "sig-shared-3", proposal: "共享待审规则三", created_at: "2026-12-01T10:00:00Z", actions: ["adopt", "reject"], view_token: "tv-3", evidence: []},
+  ];
+  const bridge = {
+    apiGet: async route => ({status: "ok", data: {items: route.endsWith("/style") ? styleRows.map(r => ({...r})) : [], next_cursor: null}}),
+    apiPost: async (route, body) => {
+      postCalls.push({route, body});
+      if (route.endsWith("/style/command/batch")) {
+        return {status: "ok", data: {
+          results: body.items.map(it => ({signal_id: it.signal_id, ok: true, state: "adopted"})),
+          succeeded: body.items.length, failed: 0,
+        }};
+      }
+      return {status: "ok", data: {signal_id: body.signal_id, state: "adopted"}};
+    },
+  };
+  const listeners = new Map();
+  const winListeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "",
+    ownerDocument: {querySelector: () => null},
+    addEventListener: (k, cb) => listeners.set(k, cb),
+    removeEventListener: k => listeners.delete(k),
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    CompanionProduct: {bridgeNow: () => bridge, unwrap: v => v},
+    lucide: {createIcons() {}},
+    addEventListener: (k, cb) => winListeners.set(k, cb),
+    removeEventListener: k => winListeners.delete(k),
+  };
+  const ctx = vm.createContext({window: win, setTimeout, clearTimeout, Date, Math, Number, Object, Array, String, Set, Map});
+  vm.runInContext(reviewSource, ctx);
+  const page = ctx.window.CompanionLearningReviewPage;
+  page.mount(root, {sources: dualSources});
+  for (let i = 0; i < 60 && page.state?.loading; i += 1) await flush();
+  // Both src-1 and src-2 returned all 3 signals -> 6 raw items before deduping on decide
+  assert.equal(page.state.items.length, 6);
+
+  // 1. Single decide on sig-shared-1 drops BOTH src-1 and src-2 copies!
+  winListeners.get("keydown")({
+    key: "a", metaKey: false, ctrlKey: false, altKey: false, defaultPrevented: false,
+    target: {tagName: "BODY", isContentEditable: false, getAttribute: () => null, closest: () => null},
+    preventDefault() {},
+  });
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.filter(it => it.signal_id === "sig-shared-1").length, 0, "sibling copy of sig-shared-1 must be dropped");
+  assert.equal(page.state.items.length, 4);
+
+  // 2. Select all 4 remaining items (2 signals x 2 sources) -> batch deduplicates by signal_id (only 1 POST with 2 unique items!)
+  for (const item of page.state.items) {
+    const k = `${item._source.key}::style::${item.signal_id}`;
+    listeners.get("change")({
+      target: {checked: true, closest: s => s === "[data-review-check]" ? {checked: true, dataset: {reviewCheck: k}} : null},
+    });
+  }
+  listeners.get("click")({target: {closest: s => s === "[data-review-bulk]" ? {dataset: {reviewBulk: "accept"}} : null}});
+  listeners.get("click")({target: {closest: s => s === "[data-review-confirm]" ? {dataset: {reviewConfirm: "yes"}} : null}});
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 0, "all duplicate sibling items must be cleared after batch");
+  assert.equal(postCalls.length, 2, "must NOT send duplicate POST to second source");
+  assert.equal(postCalls[1].body.items.length, 2, "batch payload must contain each unique signal_id once");
+  page.unmount();
+});

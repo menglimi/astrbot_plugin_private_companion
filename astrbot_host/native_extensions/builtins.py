@@ -132,7 +132,13 @@ def _configure_screen_provider_sqlite(provider, *, busy_timeout_ms: int = 5000):
         return provider
     init_conn = sqlite3.connect(database, timeout=busy_timeout_ms / 1000.0)
     try:
-        apply_sidecar_pragmas(init_conn, enable_wal=True, read_only=False, busy_timeout_ms=busy_timeout_ms)
+        apply_sidecar_pragmas(
+            init_conn,
+            enable_wal=True,
+            read_only=False,
+            busy_timeout_ms=busy_timeout_ms,
+            db_path=database,
+        )
         init_conn.commit()
     finally:
         init_conn.close()

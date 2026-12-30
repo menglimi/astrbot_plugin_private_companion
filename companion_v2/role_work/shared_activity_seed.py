@@ -364,6 +364,11 @@ def record_shared_activity_diary_seed(
             "DELETE FROM runtime_metadata WHERE key >= ? AND key < ?",
             (prefix, cutoff_key),
         )
+    try:
+        from companion_v2.role_work.life.homeostasis import bump_homeostasis_epoch
+        bump_homeostasis_epoch(runtime)
+    except Exception:
+        pass
     return seed
 
 

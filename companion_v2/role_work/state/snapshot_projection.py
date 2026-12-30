@@ -618,6 +618,10 @@ def _normalize_weather_entry(
     location_name: Any,
     weather_code: Any = None,
     code: Any = None,
+    lat: Any = None,
+    lng: Any = None,
+    timezone_name: Any = None,
+    valid_until: Any = None,
 ) -> tuple[datetime, dict[str, Any]] | None:
     obs_dt = _parse_iso_utc(observed_at)
     temp = _finite_float(temperature_c)
@@ -628,6 +632,13 @@ def _normalize_weather_entry(
     humidity = _finite_float(humidity_pct)
     wind = _finite_float(wind_kph)
     loc_name = _clean_text(location_name, limit=64)
+    lat_f = _finite_float(lat)
+    lng_f = _finite_float(lng)
+    if lat_f is None or lng_f is None or not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+        lat_f = None
+        lng_f = None
+    tz_clean = _clean_text(timezone_name, limit=64)
+    valid_dt = _parse_iso_utc(valid_until)
     wmo_code: int | None = None
     canonical_code = _clean_text(code, limit=32)
     try:
@@ -651,6 +662,10 @@ def _normalize_weather_entry(
         "location_name": loc_name,
         "weather_code": wmo_code,
         "code": canonical_code,
+        "lat": round(lat_f, 6) if lat_f is not None else None,
+        "lng": round(lng_f, 6) if lng_f is not None else None,
+        "timezone": tz_clean,
+        "valid_until": stamp(valid_dt) if valid_dt is not None else None,
     }
     return obs_dt, entry
 
@@ -680,6 +695,10 @@ def read_local_weather_projection(
         except Exception:
             configured_loc = None
     expected_name = getattr(configured_loc, "name", None)
+    cfg_lat = getattr(configured_loc, "latitude", None)
+    cfg_lng = getattr(configured_loc, "longitude", None)
+    snap_zone = resolve_snapshot_timezone(application, runtime, context)
+    default_tz_name = getattr(snap_zone, "key", None) or ""
 
     candidates: list[tuple[datetime, dict[str, Any]]] = []
 
@@ -701,6 +720,20 @@ def read_local_weather_projection(
             snapshot = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else entry
             if snapshot is None:
                 continue
+            loc_lat = getattr(snapshot, "latitude", None)
+            if loc_lat is None:
+                loc_lat = getattr(snapshot, "lat", None)
+            if loc_lat is None:
+                loc_lat = getattr(loc_key, "latitude", None)
+            if loc_lat is None:
+                loc_lat = cfg_lat
+            loc_lng = getattr(snapshot, "longitude", None)
+            if loc_lng is None:
+                loc_lng = getattr(snapshot, "lng", None)
+            if loc_lng is None:
+                loc_lng = getattr(loc_key, "longitude", None)
+            if loc_lng is None:
+                loc_lng = cfg_lng
             normalized = _normalize_weather_entry(
                 provider=getattr(snapshot, "provider", None),
                 condition=getattr(snapshot, "condition", None),
@@ -711,6 +744,10 @@ def read_local_weather_projection(
                 location_name=getattr(snapshot, "location", None) or getattr(loc_key, "name", None),
                 weather_code=getattr(snapshot, "weather_code", None),
                 code=getattr(snapshot, "condition_group", None) or getattr(snapshot, "code", None),
+                lat=loc_lat,
+                lng=loc_lng,
+                timezone_name=getattr(snapshot, "timezone", None) or default_tz_name,
+                valid_until=getattr(snapshot, "valid_until", None),
             )
             if normalized is not None:
                 candidates.append(normalized)
@@ -723,6 +760,8 @@ def read_local_weather_projection(
         if isinstance(material, Mapping):
             mat_loc = _clean_text(material.get("role_location"), limit=64)
             if not expected_name or not mat_loc or mat_loc == expected_name:
+                mat_lat = material.get("lat") if material.get("lat") is not None else material.get("latitude")
+                mat_lng = material.get("lng") if material.get("lng") is not None else material.get("longitude")
                 normalized = _normalize_weather_entry(
                     provider=material.get("provider"),
                     condition=material.get("condition"),
@@ -733,6 +772,10 @@ def read_local_weather_projection(
                     location_name=mat_loc or expected_name,
                     weather_code=material.get("weather_code"),
                     code=material.get("code") or material.get("condition_group"),
+                    lat=mat_lat if mat_lat is not None else cfg_lat,
+                    lng=mat_lng if mat_lng is not None else cfg_lng,
+                    timezone_name=material.get("timezone") or default_tz_name,
+                    valid_until=material.get("valid_until") or material.get("expires_at"),
                 )
                 if normalized is not None:
                     candidates.append(normalized)
@@ -756,6 +799,8 @@ def read_local_weather_projection(
                 if isinstance(sample, Mapping):
                     sample_loc = _clean_text(sample.get("role_location"), limit=64)
                     if not expected_name or not sample_loc or sample_loc == expected_name:
+                        samp_lat = sample.get("lat") if sample.get("lat") is not None else sample.get("latitude")
+                        samp_lng = sample.get("lng") if sample.get("lng") is not None else sample.get("longitude")
                         normalized = _normalize_weather_entry(
                             provider=sample.get("provider"),
                             condition=sample.get("condition"),
@@ -766,6 +811,10 @@ def read_local_weather_projection(
                             location_name=sample_loc or expected_name,
                             weather_code=sample.get("weather_code"),
                             code=sample.get("code") or sample.get("condition_group"),
+                            lat=samp_lat if samp_lat is not None else cfg_lat,
+                            lng=samp_lng if samp_lng is not None else cfg_lng,
+                            timezone_name=sample.get("timezone") or default_tz_name,
+                            valid_until=sample.get("valid_until") or sample.get("expires_at"),
                         )
                         if normalized is not None:
                             candidates.append(normalized)
@@ -947,6 +996,20 @@ def read_body_clock_projection(
     state = _clean_text(raw.get("state"), limit=32)
     if not state:
         return None
+    engagement_val = _finite_float(raw.get("activity_engagement"))
+    strain_val = _finite_float(raw.get("allostatic_strain"))
+    if (engagement_val is None or strain_val is None) and callable(getattr(body_clock, "homeostasis", None)):
+        try:
+            cfg_fn = getattr(body_clock, "_homeostasis_config", None)
+            enabled = bool(cfg_fn(context).enabled) if callable(cfg_fn) else True
+            if enabled:
+                hom = body_clock.homeostasis(context, now=now)
+                if engagement_val is None:
+                    engagement_val = _finite_float(getattr(hom, "activity_engagement", None))
+                if strain_val is None:
+                    strain_val = _finite_float(getattr(hom, "allostatic_strain", None))
+        except Exception:
+            pass
     return {
         "state": state,
         "is_sleeping": state == "sleeping",
@@ -958,6 +1021,8 @@ def read_body_clock_projection(
         "target_minutes": raw.get("target_minutes") if isinstance(raw.get("target_minutes"), int) else None,
         "sleep_debt_minutes": _finite_float(raw.get("sleep_debt_minutes")),
         "workload_score": _finite_float(raw.get("workload_score")),
+        **({"activity_engagement": engagement_val} if engagement_val is not None else {}),
+        **({"allostatic_strain": strain_val} if strain_val is not None else {}),
     }
 
 

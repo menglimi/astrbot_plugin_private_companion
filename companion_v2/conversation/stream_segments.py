@@ -158,9 +158,13 @@ class TextSegmentStream:
                 elif self.consumed == len(self.source):
                     self._after_marker = True
             if body.strip():
-                if getattr(self.policy, "strip_trailing_bubble_comma", True):
+                strip_comma = getattr(self.policy, "strip_trailing_bubble_comma", True)
+                strip_period = getattr(self.policy, "strip_trailing_bubble_period", False)
+                if strip_comma or strip_period:
                     from .segmentation import strip_trailing_bubble_commas
-                    body = strip_trailing_bubble_commas((body,), source=body, enabled=True)[0]
+                    body = strip_trailing_bubble_commas(
+                        (body,), source=body, enabled=strip_comma, strip_period=strip_period
+                    )[0]
                 ready.append(body)
                 self.published += 1
         return tuple(ready)
@@ -177,7 +181,11 @@ class TextSegmentStream:
         if len(body) > 65536:
             return ("".join(parts),)
         remaining_budget = max(1, self.policy.max_segments - self.published)
-        policy = replace(self.policy, max_segments=remaining_budget)
+        policy = replace(
+            self.policy,
+            max_segments=remaining_budget,
+            allow_short_lead_bubble=(self.policy.allow_short_lead_bubble and self.published == 0),
+        )
         if len(self.source) > policy.threshold:
             if policy.enabled and remaining_budget > 1 and len(body) > policy.threshold:
                 explicit_parts, explicit_used = controlled_parts(
@@ -187,10 +195,15 @@ class TextSegmentStream:
                     return replace(policy, threshold=1).parts(body)
                 para_parts = self._split_long_paragraphs("".join(parts), remaining_budget)
                 if len(para_parts) > 1:
-                    if getattr(policy, "strip_trailing_bubble_comma", True):
+                    strip_comma = getattr(policy, "strip_trailing_bubble_comma", True)
+                    strip_period = getattr(policy, "strip_trailing_bubble_period", False)
+                    if strip_comma or strip_period:
                         from .segmentation import strip_trailing_bubble_commas
                         return strip_trailing_bubble_commas(
-                            para_parts, source="".join(para_parts), enabled=True
+                            para_parts,
+                            source="".join(para_parts),
+                            enabled=strip_comma,
+                            strip_period=strip_period,
                         )
                     return para_parts
             policy = replace(policy, threshold=1)
@@ -238,9 +251,33 @@ class TextSegmentStream:
                     max_fence_holdback=self._max_fence_holdback_chars,
                 ):
                     rule_ends = self._holdback_degraded_boundaries(text)
+                from .segmentation import (
+                    _is_short_reaction_lead_candidate,
+                    _is_structured_block_lead_pair,
+                )
                 for end in rule_ends:
-                    if sum(not char.isspace() for char in text[:end]) < policy.min_segment_chars:
-                        continue
+                    head = text[:end]
+                    tail = text[end:]
+                    if sum(not char.isspace() for char in head) < policy.min_segment_chars:
+                        short_lead_ok = (
+                            self.published == 0
+                            and (
+                                (
+                                    policy.allow_short_lead_bubble
+                                    and _is_short_reaction_lead_candidate(
+                                        head,
+                                        tail,
+                                        min_segment_chars=policy.min_segment_chars,
+                                    )
+                                )
+                                or (
+                                    not policy.llm_controlled
+                                    and _is_structured_block_lead_pair(head, tail)
+                                )
+                            )
+                        )
+                        if not short_lead_ok:
+                            continue
                     # If an explicit LLM split marker sits right after this punctuation
                     # boundary (only whitespace in between), let the marker consume
                     # both the boundary and its delimiter cleanly instead of leaving a

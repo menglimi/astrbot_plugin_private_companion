@@ -25,6 +25,10 @@ from companion_v2.conversation.group_debounce_settings import (
     infer_preset as infer_group_debounce_preset,
     resolve_group_debounce_timing_policy,
 )
+from companion_v2.conversation.group_debounce_state import (
+    DebounceMachineConfig,
+    GroupDebounceStateMachine,
+)
 from companion_v2.conversation.group_questions import question_signal
 from companion_v2.conversation.group_timing import clean_group_text
 from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
@@ -535,6 +539,8 @@ class GroupDebounce(PrivateDebounce):
         self._active_senders: dict[str, str] = {}
         self._saturated: set[str] = set()
         self._group_activity: dict[str, deque[float]] = {}
+        self._group_last_activity: OrderedDict[str, tuple[float, float | None, str]] = OrderedDict()
+        self._debounce_machines: OrderedDict[str, GroupDebounceStateMachine] = OrderedDict()
         self._observed_for_reserve: dict[tuple[str, str], float] = {}
         self._burst_owner_priority: dict[str, tuple[int, int]] = {}
         self._mention_windows: dict[str, tuple[Any, float]] = {}
@@ -646,6 +652,7 @@ class GroupDebounce(PrivateDebounce):
         is_mentioned: bool = False,
         elapsed_seconds: float = 0.0,
         current_remaining_seconds: float = 0.0,
+        is_deadline_expired: bool = False,
     ) -> GroupDebounceWaitPlan:
         """Compute wait budget through ``GROUP_DEBOUNCE_TIMING_REGISTRY``."""
         timing = resolve_group_debounce_timing_policy(settings.preset)
@@ -661,6 +668,7 @@ class GroupDebounce(PrivateDebounce):
                 is_mentioned=is_mentioned,
                 elapsed_seconds=elapsed_seconds,
                 current_remaining_seconds=current_remaining_seconds,
+                is_deadline_expired=is_deadline_expired,
             ),
         )
 
@@ -671,6 +679,11 @@ class GroupDebounce(PrivateDebounce):
         prefix = target_id + "\x00"
         self._active_senders.pop(target_id, None)
         self._group_activity.pop(target_id, None)
+        self._group_last_activity.pop(target_id, None)
+        for mkey in tuple(self._debounce_machines):
+            if mkey == target_id or mkey.startswith(prefix):
+                self._debounce_machines[mkey].close_batch()
+                self._debounce_machines.pop(mkey, None)
         for key in tuple(self._pending):
             if key.startswith(prefix):
                 self.flush(key)
@@ -749,6 +762,68 @@ class GroupDebounce(PrivateDebounce):
             target_id, _, sender_id = key.rpartition("\x00")
             if self._active_senders.get(target_id) == sender_id:
                 self._active_senders.pop(target_id, None)
+            machine = self._debounce_machines.get(key)
+            if machine is not None:
+                machine.close_batch()
+
+    def _record_group_last_activity(self, target_id: str, now: float, obs_token: str = "") -> None:
+        """Track strictly monotonic group-wide traffic timestamps decoupled from per-bucket machines."""
+        if not target_id:
+            return
+        ts = float(now)
+        existing = self._group_last_activity.get(target_id)
+        if existing is not None:
+            if obs_token and existing[2] == obs_token:
+                return
+            if not existing[2] and existing[0] == ts and obs_token:
+                self._group_last_activity[target_id] = (ts, existing[1], obs_token)
+                self._group_last_activity.move_to_end(target_id)
+                return
+            prior_ts = existing[0]
+        else:
+            prior_ts = None
+        self._group_last_activity[target_id] = (ts, prior_ts, obs_token)
+        self._group_last_activity.move_to_end(target_id)
+        while len(self._group_last_activity) > MAX_BURST_TRACKED_GROUPS:
+            self._group_last_activity.popitem(last=False)
+
+    def _prior_group_activity_ts(self, target_id: str, obs_token: str = "") -> float | None:
+        """Return the strictly prior group traffic timestamp before the current event."""
+        existing = self._group_last_activity.get(target_id)
+        if existing is None:
+            return None
+        if obs_token and existing[2] == obs_token:
+            return existing[1]
+        return existing[0]
+
+    def _state_machine_for(
+        self,
+        bucket_key: str,
+        settings: GroupDebounceSettings | None = None,
+    ) -> GroupDebounceStateMachine:
+        machine = self._debounce_machines.get(bucket_key)
+        hard_cap = float(settings.total_seconds) if settings is not None else 10.0
+        bare_wait = max(4.0, float(settings.min_seconds)) if settings is not None else 4.0
+        target_cap = min(10.0, hard_cap)
+        if (
+            machine is None
+            or abs(machine.config.hard_total_cap_s - target_cap) > 1e-6
+            or abs(machine.config.bare_image_min_wait_s - bare_wait) > 1e-6
+        ):
+            prior_last = machine.last_group_activity_at if machine is not None else None
+            machine = GroupDebounceStateMachine(
+                DebounceMachineConfig(
+                    hard_total_cap_s=target_cap,
+                    bare_image_min_wait_s=bare_wait,
+                )
+            )
+            if prior_last is not None:
+                machine.note_group_activity(prior_last)
+            self._debounce_machines[bucket_key] = machine
+        self._debounce_machines.move_to_end(bucket_key)
+        while len(self._debounce_machines) > MAX_BURST_TRACKED_GROUPS * 2:
+            self._debounce_machines.popitem(last=False)
+        return machine
 
     def _record_group_activity(
         self,
@@ -852,6 +927,8 @@ class GroupDebounce(PrivateDebounce):
             event_id=event_id,
             event=event,
         )
+        if target_id:
+            self._record_group_last_activity(target_id, now, obs_token)
         burst_active = False
         if target_id and hi.enabled:
             self._record_group_activity(target_id, high_intensity=hi)
@@ -973,6 +1050,7 @@ class GroupDebounce(PrivateDebounce):
         high_intensity: GroupHighIntensityQueueConfig | None = None,
         attachments=(),
         is_bare_image: bool = False,
+        is_pure_sticker: bool = False,
         settings: GroupDebounceSettings | None = None,
     ):
         if not target_id or not sender_id:
@@ -1120,17 +1198,102 @@ class GroupDebounce(PrivateDebounce):
         active = pending is not None and pending.state == "active"
         smart = settings is not None and settings.preset == "smart_natural"
         deadline = None
-        if smart and settings is not None:
+        allow_extend = False
+        if settings is not None and (is_bare_image or smart):
+            same_sender = active and event_sender_id(pending.owner) == sender_id
             start = pending.created if active else now
-            deadline = start + settings.total_seconds
-            if active and pending.settle_deadline is not None and not getattr(pending, "_sticker_clamped_deadline", False):
-                deadline = min(deadline, pending.settle_deadline)
-            if priority > 0 and settle_override is not None:
-                deadline = min(deadline, now + settle_override)
-                if active:
-                    deadline = min(deadline, pending.latest_received + self._quiet_for(pending))
-            if settle_override is not None:
-                settle_override = min(settle_override, max(0, deadline - now))
+            existing_deadline = pending.settle_deadline if active else None
+            deadline_expired = bool(
+                active and existing_deadline is not None and now >= existing_deadline
+            )
+            current_remaining = (
+                max(0.0, existing_deadline - now)
+                if (active and existing_deadline is not None)
+                else 0.0
+            )
+            # Dual-mode quiet/active detection using strictly PRIOR group traffic timestamp
+            # and per-bucket state machine isolation (no cross-speaker clobbering).
+            prior_group_ts = self._prior_group_activity_ts(target_id, obs_token)
+            machine = self._state_machine_for(key, settings) if smart else None
+            quiet_threshold = machine.config.quiet_idle_threshold_s if machine is not None else 30.0
+            recently_active = bool(
+                burst_active
+                or (prior_group_ts is not None and (now - prior_group_ts) <= quiet_threshold)
+            )
+            if smart and machine is not None:
+                if not active:
+                    seed_ts = (
+                        max(0.0, now - 1.0)
+                        if (burst_active and (prior_group_ts is None or (now - prior_group_ts) > quiet_threshold))
+                        else prior_group_ts
+                    )
+                    machine.reset_for_new_batch(seed_ts)
+                elif existing_deadline is not None:
+                    machine.sync_active_bounds(
+                        deadline=existing_deadline,
+                        hard_cap_at=start + settings.total_seconds,
+                    )
+                effective_pure_sticker = bool(is_pure_sticker)
+                if not effective_pure_sticker and not str(text or "").strip() and event is not None:
+                    msg_obj = getattr(event, "message_obj", None)
+                    raw_msg = getattr(msg_obj, "raw_message", None)
+                    raw_segs = raw_msg.get("message") if isinstance(raw_msg, Mapping) else None
+                    parts = getattr(msg_obj, "message", None)
+                    if isinstance(parts, (list, tuple)) and parts and not is_bare_image:
+                        aligned = align_raw_image_segments(parts, raw_segs) if isinstance(raw_segs, list) else ()
+                        if aligned and all(is_qq_sticker_segment(p, r) for p, r in aligned) and len(aligned) == len(parts):
+                            effective_pure_sticker = True
+                step = machine.on_arrival(
+                    sender_id=sender_id,
+                    now=now,
+                    is_mentioned=priority > 0,
+                    is_bare_image=is_bare_image,
+                    is_pure_sticker=effective_pure_sticker,
+                )
+                allow_extend = bool(
+                    active
+                    and step.extended
+                    and step.reason in {"same_speaker_extend", "bare_image_extend"}
+                    and priority <= 0
+                    and not getattr(pending, "_sticker_clamped_deadline", False)
+                )
+                settle_override = step.wait_seconds
+                deadline = min(start + settings.total_seconds, step.deadline)
+                if step.deadline_locked or (deadline_expired and existing_deadline is not None):
+                    deadline = existing_deadline if existing_deadline is not None else step.deadline
+                    settle_override = 0.0
+                    allow_extend = False
+                else:
+                    if (
+                        active
+                        and existing_deadline is not None
+                        and not allow_extend
+                        and not getattr(pending, "_sticker_clamped_deadline", False)
+                    ):
+                        deadline = min(deadline, existing_deadline)
+                    if priority > 0:
+                        deadline = min(deadline, now + step.wait_seconds)
+                        if active:
+                            deadline = min(deadline, pending.latest_received + self._quiet_for(pending))
+                    elif active and not same_sender:
+                        deadline = min(deadline, now + step.wait_seconds)
+                    settle_override = min(settle_override, max(0.0, deadline - now))
+            else:
+                plan = self.plan_situational_wait(
+                    settings,
+                    is_active_group=recently_active,
+                    is_followup=active,
+                    is_same_speaker_followup=same_sender,
+                    is_speaker_change_followup=active and not same_sender,
+                    is_bare_image_without_text=is_bare_image,
+                    is_mentioned=priority > 0,
+                    elapsed_seconds=max(0.0, now - start),
+                    current_remaining_seconds=current_remaining,
+                    is_deadline_expired=deadline_expired,
+                )
+                settle_override = plan.wait_seconds
+        elif active:
+            pending.settle_override_seconds = None
         reservation = self.reserve(
             key,
             event,
@@ -1144,11 +1307,10 @@ class GroupDebounce(PrivateDebounce):
             self._release_key_if_inactive(key)
             return None
         if deadline is not None:
-            reservation.pending.settle_deadline = (
-                deadline
-                if reservation.pending.settle_deadline is None
-                else min(reservation.pending.settle_deadline, deadline)
-            )
+            if reservation.pending.settle_deadline is None or allow_extend:
+                reservation.pending.settle_deadline = deadline
+            else:
+                reservation.pending.settle_deadline = min(reservation.pending.settle_deadline, deadline)
         if effective_policy is not None:
             reservation.pending.policy = effective_policy
         if use_group_burst_queue:
@@ -1244,6 +1406,8 @@ class GroupDebounce(PrivateDebounce):
         self._active_senders.clear()
         self._saturated.clear()
         self._group_activity.clear()
+        self._group_last_activity.clear()
+        self._debounce_machines.clear()
         self._observed_for_reserve.clear()
         self._burst_owner_priority.clear()
         self._mention_windows.clear()

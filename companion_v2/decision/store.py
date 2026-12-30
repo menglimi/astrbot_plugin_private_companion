@@ -416,12 +416,16 @@ def resolve_decision_capability_tier(
                 or getattr(resolved_provider, "provider_id", "")
                 or ""
             ).strip()
-            p_type = str(
-                p_cfg.get("type")
-                or getattr(meta_obj, "type", "")
-                or getattr(resolved_provider, "provider_type", "")
-                or type(resolved_provider).__name__
-            ).strip()
+            p_type = " ".join(
+                str(part).strip()
+                for part in (
+                    p_cfg.get("type"),
+                    getattr(meta_obj, "type", ""),
+                    getattr(resolved_provider, "provider_type", ""),
+                    type(resolved_provider).__name__,
+                )
+                if part and str(part).strip()
+            )
             p_model = str(
                 p_cfg.get("model")
                 or getattr(resolved_provider, "model", "")
@@ -492,6 +496,92 @@ def resolve_decision_capability_tier(
         return DECISION_TIER_OFFICIAL_JEV
 
     return DECISION_TIER_COMPACT_4B
+
+
+def resolve_effective_timeout_mode(
+    settings: Any = None,
+    *,
+    mode: str = "",
+    provider: Any = None,
+    astrbot_context: Any = None,
+    capability_tier: str = "",
+) -> str:
+    """Resolve the canonical timeout-floor mode, promoting Gemini Decision backends.
+
+    Preserves ``local`` and explicit non-Gemini remote modes unchanged while
+    promoting ``mode="astrbot"`` (and direct ``GeminiDecisionProvider`` objects)
+    whose resolved capability tier is ``gemini_decision`` to ``"gemini_decision"``
+    so inner HTTP calls and outer ``asyncio.wait_for`` envelopes share the 6.5s floor.
+    """
+    raw_mode = str(mode or _read_attr_or_key(settings, "mode") or "").strip().lower()
+    if raw_mode == "local":
+        return "local"
+    if raw_mode == "gemini_decision":
+        return "gemini_decision"
+    tier = str(capability_tier or "").strip().lower()
+    if not tier and (settings is not None or provider is not None):
+        effective_settings = settings
+        if effective_settings is None and raw_mode:
+            effective_settings = {"mode": raw_mode}
+        elif isinstance(effective_settings, Mapping) and raw_mode and not effective_settings.get("mode"):
+            effective_settings = {**effective_settings, "mode": raw_mode}
+        tier = resolve_decision_capability_tier(
+            effective_settings,
+            provider=provider,
+            astrbot_context=astrbot_context,
+        )
+    if tier == DECISION_TIER_GEMINI:
+        return "gemini_decision"
+    if raw_mode:
+        return raw_mode
+    return "remote" if provider is not None else ""
+
+
+def resolve_decision_wait_budget(
+    cfg: Mapping[str, Any] | None,
+    child_timeout: float,
+    *,
+    astrbot_context: Any = None,
+    margin: float = 0.5,
+    include_fallback: bool = True,
+) -> float:
+    """Compute outer ``asyncio.wait_for`` budget for a Laya service call (including fallback)."""
+    from .client import coerce_positive_timeout, resolve_effective_timeout
+
+    base = max(0.2, float(child_timeout))
+    pad = max(0.0, float(margin))
+    if not isinstance(cfg, Mapping):
+        return base + pad
+    parent = coerce_positive_timeout(cfg.get("timeout_seconds")) or base
+    raw_mode = str(cfg.get("mode") or "").strip()
+    primary_mode = resolve_effective_timeout_mode(
+        cfg,
+        mode=raw_mode,
+        astrbot_context=astrbot_context,
+        capability_tier=str(cfg.get("capability_tier") or ""),
+    )
+    primary_eff = resolve_effective_timeout(parent, base, mode=primary_mode)
+    total_eff = primary_eff
+    if include_fallback:
+        fb_mode = str(cfg.get("fallback_mode") or "").strip()
+        fb_pid = str(cfg.get("fallback_astrbot_provider_id") or "").strip()
+        fb_endpoint = str(cfg.get("fallback_endpoint") or "").strip()
+        if fb_mode or fb_pid or fb_endpoint:
+            resolved_fb_mode = fb_mode or ("astrbot" if fb_pid else raw_mode)
+            fb_parent = coerce_positive_timeout(cfg.get("fallback_timeout_seconds")) or parent
+            fb_cfg = {
+                "mode": resolved_fb_mode,
+                "remote_model": str(cfg.get("fallback_remote_model") or "").strip(),
+                "endpoint": fb_endpoint,
+                "astrbot_provider_id": fb_pid,
+            }
+            fb_timeout_mode = resolve_effective_timeout_mode(
+                fb_cfg,
+                mode=resolved_fb_mode,
+                astrbot_context=astrbot_context,
+            )
+            total_eff = primary_eff + resolve_effective_timeout(fb_parent, base, mode=fb_timeout_mode)
+    return max(base, total_eff) + pad
 
 
 def _coerce_context_knob(settings: Any, key: str) -> int:

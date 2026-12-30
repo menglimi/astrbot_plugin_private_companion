@@ -813,7 +813,7 @@ def _scan_life_routine_sync(
         )
         if not busy and routine._start_due_night_sleep(now):
             return "ok", to_launch, handled_dreams, False
-        if not busy and routine._start_due_nap(now):
+        if not busy and routine._start_due_nap_sleep(now):
             return "ok", to_launch, handled_dreams, False
         if not busy and not routine.in_bedtime_quiet_window(now):
             _scan_calendar_work(routine, None, now, writing_active, to_launch)

@@ -18,6 +18,8 @@ from companion_v2.conversation.group_view_rhythm import (
     should_attach_probabilistic_quote,
 )
 from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply_quote_policy
+from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
+from companion_v2.conversation.peer_echo_breaker import PeerEchoLoopBreaker as _PeerEchoLoopBreaker
 from companion_v2.delivery.components import order_rank
 from companion_v2.execution.models import TaskError
 from companion_v2.expression.post_reply_sticker import (
@@ -50,8 +52,8 @@ DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
 DEFAULT_CLARITY_FORCE_QUOTE_DISTANCE = 8
 DEFAULT_CLARITY_FORCE_QUOTE_ELAPSED_SECONDS = 60.0
 DEFAULT_PREV_SELF_LIFT_DISTANCE = 3
-RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "probabilistic"
-GROUP_AUTO_QUOTE_POLICIES = frozenset(("probabilistic", "auto", "always", "never"))
+RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "smart_pushed"
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("smart_pushed", "probabilistic", "auto", "always", "never"))
 _SCROLL_TRACKER_MAX_GROUPS = 512
 
 # Purely structural skip protocol controls (Message #46 design lock-in):
@@ -155,6 +157,14 @@ class GroupScrollDistanceTracker:
             self._message_seqs.pop(evicted_key, None)
         return seq
 
+    def message(self, group_key: str, message_id: str) -> int | None:
+        key = str(group_key or "").strip()
+        mid = str(message_id or "").strip()
+        if not key or not mid:
+            return None
+        msg_map = self._message_seqs.get(key)
+        return msg_map.get(mid) if msg_map else None
+
     def new_human_messages_since(
         self,
         group_key: str,
@@ -227,9 +237,93 @@ class GroupScrollDistanceTracker:
 
 _GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
 
-from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
-
 _SAME_TARGET_REPLY_TRACKER = _SameTargetReplyTracker()
+_PEER_ECHO_LOOP_BREAKER = _PeerEchoLoopBreaker()
+_BOUND_HOST_ECHO_BREAKER_REF: Any = None
+
+
+def peer_echo_loop_breaker(application: Any = None, prepared: Mapping[str, Any] | None = None) -> _PeerEchoLoopBreaker:
+    """Return the unified pure-domain peer-bot echo loop breaker for *application* (or module fallback)."""
+    global _BOUND_HOST_ECHO_BREAKER_REF
+    app = application
+    if app is None and isinstance(prepared, Mapping):
+        app = prepared.get("application")
+    admission = getattr(getattr(getattr(app, "tools", None), "group_participation", None), "admission", None)
+    breaker = getattr(admission, "echo_breaker", None)
+    if breaker is not None:
+        import weakref
+        prev_bound = _BOUND_HOST_ECHO_BREAKER_REF() if _BOUND_HOST_ECHO_BREAKER_REF is not None else None
+        if prev_bound is not breaker:
+            early_peers = _PEER_ECHO_LOOP_BREAKER.known_peer_bot_ids()
+            if early_peers:
+                breaker.register_peer_bot_ids(early_peers)
+            try:
+                _BOUND_HOST_ECHO_BREAKER_REF = weakref.ref(breaker)
+            except TypeError:
+                _BOUND_HOST_ECHO_BREAKER_REF = None
+        return breaker
+    if _BOUND_HOST_ECHO_BREAKER_REF is not None:
+        bound = _BOUND_HOST_ECHO_BREAKER_REF()
+        if bound is not None:
+            return bound
+    return _PEER_ECHO_LOOP_BREAKER
+
+
+def collect_host_peer_bot_ids(
+    native_context: Any,
+    *,
+    exclude_self_id: str = "",
+    breaker: _PeerEchoLoopBreaker | None = None,
+) -> frozenset[str]:
+    """Automatically collect self IDs of other bot adapters on the same AstrBot host."""
+    own = str(exclude_self_id or "").strip()
+    # Refuse to register when own self ID is unknown so this bot never self-flags as a peer bot.
+    if native_context is None or not own:
+        return frozenset()
+    found: set[str] = set()
+    platforms = ()
+    pm = getattr(native_context, "platform_manager", None)
+    if pm is not None:
+        get_insts = getattr(pm, "get_insts", None)
+        if callable(get_insts):
+            try:
+                platforms = tuple(get_insts() or ())
+            except Exception:
+                platforms = ()
+    for plat in platforms:
+        candidates = []
+        for attr in ("self_id", "bot_self_id", "account_id"):
+            val = getattr(plat, attr, None)
+            if val is not None and str(val).strip():
+                candidates.append(str(val).strip())
+        meta = plat.meta() if callable(getattr(plat, "meta", None)) else getattr(plat, "meta", None)
+        for attr in ("self_id", "id"):
+            val = getattr(meta, attr, None) if meta is not None else None
+            if val is not None and str(val).strip().isdigit():
+                candidates.append(str(val).strip())
+        client = getattr(plat, "bot", None) or getattr(plat, "client", None)
+        wsr_map = getattr(client, "_wsr_api_clients", None)
+        if isinstance(wsr_map, Mapping):
+            for k in wsr_map.keys():
+                if str(k).strip():
+                    candidates.append(str(k).strip())
+        for cid in candidates:
+            if cid and cid != own:
+                found.add(cid)
+    if found:
+        target_breaker = breaker if breaker is not None else peer_echo_loop_breaker()
+        target_breaker.register_peer_bot_ids(found)
+    return frozenset(found)
+
+
+def _event_sender_platform_is_bot(event: Any) -> bool:
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None)
+    if sender is None:
+        return False
+    if isinstance(sender, Mapping):
+        return sender.get("is_bot") is True
+    return getattr(sender, "is_bot", False) is True
 
 
 def _extract_rich_send_media_source(entry: Any) -> str:
@@ -500,7 +594,7 @@ def _group_scope_key(context):
     return repr((*identifiers, role, revision))
 
 
-def observe_group_arrival(event, context, message_id, received_at):
+def observe_group_arrival(event, context, message_id, received_at, *, application: Any = None):
     """Bind a platform message to its authenticated group and persona once."""
     key = _group_scope_key(context)
     if not key or not message_id:
@@ -531,6 +625,52 @@ def observe_group_arrival(event, context, message_id, received_at):
         float(received_at) if isinstance(received_at, (int, float)) else time.monotonic(),
     )
     if not is_bot:
+        addressed_bot = False
+        try:
+            from .group_admission import group_trigger_facts
+            tf = group_trigger_facts(event, str(context.scope.account_id))
+            addressed_bot = bool(
+                tf.get("mentioned")
+                or (
+                    not tf.get("mentions_others")
+                    and not tf.get("quoted_other")
+                    and (tf.get("quoted_bot") or tf.get("native_wakeup"))
+                )
+            )
+        except Exception:
+            addressed_bot = False
+        core_ref = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+        app_ref = application or (core_ref.get("application") if isinstance(core_ref, Mapping) else None)
+        breaker = peer_echo_loop_breaker(app_ref)
+        native_ctx = getattr(app_ref, "context", None) or (core_ref.get("astrbot_context") if isinstance(core_ref, Mapping) else None)
+        if native_ctx is not None:
+            collect_host_peer_bot_ids(native_ctx, exclude_self_id=str(context.scope.account_id), breaker=breaker)
+        extra_peers: Any = ()
+        if isinstance(core_ref, Mapping):
+            prep_ref = core_ref.get("prepared")
+            if isinstance(prep_ref, Mapping):
+                extra_peers = prep_ref.get("peer_bot_ids") or ()
+        if not extra_peers:
+            raw_app_cfg = getattr(app_ref, "config", None)
+            if isinstance(raw_app_cfg, Mapping):
+                rt_app_cfg = raw_app_cfg.get("runtime")
+                if isinstance(rt_app_cfg, Mapping):
+                    extra_peers = rt_app_cfg.get("group_peer_bot_ids") or ()
+        if hasattr(received_at, "timestamp"):
+            obs_ts = float(received_at.timestamp())
+        elif isinstance(received_at, (int, float)):
+            obs_ts = float(received_at)
+        else:
+            obs_ts = time.time()
+        breaker.observe_member_message(
+            key,
+            sender_id,
+            now=obs_ts,
+            addressed_bot=addressed_bot,
+            is_known_peer_bot=_event_sender_platform_is_bot(event),
+            extra_peer_ids=extra_peers,
+            event_id=str(message_id),
+        )
         try:
             _observe_inbound_group_stickers(event, context, key, now=received_at)
         except Exception:
@@ -547,14 +687,44 @@ def _group_scroll_key(event, prepared):
     return key or str(getattr(event, "unified_msg_origin", "") or "").strip()
 
 
-def observe_group_send(event, state, message_id):
+def observe_group_scroll_bot_send(event, prepared, message_id) -> None:
+    """Record a delayed bot bubble (e.g. post-reply sticker) on the scroll tracker only."""
+    if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
+        gkey = _group_scroll_key(event, prepared)
+        if gkey:
+            _GROUP_SCROLL_TRACKER.observe_message(
+                gkey,
+                message_id=str(message_id),
+                is_bot=True,
+            )
+
+
+def observe_group_send(event, state, message_id, *, now: datetime | None = None):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
+        gkey = _group_scroll_key(event, prepared)
         _GROUP_SCROLL_TRACKER.observe_message(
-            _group_scroll_key(event, prepared),
+            gkey,
             message_id=str(message_id),
             is_bot=True,
         )
+        target_sender = ""
+        native = prepared.get("native_input")
+        if native is not None:
+            target_sender = str(getattr(getattr(native, "principal", None), "native_account_id", "") or "").strip()
+        if not target_sender and callable(getattr(event, "get_sender_id", None)):
+            try:
+                target_sender = str(event.get_sender_id() or "").strip()
+            except Exception:
+                target_sender = ""
+        breaker = peer_echo_loop_breaker(state.get("application"), prepared)
+        if now is not None and hasattr(now, "timestamp"):
+            echo_now = float(now.timestamp())
+        elif isinstance(now, (int, float)):
+            echo_now = float(now)
+        else:
+            echo_now = time.time()
+        breaker.observe_bot_reply(gkey, target_sender, now=echo_now)
 
 
 def _has_intervening_other_speaker(event, prepared, *, target_sender_id: str = "") -> bool:
@@ -762,6 +932,13 @@ def resolve_multitarget_route(bundle, attrs):
         "quote_msg_id": str(matched.get("quote_msg_id") or ""),
         "display_name": str(matched.get("display_name") or ""),
     }
+
+
+def begin_memory_delivery(event):
+    """Initialize the per-turn delivered segment list on ``event.extra``."""
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        setter(MEMORY_OUTGOING_SEGMENTS_EXTRA, [])
 
 
 def record_memory_outgoing_segment(
@@ -1032,6 +1209,29 @@ def prepare_core_reply_outbound_message(
         except Exception:
             pass
         return "" if isinstance(message, str) else _derive(message, [])
+
+    # Universal outbound control-token floor: scrub any surviving internal
+    # split markers (e.g. ``<<PRIVATE_COMPANION_SPLIT>>``), voice wrappers, or
+    # skip controls right before host send, preserving Markdown code spans.
+    from .protocol_floor_guard import sanitize_message_with_protocol_floor
+    sanitized_msg, stripped_protocol_chars = sanitize_message_with_protocol_floor(
+        message,
+        allow_split=False,
+        allow_voice=False,
+        allow_reply_target=False,
+    )
+    if stripped_protocol_chars:
+        logger.info("[CompanionV2] 出站出口层净洗内部控制符 chars=%d", stripped_protocol_chars)
+        message = sanitized_msg
+        if isinstance(message, str):
+            if not message.strip():
+                return ""
+            chain = [Plain(message)]
+        else:
+            chain = getattr(message, "chain", None)
+            if not isinstance(chain, (list, tuple)) or not chain:
+                return _derive(message, [])
+        text = message if isinstance(message, str) else sent_core_text(message)
     route = None
     core = None
     try:
@@ -1144,17 +1344,15 @@ def prepare_core_reply_outbound_message(
     # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
     # Also support explicit short message aliases (``m1``..``m16``) strictly against
     # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
+    # Multi-bubble cross-thread routing: an explicit inline ``[mK]`` prefix on ANY
+    # bubble takes precedence for that bubble, while turn-level ``quote_alias``
+    # applies only to the first bubble of the route so untagged follow-up bubbles
+    # never repeat quotes.
     alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
     alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
     requested_alias = ""
     explicit_inline_alias = False
-    if isinstance(route, Mapping) and route.get("quote_alias"):
-        requested_alias = str(route.get("quote_alias")).strip()
-    elif isinstance(core, Mapping) and core.get("quote_alias"):
-        requested_alias = str(core.get("quote_alias")).strip()
-    elif prepared.get("quote_alias"):
-        requested_alias = str(prepared.get("quote_alias")).strip()
-    elif prepared.get("channel") == "group" and alias_map and text:
+    if prepared.get("channel") == "group" and alias_map and text:
         inline_match = _LEADING_MESSAGE_ALIAS_RE.match(text)
         if inline_match:
             candidate_alias = inline_match.group(1)
@@ -1180,22 +1378,44 @@ def prepare_core_reply_outbound_message(
                 chain = new_chain
                 text = stripped_text
                 message = text if isinstance(message, str) else _derive(message, chain)
+    if not requested_alias:
+        if isinstance(route, Mapping) and route.get("quote_alias") and is_first_for_route:
+            requested_alias = str(route.get("quote_alias")).strip()
+        elif isinstance(core, Mapping) and core.get("quote_alias") and is_first_for_route:
+            requested_alias = str(core.get("quote_alias")).strip()
+        elif prepared.get("quote_alias") and is_first_for_route:
+            requested_alias = str(prepared.get("quote_alias")).strip()
     alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
     alias_distance = None
+    alias_speaker_id = ""
     if alias_resolved_id and isinstance(alias_meta, Mapping):
         clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
         meta_entry = alias_meta.get(clean_alias)
         if isinstance(meta_entry, Mapping) and meta_entry.get("recalled"):
             alias_resolved_id = ""
-        elif isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
-            alias_distance = max(0, meta_entry["distance_from_latest"])
+        elif isinstance(meta_entry, Mapping):
+            if type(meta_entry.get("distance_from_latest")) is int:
+                alias_distance = max(0, meta_entry["distance_from_latest"])
+            alias_speaker_id = str(
+                meta_entry.get("speaker_id") or meta_entry.get("sender_id") or ""
+            ).strip()
+    explicit_alias_mentions_override: tuple[str, ...] | None = None
     if (
         explicit_inline_alias
         and alias_resolved_id
-        and not native_quote
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
         native_quote = alias_resolved_id
+    if explicit_inline_alias and alias_resolved_id and alias_speaker_id:
+        trigger_sender_id = str(inputs[0][1]).strip() if (inputs and inputs[0][1]) else ""
+        if (
+            settings.get("reply_mention_speaker_enabled", False)
+            and text.strip()
+            and (is_first_for_route or not settings.get("reply_quote_first_part_only", True))
+        ):
+            explicit_alias_mentions_override = (alias_speaker_id,)
+        elif trigger_sender_id and alias_speaker_id != trigger_sender_id:
+            explicit_alias_mentions_override = ()
 
     anchor_id = ""
     steering_anchor = (
@@ -1248,7 +1468,7 @@ def prepare_core_reply_outbound_message(
         and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
-        auto_policy = str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower()
+        auto_policy = str(settings.get("group_auto_quote_policy", "smart_pushed") or "smart_pushed").strip().lower()
         if auto_policy != "never":
             dist_threshold = settings.get(
                 "group_auto_quote_distance_threshold",
@@ -1309,7 +1529,7 @@ def prepare_core_reply_outbound_message(
         and (not requested_alias or alias_resolved_id)
         and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
-        and str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower() != "never"
+        and str(settings.get("group_auto_quote_policy", "smart_pushed") or "smart_pushed").strip().lower() != "never"
     ):
         is_multitarget_route = (
             isinstance(route, Mapping)
@@ -1493,10 +1713,124 @@ def prepare_core_reply_outbound_message(
             output.extend(pending_imgs)
             core["_pending_auto_send_bundled"] = True
 
+    # Unilateral peer-bot echo loop de-escalation: when replying to a known
+    # peer-bot or after 3 consecutive rapid alternating rounds with 0 third-party
+    # interjections, strip outbound Reply(id) and @sender to break remote quote loops.
+    suppress_echo_quote_and_mention = False
+    target_echo_sender = ""
+    breaker_echo = None
+    extra_peers: Any = ()
+    if prepared.get("channel") == "group":
+        gkey_echo = _group_scroll_key(event, prepared)
+        if alias_resolved_id and isinstance(alias_meta, Mapping) and requested_alias:
+            _clean_echo_alias = (
+                requested_alias[1:-1].strip()
+                if requested_alias.startswith("[") and requested_alias.endswith("]")
+                else requested_alias
+            )
+            _echo_meta = alias_meta.get(_clean_echo_alias)
+            if isinstance(_echo_meta, Mapping):
+                target_echo_sender = str(
+                    _echo_meta.get("speaker_id") or _echo_meta.get("sender_id") or ""
+                ).strip()
+        if not target_echo_sender and isinstance(route, Mapping) and route.get("valid"):
+            target_echo_sender = str(route.get("sender_id") or "").strip()
+        if not target_echo_sender and inputs and inputs[0][1]:
+            target_echo_sender = str(inputs[0][1]).strip()
+        if not target_echo_sender and callable(getattr(event, "get_sender_id", None)):
+            try:
+                target_echo_sender = str(event.get_sender_id() or "").strip()
+            except Exception:
+                target_echo_sender = ""
+        app_echo = core.get("application") if isinstance(core, Mapping) else None
+        extra_peers = prepared.get("peer_bot_ids") or ()
+        if not extra_peers and isinstance(settings, Mapping):
+            extra_peers = settings.get("group_peer_bot_ids") or ()
+        if not extra_peers:
+            raw_app_cfg = getattr(app_echo, "config", None)
+            if isinstance(raw_app_cfg, Mapping):
+                rt_app_cfg = raw_app_cfg.get("runtime")
+                if isinstance(rt_app_cfg, Mapping):
+                    extra_peers = rt_app_cfg.get("group_peer_bot_ids") or ()
+        breaker_echo = peer_echo_loop_breaker(app_echo, prepared)
+        native_ctx_echo = (
+            (core.get("astrbot_context") if isinstance(core, Mapping) else None)
+            or getattr(app_echo, "context", None)
+        )
+        own_acc = str(getattr(getattr(prepared.get("context"), "scope", None), "account_id", "") or "")
+        if native_ctx_echo is not None and own_acc:
+            collect_host_peer_bot_ids(native_ctx_echo, exclude_self_id=own_acc, breaker=breaker_echo)
+        echo_now = now.timestamp() if (now is not None and hasattr(now, "timestamp")) else time.time()
+        event_sid = ""
+        if callable(getattr(event, "get_sender_id", None)):
+            try:
+                event_sid = str(event.get_sender_id() or "").strip()
+            except Exception:
+                event_sid = ""
+        target_platform_is_bot = (
+            _event_sender_platform_is_bot(event)
+            if (not event_sid or not target_echo_sender or target_echo_sender == event_sid)
+            else False
+        )
+        suppress_echo_quote_and_mention = breaker_echo.should_suppress_quote_and_mention(
+            gkey_echo,
+            target_echo_sender,
+            now=echo_now,
+            extra_peer_ids=extra_peers,
+            platform_is_bot=target_platform_is_bot,
+        )
+        if suppress_echo_quote_and_mention:
+            quote_id = ""
+            output = [
+                component
+                for component in output
+                if not isinstance(component, Reply)
+                and not (
+                    isinstance(component, At)
+                    and (
+                        (
+                            target_echo_sender
+                            and str(getattr(component, "qq", "")).strip() == target_echo_sender
+                        )
+                        or (
+                            breaker_echo is not None
+                            and breaker_echo.is_known_peer_bot(
+                                str(getattr(component, "qq", "")).strip(),
+                                extra_peer_ids=extra_peers,
+                            )
+                        )
+                    )
+                )
+            ]
+
     quote = bool(quote_id) and not any(isinstance(component, Reply) for component in output)
-    mentions = [account for account in (behavior_mentions or native_mentions or (plan.mentions if plan else ()))
-                if not any(isinstance(component, At)
-                           and str(getattr(component, "qq", "")) == account for component in output)]
+    candidate_mentions = (
+        behavior_mentions
+        if behavior_mentions
+        else (
+            explicit_alias_mentions_override
+            if explicit_alias_mentions_override is not None
+            else (native_mentions or (plan.mentions if plan else ()))
+        )
+    )
+    mentions = [
+        account
+        for account in candidate_mentions
+        if not (
+            suppress_echo_quote_and_mention
+            and (
+                (target_echo_sender and str(account).strip() == target_echo_sender)
+                or (
+                    breaker_echo is not None
+                    and breaker_echo.is_known_peer_bot(str(account).strip(), extra_peer_ids=extra_peers)
+                )
+            )
+        )
+        and not any(
+            isinstance(component, At) and str(getattr(component, "qq", "")) == account
+            for component in output
+        )
+    ]
     mention_components = [At(qq=account) for account in mentions]
     order = plan.order if plan else ()
     if order:
@@ -2193,6 +2527,43 @@ def attach_post_reply_sticker_to_message(
             )
             output = [*chain[:first_text_idx], sticker_img, *chain[first_text_idx:]]
         else:
+            # Default after_text for owned catalog stickers delivers as an
+            # independent delayed (2.0-5.5s) pure-image bubble guarded by turn
+            # epoch so it never glues awkwardly onto the text bubble or steals a
+            # newer frame. Ephemeral context-borrowed stickers deliberately omit
+            # _companion_v2_reaction_attachment.
+            inline_after = bool(cfg.get("post_reply_sticker_inline_after_text", False))
+            if decision.source == "catalog" and not inline_after:
+                turn_id = str(
+                    (core.get("turn_id") if isinstance(core, Mapping) else "")
+                    or prepared.get("turn_id")
+                    or prepared.get("event_id")
+                    or ""
+                ).strip()
+                try:
+                    from .core_reply_reaction_delivery import (
+                        _current_group_turn_epoch,
+                        current_session_turn_epoch,
+                    )
+                    group_epoch, _ = _current_group_turn_epoch(event, core)
+                    session_epoch, _ = current_session_turn_epoch(event)
+                except Exception:
+                    group_epoch, session_epoch = 0, 0
+                try:
+                    object.__setattr__(
+                        sticker_img,
+                        "_companion_v2_reaction_attachment",
+                        {
+                            "delivery_mode": "separate_message",
+                            "post_reply_sticker": True,
+                            "delay_seconds": float(decision.delay_seconds),
+                            "turn_epoch": group_epoch,
+                            "session_epoch": session_epoch,
+                            "turn_id": turn_id,
+                        },
+                    )
+                except Exception:
+                    pass
             output = [*chain, sticker_img]
         return _derive(message, output)
     return message

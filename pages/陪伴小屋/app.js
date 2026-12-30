@@ -817,6 +817,9 @@ function onProductChanged(reason){
   if(reason?.kind==='world-globe-refresh'){
     syncWorldGlobeTelemetry();renderStageBar();return;
   }
+  if(reason?.kind==='vitality-refresh'){
+    renderShellSide();return;
+  }
   if(reason?.kind==='extension-cards-refresh'){
     syncMountedStageIntegrations();renderStageBar();renderShellSide();return;
   }
@@ -1737,20 +1740,22 @@ function extensionCardsBand(){
   if(!rows)return '';
   return `<section class="home-band" data-extension-cards aria-label="扩展入口"><div class="home-band-head"><h2>扩展入口</h2></div><div class="home-rows">${rows}</div></section>`;
 }
-let shellSideHost=null,shellSideHint='',shellSideStateCard='',shellSideAge='',shellSideSchedule='',shellSideExtCards='';
+let shellSideHost=null,shellSideHint='',shellSideStateCard='',shellSideAge='',shellSideSchedule='',shellSideVitality='',shellSideExtCards='';
 function renderShellSide(){
   const host=$('#shellSide');
   if(!host||liteHomeSuspended())return;
   host.setAttribute('aria-label',arrangementDraft?'布置房间工作台':'此刻的状态与今日安排');
   if(arrangementDraft)return;
-  const nextHint=memoryCompanionHintCard(),nextStateCard=stateCard(),nextAge=product.stateAge?.()||'',nextSchedule=scheduleCard(),nextExtCards=extensionCardsBand();
+  const nextHint=memoryCompanionHintCard(),nextStateCard=stateCard(),nextAge=product.stateAge?.()||'',nextSchedule=scheduleCard(),nextVitality=homeVitalityBand(),nextExtCards=extensionCardsBand();
   const rendered=host===shellSideHost&&Boolean(host.innerHTML)&&!host.innerHTML.includes('id="roomEditor"');
-  if(rendered&&nextHint===shellSideHint&&nextStateCard===shellSideStateCard&&nextAge===shellSideAge&&nextSchedule===shellSideSchedule&&nextExtCards===shellSideExtCards)return;
+  if(rendered&&nextHint===shellSideHint&&nextStateCard===shellSideStateCard&&nextAge===shellSideAge&&nextSchedule===shellSideSchedule&&nextVitality===shellSideVitality&&nextExtCards===shellSideExtCards)return;
   if(rendered&&nextHint===shellSideHint&&nextStateCard===shellSideStateCard&&nextExtCards===shellSideExtCards){
     const ageNode=host.querySelector?.('[data-home-state-age]');
     const agendaHost=host.querySelector?.('[data-home-agenda-clock]');
+    const vitalitySlot=host.querySelector?.('[data-home-vitality-slot]');
     const ageCompatible=nextAge===shellSideAge||(Boolean(ageNode)&&Boolean(nextAge));
-    if(ageCompatible&&agendaHost){
+    const vitalityCompatible=nextVitality===shellSideVitality||(Boolean(vitalitySlot)&&Boolean(nextVitality));
+    if(ageCompatible&&agendaHost&&vitalityCompatible){
       if(nextAge!==shellSideAge)ageNode.textContent=nextAge;
       if(nextSchedule!==shellSideSchedule&&agendaHost.innerHTML!==nextSchedule){
         const previous=agendaHost.querySelector?.('.home-agenda-scroll');
@@ -1763,20 +1768,36 @@ function renderShellSide(){
         if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
         window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost,{preserveUserScroll:sameFocus});
       }
+      if(nextVitality!==shellSideVitality&&vitalitySlot){
+        const logWasOpen=Boolean(vitalitySlot.querySelector?.('.home-vitality-log')?.open);
+        const activeBtn=document.activeElement;
+        const restoreRefreshFocus=Boolean(activeBtn&&vitalitySlot.contains?.(activeBtn)&&activeBtn.matches?.('[data-vitality-refresh]'));
+        vitalitySlot.innerHTML=vitalityCard();
+        icons(vitalitySlot);
+        if(logWasOpen){
+          const nextLog=vitalitySlot.querySelector?.('.home-vitality-log');
+          if(nextLog)nextLog.open=true;
+        }
+        if(restoreRefreshFocus){
+          vitalitySlot.querySelector?.('[data-vitality-refresh]')?.focus?.({preventScroll:true});
+        }
+      }
       shellSideAge=nextAge;
       shellSideSchedule=nextSchedule;
+      shellSideVitality=nextVitality;
       return;
     }
   }
   const previousAgenda=host.querySelector?.('.home-agenda-scroll');
   const previousFocusKey=previousAgenda?.dataset?.agendaFocusKey||'';
   const previousScrollTop=previousAgenda?.scrollTop||0;
-  host.innerHTML=nextHint+homeStateBand()+homeScheduleBand()+nextExtCards;
+  host.innerHTML=nextHint+homeStateBand()+homeScheduleBand()+nextVitality+nextExtCards;
   shellSideHost=host;
   shellSideHint=nextHint;
   shellSideStateCard=nextStateCard;
   shellSideAge=nextAge;
   shellSideSchedule=nextSchedule;
+  shellSideVitality=nextVitality;
   shellSideExtCards=nextExtCards;
   icons(host);
   const currentAgenda=host.querySelector?.('.home-agenda-scroll');
@@ -4001,11 +4022,13 @@ function refreshHomeCapabilities(){
  */
 function scheduleCard(){return product.scheduleCard();}
 function stateCard(){return product.stateCard();}
+function vitalityCard(){return typeof product.vitalityCard==='function'?product.vitalityCard():'';}
 /* 右栏延续 V1 的状态摘要与日程时间线；标题和导航仍由小屋外壳负责。 */
 function sideBand(title,body,action,meta="",extraClass=""){const cls=extraClass?`home-band home-side-band ${extraClass}`:'home-band home-side-band';return `<section class="${cls}"><header class="home-band-head"><h2>${title}</h2>${meta}${action}</header>${body}</section>`;}
 function stateAgeMarkup(){const age=product.stateAge?.()||"";return age?`<span class="home-side-age" data-home-state-age>${escapeHTML(age)}</span>`:"";}
 function homeStateBand(){return sideBand('此刻的状态',stateCard(),'<button type="button" class="text-button home-side-action" data-go="life" data-life-target="state">查看与更新</button>',stateAgeMarkup());}
 function homeScheduleBand(){return sideBand('今日安排',`<div data-home-agenda-clock>${scheduleCard()}</div>`,'<button type="button" class="text-button home-side-action" data-shell-furniture="calendar">翻开日历</button>','','home-schedule-band');}
+function homeVitalityBand(){const body=vitalityCard();if(!body)return '';return sideBand('主动生命力',`<div data-home-vitality-slot>${body}</div>`,'<button type="button" class="text-button home-side-action" data-go="manage" data-manage="contact">主动设置</button>','','home-vitality-band');}
 const observationFilters=[['records','日记与梦境'],['timeline','生活轨迹'],['state','状态变化'],['impact','交互影响']];
 /* 生活观察。
  *
@@ -7189,7 +7212,7 @@ function renderConfigEditors(){
     mountSelfRelationshipEditor($('#relationshipProfileConfigWorkspace'));
   }
   if($('#lifeConfigWorkspace'))configEditorMounts.push(mountConfigEditor('lifeConfigWorkspace',['life'],{
-    life:{sectionIds:['routine','sleep','writing'],title:'生活例程与写作',note:'日记、睡眠、阅读与写作偏好在这里维护；休息时段如何回应集中放在下方的开口闸门。'}
+    life:{sectionIds:['routine','sleep','writing','homeostasis'],title:'生活例程与写作',note:'日记、睡眠、阅读、写作与生理稳态偏好在这里维护；休息时段如何回应集中放在下方的开口闸门。'}
   }));
   if($('#libraryConfigWorkspace'))configEditorMounts.push(mountConfigEditor('libraryConfigWorkspace',['library']));
   if($('#contentAuthoringWorkspace'))configEditorMounts.push(mountConfigEditor('contentAuthoringWorkspace',['content.authoring'],{
@@ -12353,6 +12376,10 @@ document.addEventListener('click',event=>{
      点家具：面板换成它的说明、右栏换成它的状态、镜头飞过去。
      点左栏分区：面板换成配置编辑器，镜头不动。
      两者的状态都在 shell.js 里，这里只做转发。 */
+  if(el.dataset.vitalityRefresh!==undefined){
+    void product.refreshProactiveVitality?.({force:true});
+    return;
+  }
   if(el.dataset.shellFurniture){
     /* 再点一次同一件 = 取消选中，回到全景与总览面板。 */
     const same=window.CompanionShell?.furniture===el.dataset.shellFurniture;

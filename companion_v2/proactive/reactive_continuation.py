@@ -128,6 +128,16 @@ _PC_TTS_SPAN_RE = re.compile(
 )
 _WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
 _LANGUAGE_LABELS = {"zh": "中文", "ja": "日语", "en": "英语"}
+# Natural IM breath anchors by posture (soft guidance only — never hard-truncate text).
+POSTURE_BREATH_ANCHORS = {
+    "gentle_call": "短探头3-12字，轻唤称呼或半句留白",
+    "drop_fragment": "日常碎片5-22字，能停在半句就不成段",
+    "light_question": "日常碎片5-22字，轻巧一问零压力",
+    "afterglow_rejoin": "轻倾诉10-35字，带体温软化或轻嗔回扣",
+    "tiny_choice_ask": "轻倾诉10-35字，随手抛个小主意",
+    "share_thought": "轻倾诉10-35字，轻松说完一个活念头",
+}
+DEFAULT_BREATH_ANCHOR = "日常碎片5-22字，随口自然开口"
 
 
 def normalize_compose_protocol(value: Any) -> str:
@@ -1218,6 +1228,7 @@ class ReactiveContinuationBuilder:
         voice_language: str = "zh",
         allow_split: bool = True,
         afterglow: bool = False,
+        arc_hint: str = "",
         emotional_spill_hint: str = "",
         external_scene_hint: str = "",
         news_hint: str = "",
@@ -1267,24 +1278,33 @@ class ReactiveContinuationBuilder:
         hook_text = _WHITESPACE_COLLAPSE_RE.sub(" ", hook_text)[:88]
         hook_line = f"切口：{hook_text}。" if hook_text else ""
 
-        # Line 4 (Priority 4): concise facts / news / emotional afterglow / CEP v2 scene / live role state.
+        # Line 4 (Priority 4): concise facts / news / micro-arc / emotional afterglow / CEP v2 scene / live role state.
+        clean_arc = _WHITESPACE_COLLAPSE_RE.sub(" ", str(arc_hint or "").strip())[:48]
+        effective_facts = list(facts or ())
+        if clean_arc:
+            effective_facts.insert(0, f"顺接刚才念头「{clean_arc}」可自然推进或补刀，别原地复述")
         scene = _compact_scene_line(
             role_state,
-            facts,
+            effective_facts,
             emotional_spill_hint=emotional_spill_hint,
             external_scene_hint=external_scene_hint,
             news_hint=news_hint,
         )
         scene_line = f"线索：{scene}。" if scene else ""
 
-        # Line 5 (Priority 5 — lowest optional decoration): posture / afterglow / length cap.
+        # Line 5 (Priority 5 — lowest optional decoration): posture breath anchor (soft guidance, zero hard truncation).
         style_bits: list[str] = []
-        if posture and posture in POSTURE_LABELS:
-            style_bits.append(f"姿态：{POSTURE_LABELS[posture]}")
+        if posture and posture in POSTURE_BREATH_ANCHORS:
+            label = POSTURE_LABELS.get(posture, posture)
+            style_bits.append(f"{label}（{POSTURE_BREATH_ANCHORS[posture]}）")
+        elif posture and posture in POSTURE_LABELS:
+            style_bits.append(f"姿态：{POSTURE_LABELS[posture]}（{DEFAULT_BREATH_ANCHOR}）")
         elif afterglow:
-            style_bits.append("顺着刚才余温轻接一句")
-        if isinstance(body_chars_limit, int) and body_chars_limit > 0:
-            style_bits.append(f"篇幅控制在 {body_chars_limit} 字以内")
+            style_bits.append(f"顺着刚才余温轻接（{POSTURE_BREATH_ANCHORS['afterglow_rejoin']}）")
+        else:
+            style_bits.append(DEFAULT_BREATH_ANCHOR)
+        if isinstance(body_chars_limit, int) and 0 < body_chars_limit <= 60:
+            style_bits.append(f"约{body_chars_limit}字内")
         style_line = "；".join(style_bits) + "。" if style_bits else ""
 
         # Closing output instruction (ALWAYS preserved in full!).

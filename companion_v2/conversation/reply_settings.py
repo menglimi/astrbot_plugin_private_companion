@@ -130,7 +130,7 @@ GROUP_AUTO_QUOTE_POLICIES = frozenset(("auto", "smart_pushed", "probabilistic", 
 GROUP_RHYTHM_DEFAULTS = {
     "group_talk_value": 0.0,
     "group_natural_view_without_laya_enabled": False,
-    "group_auto_quote_policy": "auto",
+    "group_auto_quote_policy": "smart_pushed",
     "group_zone_c_temporal_elision_enabled": False,
     "group_laya_peer_framing_enabled": False,
     "group_eavesdrop_non_recipient_framing_enabled": False,
@@ -578,7 +578,7 @@ def validate(values):
     expected = set(segmentation_defaults) | {"streaming", "part_gap_ms"}
     legacy_required = expected - {
         "split_words", "match_width_variants", "rule_regex", "streaming_mode",
-        "strip_trailing_bubble_comma",
+        "strip_trailing_bubble_comma", "allow_short_lead_bubble", "strip_trailing_bubble_period",
     }
     voice = set(voice_settings())
     optional_voice_fields = {

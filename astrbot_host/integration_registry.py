@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 import inspect
+import json
 import logging
 import sqlite3
 from collections.abc import Mapping
@@ -569,6 +570,145 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
                     setattr(self.controller, "_canonical_extension_api", self)
                 except Exception:
                     pass
+        if self._extension_bus.owner is self.controller:
+            self._extension_bus.proactive_window = self._proactive_window
+            self._extension_bus.proactive_abilities._authorize_fn = self._authorize_proactive_ability
+
+    def _authorize_proactive_ability(
+        self,
+        extension_id: str,
+        *,
+        capability: str = EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+        extension_token: str = "",
+        account_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
+        require_account: bool = True,
+    ) -> tuple[bool, str]:
+        """Authorize proactive.ability via WindowGrants for plugin extensions with host-grant fallback."""
+        entry, auth_err = self._extension_bus.extensions.validate_caller(
+            extension_id,
+            capability=capability,
+            extension_token=extension_token,
+        )
+        if entry is None:
+            return False, auth_err or "unregistered_extension"
+        if require_account and not str(account_id or "").strip():
+            return False, "account_id_required"
+        if entry.plugin is not None:
+            if WindowGrants(self).has_authorized_window(
+                entry,
+                capability=capability,
+                account_id=account_id,
+                role_id=role_id,
+                window_ids=window_ids,
+                require_account=require_account,
+            ):
+                return True, ""
+        return self._extension_bus.extensions.authorize(
+            extension_id,
+            capability=capability,
+            extension_token=extension_token,
+            account_id=account_id,
+            role_id=role_id,
+            window_ids=window_ids,
+            require_account=require_account,
+        )
+
+    def _proactive_window(self, plugin_id, window_id, version=""):
+        """Return a managed grant version, an empty legacy marker, or None when denied.
+
+        Supports both ``proactive.signal`` (plain version string) and
+        ``proactive.ability`` (prefixed ``"proactive.ability:<version>"``) so
+        queued ability signals re-verify WindowGrants and host-grant revocation
+        per account/role/window at both enqueue and consume time.
+        """
+        raw_version = str(version or "")
+        req_cap = "proactive.signal"
+        ability_prefixed = False
+        if raw_version.startswith("proactive.ability:"):
+            req_cap = "proactive.ability"
+            raw_version = raw_version.split(":", 1)[1]
+            ability_prefixed = True
+        entry = self._extension_bus.extensions.get(plugin_id)
+        if ability_prefixed:
+            if entry is None or not window_id:
+                return None
+            live, _ = self._extension_bus.extensions._active_entry(plugin_id)
+            if live is not entry:
+                return None
+            req_account = ""
+            req_role = ""
+            req_scope = ""
+            is_host_ctx_probe = False
+            is_host_grant_ver = False
+            if raw_version.startswith("host_ctx:"):
+                is_host_ctx_probe = True
+                spec_raw = raw_version.split(":", 1)[1]
+            elif raw_version == "host_grant" or raw_version.startswith("host_grant:"):
+                is_host_grant_ver = True
+                spec_raw = raw_version.split(":", 1)[1] if ":" in raw_version else ""
+            else:
+                spec_raw = ""
+            if spec_raw:
+                try:
+                    parsed = json.loads(spec_raw)
+                    if isinstance(parsed, list) and len(parsed) == 3:
+                        req_account = str(parsed[0] or "").strip()
+                        req_role = str(parsed[1] or "").strip()
+                        req_scope = str(parsed[2] or "").strip()
+                    else:
+                        return None
+                except Exception:
+                    return None
+            if entry.plugin is not None and not is_host_grant_ver:
+                wg_ver = "" if is_host_ctx_probe else raw_version
+                try:
+                    _, grant = WindowGrants(self).resolve(entry, window_id=window_id, version=wg_ver)
+                except TaskError:
+                    grant = None
+                if grant is not None and req_cap in grant["capabilities"]:
+                    grant_ver = grant["authorization_version"]
+                    return f"proactive.ability:{grant_ver}"
+                if wg_ver:
+                    # A specific WindowGrants version was revoked; never fall back to host grants.
+                    return None
+            # Symmetric host-configured grant verification (covers both non-plugin CEP v2
+            # extensions and plugin extensions authorized via host grants). Strictly
+            # checks capability + target account/role/window/scope via authorize_target.
+            host_grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+            if host_grant is None:
+                return None
+            if host_grant.granted_capabilities is not None and req_cap not in host_grant.granted_capabilities:
+                return None
+            entry_caps = getattr(entry, "capabilities", None)
+            if entry_caps is not None and req_cap not in entry_caps:
+                return None
+            win_candidates = tuple(w for w in (str(window_id or "").strip(), req_scope) if w)
+            ok, _reason = self._extension_bus.extensions.authorize_target(
+                entry,
+                account_id=req_account,
+                role_id=req_role,
+                window_ids=win_candidates,
+                require_account=True,
+            )
+            if not ok:
+                return None
+            encoded_ctx = json.dumps([req_account, req_role, req_scope], ensure_ascii=False, separators=(",", ":"))
+            return f"proactive.ability:host_grant:{encoded_ctx}"
+
+        if entry is None or entry.plugin is None:
+            return None if raw_version else ""
+        live, _ = self._extension_bus.extensions._active_entry(plugin_id)
+        if live is not entry or not window_id:
+            return None
+        try:
+            _, grant = WindowGrants(self).resolve(entry, window_id=window_id, version=raw_version)
+        except TaskError:
+            return None
+        if req_cap not in grant["capabilities"]:
+            return None
+        return grant["authorization_version"]
 
     def _sync_host_configured_extension_grants(self, authority: Any) -> None:
         """Apply optional host-configured CEP v2 account grants owned by the controller."""
@@ -4167,8 +4307,24 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
                     method_name="register_proactive_ability",
                 )
             self._raise_cep_v2_error(code)
+        has_window_grant = (
+            entry.plugin is not None
+            and WindowGrants(self).has_authorized_window(
+                entry,
+                capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+                require_account=False,
+            )
+        )
         grant = self._extension_bus.extensions.get_grant(entry.extension_id)
-        if grant is None or not grant.authorized_accounts:
+        has_legacy_grant = bool(
+            grant is not None
+            and grant.authorized_accounts
+            and (
+                grant.granted_capabilities is None
+                or EXTENSION_CAPABILITY_PROACTIVE_ABILITY in grant.granted_capabilities
+            )
+        )
+        if not has_window_grant and not has_legacy_grant:
             self._record_host_diagnostic(
                 entry.extension_id,
                 status="needs_authorization",
@@ -5228,17 +5384,21 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
 
     async def companion_v2_mobile_game_create(self, session_token, request_id, game_type,
                                               *, via_mobile_gateway=False,
-                                              side="", difficulty=""):
+                                              side="", difficulty="",
+                                              ai_fill=None, options=None):
         return await self._mobile_game.create(session_token, request_id, game_type,
                                              via_mobile_gateway=via_mobile_gateway,
-                                             side=side, difficulty=difficulty)
+                                             side=side, difficulty=difficulty,
+                                             ai_fill=ai_fill, options=options)
 
     async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
                                                via_mobile_gateway=False,
-                                               side="", difficulty=""):
+                                               side="", difficulty="",
+                                               ai_fill=None, options=None):
         return await self._mobile_game.rematch(session_token, room_id, force=force,
                                                via_mobile_gateway=via_mobile_gateway,
-                                               side=side, difficulty=difficulty)
+                                               side=side, difficulty=difficulty,
+                                               ai_fill=ai_fill, options=options)
 
     async def companion_v2_mobile_game_leave(self, session_token, room_id, *, reason="mobile_leave"):
         return await self._mobile_game.close_room(

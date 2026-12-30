@@ -142,6 +142,44 @@ _WILDCARD_TARGET_TABLES = frozenset({"runtime_metadata", "conversation_routes", 
 logger = logging.getLogger(__name__)
 
 
+async def _finalize_proactive_ability_signals(
+    ability_signals,
+    *,
+    win_check,
+    win_key: str,
+    account_id: str = "",
+    role_id: str = "",
+    scope_key: str = "",
+):
+    """Re-verify proactive.ability grants off the event loop and fail-closed on empty/revoked versions."""
+    if not callable(win_check) or not str(win_key or "").strip():
+        return []
+    verified = []
+    clean_acct = str(account_id or "").strip()
+    clean_role = str(role_id or "").strip()
+    clean_scope = str(scope_key or "").strip()
+    if clean_acct or clean_role or clean_scope:
+        probe_ver = "proactive.ability:host_ctx:" + json.dumps(
+            [clean_acct, clean_role, clean_scope], ensure_ascii=False, separators=(",", ":"),
+        )
+    else:
+        probe_ver = "proactive.ability:"
+    for sig in ability_signals:
+        if not isinstance(sig, dict):
+            continue
+        if callable(win_check) and win_key:
+            lookup_id = str(sig.get("extension_id") or sig.get("source_plugin") or "").strip()
+            if not lookup_id:
+                continue
+            auth_ver = await asyncio.to_thread(win_check, lookup_id, win_key, probe_ver)
+            if not auth_ver:
+                continue
+            sig["_authorization_version"] = auth_ver
+            sig["source_plugin"] = lookup_id
+        verified.append(sig)
+    return verified
+
+
 def persona_conversation(conversation_id, role):
     # Native conversation IDs alone would let raw sources from persona A appear
     # to belong to B after a switch. Preserve an immutable scope for each role.
@@ -1166,7 +1204,16 @@ class MultiHostSession:
                             role_id=rid,
                             window_ids=tuple(w for w in (win_key, scope_key) if w),
                         )
-                        results.extend(ability_signals)
+                        win_check = getattr(bus, "proactive_window", None)
+                        verified_signals = await _finalize_proactive_ability_signals(
+                            ability_signals,
+                            win_check=win_check,
+                            win_key=win_key,
+                            account_id=uid,
+                            role_id=rid,
+                            scope_key=scope_key,
+                        )
+                        results.extend(verified_signals)
                 return results
 
             self.application.contact_schedule.bind_extension_proactive_poller(
@@ -1299,10 +1346,40 @@ class MultiHostSession:
         self.runtime.proactive_driving_quiet_check = _proactive_driving_quiet_check
         self.application.link_extension_proactive_contact = _link_extension_proactive_contact
         self.runtime.link_extension_proactive_contact = _link_extension_proactive_contact
+        def _list_active_cep_activities(*, owner_key="", role_id="", window_id="", now=None):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is None:
+                return ()
+            try:
+                snap_fn = getattr(bus.activity_events, "snapshot_active_activities", None)
+                # When filtering by canonical owner_key, do not pre-filter by role_id so
+                # window_id-only active sessions (role_id="") stay visible before end.
+                query_role_id = "" if owner_key else role_id
+                if callable(snap_fn):
+                    items = snap_fn(role_id=query_role_id, window_id=window_id, now=now)
+                else:
+                    items = bus.activity_events.list_active_activities(
+                        role_id=query_role_id, window_id=window_id, now=now
+                    )
+                if owner_key:
+                    return tuple(
+                        item
+                        for item in items
+                        if self._resolve_homeostasis_owner_key(item) == owner_key
+                    )
+                return tuple(items)
+            except Exception:
+                return ()
+
+        self.application.list_active_cep_activities = _list_active_cep_activities
+        self.runtime.list_active_cep_activities = _list_active_cep_activities
         self._extension_bus_tokens = []
+        self._activity_bus_tokens = []
         self._bg_research_wakeup_token = None
         self._bind_extension_media_moment_subscriber(native_context)
         self._bind_background_research_wakeup_subscriber(native_context)
+        self._bind_homeostasis_activity_subscriber(native_context)
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -2136,9 +2213,12 @@ class MultiHostSession:
                         return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                 if parsed_forwards is not None:
                     from companion_v2.conversation.reply_settings import GROUP
+                    from companion_v2.foundation.async_work import run_sqlite_work_shielded
                     try:
-                        reply_snapshot = self.application.reply_settings.snapshot(
-                            context.actor, context, self.now())
+                        reply_snapshot = await run_sqlite_work_shielded(
+                            self.application.reply_settings.snapshot,
+                            context.actor, context, self.now(),
+                        )
                         forward_adaptation_enabled = (
                             reply_snapshot.values.get(GROUP + ".forward_message_adaptation_enabled", True)
                             is not False
@@ -2183,6 +2263,20 @@ class MultiHostSession:
                 # explicitly triggered admin turn enters the buffer (strangers
                 # and untriggered messages never reach prepare_group).
                 observe_early = getattr(participation, "observe_early", None)
+                from .core_reply_outbound import (
+                    _event_sender_platform_is_bot,
+                    collect_host_peer_bot_ids,
+                )
+                configured_peer_bot_ids = self._configured_group_peer_bot_ids()
+                sender_platform_is_bot = _event_sender_platform_is_bot(event)
+                own_group_account = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+                native_host_ctx = getattr(self.bridge, "context", None) or getattr(self.application, "context", None)
+                if native_host_ctx is not None and own_group_account:
+                    collect_host_peer_bot_ids(
+                        native_host_ctx,
+                        exclude_self_id=own_group_account,
+                        breaker=getattr(getattr(participation, "admission", None), "echo_breaker", None),
+                    )
                 if callable(observe_early) and (allow_passive_lurking or allow_admin_self_ctx):
                     await _call_observe_early_async(
                         observe_early,
@@ -2198,6 +2292,8 @@ class MultiHostSession:
                         components=lossless_components,
                         message_id=msg_id_str,
                         persist_records=persist_directory,
+                        peer_bot_ids=configured_peer_bot_ids,
+                        is_known_peer_bot=sender_platform_is_bot,
                     )
                 if (allow_passive_lurking and inbound_image_targets
                         and getattr(self.application, "vision_cache", None) is not None):
@@ -2322,54 +2418,76 @@ class MultiHostSession:
                             self.application.reply_settings.snapshot, context.actor, context, self.now(),
                         )
                     settings = {key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()}
+                    if configured_peer_bot_ids:
+                        settings["group_peer_bot_ids"] = list(configured_peer_bot_ids)
                     resolved_talk_value = self._resolve_group_talk_value(settings, reply_snapshot)
                     settings["group_talk_value"] = resolved_talk_value
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
+                    from companion_v2.foundation.async_work import run_sqlite_work_shielded
                     from .core_reply_decision import group_admission_pre_gate_active
-                    laya_active = bool(
-                        (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
-                        or group_admission_pre_gate_active(self.application, context)
-                    )
-                    conservative_no_laya = not laya_active
-                    try:
-                        continuation = participation.admission.continuation_status(context, captured.instruction,
-                            captured.at, settings=settings, event_id=captured.event_id,
-                            conservative_without_laya=conservative_no_laya)
-                    except Exception as error:
-                        raise TaskError("group_continuation_unavailable",
-                                        "automatic group follow-up policy could not be verified") from error
                     group_bundle_kw = (
                         {"turn_intent_bundle": existing_event_bundle}
                         if existing_event_bundle is not None else {}
                     )
-                    reason = participation.admission.candidate(context, text=captured.text,
-                        instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
-                        persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
-                        continuation=continuation, merged_event_ids=merged_event_ids,
-                        conservative_without_laya=conservative_no_laya,
-                        **group_bundle_kw, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings
                     wakeup = group_wakeup_settings(settings)
                     semantic_review = None
-                    question = None
-                    interjection_runtime = (
-                        participation.interjection_runtime_policy(
-                            context, values=values, settings=settings, at=captured.at,
+
+                    def _evaluate_group_admission_sync():
+                        laya_active = bool(
+                            (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
+                            or group_admission_pre_gate_active(self.application, context)
                         )
-                        if hasattr(participation, "interjection_runtime_policy")
-                        else {}
+                        cons_no_laya = not laya_active
+                        try:
+                            cont = participation.admission.continuation_status(
+                                context, captured.instruction, captured.at, settings=settings,
+                                event_id=captured.event_id, conservative_without_laya=cons_no_laya,
+                            )
+                        except Exception as error:
+                            raise TaskError(
+                                "group_continuation_unavailable",
+                                "automatic group follow-up policy could not be verified",
+                            ) from error
+                        cand_reason = participation.admission.candidate(
+                            context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                            settings=settings, participation=values,
+                            persona_name=projection.persona_id if projection is not None else "",
+                            event_id=captured.event_id, continuation=cont,
+                            merged_event_ids=merged_event_ids,
+                            conservative_without_laya=cons_no_laya,
+                            peer_bot_ids=configured_peer_bot_ids,
+                            is_known_peer_bot=sender_platform_is_bot,
+                            **group_bundle_kw, **facts,
+                        )
+                        interj_rt = (
+                            participation.interjection_runtime_policy(
+                                context, values=values, settings=settings, at=captured.at,
+                            )
+                            if hasattr(participation, "interjection_runtime_policy")
+                            else {}
+                        )
+                        q_ref = None
+                        if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
+                                and cand_reason in ("", "question") and not cont["limit_reached"]
+                                and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))
+                                and wakeup["group_wakeup_question_enabled"]):
+                            q_ref = participation.admission.question_reference(
+                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
+                                **group_bundle_kw,
+                            )
+                        return cont, cand_reason, interj_rt, q_ref, cons_no_laya
+
+                    continuation, reason, interjection_runtime, question, conservative_no_laya = await run_sqlite_work_shielded(
+                        _evaluate_group_admission_sync,
                     )
                     if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
                             and reason in ("", "question") and not continuation["limit_reached"]
                             and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))):
                         threshold = wakeup["group_wakeup_question_threshold"]
-                        if wakeup["group_wakeup_question_enabled"]:
-                            question = participation.admission.question_reference(
-                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
-                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
-                                **group_bundle_kw)
                         score = question["score"] if question else 0
                         near_threshold = (max(1, threshold - 20) <= score
                                           and (score <= threshold or (question or {}).get("source") == "structure"))
@@ -2402,53 +2520,70 @@ class MultiHostSession:
                     courtesy_turn.unsolicited = reason in {"question", "interest", "natural_view", "interjection"}
                     if reason and hold_reason(event):
                         return Outcome.success({"admitted": False, "reason": hold_reason(event)})
-                    closeout = participation.high_intensity_state(
-                        context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
                     addressed = facts["mentioned"] or facts["native_wakeup"] or reason in group_high_intensity.BYPASS_REASONS
-                    if reason and not addressed:
-                        air_decision = participation.evaluate_air_guard(
-                            context,
-                            captured.instruction,
-                            at=captured.at,
-                            settings=settings,
-                            reason=reason,
-                            addressed=addressed,
-                            event_id=captured.event_id,
-                            closeout=closeout,
+
+                    def _evaluate_group_guards_sync():
+                        local_reason = reason
+                        closeout_state = participation.high_intensity_state(
+                            context, captured.instruction, at=captured.at, settings=settings,
                         )
-                        if not air_decision.allowed:
-                            logger.info(
-                                "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
-                                reason, air_decision.reason, air_decision.debt_turns,
-                                air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                        if local_reason and not addressed:
+                            air_dec = participation.evaluate_air_guard(
+                                context,
+                                captured.instruction,
+                                at=captured.at,
+                                settings=settings,
+                                reason=local_reason,
+                                addressed=addressed,
+                                event_id=captured.event_id,
+                                closeout=closeout_state,
+                                is_known_peer_bot=sender_platform_is_bot,
                             )
-                            reason = ""
-                    if reason:
-                        gate_air = participation.air_settings(settings)
-                        # Issue #836: an explicit mention or host wakeup is the
-                        # member addressing the bot directly; the air-guard
-                        # budget exists to damp autonomous chatter, so never let
-                        # its window cap or budget silently drop these.
-                        if gate_air["group_high_intensity_enabled"] and not addressed:
-                            from companion_v2.conversation import group_topic_gate
-                            reply_ids = facts.get("reply_ids") or ()
-                            reply_to_id = str(reply_ids[0]) if reply_ids else ""
-                            allowed, gate = group_topic_gate.decide(
-                                self.runtime, context, event_id=captured.event_id, reason=reason,
-                                text=captured.text, at=captured.at, enabled=True,
-                                window_seconds=gate_air["group_air_guard_window_seconds"],
-                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
-                                reply_to_id=reply_to_id,
-                                commit=False)
-                            if not allowed:
-                                logger.info(
-                                    "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "
-                                    "score=%s pending=%s replies=%s",
-                                    reason, gate.get("decision"), gate.get("score"),
-                                    gate.get("pending"), gate.get("replies"))
-                                reason = ""
+                            if not air_dec.allowed:
+                                return closeout_state, "", ("air", local_reason, air_dec), None
+                        if local_reason:
+                            gate_air = participation.air_settings(settings)
+                            # Issue #836: an explicit mention or host wakeup is the
+                            # member addressing the bot directly; the air-guard
+                            # budget exists to damp autonomous chatter, so never let
+                            # its window cap or budget silently drop these.
+                            if gate_air["group_high_intensity_enabled"] and not addressed:
+                                from companion_v2.conversation import group_topic_gate
+                                reply_ids = facts.get("reply_ids") or ()
+                                reply_to_id = str(reply_ids[0]) if reply_ids else ""
+                                allowed_g, gate_info = group_topic_gate.decide(
+                                    self.runtime, context, event_id=captured.event_id, reason=local_reason,
+                                    text=captured.text, at=captured.at, enabled=True,
+                                    window_seconds=gate_air["group_air_guard_window_seconds"],
+                                    max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
+                                    reply_to_id=reply_to_id,
+                                    commit=False,
+                                )
+                                if not allowed_g:
+                                    return closeout_state, "", None, (local_reason, gate_info)
+                        return closeout_state, local_reason, None, None
+
+                    closeout, next_reason, air_skip_log, topic_skip_log = await run_sqlite_work_shielded(
+                        _evaluate_group_guards_sync,
+                    )
+                    if air_skip_log is not None:
+                        _, skipped_reason, air_decision = air_skip_log
+                        logger.info(
+                            "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
+                            skipped_reason, air_decision.reason, air_decision.debt_turns,
+                            air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                        )
+                    if topic_skip_log is not None:
+                        skipped_reason, gate = topic_skip_log
+                        logger.info(
+                            "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "
+                            "score=%s pending=%s replies=%s",
+                            skipped_reason, gate.get("decision"), gate.get("score"),
+                            gate.get("pending"), gate.get("replies"),
+                        )
+                    reason = next_reason
                     repeat_runtime = getattr(self, "group_repeat_runtime", None)
                     if (
                         repeat_runtime is not None
@@ -3208,6 +3343,9 @@ class MultiHostSession:
                         captured_outbound_settings["image_position"] = snapshot.values.get(
                             GROUP + ".image_position", "after_text")
                         captured_outbound_settings["group_auto_quote_policy"] = self._resolve_group_auto_quote_policy(snapshot)
+                        outbound_peer_ids = self._configured_group_peer_bot_ids()
+                        if outbound_peer_ids:
+                            captured_outbound_settings["group_peer_bot_ids"] = list(outbound_peer_ids)
                         captured_outbound_settings["rich_send_orchestrator_enabled"] = bool(
                             presentation_settings.get("rich_send_orchestrator_enabled", False)
                         )
@@ -4346,17 +4484,40 @@ class MultiHostSession:
                 val = resolve_talk_value(runtime_cfg.get("group_talk_value"), default=0.0)
         return val
 
+    def _configured_group_peer_bot_ids(self) -> tuple[str, ...]:
+        """Return operator-configured external peer-bot account IDs from runtime config."""
+        runtime_cfg = self._raw_runtime_config()
+        raw = runtime_cfg.get("group_peer_bot_ids") if isinstance(runtime_cfg, Mapping) else None
+        if not isinstance(raw, (list, tuple, set, frozenset)):
+            return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            clean = str(item or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+        return tuple(out)
+
     def _resolve_group_auto_quote_policy(self, snapshot=None):
         from companion_v2.conversation.reply_settings import GROUP, GROUP_AUTO_QUOTE_POLICIES
 
         field = snapshot.fields.get(GROUP + ".group_auto_quote_policy") if snapshot is not None else None
-        policy = str(snapshot.values.get(GROUP + ".group_auto_quote_policy", "auto") if snapshot is not None else "auto").strip().lower()
-        if field is None or not getattr(field, "explicit", False):
+        policy = str(
+            snapshot.values.get(GROUP + ".group_auto_quote_policy", "smart_pushed")
+            if snapshot is not None else "smart_pushed"
+        ).strip().lower()
+        has_override = (
+            self._has_effective_override(field)
+            if hasattr(self, "_has_effective_override")
+            else (field is not None and bool(getattr(field, "explicit", False)))
+        )
+        if not has_override:
             runtime_cfg = self._raw_runtime_config()
             raw_cfg_policy = runtime_cfg.get("group_auto_quote_policy")
             if isinstance(raw_cfg_policy, str) and raw_cfg_policy.strip().lower() in GROUP_AUTO_QUOTE_POLICIES:
                 policy = raw_cfg_policy.strip().lower()
-        return policy if policy in GROUP_AUTO_QUOTE_POLICIES else "auto"
+        return policy if policy in GROUP_AUTO_QUOTE_POLICIES else "smart_pushed"
 
     def _actor_is_core(self, context):
         try:
@@ -5077,6 +5238,186 @@ class MultiHostSession:
         except Exception:
             pass
 
+    def _resolve_homeostasis_owner_key(self, payload) -> str:
+        """Resolve canonical role owner digest for a CEP activity payload (multi-bot safe)."""
+        if not isinstance(payload, Mapping):
+            return ""
+        from companion_v2.execution.models import digest
+        from companion_v2.foundation.refs import RoleOwnerRef
+        from companion_v2.role_work.state.ownership import role_owner
+
+        win_id = str(payload.get("window_id") or "").strip()
+        role_id = str(payload.get("role_id") or "").strip()
+        meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+        bot_id = str(meta.get("bot_id") or "").strip()
+
+        def _snapshot_values(mapping) -> tuple:
+            if not isinstance(mapping, Mapping):
+                return ()
+            for _ in range(3):
+                try:
+                    return tuple(mapping.values())
+                except RuntimeError:
+                    continue
+            return ()
+
+        # 1) Exact window match (unambiguous across multi-bot installations, verified against explicit bot_id).
+        state_maint = getattr(self.application, "state_maintenance", None)
+        bindings = getattr(state_maint, "bindings", None)
+        if isinstance(bindings, Mapping) and win_id:
+            direct = bindings.get(win_id)
+            if direct:
+                ctx = direct[0]
+                if bot_id and ctx.scope.bot_id != bot_id:
+                    return ""
+                return digest(role_owner(ctx))
+
+        life_rt = getattr(self.application, "life_runtime", None)
+        routines = getattr(life_rt, "routines", None)
+        if isinstance(routines, Mapping) and win_id:
+            direct_routine = routines.get(win_id)
+            if direct_routine is not None and getattr(direct_routine, "context", None) is not None:
+                ctx = direct_routine.context
+                if bot_id and ctx.scope.bot_id != bot_id:
+                    return ""
+                return digest(role_owner(ctx))
+
+        # Inspect configured installation topology before any role-only fallback so cold-start
+        # partial in-memory bindings or unknown window_ids can never cross-attribute across bots.
+        settings = getattr(self, "settings", None)
+        canonical_fn = getattr(settings, "canonical_role_id", None)
+        norm_role = (
+            str(canonical_fn(role_id) or "").strip()
+            if role_id and callable(canonical_fn)
+            else role_id
+        )
+        all_bot_ids: set[str] = set()
+        persona_role_bots: set[str] = set()
+        for t in tuple(getattr(settings, "all_targets", ()) or ()):
+            bid = str(getattr(t, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+        for ab in tuple(getattr(settings, "account_bindings", ()) or ()):
+            bid = str(getattr(ab, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+        for p in tuple(getattr(settings, "personas", ()) or ()):
+            bid = str(getattr(p, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+            if role_id and bid:
+                p_role = str(getattr(p, "role_id", "") or "").strip()
+                p_norm = (
+                    str(canonical_fn(p_role) or "").strip()
+                    if p_role and callable(canonical_fn)
+                    else p_role
+                )
+                if p_role == role_id or (norm_role and p_norm == norm_role):
+                    persona_role_bots.add(bid)
+        for entry in _snapshot_values(bindings):
+            if entry:
+                bid = str(getattr(getattr(entry[0], "scope", None), "bot_id", "") or "").strip()
+                if bid:
+                    all_bot_ids.add(bid)
+        for routine in _snapshot_values(routines):
+            ctx = getattr(routine, "context", None)
+            if ctx is not None:
+                bid = str(getattr(getattr(ctx, "scope", None), "bot_id", "") or "").strip()
+                if bid:
+                    all_bot_ids.add(bid)
+
+        # If an explicit window_id missed Step 1 and no bot_id was provided, refuse to guess
+        # across bots unless configuration proves a single bot owns the installation (or role).
+        if win_id and not bot_id:
+            if len(all_bot_ids) > 1 and len(persona_role_bots) != 1:
+                return ""
+
+        # 2) Role-scoped match: refuse whenever multiple bots could own this role without bot_id.
+        if role_id:
+            if not bot_id:
+                if len(persona_role_bots) > 1:
+                    return ""
+                if not persona_role_bots and len(all_bot_ids) > 1:
+                    return ""
+                if len(persona_role_bots) == 1:
+                    bot_id = next(iter(persona_role_bots))
+
+            candidates: set[str] = set()
+            for entry in _snapshot_values(bindings):
+                if not entry:
+                    continue
+                ctx = entry[0]
+                ctx_role = ctx.role_binding.role.subject_id
+                ctx_norm = (
+                    str(canonical_fn(ctx_role) or "").strip()
+                    if callable(canonical_fn)
+                    else ctx_role
+                )
+                role_match = ctx_role == role_id or (norm_role and ctx_norm == norm_role)
+                if role_match and (not bot_id or ctx.scope.bot_id == bot_id):
+                    candidates.add(digest(role_owner(ctx)))
+            for routine in _snapshot_values(routines):
+                ctx = getattr(routine, "context", None)
+                if ctx is None:
+                    continue
+                ctx_role = ctx.role_binding.role.subject_id
+                ctx_norm = (
+                    str(canonical_fn(ctx_role) or "").strip()
+                    if callable(canonical_fn)
+                    else ctx_role
+                )
+                role_match = ctx_role == role_id or (norm_role and ctx_norm == norm_role)
+                if role_match and (not bot_id or ctx.scope.bot_id == bot_id):
+                    candidates.add(digest(role_owner(ctx)))
+            if len(candidates) == 1:
+                return next(iter(candidates))
+            if len(candidates) > 1:
+                return ""
+
+            # 3) Fall back to canonical RoleOwnerRef only when bot_id is explicit or unique.
+            if not bot_id and len(all_bot_ids) == 1:
+                bot_id = next(iter(all_bot_ids))
+            if bot_id:
+                return digest(RoleOwnerRef(self.runtime.installation_id, bot_id, norm_role or role_id))
+        return ""
+
+    def _bind_homeostasis_activity_subscriber(self, native_context) -> None:
+        from companion_v2.role_work.life.homeostasis import (
+            bump_homeostasis_epoch,
+            record_cep_homeostasis_event,
+        )
+        from .extension_bus import extension_bus_for
+
+        bus = extension_bus_for(native_context)
+        if bus is None:
+            return
+
+        try:
+            async def _async_hook(payload):
+                # Resolve owner_key on the event-loop thread before offloading SQLite I/O.
+                if not isinstance(payload, Mapping):
+                    return False
+                owner_key = self._resolve_homeostasis_owner_key(payload)
+                if not owner_key:
+                    return False
+                phase = str(payload.get("phase") or "").strip().lower()
+                if phase == "start":
+                    bump_homeostasis_epoch(self.runtime)
+                    return True
+                return await asyncio.to_thread(
+                    record_cep_homeostasis_event, self.runtime, str(owner_key), payload
+                )
+
+            token = bus.activity_events.subscribe(
+                _async_hook,
+                extension_id="companion_host.homeostasis",
+                phases=("start", "end"),
+                subscriber_id="companion_host.homeostasis_activity",
+            )
+            self._activity_bus_tokens.append((bus.activity_events, token))
+        except Exception:
+            pass
+
     def _bind_background_research_wakeup_subscriber(self, native_context) -> None:
         from .core_reply_background_research import (
             BACKGROUND_RESEARCH_EVENT_TOPIC,
@@ -5302,6 +5643,13 @@ class MultiHostSession:
                 pass
         if hasattr(self, "_extension_bus_tokens"):
             self._extension_bus_tokens.clear()
+        for act_bus, token in tuple(getattr(self, "_activity_bus_tokens", ()) or ()):
+            try:
+                act_bus.unsubscribe(token)
+            except Exception:
+                pass
+        if hasattr(self, "_activity_bus_tokens"):
+            self._activity_bus_tokens.clear()
         await self.account_recovery.close()
         rhythm_runtime = getattr(self, "group_rhythm", None)
         if rhythm_runtime is not None:

@@ -10,7 +10,7 @@ import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
@@ -269,18 +269,35 @@ def _format_group_addressee_framing(prepared: Mapping[str, Any] | None) -> str:
         or ""
     ).strip()[:32] or "群友"
     reason = str(admission.get("reason") or "").strip().lower()
+    quoted_other = bool(trigger.get("quoted_other"))
+    mentions_others = bool(trigger.get("mentions_others"))
+    directly_mentioned = bool(admission.get("mentioned") or trigger.get("mentioned"))
     explicit_at = bool(
-        admission.get("mentioned")
-        or trigger.get("mentioned")
-        or trigger.get("quoted_bot")
-        or trigger.get("native_wakeup")
-        or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        directly_mentioned
+        or (
+            not mentions_others
+            and not quoted_other
+            and (
+                trigger.get("quoted_bot")
+                or trigger.get("native_wakeup")
+                or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+            )
+        )
     )
     if explicit_at:
         return f"[本轮对话指向] TRIGGER_AT | {speaker_label} -> 你（对方直接叫你/回复你，自然接住即可）"
-    if trigger.get("mentions_others"):
-        other_label = str(trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
-        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {other_label}（旁听顺口插话，简短自然，不抢主话头）"
+    if mentions_others:
+        other_names = trigger.get("mentioned_other_names")
+        first_other = ""
+        if isinstance(other_names, Mapping) and other_names:
+            first_other = next((str(v).strip() for v in other_names.values() if str(v).strip()), "")
+        elif isinstance(other_names, (list, tuple)) and other_names:
+            first_other = str(other_names[0] or "").strip()
+        other_label = str(first_other or trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> @{other_label}（对方在@他人聊天，旁听顺口插话，简短自然，不抢主话头）"
+    if quoted_other:
+        q_label = str(trigger.get("quoted_sender_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {q_label} (引用)（对方在引用他人消息聊天，旁听顺口插话，简短自然，不抢主话头）"
     return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> 群（自由顺流搭话，像普通群友一样自然接一句，不端架子）"
 
 
@@ -691,15 +708,23 @@ def _resolve_daily_pinned_zone_b_card(
                 )
                 return card, active_pinned, (dict(pinned_fps) if isinstance(pinned_fps, Mapping) else None)
         elif getattr(ctx, "key", "") and cache is not None:
-            active_titles = sorted(title for title in ZONE_B_PINNABLE_TITLES if by_title.get(title))
-            policy_revision = getattr(getattr(ctx, "actor", None), "policy_revision", None)
-            outfit_rendered = render_daily_pinned_micro_card(today_outfit=effective_outfit)
-            section = "daily_scene_card:" + digest((active_titles, policy_revision, outfit_rendered))
+            actor_policy_rev = str(
+                prepared.get("policy_revision")
+                or getattr(getattr(ctx, "actor", None), "policy_revision", "")
+                or ""
+            ).strip()
+            role_rev = str(getattr(getattr(ctx, "role_binding", None), "revision", "") or "").strip()
+            rev_token = ":".join(part for part in (actor_policy_rev, role_rev) if part)
+            priv_section = (
+                f"daily_private_zone_b_card:r{rev_token}"
+                if rev_token
+                else "daily_private_zone_b_card"
+            )
             card, pinned_fps = cache.get_or_pin_with_meta(
                 role_key=str(ctx.key),
                 scope_kind=scope_str,
                 local_day=local_day,
-                section=section,
+                section=priv_section,
                 loader=_load_card_and_fps,
             )
             return (
@@ -3495,6 +3520,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         )
         if eavesdrop_line:
             perception_parts["group_eavesdrop_non_recipient"] = eavesdrop_line
+
+    # Zone C on-demand oral retelling cue when search/fetch tools ran in chat posture (0 KV drift).
+    recent_tool_names = prepared.get("recent_search_tool_names")
+    if isinstance(recent_tool_names, (list, tuple)) and recent_tool_names:
+        from companion_v2.conversation.passive_cadence import build_tool_oral_retelling_cue
+        explicit_cadence = str(prepared.get("cadence_posture") or "").strip().lower()
+        tb_retell = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        raw_posture = str(
+            getattr(tb_retell, "turn_posture", None)
+            or (tb_retell.get("turn_posture") if isinstance(tb_retell, Mapping) else None)
+            or ""
+        ).strip().lower()
+        if explicit_cadence != "practical_task" and raw_posture != "serious" and (explicit_cadence or raw_posture):
+            cadence_posture = explicit_cadence or "casual_banter"
+            retell_cue = build_tool_oral_retelling_cue(tool_names=recent_tool_names, posture=cadence_posture)
+            if retell_cue:
+                perception_parts["tool_oral_retelling"] = retell_cue
+
     # Zone C lightweight probabilistic style micro-facet (0 KV-Cache prefix drift).
     if pres_settings.get("style_micro_facet_enabled") is True:
         from companion_v2.conversation.humanized_expression import select_zone_c_style_micro_facet
@@ -3821,8 +3864,13 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
     if runtime is None or context is None:
         return ""
     try:
-        from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+        from companion_v2.relationships.affect_dynamics import (
+            AffectDynamicsStore,
+            pair_from_context,
+            project_affect_zone_c_hint,
+        )
         from companion_v2.relationships.reply_temperature import (
+            REPLY_TEMPERATURE_PREFIX,
             boundary_clamp_from_harassment,
             harassment_lookup_keys,
             project_reply_temperature,
@@ -3841,7 +3889,13 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
             if not settings.enabled:
                 return ""
             already_recorded = isinstance(prepared, dict) and bool(prepared.get("_affect_turn_recorded"))
+            turn_semantics = prepared.get("turn_semantics")
             if not already_recorded:
+                piggyback = (
+                    turn_semantics.get("affect_appraisal") or turn_semantics.get("micro_affect")
+                    if isinstance(turn_semantics, Mapping)
+                    else None
+                )
                 dynamics, _signal = store.record_turn(
                     role_id,
                     user_key,
@@ -3849,7 +3903,8 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
                     at=now,
                     bot_id=bot_id,
                     turn_intent_bundle=prepared.get("laya_turn_bundle"),
-                    turn_semantics=prepared.get("turn_semantics"),
+                    turn_semantics=turn_semantics,
+                    piggyback=piggyback,
                 )
                 if isinstance(prepared, dict):
                     prepared["_affect_turn_recorded"] = True
@@ -3884,9 +3939,22 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
                 enabled=settings.enabled,
                 include_milestone=settings.show_milestone,
             )
-            return projection.hint
+            if clamp.forced_guarded or clamp.harassment_active or clamp.cooldown_active:
+                return projection.hint
+            zone_c_mixed = project_affect_zone_c_hint(dynamics, at=now, settings=settings)
+            if not zone_c_mixed:
+                return projection.hint
+            if projection.hint:
+                return f"{projection.hint} {zone_c_mixed}"
+            return f"{REPLY_TEMPERATURE_PREFIX}{zone_c_mixed}"
 
-        return await asyncio.to_thread(_compute_hint) or ""
+        try:
+            from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        except ImportError:
+            async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+        return await run_sqlite_work_shielded(_compute_hint) or ""
     except Exception as error:
         logger.debug("[CompanionV2] 互动情绪温度提示降级 error_type=%s", type(error).__name__)
         return ""

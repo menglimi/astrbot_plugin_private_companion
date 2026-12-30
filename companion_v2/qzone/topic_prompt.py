@@ -47,6 +47,13 @@ CONVERSATION_GUIDANCE = """【QQ 空间发布：主题与场景目录】
 这段目录只是写作与判断依据，不改变本轮回复的格式，也不要为了发布而制造情绪或事件。"""
 
 
+DEFERRED_CONVERSATION_GUIDANCE = (
+    "【QQ 空间发布】需要发布 QQ 空间说说或查看完整主题与场景目录时，先通过工具检索加载 "
+    "qzone.post.publish（工具说明内含完整主题与场景目录）与 qzone.album.list；"
+    "材料不足、无法去掉私密细节或事实不确定时不要发布，不要编造图片标识。"
+)
+
+
 def build_conversation_guidance(
     *,
     guidance: str = "",

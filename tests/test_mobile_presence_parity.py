@@ -220,7 +220,8 @@ class MobilePresenceParityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["user_city"], "上海市")
         self.assertEqual(data["user_home_city"], "杭州市")
         self.assertTrue(data["room_available"])
-        self.assertEqual(data["avatar_url"], "/avatar")
+        self.assertEqual(data["avatar_url"], "")
+        self.assertEqual(data["avatar_version"], "")
 
     async def test_presence_picks_upcoming_schedule_when_none_currently_active(self):
         gw = _MobileV2Harness(self.data_dir)

@@ -238,10 +238,9 @@ test("models-page and laya-control-center expose all 5 decision context knobs an
     "decision_proactive_context_messages",
     "decision_background_context_messages",
   ]) {
-    assert.ok(modelsSrc.includes(key), `models-page.js must expose ${key}`);
-    assert.ok(hubSrc.includes(key), `laya-control-center.js must expose ${key}`);
+    assert.ok(hubSrc.includes(key), `laya-control-center.js must own editable SSOT for ${key}`);
   }
-  assert.match(modelsSrc, /data-collapsible-id="laya-subscene-context"/);
+  assert.match(modelsSrc, /data-laya-business-handoff/, "models-page.js must render read-only business handoff card");
   assert.match(hubSrc, /data-laya-collapsible="subscene_context"/);
 
   // Verify global search recalls all 5 knobs directly
@@ -376,29 +375,25 @@ test("Real Chromium audit: models-page + laya-control-center 5 knobs, anti-colla
 
         await page.goto(`${srv.origin}/host-models`, { waitUntil: "networkidle" });
         const frame = page.frameLocator("#plugin");
-        await frame.locator('[data-laya-field="decision_private_context_messages"]').waitFor({ state: "visible", timeout: 10000 });
-        await frame.locator('[data-laya-field="decision_group_context_messages"]').waitFor({ state: "visible", timeout: 10000 });
+        await frame.locator('[data-laya-field="max_questions_per_request"]').waitFor({ state: "visible", timeout: 10000 });
+        await frame.locator('[data-laya-business-handoff]').waitFor({ state: "visible", timeout: 10000 });
 
         // Live 3-tier badge reflects Gemini Decision 2
         const badgeText = await frame.locator("[data-laya-tier-badge]").textContent();
         assert.match(badgeText, /Gemini Decision 2.*128 题.*64K/);
 
-        // Sub-scene <details> starts collapsed, opens on click, NEVER snaps shut on input/change/save!
-        const detailsLoc = frame.locator('[data-collapsible-id="laya-subscene-context"]');
-        assert.equal(await detailsLoc.evaluate(el => el.open), false, "subscene drawer must start collapsed");
-        await detailsLoc.locator("> summary").click();
-        assert.equal(await detailsLoc.evaluate(el => el.open), true, "subscene drawer must open on click");
+        // Dual-Zone SSOT: models-page has read-only handoff summary, zero duplicate context inputs, and owns engine resilience <details>
+        assert.equal(await frame.locator('input[data-laya-field="decision_private_context_messages"]').count(), 0);
+        const resFold = frame.locator('[data-collapsible-id="laya-advanced-resilience"]');
+        assert.equal(await resFold.evaluate(el => el.open), false, "resilience drawer must start collapsed");
+        await resFold.locator("> summary").click();
+        assert.equal(await resFold.evaluate(el => el.open), true, "resilience drawer must open on click");
 
-        await frame.locator('[data-laya-field="decision_private_context_messages"]').fill("22");
-        await frame.locator('[data-laya-field="decision_private_context_messages"]').dispatchEvent("change");
-        await frame.locator('[data-laya-field="decision_debounce_context_messages"]').fill("6");
-        await frame.locator('[data-laya-field="decision_debounce_context_messages"]').dispatchEvent("change");
-        await frame.locator('[data-laya-field="decision_proactive_context_messages"]').fill("16");
-        await frame.locator('[data-laya-field="decision_proactive_context_messages"]').dispatchEvent("change");
-        await frame.locator('[data-laya-field="decision_background_context_messages"]').fill("28");
-        await frame.locator('[data-laya-field="decision_background_context_messages"]').dispatchEvent("change");
-
-        assert.equal(await detailsLoc.evaluate(el => el.open), true, "subscene drawer must stay open while editing");
+        await frame.locator('[data-laya-field="timeout_seconds"]').fill("25");
+        await frame.locator('[data-laya-field="timeout_seconds"]').dispatchEvent("change");
+        await frame.locator('[data-laya-field="max_retries"]').fill("2");
+        await frame.locator('[data-laya-field="max_retries"]').dispatchEvent("change");
+        assert.equal(await resFold.evaluate(el => el.open), true, "resilience drawer must stay open while editing");
 
         // Audit desktop light/dark contrast + concentric radii on models-page
         const frameHandle = await page.locator("#plugin").elementHandle();
@@ -407,16 +402,15 @@ test("Real Chromium audit: models-page + laya-control-center 5 knobs, anti-colla
         assert.deepEqual(desktopAudit.lowContrast, [], `models-page (${theme}) contrast violations: ${JSON.stringify(desktopAudit.lowContrast)}`);
         assert.ok(desktopAudit.radiusChecks.every(r => r.ok), `models-page (${theme}) concentric radius failed: ${JSON.stringify(desktopAudit.radiusChecks)}`);
 
-        // Save and verify drawer STILL stays open + payload has exact values!
+        // Save and verify drawer STILL stays open + payload contains engine-room fields only!
         await frame.locator("[data-laya-save]").click();
         await page.waitForFunction(() => true);
         await frame.locator(".model-notice").waitFor({ state: "visible", timeout: 5000 });
-        assert.equal(await detailsLoc.evaluate(el => el.open), true, "subscene drawer must stay open AFTER save");
+        assert.equal(await resFold.evaluate(el => el.open), true, "resilience drawer must stay open AFTER save");
         assert.equal(srv.saves.length, 1);
-        assert.equal(srv.saves[0].changes.decision_private_context_messages, 22);
-        assert.equal(srv.saves[0].changes.decision_debounce_context_messages, 6);
-        assert.equal(srv.saves[0].changes.decision_proactive_context_messages, 16);
-        assert.equal(srv.saves[0].changes.decision_background_context_messages, 28);
+        assert.equal(srv.saves[0].changes.timeout_seconds, 25);
+        assert.equal(srv.saves[0].changes.max_retries, 2);
+        assert.equal(Object.hasOwn(srv.saves[0].changes, "decision_private_context_messages"), false);
 
         // Switch mode to remote + StarBridge jev-1.14.0 -> live badge switches to 官方原研 Jev 64 题 / 32K
         await frame.locator('[data-laya-field="mode"]').selectOption("remote");

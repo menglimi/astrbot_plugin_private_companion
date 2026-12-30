@@ -1728,6 +1728,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
             from .core_reply_extra_slimmer import (
                 VOLATILE_PINNED_CONTEXT_KEYS,
+                compact_growth_payload_for_pin,
                 normalize_pinned_timestamps,
             )
 
@@ -1736,10 +1737,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 ready_material = _ready(material)
                 if not ready_material:
                     return ""
+                transform_fn = (
+                    compact_growth_payload_for_pin
+                    if section_name == "growth"
+                    else normalize_pinned_timestamps
+                )
                 section = _material_section(
                     title, instruction, ready_material,
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
-                    transform=normalize_pinned_timestamps,
+                    transform=transform_fn,
                 )
                 if section_name in ("self_review", "growth"):
                     # The owner already rechecks expiry, withdrawal and evidence on every turn.
@@ -1973,6 +1979,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     loader=lambda: render_group_network_daily_anchor(
                         group_net_owner.read(context),
                         group_id=str(context.scope.native_scope_id),
+                        external_group_people_active=external_handles_group_people(application),
                     ),
                     pin_empty=True,
                 )

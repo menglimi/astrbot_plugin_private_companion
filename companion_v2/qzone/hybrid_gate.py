@@ -464,10 +464,38 @@ class QzoneHybridGate:
                     )
         if not callable(getattr(service, "classify_qzone_gate", None)):
             return None
+        from companion_v2.decision.client import GEMINI_DECISION_MIN_TIMEOUT_SECONDS, remote_decision_timeout_floor
+        from companion_v2.decision.store import resolve_decision_wait_budget, resolve_effective_timeout_mode
+
+        unwrapped_svc = service
+        resolve_svc = getattr(service, "_resolve_service", None)
+        if callable(resolve_svc):
+            try:
+                resolved = resolve_svc()
+                if resolved is not None:
+                    unwrapped_svc = resolved
+            except Exception:
+                pass
+        astrbot_ctx = getattr(unwrapped_svc, "astrbot_context", None)
+        if isinstance(values, Mapping):
+            wait_timeout = resolve_decision_wait_budget(
+                values,
+                self.jev_timeout_seconds,
+                astrbot_context=astrbot_ctx,
+                margin=0.5,
+            )
+        else:
+            inferred_mode = resolve_effective_timeout_mode(unwrapped_svc, astrbot_context=astrbot_ctx)
+            floor = (
+                remote_decision_timeout_floor(inferred_mode)
+                if inferred_mode
+                else GEMINI_DECISION_MIN_TIMEOUT_SECONDS
+            )
+            wait_timeout = max(self.jev_timeout_seconds, floor) + 0.5
         try:
             result = await asyncio.wait_for(
                 service.classify_qzone_gate(kind, facts, timeout_seconds=self.jev_timeout_seconds),
-                timeout=max(self.jev_timeout_seconds, 5.0) + 0.5,
+                timeout=wait_timeout,
             )
         except asyncio.CancelledError:
             raise

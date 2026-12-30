@@ -305,6 +305,8 @@ class CadenceSignals:
     repeated_opener_prefix_token: str = ""
     repeated_opener_prefix_hits: int = 0
     repeated_opener_prefix_triggered: bool = False
+    user_echo_opener_hits: int = 0
+    user_echo_opener_triggered: bool = False
 
     @property
     def any_rule_triggered(self) -> bool:
@@ -314,6 +316,7 @@ class CadenceSignals:
             or self.service_closer_triggered
             or self.essay_drift_triggered
             or self.repeated_opener_prefix_triggered
+            or self.user_echo_opener_triggered
         )
 
     @property
@@ -334,6 +337,8 @@ class CadenceSignals:
             items.append("essay_drift")
         if self.repeated_opener_prefix_triggered:
             items.append("repeated_opener_prefix")
+        if self.user_echo_opener_triggered:
+            items.append("user_echo_opener")
         return tuple(items)
 
     def effective_reasons(self, posture: str | None = None) -> tuple[str, ...]:
@@ -347,6 +352,8 @@ class CadenceSignals:
             items.append("service_closer_hit")
         if self.repeated_opener_prefix_triggered:
             items.append("repeated_opener_prefix")
+        if self.user_echo_opener_triggered:
+            items.append("user_echo_opener")
         if posture == "practical_task":
             # Never shorten genuine practical/technical answers.
             pass
@@ -363,11 +370,73 @@ class CadenceSignals:
         return tuple(items)
 
 
+def _strip_echo_punct(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def detect_user_echo_opener(assistant_text: str, user_text: str) -> float:
+    """0ms char-level overlap ratio detecting parrot-like echoing of user's opening words."""
+    a_vis = visible_text(assistant_text)
+    u_vis = visible_text(user_text)
+    if not a_vis or not u_vis:
+        return 0.0
+    # Inspect the assistant's leading clause (before first strong pause or <= 24 chars);
+    # guard punctuation-only replies such as "……" / "..." / "~~~" so splitlines() never crashes.
+    stripped_a = _LEADING_DECOR_RE.sub("", a_vis).strip()
+    if not stripped_a:
+        return 0.0
+    a_lead = stripped_a.splitlines()[0]
+    for sep in ("。", "！", "？", "!", "?", "，", ",", "；", ";"):
+        pos = a_lead.find(sep)
+        if 3 <= pos <= 28:
+            a_lead = a_lead[:pos]
+            break
+    a_norm = _strip_echo_punct(a_lead[:24]).casefold()
+    u_norm = _strip_echo_punct(u_vis[:36]).casefold()
+    if len(a_norm) < 4 or len(u_norm) < 4:
+        return 0.0
+    # Exact substring containment of >=4-char user phrase in assistant opening
+    if len(u_norm) >= 4 and u_norm[: min(len(u_norm), 12)] in a_norm:
+        return 1.0
+    # Character bigram containment on the opening window
+    a_bg = {a_norm[i:i + 2] for i in range(len(a_norm) - 1)}
+    u_bg = {u_norm[i:i + 2] for i in range(len(u_norm) - 1)}
+    if not a_bg or not u_bg:
+        return 0.0
+    overlap = len(a_bg & u_bg) / float(min(len(a_bg), len(u_bg)))
+    return round(overlap, 4)
+
+
+TOOL_ORAL_RETELLING_HEADER = "【工具结果口语化转述】"
+_SEARCH_FETCH_TOOL_MARKERS = ("search", "fetch", "browse", "wiki", "weather", "news", "lookup", "query")
+
+
+def build_tool_oral_retelling_cue(
+    *,
+    tool_names=(),
+    posture: str = "casual_banter",
+) -> str:
+    """Build concise Zone C oral-retelling hint when search/fetch tools ran in chat posture (0 KV drift)."""
+    names = [str(n or "").strip().lower() for n in (tool_names or ()) if str(n or "").strip()]
+    if not names:
+        return ""
+    if not any(any(marker in name for marker in _SEARCH_FETCH_TOOL_MARKERS) for name in names):
+        return ""
+    if str(posture or "").strip().lower() == "practical_task":
+        return ""
+    return (
+        f"{TOOL_ORAL_RETELLING_HEADER}"
+        "把刚查到的信息消化成自然口语聊出来，直接挑重点说给对方听，"
+        "别照搬网页标题列表、Markdown 报告或百科腔；若没查到确切结论就坦诚说不清楚或没搜到，别硬编。"
+    )
+
+
 def detect_passive_cadence_streaks(
     recent_assistant_turns,
     *,
     current_user_text: str = "",
     recent_user_turns=(),
+    dialogue_view=(),
     window: int = INSPECT_ASSISTANT_TURNS,
     reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE,
     turn_intent_bundle=None,
@@ -485,6 +554,44 @@ def detect_passive_cadence_streaks(
                     repeated_opener_prefix_hits = sk_hits
                     repeated_opener_prefix_triggered = True
 
+    # 6. 0ms char-level repetitive user-echo opener detection using true adjacent
+    # (user -> assistant) pairs from dialogue_view so trailing current-turn user
+    # inputs or group interjections never cause off-by-one misalignment.
+    user_echo_opener_hits = 0
+    paired_turns: list[tuple[str, str]] = []
+    if dialogue_view:
+        clean_view: list[tuple[str, str]] = []
+        for item in dialogue_view:
+            role_val = ""
+            raw_txt = ""
+            if isinstance(item, dict):
+                role_val = str(item.get("role") or "")
+                raw_txt = str(item.get("text") if item.get("text") is not None else item.get("content") or "")
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                role_val = str(item[0] or "")
+                raw_txt = str(item[1] or "")
+            if role_val in ("user", "assistant"):
+                vis = visible_text(raw_txt)
+                if vis:
+                    clean_view.append((role_val, vis))
+        for idx in range(1, len(clean_view)):
+            prev_role, prev_text = clean_view[idx - 1]
+            cur_role, cur_text = clean_view[idx]
+            if prev_role == "user" and cur_role == "assistant":
+                paired_turns.append((cur_text, prev_text))
+        paired_turns = paired_turns[-3:]
+    elif user_clean and len(assistant_clean) >= 2:
+        aligned_users = list(user_clean)
+        if current_clean and aligned_users and aligned_users[-1] == current_clean and len(aligned_users) > len(assistant_clean):
+            aligned_users = aligned_users[:-1]
+        if len(aligned_users) == len(assistant_clean):
+            pair_count = min(len(assistant_clean), 3)
+            paired_turns = list(zip(assistant_clean[-pair_count:], aligned_users[-pair_count:]))
+    for a_msg, u_msg in paired_turns:
+        if detect_user_echo_opener(a_msg, u_msg) >= 0.65:
+            user_echo_opener_hits += 1
+    user_echo_opener_triggered = user_echo_opener_hits >= 2
+
     return CadenceSignals(
         inspected_assistant_turns=len(assistant_clean),
         trailing_q_streak=trailing_q_streak,
@@ -503,6 +610,8 @@ def detect_passive_cadence_streaks(
         repeated_opener_prefix_token=repeated_opener_prefix_token,
         repeated_opener_prefix_hits=repeated_opener_prefix_hits,
         repeated_opener_prefix_triggered=repeated_opener_prefix_triggered,
+        user_echo_opener_hits=user_echo_opener_hits,
+        user_echo_opener_triggered=user_echo_opener_triggered,
     )
 
 
@@ -523,6 +632,8 @@ def compose_cadence_cue(signals: CadenceSignals, *, posture: str | None = None) 
         parts.append("去掉「还有什么可以帮你/随时告诉我/希望帮到你」类客服收尾")
     if "repeated_opener_prefix" in reasons and signals.repeated_opener_prefix_token:
         parts.append(f"近几轮多次用「{signals.repeated_opener_prefix_token}…」相近起句结构，本轮直接换一种自然起手切入")
+    if "user_echo_opener" in reasons:
+        parts.append("近几轮开头常复读对方原话，本轮直接给自己的第一反应，别先复述对方刚说的话")
     if "essay_drift" in reasons:
         if posture == "brief_ack":
             parts.append("对方只是简短应声，本轮顺手回一两句轻快短话即可，不要长篇展开")

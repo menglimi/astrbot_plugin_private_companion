@@ -3,27 +3,75 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import threading
+import time
+from uuid import uuid4
+
+from companion_v2.foundation.async_work import run_sync_work_shielded
+
+_KV_LOCKS_GUARD = threading.Lock()
+_KV_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _kv_lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve(strict=False)
+    with _KV_LOCKS_GUARD:
+        lock = _KV_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _KV_LOCKS[resolved] = lock
+        return lock
 
 
 class NativeService:
     async def get_kv_data(self, key, default=None):
-        try:
-            values = json.loads((self.data_dir / "host-state.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            values = {}
-        return values.get(key, default)
+        path = self.data_dir / "host-state.json"
+
+        def _read_kv():
+            with _kv_lock_for(path):
+                try:
+                    values = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    values = {}
+                return values.get(key, default)
+
+        return await run_sync_work_shielded(_read_kv)
 
     async def put_kv_data(self, key, value):
         path = self.data_dir / "host-state.json"
-        try:
-            values = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            values = {}
-        values[key] = value
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8", newline="\n")
-        temporary.replace(path)
+
+        def _write_kv():
+            with _kv_lock_for(path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    values = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    values = {}
+                values[key] = value
+                temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+                payload = json.dumps(values, ensure_ascii=False, indent=2) + "\n"
+                try:
+                    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    for attempt in range(6):
+                        try:
+                            os.replace(temporary, path)
+                            break
+                        except PermissionError:
+                            if attempt == 5:
+                                raise
+                            time.sleep(0.015 * (attempt + 1))
+                finally:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        await run_sync_work_shielded(_write_kv)
 
     def v2_api(self):
         from ..integration_registry import UnifiedCompanionExtensionAPI

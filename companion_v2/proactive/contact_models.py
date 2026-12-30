@@ -121,3 +121,4 @@ class ContactJob:
     plan_usage_known: bool = False
     prospective_activation: dict | None = None
     diagnostic_allow_linked_accounts: bool = False
+    soul_card: object | None = None

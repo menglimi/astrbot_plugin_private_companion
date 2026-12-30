@@ -924,6 +924,28 @@ class LinkedProactiveCoordinator:
                 pass
             return history.interaction(leader_context, at, action=action)
 
+        from companion_v2.conversation.reset import boundary as reset_boundary
+        from companion_v2.storage.runtime import StorageOpenError
+
+        member_resets: dict[str, tuple[int, str]] = {}
+        for ctx, _ in per_member:
+            ckey = getattr(ctx, "key", None)
+            if not ckey or ckey in member_resets:
+                continue
+            reset_seq, reset_at = 0, ""
+            scope = getattr(ctx, "scope", None)
+            if self.runtime is not None and scope is not None:
+                try:
+                    saved = reset_boundary(self.runtime, scope)
+                except (StorageOpenError, TaskError):
+                    raise
+                except (AttributeError, TypeError, ValueError):
+                    saved = None
+                if isinstance(saved, Mapping):
+                    reset_seq = int(saved.get("background_sequence") or 0)
+                    reset_at = str(saved.get("reset_at") or "")
+            member_resets[ckey] = (reset_seq, reset_at)
+
         input_dts: list[datetime | None] = [
             _parse_iso(info.get("last_input_at"))
             for _, info in per_member
@@ -934,49 +956,59 @@ class LinkedProactiveCoordinator:
         for ctx, _ in per_member:
             mem_in = private_window_latest_input(self.runtime, getattr(ctx, "scope", None))
             if mem_in is not None and _utc_key(mem_in) <= _utc_key(at):
-                input_dts.append(mem_in)
+                _, reset_at = member_resets.get(getattr(ctx, "key", ""), (0, ""))
+                reset_dt = _parse_iso(reset_at)
+                if reset_dt is None or _utc_key(mem_in) > _utc_key(reset_dt):
+                    input_dts.append(mem_in)
         latest_input_dt = _max_dt(input_dts, at=at)
         latest_input = stamp(latest_input_dt) if latest_input_dt is not None else None
 
-        origin_keys = sorted({ctx.key for ctx, _ in per_member if getattr(ctx, "key", None)})
+        origin_keys = sorted(member_resets)
         group_unanswered: int | None = None
+        group_unanswered_rounds: int | None = None
         if origin_keys and self.runtime is not None:
             try:
-                marks = ",".join("?" for _ in origin_keys)
                 now_iso = stamp(at)
                 excl_sql = " AND c.contact_id != ?" if exclude_contact_id else ""
                 excl_args = (exclude_contact_id,) if exclude_contact_id else ()
-                if latest_input is not None:
-                    row = self.runtime.read_one(
-                        f"""SELECT COUNT(DISTINCT c.contact_id) AS cnt
-                            FROM proactive_contacts c
-                            JOIN background_deliveries d
-                              ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-                            WHERE c.origin_key IN ({marks})
+                round_expr = (
+                    "COALESCE("
+                    "NULLIF(json_extract(c.record_json, '$.burst_round_origin_id'), ''), "
+                    "NULLIF(json_extract(c.record_json, '$.automatic_origin.burst_event.origin_contact_id'), ''), "
+                    "c.contact_id)"
+                )
+                seen_contacts: set[str] = set()
+                seen_rounds: set[str] = set()
+                for okey in origin_keys:
+                    reset_seq, reset_at = member_resets[okey]
+                    lower_at = max(latest_input or "", reset_at or "")
+                    rows = self.runtime.read_all(
+                        f"""SELECT DISTINCT c.contact_id, {round_expr} AS round_key
+                            FROM background_deliveries d
+                            JOIN proactive_contacts c
+                              ON c.contact_id = json_extract(d.request_json, '$.source_ref')
+                            WHERE d.origin_key = ?
+                              AND c.origin_key = ?
                               AND d.owner = ?
                               AND d.state = 'delivered'
+                              AND d.rowid > ?
                               AND d.delivered_at > ?
                               AND d.delivered_at <= ?
                               AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0{excl_sql}""",
-                        (*origin_keys, action, latest_input, now_iso, *excl_args),
+                        (okey, okey, action, reset_seq, lower_at, now_iso, *excl_args),
                     )
-                else:
-                    row = self.runtime.read_one(
-                        f"""SELECT COUNT(DISTINCT c.contact_id) AS cnt
-                            FROM proactive_contacts c
-                            JOIN background_deliveries d
-                              ON json_extract(d.request_json, '$.source_ref') = c.contact_id
-                            WHERE c.origin_key IN ({marks})
-                              AND d.owner = ?
-                              AND d.state = 'delivered'
-                              AND d.delivered_at <= ?
-                              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0{excl_sql}""",
-                        (*origin_keys, action, now_iso, *excl_args),
-                    )
-                if row is not None:
-                    group_unanswered = int(row["cnt"] or 0)
+                    for r in rows:
+                        cid = r["contact_id"]
+                        rk = r["round_key"]
+                        if cid:
+                            seen_contacts.add(str(cid))
+                        if rk:
+                            seen_rounds.add(str(rk))
+                group_unanswered = len(seen_contacts)
+                group_unanswered_rounds = len(seen_rounds)
             except Exception:
                 group_unanswered = None
+                group_unanswered_rounds = None
 
         base = dict(next((info for ctx, info in per_member if ctx.key == leader_context.key), per_member[0][1]))
         base["last_input_at"] = latest_input
@@ -991,6 +1023,9 @@ class LinkedProactiveCoordinator:
             }
         if group_unanswered is not None:
             base["contacts_since_last_input"] = group_unanswered
+            base["unanswered_rounds_since_last_input"] = (
+                group_unanswered_rounds if group_unanswered_rounds is not None else group_unanswered
+            )
         else:
             if latest_input is not None:
                 latest_member_counts = [
@@ -999,9 +1034,19 @@ class LinkedProactiveCoordinator:
                     if info.get("last_input_at") == latest_input
                 ]
                 base["contacts_since_last_input"] = max(latest_member_counts) if latest_member_counts else 0
+                latest_round_counts = [
+                    int(info.get("unanswered_rounds_since_last_input", info.get("contacts_since_last_input", 0)) or 0)
+                    for _, info in per_member
+                    if info.get("last_input_at") == latest_input
+                ]
+                base["unanswered_rounds_since_last_input"] = max(latest_round_counts) if latest_round_counts else 0
             else:
                 base["contacts_since_last_input"] = sum(
                     int(info.get("contacts_since_last_input", 0) or 0) for _, info in per_member
+                )
+                base["unanswered_rounds_since_last_input"] = sum(
+                    int(info.get("unanswered_rounds_since_last_input", info.get("contacts_since_last_input", 0)) or 0)
+                    for _, info in per_member
                 )
         return base
 
@@ -1039,18 +1084,26 @@ class LinkedProactiveCoordinator:
         cooldown: timedelta,
         check_fn: Callable[..., bool],
         include_skips: bool = False,
+        skip_cooldown: timedelta | None = None,
         exclude_task_id: str = "",
     ) -> bool:
         """True if ANY member in the peer set had a recent contact attempt inside ``cooldown``."""
         for ctx in member_contexts:
             try:
+                kwargs: dict[str, Any] = {"include_skips": include_skips}
+                if skip_cooldown is not None:
+                    kwargs["skip_cooldown"] = skip_cooldown
                 if exclude_task_id:
-                    blocked = check_fn(ctx, at, cooldown, include_skips=include_skips, exclude_task_id=exclude_task_id)
-                else:
-                    blocked = check_fn(ctx, at, cooldown, include_skips=include_skips)
+                    kwargs["exclude_task_id"] = exclude_task_id
+                blocked = check_fn(ctx, at, cooldown, **kwargs)
             except TypeError:
                 try:
-                    blocked = check_fn(ctx, at, cooldown, include_skips=include_skips)
+                    if exclude_task_id:
+                        blocked = check_fn(
+                            ctx, at, cooldown, include_skips=include_skips, exclude_task_id=exclude_task_id,
+                        )
+                    else:
+                        blocked = check_fn(ctx, at, cooldown, include_skips=include_skips)
                 except TypeError:
                     blocked = check_fn(ctx, at, cooldown)
             except Exception:

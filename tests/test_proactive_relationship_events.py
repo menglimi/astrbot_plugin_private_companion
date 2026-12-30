@@ -41,9 +41,8 @@ class RelationshipContactEventTests(ContactScheduleFixture, unittest.IsolatedAsy
         contact = self.contacts(app)[0]
         record = json.loads(contact["record_json"])
         self.assertEqual(record["purpose"], "care")
-        materials = self.contact_calls()[0].original.context.materials
-        self.assertTrue(any(item.purpose == "recent_private_dialogue" and "很累" in item.payload
-                            for item in materials))
+        history = self.contact_calls()[0].original.multi_turn_history
+        self.assertIn(("user", "我最近很累，今天有点难过。"), history)
         status = app.proactive.observe(self.context(app, batch), contact["task_id"]).unwrap()
         self.assertEqual(status["delivery"], "delivered")
 
@@ -66,10 +65,7 @@ class RelationshipContactEventTests(ContactScheduleFixture, unittest.IsolatedAsy
 
         contact = self.contacts(app)[0]
         self.assertEqual(json.loads(contact["record_json"])["purpose"], purpose)
-        dialogue = [item.payload for item in self.contact_calls()[-1].original.context.materials
-                    if item.purpose == "recent_private_dialogue"]
-        self.assertTrue(dialogue)
-        self.assertTrue(any(text_part in " ".join(dialogue) for text_part in text.split()), dialogue)
+        self.assertIn(("user", text), self.contact_calls()[-1].original.multi_turn_history)
         self.assertEqual(app.proactive.observe(self.context(app, batch), contact["task_id"])
                          .unwrap()["delivery"], "delivered")
 
@@ -101,9 +97,7 @@ class RelationshipContactEventTests(ContactScheduleFixture, unittest.IsolatedAsy
         contact = self.contacts(app)[0]
         self.assertEqual(json.loads(contact["record_json"])["purpose"], "care")
         self.assertEqual(plan[2][0].thought.evidence.sources, ())
-        dialogue = [item.payload for item in self.contact_calls()[-1].original.context.materials
-                    if item.purpose == "recent_private_dialogue"]
-        self.assertTrue(any("准备睡觉咯" in item for item in dialogue))
+        self.assertIn(("user", "准备睡觉咯"), self.contact_calls()[-1].original.multi_turn_history)
 
     async def test_relationship_contact_uses_a_later_slot_without_a_new_user_message(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
@@ -222,7 +216,7 @@ class RelationshipContactEventTests(ContactScheduleFixture, unittest.IsolatedAsy
             intent = next(item for item in envelope.original.context.materials if item.purpose == "contact_intent")
             facts = json.loads(intent.payload)["invitation_schedule"]
             self.assertEqual(facts["items"][0]["detail"], "今天没有课，准备晚点走走")
-            self.assertIn("今天为什么想和这个人一起做这件事", envelope.original.user_instruction)
+            self.assertIn("想约对方的由头", envelope.original.user_instruction)
             return answered('{"decision":"send","text":"今天不用上学，傍晚想出去走走，你也想去吗？"}')
 
         self.model_behavior = invite
@@ -386,7 +380,13 @@ class FollowupContactEventTests(ContactScheduleFixture, unittest.IsolatedAsyncio
         batch = host.receive(self.event("followup-new-input", text="我回来继续聊了。")).unwrap()
         await self.done(app, batch)
         self.clock.advance(timedelta(minutes=1))
-        self.assertIsNone(app.contact_schedule._plan(self._latest_row(app, context), self.clock.now()))
+        at = self.clock.now()
+        event = app.contact_schedule._origin(context, batch, at)[2]
+        interaction = app.background_history.interaction(context, at)
+        self.assertIsNone(app.contact_schedule._followup_candidate(
+            context, event, interaction, self.preferences(app, context, at), at))
+        plan = app.contact_schedule._plan(self._latest_row(app, context), at)
+        self.assertTrue(plan is None or "followup_event" not in plan[4])
         self.assertEqual(len(self.contacts(app)), 1)
 
 

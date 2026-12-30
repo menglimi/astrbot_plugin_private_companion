@@ -251,33 +251,68 @@ class NTQQAmbiguousDelivery241Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(receipt["retry_allowed"])
         self.assertIn("请勿声称发送失败", receipt["instruction"])
         self.assertIn("不要再次调用 send_message_to_user", receipt["instruction"])
+        self.assertIn("补发配文", receipt["instruction"])
+        self.assertNotIn("<pc_turn_done/>", receipt["instruction"])
 
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        self.assertEqual((state["send_unknown"], state["send_failed"], state["send_returns"]), (1, 0, 0))
-        self.assertEqual(stages, ["started", "unknown", "finished"])
+        self.assertEqual(
+            (state["send_unknown"], state["send_ambiguous_ack"], state["send_failed"], state["send_returns"]),
+            (0, 1, 0, 0),
+        )
+        self.assertEqual(stages, ["started", "ambiguous_ack"])
         self.assertEqual(observed, [])
 
-        # Any retry attempt in the same turn is hard-blocked without re-hitting the platform.
+        # Any retry of the same image in the same turn is hard-blocked without re-hitting the platform.
         with self.assertRaises(TaskError) as replay:
             await tool.call(wrapper, **args)
         self.assertEqual(replay.exception.code, "core_reply_delivery_unknown")
         platform.send_by_session.assert_awaited_once()
 
-        # Real text replay via event.send stays blocked after send_unknown, while
-        # silent <pc_turn_done/> ends cleanly without raising.
+        # Subsequent caption text via event.send MUST continue cleanly instead of being
+        # killed by send_unknown, while silent <pc_turn_done/> still ends cleanly.
+        event.set_result(
+            MessageEventResult()
+            .message("刚练完琴，顺手拍的")
+            .set_result_content_type(ResultContentType.LLM_RESULT)
+        )
+        activate_core_reply_delivery_guard(event)
+        await event.send(MessageChain(chain=[Plain("刚练完琴，顺手拍的")]))
+        self.assertEqual(len(event.sent), 1)
+        self.assertEqual(state["send_returns"], 1)
+
+        sentinel_res = await event.send(MessageChain(chain=[Plain("<pc_turn_done/>")]))
+        self.assertIsNone(sentinel_res)
+        self.assertEqual(len(event.sent), 1)
+        self.assertTrue(state.get("_turn_done_sentinel"))
+
+    async def test_native_send_transport_timeout_still_sets_send_unknown_and_blocks_followup(self):
+        event, wrapper, tool, platform, observed, stages = _prepare_native_send(channel="group")
+        platform.send_by_session.side_effect = TimeoutError("transport timed out")
+        args = {"messages": [{"type": "image", "url": "https://example.invalid/timeout.png"}]}
+        with self.assertRaises(TimeoutError):
+            await tool.call(wrapper, **args)
+
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertEqual(
+            (state["send_unknown"], state["send_ambiguous_ack"], state["send_failed"], state["send_returns"]),
+            (1, 0, 0, 0),
+        )
+        self.assertEqual(stages, ["started", "unknown", "finished"])
+        self.assertEqual(observed, [])
+
         event.set_result(
             MessageEventResult()
             .message("好像没发出去")
             .set_result_content_type(ResultContentType.LLM_RESULT)
         )
         activate_core_reply_delivery_guard(event)
-        with self.assertRaises(TaskError) as real_text_replay:
+        with self.assertRaises(TaskError) as blocked:
             await event.send(MessageChain(chain=[Plain("好像没发出去")]))
-        self.assertEqual(real_text_replay.exception.code, "core_reply_delivery_unknown")
+        self.assertEqual(blocked.exception.code, "core_reply_delivery_unknown")
+        self.assertEqual(event.sent, [])
 
         sentinel_res = await event.send(MessageChain(chain=[Plain("<pc_turn_done/>")]))
         self.assertIsNone(sentinel_res)
-        self.assertEqual(event.sent, [])
         self.assertTrue(state.get("_turn_done_sentinel"))
 
     async def test_native_send_genuine_moderation_241_still_raises_definite_failure(self):
@@ -667,7 +702,13 @@ class LayaMediaAndTemporalCriteriaTests(unittest.TestCase):
     def test_media_request_criteria_covers_visual_show_and_preserves_banter_and_code_inspection(self):
         questions = compose_turn_intent_questions(scope_kind="group")
         media_q = questions["media_request"]
-        self.assertEqual(set(media_q["criteria"]), set(MEDIA_REQUEST_CHOICES))
+        self.assertEqual(set(media_q["criteria"]), (set(MEDIA_REQUEST_CHOICES) - {"text_only"}) | {"opt_out"})
+        opt_out = parse_turn_intent_bundle(
+            {"answers": {"media_request": {"type": "choice", "choice": "opt_out"}}},
+            asked_questions=questions,
+            scope_kind="group",
+        )
+        self.assertEqual(opt_out.media_request, "text_only")
 
         image_gen_criterion = media_q["criteria"]["image_gen"]
         none_criterion = media_q["criteria"]["none"]

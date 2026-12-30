@@ -92,8 +92,8 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
             # (mem_bytes, cpu_count, tier, pool_size, writer_cache, reader_cache, mmap_size, journal_limit)
             (1 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
             (2 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
-            (4 * 1024**3, 2, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (4 * 1024**3, 4, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
+            (4 * 1024**3, 2, "medium", 6, -32768, -16384, 0, 32 * 1024 * 1024),
+            (4 * 1024**3, 4, "medium", 6, -32768, -16384, 0, 32 * 1024 * 1024),
             (8 * 1024**3, 8, "high", 8, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
             (32 * 1024**3, 16, "ultra", 16, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
         )
@@ -466,11 +466,10 @@ class DialogueBatchingAndTelemetryCoalescingTests(MultiFixture, unittest.Isolate
 
         runner = NativeRunnerFixture(event, req, [[llm_response(1000, 20)], [llm_response(1200, 30)]])
         runner.run_context.messages = [{"role": "system", "content": "system prompt"}, *history, {"role": "user", "content": "latest prompt"}]
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        from tests.astrbot_test_compat import bind_active_core_runner
 
-        observe_core_agent_begin(event, runner.run_context)
+        with bind_active_core_runner(event, runner.run_context, runner):
+            observe_core_agent_begin(event, runner.run_context)
         self.assertEqual(len(self.queued), 0)
         _ = [item async for item in runner.step()]
         observe_core_tool_started(event, req.func_tool.tools[0])
@@ -1011,22 +1010,21 @@ class MaintenanceDomainEpochAndJournalBatchTests(HostFixture, unittest.IsolatedA
             )
             prev_refs.append(JournalRef(jkey, receipt.head.revision))
 
-        # Count read_one calls during RoleLifeManagement.status(): must be O(N), not O(N^2).
+        # Trace SQLite itself so batched prefetches are counted too.
         manager = RoleLifeManagement(app, ctx)
-        orig_read_one = app.runtime.read_one
-        source_reads = []
-
-        def _counting_read_one(sql, params):
-            if "FROM sources WHERE" in sql:
-                source_reads.append(params)
-            return orig_read_one(sql, params)
-
-        with patch.object(app.runtime, "read_one", side_effect=_counting_read_one):
-            status = manager.status(operator)
+        statements = []
+        with app.runtime.read_snapshot() as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                status = manager.status(operator)
+            finally:
+                conn.set_trace_callback(None)
         self.assertEqual(len(status["journals"]), 10)
         self.assertTrue(all(j["unavailable_reason"] is None for j in status["journals"]))
-        # 3 unique sources across 10 chained diaries -> strictly 3 source reads (not 30+!).
-        self.assertEqual(len(source_reads), 3)
+        source_reads = [sql for sql in statements if "FROM sources WHERE" in sql]
+        self.assertEqual(len(source_reads), 1, source_reads)
+        for idx in range(3):
+            self.assertEqual(source_reads[0].count(f"'j-src-{idx}'"), 1)
 
         # Revoking one shared source must immediately surface unavailable_reason!
         revoked = app.role_journal.sources.revoke(

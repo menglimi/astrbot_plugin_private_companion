@@ -754,6 +754,52 @@ class KVPrefixDriftGuardTests(unittest.TestCase):
                 )
             )
 
+    def test_sustained_prefix_oscillation_emits_periodic_sanitized_summary_without_spam(self) -> None:
+        prompt_a = "固定人格。\n\n【角色成长】\n版本甲。\n"
+        prompt_b = "固定人格。\n\n【角色成长】\n版本乙补充内容。\n"
+        prepared = _build_prepared(channel="group", target_id="group-osc-1")
+        event = _FakeEvent({"prepared": prepared})
+        now = datetime(2026, 12, 30, 11, 0, tzinfo=timezone.utc)
+
+        # Baseline (A) -> Initial drift (B): emits 1 primary alert.
+        observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=prompt_a, func_tool=None), now=now)
+        obs_first = observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=prompt_b, func_tool=None), now=now)
+        self.assertEqual(obs_first.status, "drift")
+        self.assertTrue(obs_first.alert_emitted)
+        self.assertEqual(len(self._handler.messages), 1)
+
+        # Fast oscillation: 3 suppressed flips stay silent; 4th suppressed flip triggers 1 compact summary.
+        for idx, p in enumerate((prompt_a, prompt_b, prompt_a), start=1):
+            self._clock_now += 15.0
+            obs = observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=p, func_tool=None), now=now)
+            self.assertEqual(obs.status, "drift_suppressed", f"flip #{idx}")
+            self.assertFalse(obs.alert_emitted)
+        self.assertEqual(len(self._handler.messages), 1)
+
+        self._clock_now += 15.0
+        obs_sum = observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=prompt_b, func_tool=None), now=now)
+        self.assertEqual(obs_sum.status, "drift_suppressed")
+        self.assertTrue(obs_sum.alert_emitted)
+        self.assertEqual(len(self._handler.messages), 2)
+        summary_msg = self._handler.messages[-1]
+        self.assertIn("持续振荡汇总", summary_msg)
+        self.assertIn("suppressed=4", summary_msg)
+        self.assertNotIn("版本乙", summary_msg)
+        self.assertNotIn("group-osc-1", summary_msg)
+        self.assertEqual(self.guard.stats()["drift_summary_alerts"], 1)
+
+        # Time-interval summary: 2 suppressed flips after >=300s emit another compact summary.
+        self._clock_now += 60.0
+        obs_quiet = observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=prompt_a, func_tool=None), now=now)
+        self.assertFalse(obs_quiet.alert_emitted)
+        self._clock_now += 260.0
+        obs_interval = observe_core_request_kv_prefix_drift(self.guard, event, NS(system_prompt=prompt_b, func_tool=None), now=now)
+        self.assertEqual(obs_interval.status, "drift_suppressed")
+        self.assertTrue(obs_interval.alert_emitted)
+        self.assertEqual(len(self._handler.messages), 3)
+        self.assertIn("suppressed=2", self._handler.messages[-1])
+        self.assertEqual(self.guard.stats()["drift_summary_alerts"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

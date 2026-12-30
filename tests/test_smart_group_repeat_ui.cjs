@@ -613,8 +613,8 @@ test('Wave 7 Group Repeat v2 UI: laya_only hides 3 probability fields, gallery s
 
 test('Wave 7 Group Repeat v2: Laya Control Center & 灵动升级 expose decision_engine, confidence_threshold, and cooldown_minutes', () => {
   const layaSrc = readPage('laya-control-center.js');
-  // Laya Control Center wires all 3 fields for bi-directional group_participation sync
-  assert.match(layaSrc, /"group_repeat_decision_engine":\s*Object\.freeze/);
+  // Laya Control Center wires all 3 fields for bi-directional group_participation sync (decision_engine promoted to first-class switch row)
+  assert.match(layaSrc, /id:\s*"group_repeat_decision_engine"/);
   assert.match(layaSrc, /id:\s*"group_repeat_laya_confidence_threshold"/);
   assert.match(layaSrc, /id:\s*"group_repeat_interrupt_cooldown_minutes"/);
   assert.match(layaSrc, /emitConfigChanged\(\{[\s\S]*?domain:\s*"group_participation"/);

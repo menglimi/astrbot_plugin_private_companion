@@ -3,6 +3,8 @@
 import asyncio
 from contextlib import nullcontext
 import json
+import threading
+from weakref import WeakKeyDictionary
 
 from astrbot.api.web import request
 from companion_v2.adapters.astrbot.native import route_id
@@ -14,6 +16,11 @@ from companion_v2.conversation.reply_management import ReplyManagement
 from companion_v2.conversation.scope_family import group_identity_scope, group_scope_keys
 from companion_v2.execution.models import TaskContext, TaskError, digest
 from companion_v2.expression.style_management import ExpressionStyleManagement
+try:
+    from companion_v2.foundation.async_work import run_sqlite_work_shielded
+except ImportError:
+    async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+        return await asyncio.to_thread(fn, *args, **kwargs)
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import (OperationRef, RoleOwnerRef, ScopeKind, ScopeRef, SubjectKind,
                                          SubjectRef, VersionRef)
@@ -36,6 +43,9 @@ INTERJECTION_FIELDS = (
 # Installation, authorization and identity failures are not empty groups, so
 # only these codes degrade into an empty page.
 DEGRADED_STYLE_REASONS = ("role_binding_missing", "expression_group_context_required")
+_STYLE_CONTEXT_CACHE_LOCK = threading.Lock()
+_STYLE_CONTEXT_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+_STYLE_CONTEXT_CACHE_MAX = 256
 
 
 class GroupReplyWebAPI:
@@ -60,12 +70,20 @@ class GroupReplyWebAPI:
                 (prefix + "/style/samples", self.style_samples, ["GET"], "Review this group's writing samples"),
                 (prefix + "/style/revise", self.style_revise, ["POST"], "Edit a group expression rule"),
                 (prefix + "/style/samples/command", self.style_sample_command, ["POST"], "Decide a group writing sample"),
+                (prefix + "/style/samples/command/batch", self.style_sample_command_batch, ["POST"],
+                 "Decide multiple group writing samples in one transaction"),
                 (prefix + "/style/learn", self.style_learn, ["POST"], "Learn from eligible group samples"),
                 (prefix + "/style/export", self.style_export, ["POST"], "Export this group's adopted rules"),
                 (prefix + "/style/import/preview", self.style_import_preview, ["POST"], "Preview group rule import"),
                 (prefix + "/style/import/apply", self.style_import_apply, ["POST"], "Import group rules for review"),
                 (prefix + "/style/command", self.style_command, ["POST"],
                  "Decide a group expression signal"),
+                (prefix + "/style/command/batch", self.style_command_batch, ["POST"],
+                 "Decide multiple group expression signals in one transaction"),
+                (prefix + "/style/prereview/audit", self.style_prereview_audit, ["GET"],
+                 "List 7-day expression prereview audit log for this group"),
+                (prefix + "/style/prereview/rollback", self.style_prereview_rollback, ["POST"],
+                 "Roll back recent expression prereview or batch decisions within 7 days"),
                 (prefix + "/style/dedupe", self.style_dedupe, ["POST"],
                  "Preview or consolidate duplicate group expression rules")]
         if not dynamic:
@@ -209,7 +227,6 @@ class GroupReplyWebAPI:
                 session_id = self._session(selected.group_id, allowed=("layer",) if allow_layer else ())
                 payload = dict(data) if isinstance(data, dict) else data
                 layer = self._resolve_layer(action, payload)
-                operator = dashboard_operator(controller.runtime, username, at=controller.now())
                 bridge = session.bridge.groups
                 account = self._account(bridge, selected)
                 conversation_id, role, _ = await bridge._role(account, session_id)
@@ -220,61 +237,67 @@ class GroupReplyWebAPI:
                 if bridge.target_for_scope(scope) != selected:
                     raise TaskError("group_reply_target_required", "the native group target changed")
                 target = ConfigTarget(scope.installation_id, ConfigLayer.WINDOW, role, scope)
-                manager = ReplyManagement(session.application, target=target, layer=layer)
-                if action == "status":
-                    result = manager.status(operator)
-                elif action == "preview":
-                    result = manager.preview(operator, payload["settings"], payload["text"],
-                                             payload.get("image_count", 0))
-                elif action == "expression":
-                    result = manager.expression_status(operator)
-                elif action == "expression_configure":
-                    result = manager.expression_configure(operator, payload)
-                elif action == "participation":
-                    result = self._participation_status(session.application, operator, target, controller.now())
-                    if result.is_success:
-                        result.value.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
-                                            scope_kind="group")
-                elif action == "participation_configure":
-                    return outcome_response(self._participation_configure(
-                        session.application, operator, target, payload, controller.now(),
-                        target_id=self.target_id, role_id=self.role_id, session_id=session_id))
-                elif action == "reset_window":
-                    result = manager.reset_window_overrides(operator, payload)
-                else:
-                    result = manager.configure(operator, payload)
-                if result.is_success and action != "preview":
-                    status = result.value if action in ("status", "expression", "participation") else result.value["status"]
-                    status.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
-                                  scope_kind="group")
-                    if action in ("status", "configure", "reset_window"):
-                        from .reply_api import ReplyWebAPI
-                        from .video.compressor import video_capabilities_status
-                        status["tts"] = ReplyWebAPI(controller)._tts_catalog()
-                        status["video"] = video_capabilities_status()
-                        try:
-                            from .private_semantic_debounce import semantic_debounce_status
-                            status["private_debounce_semantic_status"] = semantic_debounce_status(
-                                getattr(controller, "config", None),
-                                data_root=getattr(controller, "data_root", None),
-                            )
-                        except Exception:
-                            status["private_debounce_semantic_status"] = {
-                                "onnx": {"ready": False, "reason": "unavailable"},
-                                "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
-                            }
-                        try:
-                            from .core_reply_cadence import passive_cadence_status
-                            status["passive_cadence_status"] = passive_cadence_status(
-                                data_root=getattr(controller, "data_root", None),
-                                router=getattr(session.application, "router", None),
-                            )
-                        except Exception:
-                            status["passive_cadence_status"] = {
-                                "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
-                                "llm": {"ready": False, "task_kind": "", "task_label": ""},
-                            }
-                return outcome_response(result)
+                observed_at = controller.now()
+
+                def _execute_sync():
+                    operator = dashboard_operator(controller.runtime, username, at=observed_at)
+                    manager = ReplyManagement(session.application, target=target, layer=layer)
+                    if action == "status":
+                        result = manager.status(operator)
+                    elif action == "preview":
+                        result = manager.preview(operator, payload["settings"], payload["text"],
+                                                 payload.get("image_count", 0))
+                    elif action == "expression":
+                        result = manager.expression_status(operator)
+                    elif action == "expression_configure":
+                        result = manager.expression_configure(operator, payload)
+                    elif action == "participation":
+                        result = self._participation_status(session.application, operator, target, observed_at)
+                        if result.is_success:
+                            result.value.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
+                                                scope_kind="group")
+                    elif action == "participation_configure":
+                        return self._participation_configure(
+                            session.application, operator, target, payload, observed_at,
+                            target_id=self.target_id, role_id=self.role_id, session_id=session_id)
+                    elif action == "reset_window":
+                        result = manager.reset_window_overrides(operator, payload)
+                    else:
+                        result = manager.configure(operator, payload)
+                    if result.is_success and action != "preview":
+                        status = result.value if action in ("status", "expression", "participation") else result.value["status"]
+                        status.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
+                                      scope_kind="group")
+                        if action in ("status", "configure", "reset_window"):
+                            from .reply_api import ReplyWebAPI
+                            from .video.compressor import video_capabilities_status
+                            status["tts"] = ReplyWebAPI(controller)._tts_catalog()
+                            status["video"] = video_capabilities_status()
+                            try:
+                                from .private_semantic_debounce import semantic_debounce_status
+                                status["private_debounce_semantic_status"] = semantic_debounce_status(
+                                    getattr(controller, "config", None),
+                                    data_root=getattr(controller, "data_root", None),
+                                )
+                            except Exception:
+                                status["private_debounce_semantic_status"] = {
+                                    "onnx": {"ready": False, "reason": "unavailable"},
+                                    "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                                }
+                            try:
+                                from .core_reply_cadence import passive_cadence_status
+                                status["passive_cadence_status"] = passive_cadence_status(
+                                    data_root=getattr(controller, "data_root", None),
+                                    router=getattr(session.application, "router", None),
+                                )
+                            except Exception:
+                                status["passive_cadence_status"] = {
+                                    "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                                    "llm": {"ready": False, "task_kind": "", "task_label": ""},
+                                }
+                    return result
+
+                return outcome_response(await run_sqlite_work_shielded(_execute_sync))
             except TaskError as error:
                 return outcome_response(Outcome.failed(error.code, str(error)))
             except ConfigurationError as error:
@@ -456,8 +479,27 @@ class GroupReplyWebAPI:
         return int(row["count"]) if row is not None else 0
 
     def _style_context(self, controller, session_id, binding, scope):
+        runtime = controller.runtime
+        cache_key = (digest(scope), str(session_id),
+                     str(binding.role.subject_id), int(binding.revision))
+        with _STYLE_CONTEXT_CACHE_LOCK:
+            per_runtime = _STYLE_CONTEXT_CACHE.get(runtime)
+            cached = per_runtime.get(cache_key) if per_runtime is not None else None
+        if cached is not None and cached.scope == scope and cached.role_binding == binding:
+            return cached
+
+        def _store_cached(ctx):
+            with _STYLE_CONTEXT_CACHE_LOCK:
+                bucket = _STYLE_CONTEXT_CACHE.get(runtime)
+                if bucket is None:
+                    bucket = {}
+                    _STYLE_CONTEXT_CACHE[runtime] = bucket
+                if len(bucket) >= _STYLE_CONTEXT_CACHE_MAX and cache_key not in bucket:
+                    bucket.pop(next(iter(bucket)))
+                bucket[cache_key] = ctx
+
         from companion_v2.conversation.native_turns import latest_scope
-        native = latest_scope(controller.runtime, scope)
+        native = latest_scope(runtime, scope)
         if native is not None:
             try:
                 context = TaskContext.restore(json.loads(native["context_json"]))
@@ -465,8 +507,9 @@ class GroupReplyWebAPI:
                 context = None
             if (context is not None and context.key == native["context_key"]
                     and context.scope == scope and context.role_binding == binding):
+                _store_cached(context)
                 return context
-        rows = controller.runtime.read_all("""SELECT origin_key, context_json FROM conversation_batches b
+        rows = runtime.read_all("""SELECT origin_key, context_json FROM conversation_batches b
             WHERE json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
               AND json_extract(b.context_json, '$.role_binding.scope.platform') = ?
               AND json_extract(b.context_json, '$.role_binding.scope.native_scope_id') = ?
@@ -486,6 +529,7 @@ class GroupReplyWebAPI:
             except (TypeError, ValueError, KeyError):
                 continue
             if context.key == row["origin_key"] and context.scope == scope and context.role_binding == binding:
+                _store_cached(context)
                 return context
         raise TaskError("expression_group_context_required", "this group session has no original conversation yet")
 
@@ -493,16 +537,23 @@ class GroupReplyWebAPI:
         try:
             method = method or ("command" if command else "list")
             query = request.query
-            allowed = {"session_id"} if command else {"session_id", "state", "dimension", "kind", "limit", "after_id"}
-            if method == "list_samples":
-                allowed.discard("dimension")
-                allowed.discard("kind")
+            if method == "list_prereview_audit":
+                allowed = {"session_id", "days"}
+            else:
+                allowed = {"session_id"} if command else {"session_id", "state", "dimension", "kind", "limit", "after_id"}
+                if method == "list_samples":
+                    allowed.discard("dimension")
+                    allowed.discard("kind")
             if set(query.keys()) - allowed or any(len(query.getlist(key)) != 1 for key in query.keys()):
                 raise ValueError("unexpected or repeated style query fields")
             data = None
             if command:
                 raw = await request.body()
-                if len(raw) > (300000 if method in ("preview_import", "import_pack") else 100000):
+                if len(raw) > (
+                    300000
+                    if method in ("preview_import", "import_pack", "batch_command", "sample_batch_command")
+                    else 100000
+                ):
                     raise ValueError("command too large")
 
                 def unique(pairs):
@@ -523,10 +574,15 @@ class GroupReplyWebAPI:
                     expected = {"dry_run"} if data["dry_run"] else {"dry_run", "operation_key"}
                     if set(data) != expected:
                         raise ValueError("unexpected style dedupe fields")
+                elif method == "rollback_prereview_audit":
+                    if type(data) is not dict or not {"operation_key"} <= set(data) or set(data) - {"operation_key", "audit_ids"}:
+                        raise ValueError("unexpected prereview rollback fields")
                 else:
                     fields = {
                         "command": {"signal_id", "action", "view_token", "operation_key"},
+                        "batch_command": {"items", "operation_key"},
                         "sample_command": {"handle", "action", "view_token", "operation_key"},
+                        "sample_batch_command": {"items", "operation_key"},
                         "revise": {"signal_id", "view_token", "operation_key", "changes"},
                         "learn": set(), "export_pack": {"signal_ids"},
                         "preview_import": {"package_json"},
@@ -539,10 +595,18 @@ class GroupReplyWebAPI:
                     if type(package) is not str or len(package.encode("utf-8")) > 250000:
                         raise ValueError("invalid expression pack")
                     data["raw_pack"] = json.loads(package, object_pairs_hook=unique, parse_constant=finite)
-            elif not command:
+            elif method == "list_prereview_audit":
+                parsed_days = int(query.get("days", "7"))
+                if not 1 <= parsed_days <= 7:
+                    raise ValueError("audit window must be between 1 and 7 days")
+            else:
                 int(query.get("limit", "20"))
 
-            async with (self.controller._lifecycle_lock if method == "list" else nullcontext()):
+            read_only = (
+                method in ("list", "list_samples", "list_prereview_audit", "export_pack", "preview_import")
+                or (method == "dedupe_rules" and isinstance(data, dict) and data.get("dry_run") is True)
+            )
+            async with (self.controller._lifecycle_lock if read_only else nullcontext()):
                 async with self.controller._control_lock:
                     controller = self.controller
                     if controller._terminated:
@@ -555,6 +619,9 @@ class GroupReplyWebAPI:
                         raise TaskError("staging_not_initialized", "load the V2 profile first")
                     selected = self._selected_target(controller.settings, allow_wildcard=not command)
                     if not command and isinstance(selected, GroupTarget) and selected.group_id == "*":
+                        if method == "list_prereview_audit":
+                            req_days = int(query.get("days", "7"))
+                            return outcome_response(Outcome.success({"entries": [], "days": req_days, "rollbackable_count": 0}))
                         return outcome_response(Outcome.success(
                             self._empty_style_page("group_reply_target_required", samples=method == "list_samples")))
                     if not isinstance(selected, GroupTarget) or selected.group_id == "*" or not any(
@@ -570,36 +637,45 @@ class GroupReplyWebAPI:
                                      selected.group_id, selected.bot_id, selected.account_id, conversation_id, session_id)
                     if bridge.target_for_scope(scope) != selected:
                         raise TaskError("group_reply_target_required", "the native group target changed")
-                    current = session.application.tasks.identity.resolve_role(scope, observed_at=controller.now())
-                    if current.failure:
-                        if method in ("list", "list_samples") and current.failure.code in DEGRADED_STYLE_REASONS:
-                            page = self._degraded_style_page(controller, scope, current.failure.code,
-                                                             samples=method == "list_samples", role_id=self.role_id)
-                            return outcome_response(Outcome.success(page))
-                        if method in ("list", "list_samples"):
-                            # Installation, authorization and identity failures are
-                            # not an empty group and must stay visible.
-                            raise TaskError(current.failure.code, current.failure.reason)
-                        # Decisions still need a real conversation context.
-                        raise TaskError("expression_group_context_required", "this group session has no original conversation yet")
-                    binding = current.unwrap()
-                    if binding.role != role:
-                        raise TaskError("group_reply_role_changed", "the native group session selected another role")
-                    try:
-                        context = self._style_context(controller, session_id, binding, scope)
-                    except TaskError as error:
-                        if method in ("list", "list_samples") and error.code in DEGRADED_STYLE_REASONS:
-                            page = self._degraded_style_page(controller, scope, error.code,
-                                                             samples=method == "list_samples",
-                                                             role_id=binding.role.subject_id)
-                            return outcome_response(Outcome.success(page))
-                        raise
-                    operator = dashboard_operator(controller.runtime, username, at=controller.now())
-                    manager = ExpressionStyleManagement(session.application)
-                    if command:
-                        result = getattr(manager, method)(operator=operator, context=context, **data)
-                        return outcome_response(result)
-                    else:
+                    observed_at = controller.now()
+
+                    # Run ALL SQLite resolution, context lookup, and style management work OFF the event loop!
+                    def _resolve_and_execute():
+                        current = session.application.tasks.identity.resolve_role(scope, observed_at=observed_at)
+                        if current.failure:
+                            if method in ("list", "list_samples") and current.failure.code in DEGRADED_STYLE_REASONS:
+                                page = self._degraded_style_page(controller, scope, current.failure.code,
+                                                                 samples=method == "list_samples", role_id=self.role_id)
+                                return Outcome.success(page), None
+                            if method == "list_prereview_audit" and current.failure.code in DEGRADED_STYLE_REASONS:
+                                return Outcome.success({"entries": [], "days": int(query.get("days", "7")), "rollbackable_count": 0}), None
+                            if method in ("list", "list_samples", "list_prereview_audit"):
+                                raise TaskError(current.failure.code, current.failure.reason)
+                            raise TaskError("expression_group_context_required", "this group session has no original conversation yet")
+                        binding = current.unwrap()
+                        if binding.role != role:
+                            raise TaskError("group_reply_role_changed", "the native group session selected another role")
+                        try:
+                            context = self._style_context(controller, session_id, binding, scope)
+                        except TaskError as error:
+                            if method in ("list", "list_samples") and error.code in DEGRADED_STYLE_REASONS:
+                                page = self._degraded_style_page(controller, scope, error.code,
+                                                                 samples=method == "list_samples",
+                                                                 role_id=binding.role.subject_id)
+                                return Outcome.success(page), None
+                            if method == "list_prereview_audit" and error.code in DEGRADED_STYLE_REASONS:
+                                return Outcome.success({"entries": [], "days": int(query.get("days", "7")), "rollbackable_count": 0}), None
+                            raise
+                        operator = dashboard_operator(controller.runtime, username, at=observed_at)
+                        manager = ExpressionStyleManagement(session.application)
+                        if method == "learn":
+                            prepared = manager.prepare_learn(operator=operator, context=context)
+                            return prepared, "launch_learn"
+                        if command:
+                            return getattr(manager, method)(operator=operator, context=context, **data), None
+                        if method == "list_prereview_audit":
+                            days = int(query.get("days", "7"))
+                            return manager.list_prereview_audit(operator=operator, context=context, days=days), None
                         try:
                             limit = int(query.get("limit", "20"))
                         except (TypeError, ValueError):
@@ -609,18 +685,33 @@ class GroupReplyWebAPI:
                         if method == "list":
                             arguments["dimension"] = query.get("dimension") or None
                             arguments["kind"] = query.get("kind") or None
-                        else:
-                            result = getattr(manager, method)(operator=operator, context=context, **arguments)
-                            return outcome_response(result)
-                def read_list():
-                    result = manager.list(operator=operator, context=context, **arguments)
-                    if result.is_success:
-                        page = result.unwrap()
-                        page["legacy_orphan_count"] = self._legacy_expression_count(
-                            controller, scope, binding.role.subject_id)
-                        return Outcome.success(page)
-                    return result
-                return outcome_response(await asyncio.to_thread(read_list))
+                            result = manager.list(operator=operator, context=context, **arguments)
+                            if result.is_success:
+                                page = result.unwrap()
+                                page["legacy_orphan_count"] = self._legacy_expression_count(
+                                    controller, scope, binding.role.subject_id)
+                                return Outcome.success(page), None
+                            return result, None
+                        return getattr(manager, method)(operator=operator, context=context, **arguments), None
+
+                    async def _finish():
+                        result, follow_up = await run_sqlite_work_shielded(_resolve_and_execute)
+                        if follow_up == "launch_learn":
+                            if result.failure is not None:
+                                return outcome_response(result)
+                            payload = result.unwrap()
+                            if payload["launch"] is None:
+                                return outcome_response(Outcome.success(payload["result"]))
+                            launched = session.application.expression_style.launch_prepared(*payload["launch"])
+                            return outcome_response(Outcome.success(launched))
+                        return outcome_response(result)
+
+                    # All mutating routes MUST execute while holding _control_lock (matching ReplyWebAPI._style).
+                    if not read_only:
+                        return await _finish()
+
+                # Read-only routes release _control_lock and execute concurrently under _lifecycle_lock.
+                return await _finish()
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -632,11 +723,23 @@ class GroupReplyWebAPI:
     async def style_command(self):
         return await self._style(command=True)
 
+    async def style_command_batch(self):
+        return await self._style(command=True, method="batch_command")
+
     async def style_samples(self):
         return await self._style(method="list_samples")
 
     async def style_sample_command(self):
         return await self._style(command=True, method="sample_command")
+
+    async def style_sample_command_batch(self):
+        return await self._style(command=True, method="sample_batch_command")
+
+    async def style_prereview_audit(self):
+        return await self._style(command=False, method="list_prereview_audit")
+
+    async def style_prereview_rollback(self):
+        return await self._style(command=True, method="rollback_prereview_audit")
 
     async def style_learn(self):
         return await self._style(command=True, method="learn")

@@ -771,6 +771,10 @@ def _clone_message_content(message: Any, content: Any) -> Any:
     return message
 
 
+clone_part_with_text = _clone_part_with_text
+clone_message_content = _clone_message_content
+
+
 def _extract_image_part_info(
     part: Any,
     registry: DeferredImageRegistry | None,
@@ -1162,6 +1166,8 @@ __all__ = [
     "active_layered_image_budget_policy",
     "apply_layered_image_budget",
     "clear_visual_byte_cache",
+    "clone_message_content",
+    "clone_part_with_text",
     "deferred_image_scope",
     "downscale_image_bytes",
     "estimate_inline_image_weight",

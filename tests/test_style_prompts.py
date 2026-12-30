@@ -252,7 +252,7 @@ class ProactiveStyleTests(unittest.TestCase):
         last_reply = {"text": "private last reply marker", "reference": "private-reference"}
 
         ordinary = request_for(self.contact_job(), (), preferences, history, last_reply=last_reply)
-        self.assertIn("dedup_candidate", {item.purpose for item in ordinary.context.materials})
+        self.assertIn("arc_continuation", {item.purpose for item in ordinary.context.materials})
         self.assertIn(DEDUP_INSTRUCTION, self._guidance(ordinary))
 
         for purpose in PURPOSES:
@@ -268,6 +268,7 @@ class ProactiveStyleTests(unittest.TestCase):
                 guidance = self._guidance(request)
                 self.assertNotIn("communication_state", material_purposes)
                 self.assertNotIn("dedup_candidate", material_purposes)
+                self.assertNotIn("arc_continuation", material_purposes)
                 self.assertNotIn("last_confirmed_reply", material_purposes)
                 self.assertNotIn("private history marker", material_text)
                 self.assertNotIn("private last reply marker", material_text)
@@ -306,7 +307,8 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertEqual(materials["contact_intent"]["period"], "早上")
         self.assertEqual(materials["communication_state"]["last_input_at"], job.interaction["last_input_at"])
         self.assertIn("夜间语气更轻", request.user_instruction)
-        self.assertIn("未回应时优先留白，只在有真实切口或自然余温时再开口", request.user_instruction)
+        self.assertIn("未回应不代表已读或拒绝", request.user_instruction)
+        self.assertIn("arc_continuation", request.user_instruction)
         self.assertIn("不代表已读或拒绝", request.user_instruction)
 
     def test_contact_intent_publishes_weekday_instead_of_model_arithmetic(self):

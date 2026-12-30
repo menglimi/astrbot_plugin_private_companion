@@ -16,6 +16,7 @@ on older hosts). ``req.contexts`` and ``run_context.messages`` stay 100% untouch
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
@@ -26,13 +27,11 @@ import inspect
 import json
 import logging
 from pathlib import Path
-import posixpath
 import re
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 try:
     from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -250,7 +249,13 @@ class WireCompactionRuntime:
     ) -> None:
         self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.RLock()
+        self._sqlite_io_lock = threading.Lock()
+        self._discard_generation = 0
+        self._epoch_key_versions: dict[str, int] = {}
+        self._epoch_io_tasks: set[asyncio.Task[Any]] = set()
         self._sessions: OrderedDict[str, _SessionCompactionCursor] = OrderedDict()
+        self._epoch_watermarks: OrderedDict[str, Any] = OrderedDict()
+        self._storage_runtime: Any = None
         self.persistent_store: PersistentToolResultCAS | None = (
             PersistentToolResultCAS(cas_dir) if cas_dir is not None else None
         )
@@ -277,18 +282,283 @@ class WireCompactionRuntime:
     async def await_warm_compaction(self, session_key: str, *, timeout: float = 5.0) -> bool:
         return await self.warm_coordinator.wait_for_session(session_key, timeout=timeout)
 
+    async def flush_epoch_persistence(self, *, timeout: float = 2.0) -> None:
+        """Await any pending background SQLite epoch persistence/cleanup tasks."""
+        with self._lock:
+            pending = [task for task in self._epoch_io_tasks if not task.done()]
+        if not pending:
+            return
+        try:
+            await asyncio.wait(pending, timeout=max(0.0, float(timeout)))
+        except Exception:
+            pass
+
     async def shutdown_warm_compaction(self) -> None:
         await self.warm_coordinator.shutdown()
+        await self.flush_epoch_persistence(timeout=2.0)
         if self.persistent_store is not None:
             await self.persistent_store.await_pending_gc()
 
-    def discard_scope(self, scope: str) -> None:
-        """Drop active compaction state before the reset hook starts disk cleanup."""
+    def _run_storage_op_off_loop(self, fn: Any, *, label: str) -> bool:
+        """Run a SQLite watermark operation off the asyncio event loop when a loop is active."""
+        def _guarded() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                logger.warning(
+                    "[CompanionV2] wire_epoch SQLite 操作失败 op=%s error_type=%s",
+                    label,
+                    type(exc).__name__,
+                )
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _guarded()
+            return False
+
+        async def _worker() -> None:
+            await asyncio.to_thread(_guarded)
+
+        task = loop.create_task(_worker(), name=f"companion:wire-epoch-{label}")
         with self._lock:
+            self._epoch_io_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            with self._lock:
+                self._epoch_io_tasks.discard(done)
+
+        task.add_done_callback(_cleanup)
+        return True
+
+    def discard_scope(self, scope: str) -> None:
+        """Drop active compaction state and clean persisted SQLite epoch watermarks for *scope*."""
+        from companion_v2.conversation.wire_epoch_compaction import WIRE_EPOCH_METADATA_NS
+        dropped_epoch_keys: list[str] = []
+        with self._lock:
+            self._discard_generation += 1
             for key in tuple(self._sessions):
                 if matches_conversation_scope(key, scope):
                     del self._sessions[key]
+            for key in tuple(self._epoch_watermarks):
+                if matches_conversation_scope(key, scope):
+                    del self._epoch_watermarks[key]
+                    dropped_epoch_keys.append(key)
+            for key in tuple(self._epoch_key_versions):
+                if matches_conversation_scope(key, scope):
+                    self._epoch_key_versions[key] = self._epoch_key_versions.get(key, 0) + 1
+                    if key not in dropped_epoch_keys:
+                        dropped_epoch_keys.append(key)
+            storage = self._storage_runtime
             self.warm_coordinator.discard_scope(scope)
+        if storage is not None and callable(getattr(storage, "transaction", None)):
+            def _discard_sqlite() -> None:
+                from companion_v2.execution.models import digest as _meta_digest
+                meta_keys = {f"{WIRE_EPOCH_METADATA_NS}{_meta_digest([k])}" for k in dropped_epoch_keys}
+                like_prefix = f"{WIRE_EPOCH_METADATA_NS}%"
+                with self._sqlite_io_lock:
+                    with storage.transaction() as connection:
+                        # Also scan persisted rows so cold-restart scopes not yet hydrated
+                        # in self._epoch_watermarks are cleaned cleanly.
+                        rows = connection.execute(
+                            "SELECT key, value FROM runtime_metadata WHERE key LIKE ?",
+                            (like_prefix,),
+                        ).fetchall()
+                        for row in rows:
+                            rkey = row["key"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+                            rval = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[1]
+                            if rkey in meta_keys:
+                                continue
+                            if isinstance(rval, str) and rval:
+                                try:
+                                    parsed = json.loads(rval)
+                                except Exception:
+                                    parsed = None
+                                stored_sk = str(parsed.get("session_key") or "").strip() if isinstance(parsed, dict) else ""
+                                if stored_sk and matches_conversation_scope(stored_sk, scope):
+                                    meta_keys.add(rkey)
+                        for mk in meta_keys:
+                            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (mk,))
+
+            self._run_storage_op_off_loop(_discard_sqlite, label="discard_scope")
+
+    def attach_storage_runtime(self, storage_runtime: Any) -> None:
+        """Optionally bind a SQLite StorageRuntime for cross-restart Epoch watermark persistence."""
+        with self._lock:
+            self._storage_runtime = storage_runtime
+
+    def _hydrate_epoch_watermark_sync(self, key: str, storage: Any) -> Any:
+        from companion_v2.conversation.wire_epoch_compaction import (
+            WIRE_EPOCH_METADATA_NS,
+            WireEpochWatermark,
+        )
+        from companion_v2.execution.models import digest as _meta_digest
+
+        meta_key = f"{WIRE_EPOCH_METADATA_NS}{_meta_digest([key])}"
+        row = storage.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        if row is not None:
+            raw = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+            if isinstance(raw, str) and raw:
+                return WireEpochWatermark.from_dict(json.loads(raw))
+        return None
+
+    async def preload_epoch_watermark_async(self, session_key: str) -> Any:
+        """Pre-hydrate a session's SQLite Epoch watermark off the asyncio event loop."""
+        key = str(session_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            existing = self._epoch_watermarks.get(key)
+            if existing is not None:
+                self._epoch_watermarks.move_to_end(key)
+                return existing
+            storage = self._storage_runtime
+        if storage is None or not callable(getattr(storage, "read_one", None)):
+            return self.epoch_watermark_for(key)
+        try:
+            hydrated = await asyncio.to_thread(self._hydrate_epoch_watermark_sync, key, storage)
+        except Exception as exc:
+            logger.debug(
+                "[CompanionV2] wire_epoch 异步预热跳过 key=%s error_type=%s",
+                key,
+                type(exc).__name__,
+            )
+            hydrated = None
+        from companion_v2.conversation.wire_epoch_compaction import WireEpochWatermark
+        with self._lock:
+            existing = self._epoch_watermarks.get(key)
+            if existing is not None:
+                return existing
+            wm = hydrated if hydrated is not None else WireEpochWatermark()
+            self._epoch_watermarks[key] = wm
+            self._epoch_watermarks.move_to_end(key)
+            while len(self._epoch_watermarks) > self._max_sessions:
+                self._epoch_watermarks.popitem(last=False)
+            return wm
+
+    def epoch_watermark_for(self, session_key: str):
+        """Return or hydrate the bounded per-session ``WireEpochWatermark``."""
+        from companion_v2.conversation.wire_epoch_compaction import WireEpochWatermark
+        key = str(session_key or "").strip()
+        with self._lock:
+            wm = self._epoch_watermarks.get(key)
+            if wm is not None:
+                self._epoch_watermarks.move_to_end(key)
+                return wm
+            storage = self._storage_runtime
+        hydrated: WireEpochWatermark | None = None
+        in_running_loop = False
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+        if key and storage is not None and callable(getattr(storage, "read_one", None)):
+            if in_running_loop:
+                # Never block the main asyncio event loop with synchronous SQLite reads;
+                # schedule non-blocking background hydration if not preloaded yet.
+                def _bg_hydrate() -> None:
+                    loaded = self._hydrate_epoch_watermark_sync(key, storage)
+                    if loaded is None:
+                        return
+                    with self._lock:
+                        cur = self._epoch_watermarks.get(key)
+                        if cur is not None and cur.tool_epoch_end == 0 and cur.image_epoch_end == 0:
+                            cur.tool_epoch_end = loaded.tool_epoch_end
+                            cur.tool_epoch_prefix_hash = loaded.tool_epoch_prefix_hash
+                            cur.tool_epoch_advances = loaded.tool_epoch_advances
+                            cur.image_epoch_end = loaded.image_epoch_end
+                            cur.image_epoch_prefix_hash = loaded.image_epoch_prefix_hash
+                            cur.image_epoch_advances = loaded.image_epoch_advances
+
+                self._run_storage_op_off_loop(_bg_hydrate, label="hydrate_watermark")
+            else:
+                try:
+                    hydrated = self._hydrate_epoch_watermark_sync(key, storage)
+                except Exception as exc:
+                    logger.debug(
+                        "[CompanionV2] wire_epoch 同步读取跳过 key=%s error_type=%s",
+                        key,
+                        type(exc).__name__,
+                    )
+                    hydrated = None
+        with self._lock:
+            existing = self._epoch_watermarks.get(key)
+            if existing is not None:
+                return existing
+            wm = hydrated if hydrated is not None else WireEpochWatermark()
+            self._epoch_watermarks[key] = wm
+            self._epoch_watermarks.move_to_end(key)
+            while len(self._epoch_watermarks) > self._max_sessions:
+                self._epoch_watermarks.popitem(last=False)
+            return wm
+
+    def persist_epoch_watermark(self, session_key: str, watermark: Any) -> None:
+        """Persist updated Epoch watermark to SQLite ``runtime_metadata`` off the event loop."""
+        from companion_v2.conversation.wire_epoch_compaction import WIRE_EPOCH_METADATA_NS
+        key = str(session_key or "").strip()
+        if not key:
+            return
+        with self._lock:
+            storage = self._storage_runtime
+            max_rows = max(16, int(self._max_sessions))
+            write_ver = self._epoch_key_versions.get(key, 0) + 1
+            self._epoch_key_versions[key] = write_ver
+            if len(self._epoch_key_versions) > max_rows * 4:
+                for stale_k in tuple(self._epoch_key_versions):
+                    if stale_k != key and stale_k not in self._epoch_watermarks:
+                        self._epoch_key_versions.pop(stale_k, None)
+                        if len(self._epoch_key_versions) <= max_rows * 2:
+                            break
+        if storage is None or not callable(getattr(storage, "transaction", None)):
+            return
+        from companion_v2.execution.models import digest as _meta_digest
+        meta_key = f"{WIRE_EPOCH_METADATA_NS}{_meta_digest([key])}"
+        try:
+            payload = watermark.to_dict() if hasattr(watermark, "to_dict") else json.loads(watermark.encode_json())
+            payload["session_key"] = key
+            payload["updated_at"] = round(time.time(), 3)
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        except Exception as exc:
+            logger.debug("[CompanionV2] wire_epoch 编码跳过 key=%s error_type=%s", key, type(exc).__name__)
+            return
+
+        def _persist_sqlite() -> None:
+            like_prefix = f"{WIRE_EPOCH_METADATA_NS}%"
+            with self._sqlite_io_lock:
+                with self._lock:
+                    if self._epoch_key_versions.get(key, 0) != write_ver:
+                        return
+                with storage.transaction() as connection:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES (?, ?)",
+                        (meta_key, encoded),
+                    )
+                    rows = connection.execute(
+                        "SELECT key, value FROM runtime_metadata WHERE key LIKE ?",
+                        (like_prefix,),
+                    ).fetchall()
+                    if len(rows) > max_rows:
+                        scored: list[tuple[float, str]] = []
+                        for row in rows:
+                            rkey = row["key"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+                            rval = row["value"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[1]
+                            ts = 0.0
+                            if isinstance(rval, str) and rval:
+                                try:
+                                    parsed = json.loads(rval)
+                                    if isinstance(parsed, dict) and isinstance(parsed.get("updated_at"), (int, float)):
+                                        ts = float(parsed["updated_at"])
+                                except Exception:
+                                    ts = 0.0
+                            scored.append((ts, str(rkey)))
+                        scored.sort(key=lambda item: (item[0], item[1]))
+                        evict_count = len(scored) - max_rows
+                        for _, stale_key in scored[:evict_count]:
+                            if stale_key != meta_key:
+                                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (stale_key,))
+
+        self._run_storage_op_off_loop(_persist_sqlite, label="persist_watermark")
 
     def attach_persistent_cas(self, cas_dir: Path | str) -> PersistentToolResultCAS:
         """Bind a durable disk CAS store for cross-restart lossless handle read-back."""
@@ -1035,14 +1305,23 @@ def _resolve_compaction_binding(
     else:
         settings = RuntimeCompactionSettings()
 
-    if not settings.any_enabled:
-        return settings, None, ""
-
     runtime = compaction_runtime
     if runtime is None and attached is not None and isinstance(attached.get("runtime"), WireCompactionRuntime):
         runtime = attached["runtime"]
+    if not settings.any_enabled and runtime is None:
+        return settings, None, ""
     if runtime is None:
         runtime = WireCompactionRuntime()
+    if runtime._storage_runtime is None and event is not None and callable(getattr(event, "get_extra", None)):
+        try:
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+            core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            app_obj = core_state.get("application") if isinstance(core_state, Mapping) else None
+            storage_rt = getattr(app_obj, "runtime", None)
+            if storage_rt is not None and callable(getattr(storage_rt, "read_one", None)):
+                runtime.attach_storage_runtime(storage_rt)
+        except Exception:
+            pass
 
     session_key = (
         str(attached.get("session_key") or "").strip()
@@ -1139,6 +1418,8 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
         projected["_turn_continuation"] = True
     if _value(message, "_is_begin_dialog", False):
         projected["_is_begin_dialog"] = True
+    if _value(message, "_synthetic_source", None) == "begin_dialogs":
+        projected["_synthetic_source"] = "begin_dialogs"
     if _value(message, "_no_save", False):
         projected["_no_save"] = True
     if isinstance(message, Mapping) and message.get("_pc_compaction_summary") is True:
@@ -1146,35 +1427,14 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
     return projected
 
 
-def _is_leading_begin_dialog_message(
-    message: Any,
+def _leading_static_prefix_end(
+    messages: Sequence[Any],
     *,
-    prev_message: Any = None,
-) -> bool:
-    """Return True when a leading message belongs to static persona ``begin_dialogs`` or its boundary."""
-    role = str(_value(message, "role") or "").strip().lower()
-    if role not in ("user", "assistant"):
-        return False
-    if _value(message, "tool_calls") or _value(message, "function_call"):
-        return False
-    if is_compaction_summary_message(_to_compaction_dict(message)):
-        return False
-    if _value(message, "_is_begin_dialog", False):
-        return True
-    if is_begin_dialogs_boundary_message(message, prev_message=prev_message):
-        return True
-    if _value(message, "_no_save", False):
-        content = _value(message, "content")
-        if not isinstance(content, str):
-            return False
-        if _value(message, "_turn_continuation", False):
-            return content == BEGIN_DIALOGS_BOUNDARY_USER_CONTENT
-        return True
-    return False
-
-
-def _leading_static_prefix_end(messages: Sequence[Any]) -> tuple[int, int]:
+    known_examples: Sequence[tuple[str, str]] = (),
+) -> tuple[int, int]:
     """Return ``(leading_system_end, leading_static_end)`` skipping system prompts and static ``begin_dialogs``."""
+    from companion_v2.conversation.begin_dialogs_isolation import leading_begin_dialogs_end
+
     total = len(messages)
     leading_system_end = 0
     while leading_system_end < total:
@@ -1185,15 +1445,11 @@ def _leading_static_prefix_end(messages: Sequence[Any]) -> tuple[int, int]:
             break
         leading_system_end += 1
 
-    leading_static_end = leading_system_end
-    prev_msg: Any = None
-    while leading_static_end < total:
-        msg = messages[leading_static_end]
-        if not _is_leading_begin_dialog_message(msg, prev_message=prev_msg):
-            break
-        prev_msg = msg
-        leading_static_end += 1
-
+    leading_static_end = leading_begin_dialogs_end(
+        messages,
+        start=leading_system_end,
+        known_examples=known_examples,
+    )
     return leading_system_end, leading_static_end
 
 
@@ -1262,19 +1518,44 @@ def ensure_foreground_begin_dialogs_system_prompt(req: Any) -> bool:
     return True
 
 
-def _project_ensure_begin_dialogs_boundary(messages: list[Any]) -> tuple[list[Any], int]:
-    """Copy-on-write insert static ``[Begin Dialogs End]`` boundary after leading ``begin_dialogs``.
+def _project_ensure_begin_dialogs_boundary(
+    messages: list[Any],
+    *,
+    known_examples: Sequence[tuple[str, str]] = (),
+) -> tuple[list[Any], int]:
+    """Copy-on-write tag synthetic ``begin_dialogs`` and insert static ``[Begin Dialogs End]`` boundary.
 
     Idempotent zero-op when no leading ``begin_dialogs`` exist or when AstrBot Core
     already inserted the static boundary and ``<begin_dialogs_instructions>``.
     """
     if not isinstance(messages, list) or not messages:
         return messages, 0
-    leading_system_end, leading_static_end = _leading_static_prefix_end(messages)
+    leading_system_end, leading_static_end = _leading_static_prefix_end(
+        messages,
+        known_examples=known_examples,
+    )
     if leading_static_end <= leading_system_end:
         return messages, 0
 
-    bd_prefix = messages[leading_system_end:leading_static_end]
+    bd_prefix = list(messages[leading_system_end:leading_static_end])
+    tagged_untagged = False
+    for idx, msg in enumerate(bd_prefix):
+        if isinstance(msg, Mapping):
+            # Stock AstrBot Provider._prepare_messages only strips `_no_save` / `_turn_continuation`
+            # on plain dict payloads. Never add unknown private keys to dict wire messages.
+            if not msg.get("_no_save") and not msg.get("_is_begin_dialog"):
+                bd_prefix[idx] = {**msg, "_no_save": True}
+                tagged_untagged = True
+        else:
+            if not getattr(msg, "_is_begin_dialog", False) and not getattr(msg, "_no_save", False):
+                copied = _clone_message_update(msg, "_no_save", True)
+                try:
+                    setattr(copied, "_is_begin_dialog", True)
+                    setattr(copied, "_synthetic_source", "begin_dialogs")
+                except Exception:
+                    pass
+                bd_prefix[idx] = copied
+                tagged_untagged = True
     boundary = _build_begin_dialogs_boundary_wire_messages(bd_prefix, messages)
     updated_sys: list[Any] | None = None
     if leading_system_end > 0:
@@ -1291,7 +1572,7 @@ def _project_ensure_begin_dialogs_boundary(messages: list[Any]) -> tuple[list[An
                 updated_sys = list(messages[:leading_system_end])
                 updated_sys[last_str_sys_idx] = _clone_message_update(sys_msg, "content", framed_sys)
 
-    if not boundary and updated_sys is None:
+    if not boundary and updated_sys is None and not tagged_untagged:
         return messages, 0
 
     leading_part = updated_sys if updated_sys is not None else messages[:leading_system_end]
@@ -1455,6 +1736,45 @@ def _condense_one_completed_text(
     return res if res.condensed else None
 
 
+def _wire_message_epoch_fingerprint(msg: Any) -> str:
+    """Cheap deterministic fingerprint of a raw message for Epoch watermark verification."""
+    role = str(_value(msg, "role") or "")
+    call_id = str(_value(msg, "tool_call_id") or _value(msg, "call_id") or "")
+    content = _value(msg, "content")
+    if isinstance(content, str):
+        body = f"s:{len(content)}:{content[:96]}:{content[-48:] if len(content) > 96 else ''}"
+    elif isinstance(content, list):
+        pieces: list[str] = []
+        for part in content[:12]:
+            ptype = str(_value(part, "type") or "")
+            if ptype == "text":
+                t = str(_value(part, "text") or "")
+                pieces.append(f"t:{len(t)}:{t[:48]}")
+            elif ptype == "image_url" or _value(part, "image_url") is not None:
+                iu = _value(part, "image_url")
+                url = str(_value(iu, "url") or "") if iu is not None else ""
+                pieces.append(f"img:{len(url)}:{url[:32]}:{url[-24:] if len(url) > 32 else ''}")
+            else:
+                pieces.append(ptype)
+        body = "l:" + "|".join(pieces)
+    else:
+        body = "n"
+    return f"{role}|{call_id}|{body}"
+
+
+def _count_wire_message_images(msg: Any) -> int:
+    content = _value(msg, "content")
+    if not isinstance(content, list):
+        return 0
+    count = 0
+    for part in content:
+        ptype = part.get("type") if isinstance(part, Mapping) else getattr(part, "type", None)
+        ptype_val = str(getattr(ptype, "value", ptype) or "").strip().lower()
+        if ptype_val == "image_url" or getattr(part, "image_url", None) is not None:
+            count += 1
+    return count
+
+
 def _condense_completed_tool_results(
     completed_body: list[Any],
     tool_cfg: ToolCondenserConfig,
@@ -1463,17 +1783,95 @@ def _condense_completed_tool_results(
     session_key: str,
     reader: CompanionReadToolResultTool | None,
 ) -> tuple[list[Any], int, int]:
-    """Deterministically fold completed-turn tool results backed by lossless handles."""
+    """Deterministically fold completed-turn tool results backed by lossless handles.
+
+    When ``tool_cfg.epoch_batch_min_chars > 0`` or ``epoch_batch_min_items > 0``,
+    uses monotonic Epoch checkpoint batch freezing so newly completed tool
+    outputs remain byte-identical (append-only) between checkpoints instead of
+    mutating history every turn and busting 100K+ KV-Cache prefixes.
+    """
     if reader is None or not tool_cfg.enabled or not completed_body:
         return completed_body, 0, 0
+    from companion_v2.conversation.wire_epoch_compaction import (
+        WireEpochWatermark,
+        resolve_tool_epoch_boundary,
+    )
+
     call_info = _resolve_completed_tool_calls(completed_body)
     working: list[Any] | None = None
     condensed_count = 0
     chars_saved = 0
 
+    # Identify candidate oversized tool messages before choosing the Epoch freeze boundary.
+    candidates: list[tuple[int, int]] = []
+    for idx, msg in enumerate(completed_body):
+        if _value(msg, "role") != "tool":
+            continue
+        call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
+        tool_name = _effective_completed_tool_name(msg, call_id, call_info)
+        if not tool_name or tool_name == READ_TOOL_RESULT_TOOL_NAME:
+            continue
+        content = _value(msg, "content")
+        if isinstance(content, str):
+            is_schema_search = (
+                tool_name in SCHEMA_SEARCH_META_TOOL_NAMES
+                and len(content) >= _SCHEMA_SEARCH_MIN_FOLD_CHARS
+            )
+            if len(content) > tool_cfg.threshold_chars or is_schema_search:
+                candidates.append((idx, len(content)))
+        elif isinstance(content, list):
+            joined_len = sum(
+                len(str(_value(part, "text") or ""))
+                for part in content
+                if _value(part, "type") == "text" and isinstance(_value(part, "text"), str)
+            )
+            if joined_len > tool_cfg.threshold_chars:
+                candidates.append((idx, joined_len))
+
+    if not candidates:
+        return completed_body, 0, 0
+
+    use_epoch = (
+        getattr(tool_cfg, "epoch_batch_min_chars", 0) > 0
+        or getattr(tool_cfg, "epoch_batch_min_items", 0) > 0
+    )
+    epoch_advanced = False
+    watermark = None
+    candidate_wm = None
+    if use_epoch:
+        fingerprints = [_wire_message_epoch_fingerprint(m) for m in completed_body]
+        # Hydrate SQLite watermark OUTSIDE runtime._lock so disk I/O never blocks lock holders,
+        # and compute epoch transition on a copy so a failure during condensation never dirties
+        # RAM or SQLite watermarks.
+        watermark = runtime.epoch_watermark_for(session_key)
+        with runtime._lock:
+            candidate_wm = WireEpochWatermark.from_dict(watermark.to_dict())
+        freeze_end, epoch_advanced = resolve_tool_epoch_boundary(
+            fingerprints,
+            candidate_indices_and_chars=candidates,
+            watermark=candidate_wm,
+            min_batch_chars=tool_cfg.epoch_batch_min_chars,
+            min_batch_items=tool_cfg.epoch_batch_min_items,
+        )
+    else:
+        freeze_end = len(completed_body)
+
+    if freeze_end <= 0:
+        if epoch_advanced and watermark is not None and candidate_wm is not None:
+            with runtime._lock:
+                watermark.tool_epoch_end = candidate_wm.tool_epoch_end
+                watermark.tool_epoch_prefix_hash = candidate_wm.tool_epoch_prefix_hash
+                watermark.tool_epoch_advances = candidate_wm.tool_epoch_advances
+                reset_snap = WireEpochWatermark.from_dict(watermark.to_dict())
+            runtime.persist_epoch_watermark(session_key, reset_snap)
+        return completed_body, 0, 0
+
+    persist_snap = None
     with runtime._lock:
         condenser = ToolResultCondenser(tool_cfg, store=runtime.handle_store)
         for idx, msg in enumerate(completed_body):
+            if idx >= freeze_end:
+                break
             if _value(msg, "role") != "tool":
                 continue
             call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
@@ -1534,6 +1932,15 @@ def _condense_completed_tool_results(
                 working[idx] = _clone_message_update(msg, "content", rebuilt)
                 condensed_count += 1
                 chars_saved += max(0, res.original_chars - res.condensed_chars)
+
+        if epoch_advanced and watermark is not None and candidate_wm is not None:
+            watermark.tool_epoch_end = candidate_wm.tool_epoch_end
+            watermark.tool_epoch_prefix_hash = candidate_wm.tool_epoch_prefix_hash
+            watermark.tool_epoch_advances = candidate_wm.tool_epoch_advances
+            persist_snap = WireEpochWatermark.from_dict(watermark.to_dict())
+
+    if persist_snap is not None:
+        runtime.persist_epoch_watermark(session_key, persist_snap)
 
     return (working if working is not None else completed_body), condensed_count, chars_saved
 
@@ -2068,31 +2475,18 @@ def _normalize_submitted_image_refs(raw: Any) -> set[str]:
     if not stripped or stripped.lower().startswith("data:"):
         return set()
     keys: set[str] = {stripped}
-    lowered = stripped.lower()
-    if lowered.startswith(("http://", "https://")):
+    if stripped.lower().startswith(("http://", "https://")):
         return keys
-    candidate = stripped
-    if lowered.startswith("file://"):
-        try:
-            parsed = urlparse(stripped)
-            path_part = unquote(parsed.path or "")
-            if parsed.netloc and parsed.netloc.lower() != "localhost":
-                candidate = f"//{parsed.netloc}{path_part}"
-            elif re.match(r"^/[A-Za-z]:/", path_part):
-                candidate = path_part[1:]
-            else:
-                candidate = path_part
-        except Exception:
-            candidate = stripped
-    slashed = candidate.replace("\\", "/")
+    from .core_reply_media import normalize_media_locator
+
+    canonical = normalize_media_locator(stripped, fold_long=False)
+    if canonical:
+        keys.add(canonical)
+    slashed = stripped.replace("\\", "/")
     if slashed:
-        norm = posixpath.normpath(slashed)
         keys.add(slashed)
-        keys.add(norm)
         if _WINDOWS_DRIVE_PREFIX_RE.match(slashed):
             keys.add(slashed.lower())
-        if _WINDOWS_DRIVE_PREFIX_RE.match(norm):
-            keys.add(norm.lower())
     return keys
 
 
@@ -2220,7 +2614,11 @@ def _project_evict_submitted_generated_images(
     if not submitted:
         return messages, 0
 
-    from .core_reply_media import _clone_message_content, _clone_part_with_text, _make_text_part
+    from companion_v2.model_gateway.media_budget import (
+        clone_message_content as _clone_message_content,
+        clone_part_with_text as _clone_part_with_text,
+    )
+    from .core_reply_media import astrbot_make_text_part as _make_text_part
 
     projected: list[Any] | None = None
     evicted = 0
@@ -2303,6 +2701,130 @@ def _project_evict_submitted_generated_images(
     return (projected if projected is not None else messages), evicted
 
 
+def _inject_post_tool_oral_retelling_cue(
+    messages: list[Any],
+    event: Any,
+) -> list[Any]:
+    """Record current-turn search/fetch tool names and attach Zone C oral retelling cue copy-on-write.
+
+    Never mutates active-turn ``role == "tool"`` payloads (preserving strict wire
+    fidelity for tool results) and triggers only when an explicit non-serious
+    conversational posture is active on ``prepared``.
+    """
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return messages
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = getter(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return messages
+    if not isinstance(core, dict):
+        return messages
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return messages
+
+    turn_start = _current_turn_start(messages)
+    if turn_start >= len(messages):
+        return messages
+
+    # Align posture resolution strictly with core_reply_perception: require an
+    # explicit conversational posture (cadence_posture or turn_intent_bundle),
+    # and never fire on serious/practical tasks or generic unstyled turns.
+    explicit_cadence = str(prepared.get("cadence_posture") or "").strip().lower()
+    tb_retell = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    raw_bundle_posture = str(
+        getattr(tb_retell, "turn_posture", None)
+        or (tb_retell.get("turn_posture") if isinstance(tb_retell, Mapping) else None)
+        or ""
+    ).strip().lower()
+    if explicit_cadence == "practical_task" or raw_bundle_posture == "serious":
+        return messages
+    if not explicit_cadence and not raw_bundle_posture:
+        return messages
+    posture = explicit_cadence or "casual_banter"
+
+    from companion_v2.conversation.passive_cadence import (
+        TOOL_ORAL_RETELLING_HEADER,
+        build_tool_oral_retelling_cue,
+    )
+
+    call_id_to_name: dict[str, str] = {}
+    tool_names: list[str] = []
+    cue = ""
+    for idx in range(turn_start, len(messages)):
+        msg = messages[idx]
+        role = str(_value(msg, "role") or "").strip().lower()
+        if role == "assistant":
+            raw_calls = _value(msg, "tool_calls")
+            if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
+                for call in raw_calls:
+                    cid = _value(call, "id")
+                    cname = _call_name(call)
+                    if cid and cname:
+                        call_id_to_name[str(cid)] = str(cname)
+        elif role == "tool":
+            tname = _value(msg, "name")
+            if not tname:
+                cid = _value(msg, "tool_call_id") or _value(msg, "call_id")
+                if cid:
+                    tname = call_id_to_name.get(str(cid), "")
+            if isinstance(tname, str) and tname.strip():
+                clean_tname = tname.strip()
+                tool_names.append(clean_tname)
+                if not cue:
+                    cue = build_tool_oral_retelling_cue(
+                        tool_names=(clean_tname,), posture=posture
+                    )
+
+    if not tool_names or not cue:
+        return messages
+
+    if isinstance(prepared, dict):
+        prepared["recent_search_tool_names"] = tuple(dict.fromkeys(tool_names))
+
+    # Deduplicate across the entire current turn (including Zone C perception_parts
+    # already injected by core_reply_perception).
+    for idx in range(turn_start, len(messages)):
+        c_existing = _value(messages[idx], "content")
+        if isinstance(c_existing, str) and TOOL_ORAL_RETELLING_HEADER in c_existing:
+            return messages
+        if isinstance(c_existing, list):
+            for part in c_existing:
+                if _value(part, "type") == "text":
+                    txt = _value(part, "text")
+                    if isinstance(txt, str) and TOOL_ORAL_RETELLING_HEADER in txt:
+                        return messages
+
+    # Anchor copy-on-write onto the current turn's Zone C user message as a
+    # temporary (_no_save) text part, leaving all role=="tool" payloads 100% verbatim.
+    # Historical [0..turn_start) stays byte-identical across all tool steps; Request 1->2
+    # appends the cue once at turn_start, and subsequent tool steps (Request 2->N)
+    # remain byte-identical through the full prefix.
+    user_msg = messages[turn_start]
+    if str(_value(user_msg, "role") or "").strip().lower() != "user":
+        return messages
+    content = _value(user_msg, "content")
+    if isinstance(content, str):
+        new_content: Any = f"{content}\n\n{cue}" if content.strip() else cue
+        projected = list(messages)
+        projected[turn_start] = _clone_message_update(user_msg, "content", new_content)
+        return projected
+    if isinstance(content, list):
+        from astrbot.core.agent.message import TextPart
+        as_dict = isinstance(user_msg, Mapping)
+        temp_part = TextPart(text=cue).mark_as_temp()
+        projected = list(messages)
+        projected[turn_start] = _clone_message_update(
+            user_msg,
+            "content",
+            [*content, temp_part.model_dump() if as_dict else temp_part],
+        )
+        return projected
+    return messages
+
+
 def project_wire_messages(
     messages: Any,
     *,
@@ -2336,8 +2858,56 @@ def project_wire_messages(
             )
         return projected, WireProjectionStats(orphan_batches_removed=removed)
 
+    known_examples: tuple[tuple[str, str], ...] = ()
+    try:
+        from companion_v2.proactive.cache_sharing import extract_begin_dialogs
+        raw_bd_list = None
+        if req is not None:
+            persona_obj = getattr(req, "persona", None)
+            if isinstance(persona_obj, Mapping) and persona_obj.get("begin_dialogs"):
+                raw_bd_list = persona_obj.get("begin_dialogs")
+            elif getattr(persona_obj, "begin_dialogs", None):
+                raw_bd_list = getattr(persona_obj, "begin_dialogs")
+            elif getattr(req, "begin_dialogs", None):
+                raw_bd_list = getattr(req, "begin_dialogs")
+        if isinstance(raw_bd_list, (list, tuple)) and raw_bd_list:
+            parsed_bd: list[tuple[str, str]] = []
+            for idx, entry in enumerate(raw_bd_list):
+                if isinstance(entry, str) and entry.strip():
+                    parsed_bd.append(("user" if idx % 2 == 0 else "assistant", entry.strip()))
+                elif isinstance(entry, Mapping):
+                    r = str(entry.get("role") or "").strip().lower()
+                    c = str(entry.get("content") or "").strip()
+                    if r in ("user", "assistant") and c:
+                        parsed_bd.append((r, c))
+                elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                    r = str(entry[0] or "").strip().lower()
+                    c = str(entry[1] or "").strip()
+                    if r in ("user", "assistant") and c:
+                        parsed_bd.append((r, c))
+            if parsed_bd:
+                known_examples = tuple(parsed_bd)
+        if not known_examples:
+            sys_source = ""
+            if req is not None and isinstance(getattr(req, "system_prompt", None), str):
+                sys_source = req.system_prompt
+            if not sys_source and event is not None and callable(getattr(event, "get_extra", None)):
+                from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+                c_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                c_prep = c_state.get("prepared") if isinstance(c_state, Mapping) else None
+                if isinstance(c_prep, Mapping):
+                    sys_source = str(c_prep.get("instruction") or c_prep.get("prompt_instruction") or "")
+            if sys_source:
+                _, extracted_examples = extract_begin_dialogs(sys_source)
+                if extracted_examples:
+                    known_examples = tuple(extracted_examples)
+    except Exception:
+        known_examples = ()
+
     working: list[Any] = messages
-    working, begin_dialogs_boundary_inserted = _project_ensure_begin_dialogs_boundary(working)
+    working, begin_dialogs_boundary_inserted = _project_ensure_begin_dialogs_boundary(
+        working, known_examples=known_examples,
+    )
     reasoning_trimmed = 0
     if trim_historical_reasoning:
         working, reasoning_trimmed = _project_trim_reasoning(
@@ -2529,43 +3099,161 @@ def project_wire_messages(
             if layered_image_budget is not None
             else parse_layered_image_budget_policy(config, strict=False)
         )
-        # Fix ACP history-image skip: preserve small ACP prefixes (<= total_image_limit)
-        # byte-identically, but once accumulated historical images exceed the layered
-        # budget (> total_image_limit), apply layered decay across the full history so
-        # stale historical images never accumulate unboundedly (e.g. 36+ raw images).
-        layered_start = image_projection_start
-        if layered_start > 0 and layered_policy.enabled:
-            total_images_in_history = 0
-            for _msg in working:
-                _content = _value(_msg, "content")
-                if isinstance(_content, list):
-                    for _part in _content:
-                        _ptype = _part.get("type") if isinstance(_part, Mapping) else getattr(_part, "type", None)
-                        _ptype_val = str(getattr(_ptype, "value", _ptype) or "").strip().lower()
-                        if _ptype_val == "image_url" or getattr(_part, "image_url", None) is not None:
-                            total_images_in_history += 1
-            if total_images_in_history > layered_policy.total_image_limit:
-                layered_start = 0
-        budgeted, img_stats = apply_layered_image_budget(
-            working[layered_start:] if layered_start else working, policy=layered_policy,
+        # Epoch-checkpoint historical image freezing:
+        # When a live compaction_runtime + session_key is active, eliminate per-turn
+        # sliding rewrites (including ``layered_start = 0`` on every new image) by
+        # freezing older historical images in monotonic batches at Epoch checkpoints.
+        # Between checkpoints, [0..image_epoch_end) stays deterministically evicted
+        # and [image_epoch_end..N) remains strictly append-only (0 prefix mutation).
+        use_image_epoch = (
+            layered_policy.enabled
+            and active_runtime is not None
+            and bool(session_key)
         )
-        working = working[:layered_start] + budgeted if layered_start else budgeted
-        if img_stats.changed:
-            layered_images_decayed = img_stats.thumbnail_images
-            layered_images_evicted = img_stats.evicted_images
-            layered_captions_stripped = img_stats.captions_stripped
-            layered_captions_restored = img_stats.captions_restored
-            logger.info(
-                "[CompanionV2] 出站投影已应用多图分层视觉预算 mode=wire_projection where=%s "
-                "hd=%s thumb=%s evicted=%s stripped=%s restored=%s event_ref=%s",
-                where,
-                img_stats.hd_images,
-                img_stats.thumbnail_images,
-                img_stats.evicted_images,
-                img_stats.captions_stripped,
-                img_stats.captions_restored,
-                _event_ref(event),
+        if use_image_epoch:
+            from dataclasses import replace as _dc_replace
+            from companion_v2.conversation.wire_epoch_compaction import (
+                DEFAULT_IMAGE_EPOCH_HYSTERESIS,
+                WireEpochWatermark,
+                resolve_image_epoch_boundary,
             )
+            current_turn_idx = _current_turn_start(working)
+            msg_fps = [_wire_message_epoch_fingerprint(m) for m in working]
+            img_counts = [_count_wire_message_images(m) for m in working]
+            # Hydrate SQLite watermark OUTSIDE active_runtime._lock (no lock-held disk I/O),
+            # and compute epoch transition on a copy so an error during budgeting can never
+            # dirty-write RAM or SQLite watermarks.
+            effective_total_limit = min(32, layered_policy.total_image_limit)
+            wm = active_runtime.epoch_watermark_for(session_key)
+            with active_runtime._lock:
+                candidate_wm = WireEpochWatermark.from_dict(wm.to_dict())
+            img_epoch_end, img_epoch_adv = resolve_image_epoch_boundary(
+                msg_fps,
+                image_counts_per_msg=img_counts,
+                total_image_limit=effective_total_limit,
+                watermark=candidate_wm,
+                hysteresis=DEFAULT_IMAGE_EPOCH_HYSTERESIS,
+                retain_tail_images=min(layered_policy.active_image_limit, effective_total_limit),
+                max_freeze_end=current_turn_idx,
+            )
+
+            frozen_prefix = working[:img_epoch_end]
+            live_tail = working[img_epoch_end:]
+            if frozen_prefix:
+                frozen_policy = _dc_replace(
+                    layered_policy,
+                    active_image_limit=0,
+                    thumbnail_image_limit=0,
+                )
+                frozen_budgeted, frozen_stats = apply_layered_image_budget(
+                    frozen_prefix, policy=frozen_policy,
+                )
+            else:
+                frozen_budgeted = []
+                frozen_stats = None
+
+            # Within the live unfrozen epoch, encode images at a uniform HD tier
+            # strictly aligned with effective_total_limit = min(32, total_image_limit)
+            # and thumbnail_image_limit=0:
+            # - never exceeds LayeredImageBudgetPolicy's 0..32 active_image_limit invariant;
+            # - matches resolve_image_epoch_boundary's effective_total_limit so 33..40 configs
+            #   do not trigger per-turn eviction jitter between checkpoints;
+            # - enforces effective_total_limit even when preserve_history_images=True.
+            live_uniform_limit = effective_total_limit
+            live_policy = _dc_replace(
+                layered_policy,
+                active_image_limit=live_uniform_limit,
+                thumbnail_image_limit=0,
+            )
+            live_images = sum(img_counts[img_epoch_end:])
+            if preserve_history_images and current_turn_idx > img_epoch_end:
+                if live_images > effective_total_limit:
+                    # Over budget: budget the entire live_tail by recency so
+                    # current-turn user images are always preserved first and
+                    # older history images yield before any new image is evicted.
+                    live_budgeted, curr_stats = apply_layered_image_budget(
+                        live_tail, policy=live_policy,
+                    )
+                else:
+                    live_slice_offset = current_turn_idx - img_epoch_end
+                    live_head = live_tail[:live_slice_offset]
+                    live_curr, curr_stats = apply_layered_image_budget(
+                        live_tail[live_slice_offset:], policy=live_policy,
+                    )
+                    live_budgeted = live_head + live_curr
+            elif live_images > 0:
+                live_budgeted, curr_stats = apply_layered_image_budget(
+                    live_tail, policy=live_policy,
+                )
+            else:
+                live_budgeted = live_tail
+                curr_stats = None
+
+            # Commit watermark in RAM and persist a locked snapshot to SQLite ONLY after budgeting succeeds.
+            if img_epoch_adv:
+                with active_runtime._lock:
+                    wm.image_epoch_end = candidate_wm.image_epoch_end
+                    wm.image_epoch_prefix_hash = candidate_wm.image_epoch_prefix_hash
+                    wm.image_epoch_advances = candidate_wm.image_epoch_advances
+                    persist_snap = WireEpochWatermark.from_dict(wm.to_dict())
+                active_runtime.persist_epoch_watermark(session_key, persist_snap)
+
+            working = frozen_budgeted + live_budgeted
+            if frozen_stats is not None and frozen_stats.changed:
+                layered_images_decayed += frozen_stats.thumbnail_images
+                layered_images_evicted += frozen_stats.evicted_images
+                layered_captions_stripped += frozen_stats.captions_stripped
+                layered_captions_restored += frozen_stats.captions_restored
+            if curr_stats is not None and curr_stats.changed:
+                layered_images_decayed += curr_stats.thumbnail_images
+                layered_images_evicted += curr_stats.evicted_images
+                layered_captions_stripped += curr_stats.captions_stripped
+                layered_captions_restored += curr_stats.captions_restored
+            if layered_images_decayed or layered_images_evicted or layered_captions_stripped or layered_captions_restored:
+                logger.info(
+                    "[CompanionV2] 出站投影已应用 Epoch 分层视觉预算 mode=wire_projection where=%s "
+                    "epoch_end=%s advanced=%s thumb=%s evicted=%s stripped=%s restored=%s event_ref=%s",
+                    where,
+                    img_epoch_end,
+                    img_epoch_adv,
+                    layered_images_decayed,
+                    layered_images_evicted,
+                    layered_captions_stripped,
+                    layered_captions_restored,
+                    _event_ref(event),
+                )
+        else:
+            layered_start = image_projection_start
+            if layered_start > 0 and layered_policy.enabled:
+                hist_img_counts = [_count_wire_message_images(m) for m in working[:layered_start]]
+                curr_img_counts = [_count_wire_message_images(m) for m in working[layered_start:]]
+                total_images_in_history = sum(hist_img_counts) + sum(curr_img_counts)
+                total_img_msgs = (
+                    sum(1 for c in hist_img_counts if c > 0)
+                    + sum(1 for c in curr_img_counts if c > 0)
+                )
+                if total_images_in_history > layered_policy.total_image_limit and total_img_msgs >= 2:
+                    layered_start = 0
+            budgeted, img_stats = apply_layered_image_budget(
+                working[layered_start:] if layered_start else working, policy=layered_policy,
+            )
+            working = working[:layered_start] + budgeted if layered_start else budgeted
+            if img_stats.changed:
+                layered_images_decayed = img_stats.thumbnail_images
+                layered_images_evicted = img_stats.evicted_images
+                layered_captions_stripped = img_stats.captions_stripped
+                layered_captions_restored = img_stats.captions_restored
+                logger.info(
+                    "[CompanionV2] 出站投影已应用多图分层视觉预算 mode=wire_projection where=%s "
+                    "hd=%s thumb=%s evicted=%s stripped=%s restored=%s event_ref=%s",
+                    where,
+                    img_stats.hd_images,
+                    img_stats.thumbnail_images,
+                    img_stats.evicted_images,
+                    img_stats.captions_stripped,
+                    img_stats.captions_restored,
+                    _event_ref(event),
+                )
     except Exception:
         logger.warning(
             "[CompanionV2] 出站投影多图分层视觉预算失败，保留原样继续 where=%s event_ref=%s",
@@ -2638,6 +3326,9 @@ def project_wire_messages(
                     banter_prompt_blocks_stripped,
                     _event_ref(event),
                 )
+
+    if event is not None and working:
+        working = _inject_post_tool_oral_retelling_cue(working, event)
 
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,
@@ -2906,11 +3597,14 @@ def install_core_reply_wire_projection(
                 if saved is not None:
                     payload = {**payload, "agy_persisted_user": saved}
             warm_async_available = False
-            if callable(getattr(provider, "text_chat", None)):
-                settings, bound_runtime, session_key = _resolve_compaction_binding(
-                    event, getattr(runner, "req", None), config, compaction_runtime,
-                )
-                if bound_runtime is not None and settings.history.mode == "warm_llm":
+            settings, bound_runtime, session_key = _resolve_compaction_binding(
+                event, getattr(runner, "req", None), config, compaction_runtime,
+            )
+            if bound_runtime is not None and session_key:
+                # Hydrate persisted SQLite epoch watermark off the event loop before
+                # synchronous project_wire_messages() runs.
+                await bound_runtime.preload_epoch_watermark_async(session_key)
+                if callable(getattr(provider, "text_chat", None)) and settings.history.mode == "warm_llm":
                     is_group, _ = _resolve_scope_info(event, session_key)
                     warm_async_available = settings.history.is_enabled_for_scope(is_group=is_group)
             projected, stats = project_wire_messages(

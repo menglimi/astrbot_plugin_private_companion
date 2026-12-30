@@ -226,7 +226,7 @@ class CoreReplyToolExecutor:
         self.external.admit(provider.descriptor, spec.context, at)
         return True
 
-    def _turn_image_limit(self, session):
+    def _turn_image_policy(self, session):
         from companion_v2.conversation.media.output_settings import (
             DEFAULT_MAX_CALLS_PER_TURN,
             effective_settings,
@@ -234,16 +234,72 @@ class CoreReplyToolExecutor:
         try:
             settings = effective_settings(self.runtime, session.context)
             limit = settings.get("max_calls_per_turn", DEFAULT_MAX_CALLS_PER_TURN)
+            delivery_mode = str(settings.get("image_delivery_mode") or "auto_send").strip()
         except Exception:
             limit = DEFAULT_MAX_CALLS_PER_TURN
-        return limit if type(limit) is int else DEFAULT_MAX_CALLS_PER_TURN
+            delivery_mode = "auto_send"
+        resolved_limit = limit if type(limit) is int else DEFAULT_MAX_CALLS_PER_TURN
+        return resolved_limit, delivery_mode
 
-    def _enforce_turn_image_limit(self, session, limit):
-        if type(limit) is not int or limit < 0:
+    def _turn_image_limit(self, session):
+        limit, _delivery_mode = self._turn_image_policy(session)
+        return limit
+
+    @staticmethod
+    def _submitted_review_image_count(session) -> int:
+        state = getattr(session, "state", None)
+        if not isinstance(state, dict):
+            return 0
+        delivered_artifacts: set[str] = set()
+        delivery = state.get("_generated_image_delivery")
+        if isinstance(delivery, dict):
+            delivered_artifacts.update(str(a) for a in (delivery.get("returned_artifacts") or ()) if a)
+            delivered_artifacts.update(str(a) for a in (delivery.get("published_artifacts") or ()) if a)
+            cached = delivery.get("cached") or {}
+            cached_artifacts = delivery.get("cached_artifacts") or {}
+            for locators, status in cached.items():
+                if status in {"returned", "ambiguous_ack"}:
+                    artifact = cached_artifacts.get(locators)
+                    if artifact:
+                        delivered_artifacts.add(str(artifact))
+        review_ledger = state.get("_generated_image_review_ledger")
+        if isinstance(review_ledger, dict):
+            delivered_artifacts.update(
+                str(a) for a in (review_ledger.get("submitted_artifacts") or ()) if a
+            )
+        # Map delivered artifacts back to unique generating call keys so a single multi-image
+        # call never grants more than 1 call credit against ``used`` (which counts tool calls).
+        artifact_to_call = {}
+        for source_map in (delivery, review_ledger):
+            if isinstance(source_map, dict):
+                for offer_key, offer_arts in (source_map.get("offers") or {}).items():
+                    for art in offer_arts or ():
+                        if art:
+                            artifact_to_call[str(art)] = offer_key
+        submitted_call_units = set()
+        for art_id in delivered_artifacts:
+            submitted_call_units.add(artifact_to_call.get(art_id, ("artifact", art_id)))
+        ledger_generated = 0
+        ledger = state.get("_turn_delivery_ledger")
+        entries = getattr(ledger, "entries", None)
+        if isinstance(entries, (list, tuple)):
+            ledger_generated = sum(
+                1
+                for item in entries
+                if getattr(item, "confirmed", False)
+                and getattr(item, "is_current_session", False)
+                and getattr(item, "has_generated_image", False)
+            )
+        return max(len(submitted_call_units), ledger_generated)
+
+    def _enforce_turn_image_limit(self, session, limit, *, delivery_mode: str = "auto_send"):
+        has_turn_cap = type(limit) is int and limit >= 0
+        if not has_turn_cap and delivery_mode != "model_review":
             return
         placeholders = ",".join("?" for _ in IMAGE_ACTIONS)
         row = self.runtime.read_one(
-            f"""SELECT COUNT(*) AS n FROM runtime_metadata
+            f"""SELECT COUNT(*) AS n
+            FROM runtime_metadata
             WHERE key LIKE ?
               AND json_extract(value, '$.origin_key') = ?
               AND json_extract(value, '$.turn_id') = ?
@@ -252,11 +308,19 @@ class CoreReplyToolExecutor:
             (PREFIX + "%", session.context.key, session.turn_id, *IMAGE_ACTIONS),
         )
         used = int(row["n"]) if row is not None and row["n"] is not None else 0
-        if used >= limit:
+        if has_turn_cap and used >= limit:
             raise TaskError(
                 "image_turn_limit_reached",
                 f"this turn has already reached the image generation limit ({limit})",
             )
+        if delivery_mode == "model_review":
+            from .core_reply_image_prompt import MODEL_REVIEW_MAX_REDRAWS_PER_TURN
+            unsubmitted = max(0, used - self._submitted_review_image_count(session))
+            if unsubmitted >= 1 + MODEL_REVIEW_MAX_REDRAWS_PER_TURN:
+                raise TaskError(
+                    "image_turn_limit_reached",
+                    f"this turn has already reached the model_review redraw limit ({MODEL_REVIEW_MAX_REDRAWS_PER_TURN})",
+                )
 
     async def execute(self, session, call_id, action, arguments):
         if self._closed:
@@ -265,7 +329,10 @@ class CoreReplyToolExecutor:
         provider = self.providers.get(action)
         if provider is None:
             raise TaskError("core_external_unavailable", "this action requires an unavailable native adapter")
-        turn_image_limit = self._turn_image_limit(session) if action in IMAGE_ACTIONS else None
+        if action in IMAGE_ACTIONS:
+            turn_image_limit, delivery_mode = self._turn_image_policy(session)
+        else:
+            turn_image_limit, delivery_mode = None, "auto_send"
         with self.runtime.transaction():
             self.external.admit(provider.descriptor, session.context, self.tasks.now())
             identifier, prior = self._existing(session, call_id, action, arguments, external=True)
@@ -276,7 +343,7 @@ class CoreReplyToolExecutor:
                 return prior
             now = self.tasks.now()
             if action in IMAGE_ACTIONS:
-                self._enforce_turn_image_limit(session, turn_image_limit)
+                self._enforce_turn_image_limit(session, turn_image_limit, delivery_mode=delivery_mode)
                 self.application.messages.image_quota.admit_native(session.context, now)
             deadline = now + timedelta(seconds=provider.descriptor.timeout_seconds)
             row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,

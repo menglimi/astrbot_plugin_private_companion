@@ -1559,7 +1559,21 @@ class StateMaintenance:
             activities = self.service.activity_context(context)
         if sleep_execution is None:
             try:
-                sleep_execution = self.service.body_clock.read(context, now=now)
+                sleep_settings_fn = getattr(self.service.body_clock, "sleep_settings", None)
+                sleep_cfg = sleep_settings_fn(context) if callable(sleep_settings_fn) else None
+                sleep_enabled = (
+                    True
+                    if sleep_cfg is None
+                    else bool(sleep_cfg.get("sleep_enabled", False))
+                )
+                try:
+                    sleep_execution = self.service.body_clock.read(
+                        context,
+                        now=now,
+                        sleep_enabled=sleep_enabled,
+                    )
+                except TypeError:
+                    sleep_execution = self.service.body_clock.read(context, now=now)
             except TaskError:
                 sleep_execution = None
         if cycle_timeline is None and settings.get("cycle_enabled"):
@@ -1731,7 +1745,7 @@ class StateMaintenance:
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
 
     def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False,
-                            state_delta=None, turn_intent_bundle=None):
+                            state_delta=None, turn_intent_bundle=None, turn_id=""):
         """Mark role state stale after meaningful private dialogue or proactive updates.
 
         When the foreground Main LLM supplies ``state_delta["needs_maintain"]`` in
@@ -1745,6 +1759,22 @@ class StateMaintenance:
                 or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE):
             return False
         now = normalize_utc(at, field="dialogue stale time") if at is not None else self.tasks.now()
+        # Piggyback zero-extra-call <pc_meta>.state_delta.chat_load into the dual-track
+        # homeostasis ring buffer regardless of whether LLM state maintenance needs to run.
+        if isinstance(state_delta, Mapping):
+            raw_chat_load = state_delta.get("chat_load")
+            if isinstance(raw_chat_load, str) and raw_chat_load.strip():
+                try:
+                    from companion_v2.role_work.life.homeostasis import record_chat_load_signal
+                    record_chat_load_signal(
+                        self.runtime,
+                        digest(role_owner(context)),
+                        chat_load=raw_chat_load,
+                        at=now,
+                        turn_id=str(turn_id or ""),
+                    )
+                except Exception:
+                    pass
         schedule_key = role_schedule_key(context)
         row = self.runtime.read_one(
             "SELECT next_at, enabled FROM role_state_schedules WHERE context_key = ?",
@@ -1946,6 +1976,7 @@ class StateMaintenance:
                 context, record=record, now=now, elapsed_minutes=elapsed_minutes,
                 new_fingerprint=current_fp, env_fingerprint=current_env_fp,
                 local_period=day_bucket[1],
+                settings=settings,
             )
             return record, elapsed_minutes
         return None
@@ -1975,38 +2006,76 @@ class StateMaintenance:
 
     def _apply_deterministic_idle_bucket_decay(
         self, context, *, record, now, elapsed_minutes: float, new_fingerprint: str, env_fingerprint: str,
-        local_period: str | None = None,
+        local_period: str | None = None, settings=None,
     ) -> None:
         """Advance resting numeric dimensions gently on an idle day-bucket flip without calling LLM."""
         try:
+            from companion_v2.role_work.life.homeostasis import apply_idle_homeostasis_decay
+
             period = (
                 local_period
                 if local_period in _IDLE_ENERGY_TARGETS
                 else _local_day_bucket(now, "UTC")[1]
             )
-            energy_target = _IDLE_ENERGY_TARGETS.get(period, 70)
-            allow_energy_upward = period not in _IDLE_NO_UPWARD_ENERGY_PERIODS
+            local_hour: float | None = None
+            try:
+                tz_name = (
+                    self._idle_timezone(settings if isinstance(settings, Mapping) else {}, context)
+                    if hasattr(self, "_idle_timezone")
+                    else "UTC"
+                )
+                local_dt = normalize_utc(now, field="idle decay clock").astimezone(ZoneInfo(tz_name))
+                local_hour = local_dt.hour + local_dt.minute / 60.0
+            except Exception:
+                local_hour = None
+
+            hom_snapshot = None
+            sleep_pressure = None
+            body_clock = getattr(getattr(self, "service", None), "body_clock", None)
+            if body_clock is not None:
+                hom_enabled = True
+                sleep_settings_fn = getattr(body_clock, "sleep_settings", None)
+                if callable(sleep_settings_fn):
+                    try:
+                        life_cfg = sleep_settings_fn(context)
+                        if isinstance(life_cfg, Mapping) and type(life_cfg.get("homeostasis_enabled")) is bool:
+                            hom_enabled = life_cfg["homeostasis_enabled"]
+                    except Exception:
+                        pass
+                if hom_enabled:
+                    hom_fn = getattr(body_clock, "homeostasis", None)
+                    if callable(hom_fn):
+                        try:
+                            hom_snapshot = hom_fn(context, now=now)
+                        except Exception:
+                            hom_snapshot = None
+                    if hom_snapshot is not None and isinstance(
+                        getattr(hom_snapshot, "borbely_sleep_pressure", None), (int, float)
+                    ):
+                        sleep_pressure = float(hom_snapshot.borbely_sleep_pressure)
+                    else:
+                        read_fn = getattr(body_clock, "read", None)
+                        if callable(read_fn):
+                            try:
+                                sleep_doc = read_fn(context, now=now)
+                                if isinstance(sleep_doc, Mapping) and isinstance(sleep_doc.get("sleep_pressure"), (int, float)):
+                                    sleep_pressure = float(sleep_doc["sleep_pressure"])
+                            except Exception:
+                                sleep_pressure = None
+
             values = record.get("values") if isinstance(record, dict) else None
-            updated = False
-            if isinstance(values, dict) and elapsed_minutes >= 15.0:
-                step = max(1, min(5, int(elapsed_minutes // 30)))
-                energy_val = values.get("energy")
-                if type(energy_val) in (int, float):
-                    if energy_val > energy_target:
-                        values["energy"] = max(energy_target, energy_val - step)
-                        updated = True
-                    elif energy_val < energy_target and allow_energy_upward:
-                        values["energy"] = min(energy_target, energy_val + step)
-                        updated = True
-                for key, baseline in (("stress", 20), ("mood_score", 65)):
-                    val = values.get(key)
-                    if type(val) in (int, float):
-                        if val > baseline:
-                            values[key] = max(baseline, val - step)
-                            updated = True
-                        elif val < baseline:
-                            values[key] = min(baseline, val + step)
-                            updated = True
+            updated = (
+                apply_idle_homeostasis_decay(
+                    values,
+                    elapsed_minutes=elapsed_minutes,
+                    local_period=period,
+                    local_hour=local_hour,
+                    homeostasis_snapshot=hom_snapshot,
+                    sleep_pressure=sleep_pressure,
+                )
+                if isinstance(values, dict)
+                else False
+            )
             persisted = False
             with self.runtime.transaction() as connection:
                 if updated:
@@ -2344,7 +2413,9 @@ class StateMaintenance:
                     and job["calendar"].get("state") != "unavailable"
                     and self._calendar(spec.context, job["at"], start=job["at"] - SETTLED_ROUTINE_LOOKBACK) != job["recent_calendar"]):
                 raise TaskError("state_material_changed", "recent calendar changed during maintenance")
-            if self.service.body_clock.read(spec.context, now=job["at"]) != job["sleep_execution"]:
+            sleep_cfg = self.service.body_clock.sleep_settings(spec.context)
+            sleep_enabled = True if sleep_cfg is None else bool(sleep_cfg.get("sleep_enabled", False))
+            if self.service.body_clock.read(spec.context, now=job["at"], sleep_enabled=sleep_enabled) != job["sleep_execution"]:
                 raise TaskError("state_material_changed", "physical sleep changed in another window")
             if self._skills_changed(job, spec.context, at):
                 raise TaskError("state_material_changed", "the role's skills changed during maintenance")
@@ -2380,26 +2451,58 @@ class StateMaintenance:
         # Pre-flight foreground busy gate: defer periodic background state
         # maintenance BEFORE preparing/firing a 37k-char LLM call instead of
         # burning 26s of inference only to discard on state_foreground_busy.
-        if not manual and not intervention and self.foreground_busy(context):
-            retry_at = self.tasks.now() + timedelta(seconds=60)
-            logger.info(
-                "[CompanionV2] 状态维护前置忙检跳过：前台会话活跃，延迟至 %s 再执行",
-                stamp(retry_at),
-            )
-            return {"state": "deferred", "reason": "state_foreground_busy", "retry_at": stamp(retry_at)}
-        job = self.prepare(context, instruction, request_id, intervention=intervention,
-                           expected_input_epoch=expected_input_epoch,
-                           combined_calendar_job=combined_calendar_job)
-        if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
-            return {"state": "skipped", "reason": "state_review_changed"}
-        if not manual:
-            gated = await self._maybe_skip_by_background_gate(context, job, request_id)
-            if gated is not None:
-                return gated
-        self.pending[key] = job
+        _SUBMIT_RACE_RETRY_CODES = frozenset({
+            "state_material_changed",
+            "state_changed",
+            "state_inputs_changed",
+        })
+        max_submit_attempts = 2
+        background_gate_checked = False
+        for submit_attempt in range(max_submit_attempts):
+            if not manual and not intervention and self.foreground_busy(context):
+                retry_at = self.tasks.now() + timedelta(seconds=60)
+                logger.info(
+                    "[CompanionV2] 状态维护前置忙检跳过：前台会话活跃，延迟至 %s 再执行",
+                    stamp(retry_at),
+                )
+                return {"state": "deferred", "reason": "state_foreground_busy", "retry_at": stamp(retry_at)}
+            job = self.prepare(context, instruction, request_id, intervention=intervention,
+                               expected_input_epoch=expected_input_epoch,
+                               combined_calendar_job=combined_calendar_job)
+            if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
+                return {"state": "skipped", "reason": "state_review_changed"}
+            if not manual and not background_gate_checked:
+                background_gate_checked = True
+                gated = await self._maybe_skip_by_background_gate(context, job, request_id)
+                if gated is not None:
+                    return gated
+            self.pending[key] = job
+            try:
+                require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,
+                    job["at"], job["at"] + timedelta(seconds=STATE_BUDGET_SECONDS))))
+            except TaskError as error:
+                self.pending.pop(key, None)
+                if error.code not in _SUBMIT_RACE_RETRY_CODES or (
+                    intervention and error.code == "state_inputs_changed"
+                ):
+                    raise
+                if submit_attempt + 1 < max_submit_attempts:
+                    logger.info(
+                        "[CompanionV2] 状态维护提交前检测到并发状态变化(%s)，重新快照重试一次",
+                        error.code,
+                    )
+                    continue
+                if manual or intervention:
+                    raise
+                retry_at = self.tasks.now() + timedelta(seconds=30)
+                logger.info(
+                    "[CompanionV2] 状态维护提交前状态仍在并发变化(%s)，已优雅顺延至 %s",
+                    error.code,
+                    stamp(retry_at),
+                )
+                return {"state": "deferred", "reason": error.code, "retry_at": stamp(retry_at)}
+            break
         try:
-            require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,
-                job["at"], job["at"] + timedelta(seconds=STATE_BUDGET_SECONDS))))
             result = require(await self.runner.run(context, key))
             task = require(self.tasks.read(context, key))
             response = {"task_id": key, "state": task.state, "reason": task.reason}

@@ -47,24 +47,56 @@ def _record_turn_note(session, text):
 
 
 logger = logging.getLogger(__name__)
+MODEL_REVIEW_MAX_REDRAWS_PER_TURN = 1
 _PURPOSES = {
     "image.generate": "仅在没有底图和参考图、需要从零生成全新图片时使用（包括全新角色、普通场景与无身份锚点的自拍）；修改本轮附图、引用图或刚发出的图片时不要使用此工具",
     "image.edit": "修改已有图片或保持人物/参考一致时优先使用（依据本轮附图、引用图、当前会话最近生成的图、已保存产物或角色参考素材改图；改表情、换装、换背景或微调细节时，针对本轮附图或刚生成的图只需传 prompt 即可自动选图）",
     "image.mask_edit": "使用明确底图和蒙版做局部编辑",
 }
-_DELIVERY = (
-    "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
-    "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
-    "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
-    "收到 ok=true 或 state=succeeded 的生图/改图回执即表示该张图已生成完成，禁止重复调用生图工具再画一遍；"
-    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
-    "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
-    "应直接告知用户本次调用结果未确认且不再等待，并询问是否需要重新发起，不要承诺“还在等那边确认”或私自换编号重做。"
-    "图片错误码 host_image_limit 表示宿主本地图片处理预算超限（字节数、尺寸或张数），"
-    "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
-    "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
-    "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
-)
+def _effective_model_review_redraw_limit(values) -> int:
+    if isinstance(values, Mapping):
+        raw = values.get("max_calls_per_turn")
+        if type(raw) is int and 0 <= raw <= 1:
+            return 0
+    return MODEL_REVIEW_MAX_REDRAWS_PER_TURN
+
+
+def _delivery_instruction_for_model_review(values) -> str:
+    allowed_redraws = _effective_model_review_redraw_limit(values)
+    raw_max = values.get("max_calls_per_turn") if isinstance(values, Mapping) else None
+    if allowed_redraws > 0:
+        review_rule = (
+            "收到 ok=true 或 state=succeeded 的生图/改图回执后，请结合返回的成图核查质量："
+            "画面正常可用时直接用 send_message_to_user 投递，不要无故重画；"
+            "仅当明确发现严重构图或生成故障（如明显多格分镜/拼图裂屏、人物崩坏/多手或肢体严重错位、人物身份彻底错误、黑图或花图）时，"
+            f"允许调整 prompt 或参考图参数后安全重画，且单轮最多重画 {allowed_redraws} 次"
+            "（重画后请直接择优投递或如实说明，不得反复循环重画）；"
+        )
+    elif type(raw_max) is int and raw_max == 0:
+        review_rule = (
+            "当前配置单轮生图上限为 0 次，请勿调用生图工具；"
+        )
+    else:
+        review_rule = (
+            "收到 ok=true 或 state=succeeded 的生图/改图回执后请结合返回的成图核查质量并直接择优投递或如实说明，"
+            "当前配置单轮生图上限为 1 次，不要再次调用生图工具；"
+        )
+    return (
+        "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
+        "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
+        "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
+        + review_rule
+        + "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
+        "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
+        "应直接告知用户本次调用结果未确认且不再等待，并询问是否需要重新发起，不要承诺“还在等那边确认”或私自换编号重做。"
+        "图片错误码 host_image_limit 表示宿主本地图片处理预算超限（字节数、尺寸或张数），"
+        "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
+        "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
+        "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
+    )
+
+
+_DELIVERY = _delivery_instruction_for_model_review(None)
 _DELIVERY_AUTO_SEND = (
     "生图或改图工具成功后，程序会自动把成图安全投递给当前会话（群聊自动过安全审核），"
     "回执中 delivered=true 表示图片已发出，请直接用自然语言配文回应，不要再重复调用生图工具或 send_message_to_user；"
@@ -259,6 +291,11 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
                 "enum": list(SUBJECT_MODES),
                 "description": "主体:character=角色,scene_only=纯景,edit_preserve=保原主体。",
             }
+        if not isinstance(properties.get("explicit_scene_override"), dict):
+            properties["explicit_scene_override"] = {
+                "type": "boolean",
+                "description": "若prompt已明确指定时间/光线/天气/纯色背景或异地场景，设true跳过默认本地时段与天气补充。",
+            }
         required = parameters.get("required")
         if isinstance(required, list):
             if "subject_mode" not in required:
@@ -376,10 +413,6 @@ def core_image_tools(session, offered):
     return offered, values
 
 
-_EXPLICIT_TIME_CUE_RE = None
-_EXPLICIT_WEATHER_CUE_RE = None
-_EXPLICIT_LIGHTING_OR_BACKDROP_RE = None
-_EXPLICIT_SCENE_SETTING_RE = None
 _REFERENCE_DRIVEN_EDIT_ROLES = frozenset({
     "pose",
     "edit_source",
@@ -409,58 +442,64 @@ def _parse_iso_timestamp(value):
     return parsed
 
 
-def _has_explicit_time_cue(prompt):
-    global _EXPLICIT_TIME_CUE_RE
-    if _EXPLICIT_TIME_CUE_RE is None:
-        _EXPLICIT_TIME_CUE_RE = re.compile(
-            r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|daytime|daylight|sunlight|sunlit|sunny|golden\s+hour|moonlight|moonlit|starry)\b"
-            r"|夜|晚上|深夜|凌晨|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳|月光|星空",
-            re.IGNORECASE,
-        )
-    return bool(_EXPLICIT_TIME_CUE_RE.search(prompt or ""))
+# Exact-boundary fallback scene detectors (used only when LLM omits `explicit_scene_override`).
+# Avoids `\w*` prefix wildcards so words like sunflower/sunglasses/nightgown/rainbow/mooncake never misfire.
+_EXPLICIT_TIME_LIGHTING_RE = re.compile(
+    r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|"
+    r"daytime|daylight|sunlight|sunlit|golden\s+hour|moonlight|moonlit|starry|"
+    r"lighting|backlight(?:ing)?|rim\s+light(?:ing)?|dramatic\s+light(?:ing)?|"
+    r"studio\s+light(?:ing)?|neon\s+light(?:ing)?|candlelight|warm\s+light(?:ing)?|"
+    r"cool\s+light(?:ing)?|natural\s+light(?:ing)?|ambient\s+light(?:ing)?)\b"
+    r"|夜晚|夜间|晚上|深夜|凌晨|夜空|夜景|夜色|午夜|半夜|黑夜|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳|月光|星空"
+    r"|未开灯|开灯|逆光|背光|侧光|柔光|暖光|冷光|霓虹|影棚光",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEATHER_RE = re.compile(
+    r"\b(?:rain|rainy|raining|raindrops|drizzle|downpour|snow|snowy|snowing|blizzard|"
+    r"fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|"
+    r"clear\s+sky|cloudy\s+sky|stormy\s+sky|dramatic\s+sky)\b"
+    r"|下雨|雨天|雨中|小雨|大雨|暴雨|阵雨|雨滴|下雪|雪天|雪花|小雪|大雪|暴雪|阴天|多云|大雾|雾天|薄雾|雾霾|起雾|晴天|晴朗|雷暴|暴风",
+    re.IGNORECASE,
+)
+_EXPLICIT_BACKDROP_RE = re.compile(
+    r"\b(?:outdoors?|simple\s+background|white\s+background|plain\s+background|solid\s+background|"
+    r"transparent\s+background|gradient\s+background|black\s+background|"
+    r"cloudy\s+sky|stormy\s+sky|blue\s+sky|night\s+sky|starry\s+sky|dramatic\s+sky)\b"
+    r"|室外|户外|纯色背景|白底|黑底|透明背景",
+    re.IGNORECASE,
+)
 
 
-def _has_explicit_lighting_or_backdrop(prompt):
-    """Detect explicit lighting direction, studio backdrop, or sky lighting already authored."""
-    global _EXPLICIT_LIGHTING_OR_BACKDROP_RE
-    if _EXPLICIT_LIGHTING_OR_BACKDROP_RE is None:
-        _EXPLICIT_LIGHTING_OR_BACKDROP_RE = re.compile(
-            r"\b(?:lighting|backlighting|backlight|rim\s+light(?:ing)?|dramatic\s+light(?:ing)?|"
-            r"studio\s+light(?:ing)?|neon\s+light(?:ing)?|candlelight|warm\s+light(?:ing)?|"
-            r"cool\s+light(?:ing)?|natural\s+light(?:ing)?|ambient\s+light(?:ing)?|"
-            r"simple\s+background|white\s+background|plain\s+background|solid\s+background|"
-            r"transparent\s+background|gradient\s+background|black\s+background)\b"
-            r"|未开灯|开灯|逆光|背光|侧光|柔光|暖光|冷光|霓虹|影棚光|纯色背景|白底|黑底|透明背景",
-            re.IGNORECASE,
-        )
-    return bool(_EXPLICIT_LIGHTING_OR_BACKDROP_RE.search(prompt or ""))
+def _scene_override_dims(
+    arguments: Mapping | None,
+    *,
+    explicit_override: bool | None = None,
+) -> tuple[bool, bool, bool]:
+    """Return ``(override_time_or_lighting, override_weather, override_setting)``.
+
+    Explicit boolean ``arguments["explicit_scene_override"]`` always takes precedence.
+    """
+    if isinstance(explicit_override, bool):
+        return explicit_override, explicit_override, explicit_override
+    if not isinstance(arguments, Mapping):
+        return False, False, False
+    flag = arguments.get("explicit_scene_override")
+    if isinstance(flag, bool):
+        return flag, flag, flag
+    prompt = arguments.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return False, False, False
+    return (
+        bool(_EXPLICIT_TIME_LIGHTING_RE.search(prompt)),
+        bool(_EXPLICIT_WEATHER_RE.search(prompt)),
+        bool(_EXPLICIT_BACKDROP_RE.search(prompt)),
+    )
 
 
-def _has_explicit_weather_cue(prompt):
-    global _EXPLICIT_WEATHER_CUE_RE
-    if _EXPLICIT_WEATHER_CUE_RE is None:
-        _EXPLICIT_WEATHER_CUE_RE = re.compile(
-            r"\b(?:rain|rainy|raining|raindrops|drizzle|downpour|snow|snowy|snowing|blizzard|"
-            r"fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|clear\s+sky|"
-            r"cloudy\s+sky|stormy\s+sky|dramatic\s+sky)\b"
-            r"|雨|雪|阴天|多云|雾|霾|晴天|晴朗|阳光|雷暴|暴风",
-            re.IGNORECASE,
-        )
-    return bool(_EXPLICIT_WEATHER_CUE_RE.search(prompt or ""))
-
-
-def _has_explicit_scene_setting(prompt):
-    """Detect prompts that already specify an explicit outdoor/studio/non-default setting."""
-    global _EXPLICIT_SCENE_SETTING_RE
-    if _EXPLICIT_SCENE_SETTING_RE is None:
-        _EXPLICIT_SCENE_SETTING_RE = re.compile(
-            r"\b(?:outdoors?|simple\s+background|white\s+background|plain\s+background|"
-            r"transparent\s+background|solid\s+background|gradient\s+background|"
-            r"cloudy\s+sky|stormy\s+sky|blue\s+sky|night\s+sky|starry\s+sky|dramatic\s+sky)\b"
-            r"|室外|户外|纯色背景|白底|黑底|透明背景",
-            re.IGNORECASE,
-        )
-    return bool(_EXPLICIT_SCENE_SETTING_RE.search(prompt or ""))
+def _has_explicit_scene_override(arguments: Mapping | None) -> bool:
+    """Honor explicit ``explicit_scene_override`` flag; fall back to exact-boundary dimension check."""
+    has_time, has_weather, has_setting = _scene_override_dims(arguments)
+    return has_time or has_weather or has_setting
 
 
 def _is_reference_driven_image_edit(action, arguments):
@@ -753,14 +792,15 @@ async def prefetch_image_scene_context(session):
                     f"{guidance} 当前默认位置氛围参考（仅适用于角色当下日常自拍，"
                     f"用户附图改图/Cosplay 或已指定其他场景时不要套用）：{ext_brief}"
                 ).strip()
+                has_brief_time = bool(
+                    _EXPLICIT_TIME_LIGHTING_RE.search(ext_brief) or _EXPLICIT_BACKDROP_RE.search(ext_brief)
+                )
+                has_brief_weather = bool(_EXPLICIT_WEATHER_RE.search(ext_brief))
                 compat_visual_hint = scene_visual_hint(
                     clock,
                     valid_weather,
-                    include_time=not (
-                        _has_explicit_time_cue(ext_brief)
-                        or _has_explicit_lighting_or_backdrop(ext_brief)
-                    ),
-                    include_weather=not _has_explicit_weather_cue(ext_brief),
+                    include_time=not has_brief_time,
+                    include_weather=not has_brief_weather,
                 )
                 visual_hint = f"{compat_visual_hint}, {ext_brief}" if compat_visual_hint else ext_brief
         except asyncio.CancelledError:
@@ -832,6 +872,13 @@ def _active_daily_outfit_slots(state, arguments, prompt: str) -> dict[str, Mappi
 
 def append_image_scene_context(session, action, arguments):
     """Strip garment contradictions on daily-outfit calls and attach fallback visual cues."""
+    # Always consume the host-only `explicit_scene_override` hint before any early return
+    # so it can never leak into strict provider schemas (e.g. ImageNativeAdapter).
+    explicit_override = (
+        arguments.pop("explicit_scene_override", None)
+        if isinstance(arguments, dict)
+        else None
+    )
     if not should_attach_image_scene_context(action, arguments):
         return
     state = getattr(session, "state", None)
@@ -869,17 +916,20 @@ def append_image_scene_context(session, action, arguments):
     # default room descriptions) onto backend image prompts: they belong exclusively
     # in the LLM turn-note guidance so the model can translate or ignore them when
     # authoring outdoor, fictional, cosplay, or custom-scene prompts.
-    has_explicit_scene = _has_explicit_scene_setting(prompt)
-    has_explicit_lighting = _has_explicit_time_cue(prompt) or _has_explicit_lighting_or_backdrop(prompt)
-    has_explicit_weather = _has_explicit_weather_cue(prompt)
+    # Honor explicit structured `explicit_scene_override` parameter first; otherwise
+    # check independent time/lighting, weather, and setting dimensions without false positives.
+    override_time, override_weather, override_setting = _scene_override_dims(
+        arguments,
+        explicit_override=explicit_override if isinstance(explicit_override, bool) else None,
+    )
     clock = state.get("_image_scene_clock")
     weather = state.get("_image_scene_weather")
-    if not has_explicit_scene and (isinstance(clock, Mapping) or isinstance(weather, Mapping)):
+    if not override_setting and (isinstance(clock, Mapping) or isinstance(weather, Mapping)):
         scene_cue = scene_visual_hint(
             clock,
             weather,
-            include_time=not has_explicit_lighting,
-            include_weather=not (has_explicit_weather or has_explicit_lighting),
+            include_time=not override_time,
+            include_weather=not (override_weather or override_time),
         )
         if scene_cue:
             cues.append(scene_cue)
@@ -909,7 +959,7 @@ def _reference_date(session):
     return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
 
 
-def resolve_identity_reference_call(session, action, arguments):
+def resolve_identity_reference_call(session, action, arguments, *, catalog=None):
     """Turn a new role portrait into a reference-backed call before admission.
 
     Source edits retain their source; only new pictures, role-reference edits,
@@ -974,7 +1024,8 @@ def resolve_identity_reference_call(session, action, arguments):
                 working_args = {k: v for k, v in working_args.items() if k != "characters"}
             else:
                 return action, working_args
-        if not any(item.spec.action == "image.edit" for item in session.catalog()):
+        offered_items = catalog if catalog is not None else session.catalog()
+        if not any(item.spec.action == "image.edit" for item in offered_items):
             return action, working_args
         return "image.edit", {**working_args, "reference_ids": [base],
                               "reference_indices": [], "reference_roles": ["identity"]}
@@ -1115,26 +1166,49 @@ def _attachment_guidance(session):
     )
 
 
-_FACE_MISMATCH_RE = re.compile(
+_OFFLINE_FACE_MISMATCH_NEG_RE = re.compile(
+    r"(?:画一个陌生人|画个新角色|全新人物|不用像你|不要像你|不必像你|\b(?:stranger|different\s+person|new\s+character)\b)",
+    re.IGNORECASE,
+)
+_OFFLINE_FACE_MISMATCH_FALLBACK_RE = re.compile(
     r"(?:脸|五官|长相|颜值|发色|瞳色|画风)\s*(?:有点|太|不太|完全)?(?:不像|崩了|怪|不对|走样|歪了|换了)"
     r"|(?:不像你|不像本人|换了张脸|换脸了|不是同一个(?:人|角色)|重画(?:一下)?(?:脸|人)|脸崩)"
     r"|\b(?:face\s+(?:looks?\s+off|mismatch|is\s+wrong|doesn'?t\s+match)|wrong\s+face|doesn'?t\s+look\s+like\s+you)\b",
     re.IGNORECASE,
 )
-_FACE_MISMATCH_NEGATION_RE = re.compile(
-    r"(?:画一个陌生人|画个新角色|全新人物|不用像你|不要像你|不必像你|\b(?:stranger|different\s+person|new\s+character)\b)",
-    re.IGNORECASE,
-)
 
 
-def detect_face_mismatch_feedback(user_text: str) -> dict | None:
-    """Detect explicit user feedback that a generated image's face/likeness drifted."""
-    if not isinstance(user_text, str):
-        return None
-    cleaned = user_text.strip()
-    if not cleaned or _FACE_MISMATCH_NEGATION_RE.search(cleaned):
-        return None
-    if not _FACE_MISMATCH_RE.search(cleaned):
+def detect_face_mismatch_feedback(
+    user_text: str = "",
+    *,
+    turn_intent_bundle=None,
+    turn_semantics: Mapping | None = None,
+) -> dict | None:
+    """Resolve face/likeness mismatch feedback: TurnIntentBundle -> turn_semantics -> compact offline fallback."""
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+    feedback = ""
+    authoritative_evaluated = False
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("image_feedback"):
+        authoritative_evaluated = True
+        raw_head = getattr(bundle, "image_feedback", None)
+        if isinstance(raw_head, str):
+            feedback = raw_head.strip().lower()
+    if not authoritative_evaluated and isinstance(turn_semantics, Mapping) and "image_feedback" in turn_semantics:
+        raw_fb = turn_semantics.get("image_feedback")
+        if isinstance(raw_fb, str) and raw_fb.strip():
+            authoritative_evaluated = True
+            feedback = raw_fb.strip().lower()
+    if not authoritative_evaluated and isinstance(user_text, str):
+        cleaned = user_text.strip()
+        if (
+            cleaned
+            and not _OFFLINE_FACE_MISMATCH_NEG_RE.search(cleaned)
+            and _OFFLINE_FACE_MISMATCH_FALLBACK_RE.search(cleaned)
+        ):
+            feedback = "face_mismatch"
+    if feedback != "face_mismatch":
         return None
     return {
         "detected": True,
@@ -1149,9 +1223,19 @@ def detect_face_mismatch_feedback(user_text: str) -> dict | None:
     }
 
 
-def face_mismatch_turn_hint(user_text: str, *, has_identity_ref: bool = True) -> str:
-    """Return a concise ephemeral turn-note when the user flags a face mismatch."""
-    signal = detect_face_mismatch_feedback(user_text)
+def face_mismatch_turn_hint(
+    user_text: str = "",
+    *,
+    has_identity_ref: bool = True,
+    turn_intent_bundle=None,
+    turn_semantics: Mapping | None = None,
+) -> str:
+    """Return a concise ephemeral turn-note when structured intent flags a face mismatch."""
+    signal = detect_face_mismatch_feedback(
+        user_text,
+        turn_intent_bundle=turn_intent_bundle,
+        turn_semantics=turn_semantics,
+    )
     if signal is None:
         return ""
     if not has_identity_ref:
@@ -1264,7 +1348,18 @@ def _build_compact_image_output_index(actions, values, offered, *, reference_lim
     if values.get("image_delivery_mode", "auto_send") == "auto_send":
         parts.append("工具成功后系统自动发图（delivered=true 勿重复发图或调 send_message_to_user）；仅在真正要画/改图时调用。")
     else:
-        parts.append("工具成功后用 send_message_to_user 投递缓存路径；仅在真正要画/改图时调用。")
+        allowed_redraws = _effective_model_review_redraw_limit(values)
+        raw_max = values.get("max_calls_per_turn") if isinstance(values, Mapping) else None
+        if allowed_redraws > 0:
+            parts.append(
+                f"工具成功后核查成图，正常即用 send_message_to_user 投递缓存路径；"
+                f"仅遇严重构图/崩坏废图时可调整参数重画，单轮最多重画 {allowed_redraws} 次；"
+                "仅在真正要画/改图时调用。"
+            )
+        elif type(raw_max) is int and raw_max == 0:
+            parts.append("当前配置单轮生图上限为 0 次，请勿调用生图工具。")
+        else:
+            parts.append("工具成功后核查成图并择优用 send_message_to_user 投递缓存路径（单轮生图上限 1 次）；仅在真正要画/改图时调用。")
     route_guidance = _preferred_route_system_guidance(actions, values)
     if route_guidance:
         parts.append(route_guidance)
@@ -1349,12 +1444,22 @@ def inject_core_image_prompt(session, request, offered, values, *,
     # Per-turn signals ride the uncached turn suffix so the cached system prefix
     # stays byte-identical across ordinary, image, mirror-selfie, and regen turns.
     attachment_hint = _attachment_guidance(session) if "image.edit" in actions else ""
-    face_signal = detect_face_mismatch_feedback(user_text)
+    turn_semantics = prepared.get("turn_semantics") if isinstance(prepared, Mapping) else None
+    face_signal = detect_face_mismatch_feedback(
+        user_text,
+        turn_intent_bundle=bundle,
+        turn_semantics=turn_semantics,
+    )
     face_hint = ""
     if face_signal is not None:
         if isinstance(session.state, dict):
             session.state["_image_face_mismatch"] = face_signal
-        face_hint = face_mismatch_turn_hint(user_text, has_identity_ref=("image.edit" in actions))
+        face_hint = face_mismatch_turn_hint(
+            user_text,
+            has_identity_ref=("image.edit" in actions),
+            turn_intent_bundle=bundle,
+            turn_semantics=turn_semantics,
+        )
     mirror_hint = mirror_selfie_guidance(user_text)
     if mirror_hint and isinstance(session.state, dict):
         session.state["_image_mirror_selfie"] = True
@@ -1364,7 +1469,7 @@ def inject_core_image_prompt(session, request, offered, values, *,
     delivery_instruction = (
         _DELIVERY_AUTO_SEND
         if values.get("image_delivery_mode", "auto_send") == "auto_send"
-        else _DELIVERY
+        else _delivery_instruction_for_model_review(values)
     )
     instruction = "\n".join(part for part in (
         prompt_instruction(values),

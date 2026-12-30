@@ -498,3 +498,192 @@ test("来源暂时不可读时轮询保留已显示素材，重新读取才按�
   assert.equal(samples.state.error, false);
   samples.unmount();
 });
+
+test("后台 merge 轮询在途时触发 command() 乐观审阅，过期响应不回滚新状态与新 view_token", async () => {
+  let getCount = 0;
+  let resolveStalePoll = null;
+  const staleItem = { ...sample("input:r1", "竞态测试素材", 0), state: "pending", view_token: "tok-0", actions: ["approve", "reject"] };
+  const bridge = {
+    apiGet: async () => {
+      getCount += 1;
+      if (getCount === 1) {
+        return page([staleItem], null, { running: true });
+      }
+      // Second GET is the background merge poll: hold it open until command() has already committed!
+      return new Promise(resolve => {
+        resolveStalePoll = () => resolve(page([staleItem], null, { running: true }));
+      });
+    },
+    apiPost: async (route, body) => {
+      assert.equal(body.view_token, "tok-0");
+      return {
+        status: "ok",
+        data: {
+          handle: body.handle,
+          state: "approved",
+          previous_state: "pending",
+          replayed: false,
+          view_token: "tok-1",
+          actions: ["reject"],
+          eligible: true,
+        },
+      };
+    },
+  };
+  const {page: samples, click, fire} = await mount(bridge, [sourceOf("source-a", "来源甲", "a")]);
+  assert.equal(samples.state.items[0].state, "pending");
+  // Trigger background merge poll (now in-flight!)
+  fire(4000);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(typeof resolveStalePoll, "function", "background merge poll must be in-flight");
+  // User clicks approve while merge poll is still in-flight
+  click(actionButton("source-a::input:r1", "approve"));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(samples.state.items[0].state, "approved");
+  assert.equal(samples.state.items[0].view_token, "tok-1");
+  // Now resolve the stale background merge poll returning old pending + tok-0
+  resolveStalePoll();
+  await new Promise(r => setTimeout(r, 25));
+  // Optimistic approved state and fresh tok-1 MUST survive untouched!
+  assert.equal(samples.state.items[0].state, "approved", "stale merge poll must not revert approved state");
+  assert.equal(samples.state.items[0].view_token, "tok-1", "stale merge poll must not revert fresh view_token");
+  samples.unmount();
+});
+
+test("乐观批准与排除素材实时同步 runtime.eligible_samples，立即学习按钮立即可点/禁用无需额外 GET 刷新", async () => {
+  let getCalls = 0;
+  let postCalls = 0;
+  const item = {
+    ...sample("input:elig-1", "这是一句待审素材", 0),
+    state: "pending",
+    eligible: false,
+    view_token: "tok-e0",
+    actions: ["approve", "reject"],
+  };
+  const bridge = {
+    apiGet: async () => {
+      getCalls += 1;
+      return page([item], null, { sample_review_enabled: true, eligible_samples: 0, minimum_samples: 1 });
+    },
+    apiPost: async (route, body) => {
+      postCalls += 1;
+      const nextState = body.action === "approve" ? "approved" : "rejected";
+      return {
+        status: "ok",
+        data: {
+          handle: body.handle,
+          state: nextState,
+          replayed: false,
+          view_token: "tok-e" + postCalls,
+          actions: nextState === "approved" ? ["reject"] : ["approve"],
+          eligible: nextState === "approved",
+        },
+      };
+    },
+  };
+  const { page: samples, root, click } = await mount(bridge, [sourceOf("source-a", "来源甲", "a")]);
+  assert.equal(getCalls, 1);
+  assert.match(root.innerHTML, /可用 0 \/ 1/);
+  assert.match(root.innerHTML, /data-sample-learn[^>]*disabled/);
+
+  // Approve -> eligible_samples increments to 1, learn button immediately enabled with ZERO extra GET!
+  click(actionButton("source-a::input:elig-1", "approve"));
+  await settle(samples);
+  assert.equal(getCalls, 1, "optimistic approve must not fan out a GET refresh");
+  assert.equal(postCalls, 1);
+  assert.match(root.innerHTML, /可用 1 \/ 1/);
+  assert.doesNotMatch(root.innerHTML, /data-sample-learn[^>]*disabled/);
+
+  // Reject -> eligible_samples decrements back to 0, learn button immediately disabled again!
+  click(actionButton("source-a::input:elig-1", "reject"));
+  await settle(samples);
+  assert.equal(getCalls, 1);
+  assert.equal(postCalls, 2);
+  assert.match(root.innerHTML, /可用 0 \/ 1/);
+  assert.match(root.innerHTML, /data-sample-learn[^>]*disabled/);
+  samples.unmount();
+});
+
+test("多来源共享同一 handle 时，乐观审阅跨来源同步状态/计数/token 不回弹不双计且待审筛选不复活", async () => {
+  let getCalls = 0;
+  let postCalls = 0;
+  const dualSources = [
+    sourceOf("src-1", "来源甲", "a"),
+    sourceOf("src-2", "来源乙", "b"),
+  ];
+  const makeShared = () => ({
+    ...sample("input:shared-h1", "跨来源共享素材", 0),
+    state: "pending",
+    eligible: false,
+    view_token: "tok-s0",
+    actions: ["approve", "reject"],
+  });
+  const bridge = {
+    apiGet: async () => {
+      getCalls += 1;
+      return {
+        status: "ok",
+        data: {
+          items: [makeShared()],
+          counts: { pending: 1, approved: 0, rejected: 0 },
+          sample_review_enabled: true,
+          next_cursor: null,
+          runtime: {
+            running: false,
+            learning_enabled: true,
+            application_enabled: true,
+            eligible_samples: 0,
+            minimum_samples: 1,
+          },
+        },
+      };
+    },
+    apiPost: async (_route, body) => {
+      postCalls += 1;
+      const nextState = body.action === "approve" ? "approved" : "rejected";
+      return {
+        status: "ok",
+        data: {
+          handle: body.handle,
+          state: nextState,
+          replayed: false,
+          view_token: "tok-s" + postCalls,
+          actions: nextState === "approved" ? ["reject"] : ["approve"],
+          eligible: nextState === "approved",
+        },
+      };
+    },
+  };
+
+  // (1) filter=all: approve updates BOTH sources so project() never rolls back state/token or double-counts!
+  const { page: samples, click } = await mount(bridge, dualSources);
+  const getsAfterMount = getCalls;
+  assert.equal(samples.state.items.length, 1);
+  assert.equal(samples.state.counts.pending, 1);
+  click(actionButton(samples.state.items[0]._key, "approve"));
+  await settle(samples);
+  assert.equal(getCalls, getsAfterMount, "must not trigger GET fanout");
+  assert.equal(samples.state.items[0].state, "approved", "state must not roll back from sibling source");
+  assert.equal(samples.state.items[0].view_token, "tok-s1", "fresh view_token must survive project()");
+  assert.deepEqual({ ...samples.state.counts }, { pending: 0, approved: 1, rejected: 0 }, "counts must not double-count pending+approved");
+  // Immediate follow-up reject uses the fresh token from primary source without error
+  click(actionButton(samples.state.items[0]._key, "reject"));
+  await settle(samples);
+  assert.equal(samples.state.error, false);
+  assert.equal(samples.state.items[0].state, "rejected");
+  assert.deepEqual({ ...samples.state.counts }, { pending: 0, approved: 0, rejected: 1 });
+  samples.unmount();
+
+  // (2) filter=pending: approve removes BOTH src-1 and src-2 copies (zero resurrection from src-2!)
+  const mounted2 = await mount(bridge, dualSources);
+  mounted2.click(filterButton("pending"));
+  await settle(mounted2.page);
+  const getsBeforePendingApprove = getCalls;
+  assert.equal(mounted2.page.state.items.length, 1);
+  mounted2.click(actionButton(mounted2.page.state.items[0]._key, "approve"));
+  await settle(mounted2.page);
+  assert.equal(getCalls, getsBeforePendingApprove);
+  assert.equal(mounted2.page.state.items.length, 0, "approved shared handle must NOT resurrect from sibling source in pending view");
+  assert.deepEqual({ ...mounted2.page.state.counts }, { pending: 0, approved: 1, rejected: 0 });
+  mounted2.page.unmount();
+});

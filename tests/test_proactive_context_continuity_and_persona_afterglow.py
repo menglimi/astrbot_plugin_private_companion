@@ -778,17 +778,22 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
             await self.delivery_state(app, task.task_id, "delivered")
             self.advance(app, 2)
 
-        await self.contact(app, self.opportunity("budget-check"))
+        last = (await self.contact(app, self.opportunity("budget-check"))).unwrap().task
+        await self.delivery_state(app, last.task_id, "delivered")
         req = self.contact_calls()[-1].original
         dlg_mats = [m for m in req.context.materials if m.purpose == "recent_private_dialogue"]
-        bg_mats = [m for m in req.context.materials if m.purpose in ("confirmed_background_message", "dedup_candidate")]
+        bg_mats = [
+            m for m in req.context.materials
+            if m.purpose in ("confirmed_background_message", "dedup_candidate", "arc_continuation")
+        ]
         self.assertGreaterEqual(len(dlg_mats), 6, "must guarantee >= 6 real dialogue turns")
         self.assertLessEqual(len(bg_mats), 4, "must cap bot proactive history at <= 4 items")
 
     async def test_play_unanswered_gate_relationship_anchors_burst_and_indexed_event_cooldown(self):
-        # Cross-PR PC #8 seam: _LEGACY_PURPOSE_CUES stays removed while _SLOT_ANCHOR_CUES works with 0 NameError.
+        # Zero static wordlists: both _LEGACY_PURPOSE_CUES and _SLOT_ANCHOR_CUES are gone;
+        # play / repair slots rely on structured semantic anchors instead.
         self.assertFalse(hasattr(relationship_events, "_LEGACY_PURPOSE_CUES"))
-        self.assertTrue(hasattr(relationship_events, "_SLOT_ANCHOR_CUES"))
+        self.assertFalse(hasattr(relationship_events, "_SLOT_ANCHOR_CUES"))
 
         host, _ = await self.scheduled(automatic=False)
         app = host.application
@@ -803,14 +808,18 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
         event = app.contact_schedule._origin(context, app.contact_schedule.latest_conversation(context)["batch_id"], self.clock.now())[2]
         prefs = self.preferences(app)
         opp = self.opportunity("unans-play")
-        # Multi-purpose slot on neutral text filters out unanchored play & repair with 0 NameError.
+        # Multi-purpose slot without structured semantic signal filters out unanchored play & repair cleanly.
         self.assertIsNone(app.contact_schedule.relationship_events.prompt_candidates(
             context, prefs, event, self.clock.now(), opportunity=opp, unanswered=0,
         ))
-        # At unanswered >= 1, play is hard-blocked even on playful text!
-        play_batch = host.receive(self.event("play-cue", text="哈哈今天一起玩游戏吧")).unwrap()
+        # At unanswered >= 1, play is hard-blocked even with a structured playful signal!
+        play_batch = host.receive(self.event("play-cue", text="今天也挺有意思的")).unwrap()
         await self.done(app, play_batch)
         play_event = app.contact_schedule._origin(context, play_batch, self.clock.now())[2]
+        relationship_events.record_relationship_signal(
+            app.runtime, context.key, signals=("play",), event_key=play_event.scoped_key,
+            source="jev", at=self.clock.now(),
+        )
         self.assertIsNone(app.contact_schedule.relationship_events.prompt_candidates(
             context, prefs, play_event, self.clock.now(), opportunity=self.opportunity("play-blocked"), unanswered=1,
         ))
@@ -820,9 +829,13 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
         self.assertIsNotNone(play_ok)
         self.assertEqual(play_ok[1][0].purpose, "play")
 
-        repair_batch = host.receive(self.event("repair-cue", text="你刚才那句话让我不舒服")).unwrap()
+        repair_batch = host.receive(self.event("repair-cue", text="刚刚那样我不太高兴")).unwrap()
         await self.done(app, repair_batch)
         repair_event = app.contact_schedule._origin(context, repair_batch, self.clock.now())[2]
+        relationship_events.record_relationship_signal(
+            app.runtime, context.key, signals=("repair",), event_key=repair_event.scoped_key,
+            source="jev", at=self.clock.now(),
+        )
         repair_ok = app.contact_schedule.relationship_events.prompt_candidates(
             context, prefs, repair_event, self.clock.now(), opportunity=self.opportunity("repair-ok"), unanswered=0,
         )

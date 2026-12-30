@@ -36,14 +36,30 @@ _DEFAULT_INVALID_MESSAGES = {
     "host_video_format_unsupported": "video container format or codec is unsupported",
     "host_video_external_reference": "video container contains external data references",
     "host_video_limit": "video exceeds its declared media budget",
+    "host_video_duration_limit": "video duration exceeds configured limit",
+    "host_video_resolution_limit": "video resolution exceeds supported limit",
+    "host_video_budget_limit": "video frame or pixel count exceeds decode budget",
     "host_video_decoder_unavailable": "video decoder is unavailable or timed out",
     "host_video_incomplete": "video stream could not be decoded completely",
 }
 
 
-def invalid(code="host_video_invalid", message=None):
+def invalid(code="host_video_invalid", message=None, *, subcode=None):
     detail = message or _DEFAULT_INVALID_MESSAGES.get(code) or _DEFAULT_INVALID_MESSAGES["host_video_invalid"]
-    raise TaskError(code, detail)
+    err = TaskError(code, detail)
+    err.subcode = str(subcode or code)
+    raise err
+
+
+def _is_all_zero_padding(data, start, end) -> bool:
+    """Zero-copy trailing-zero check with O(1) first-byte rejection."""
+    if start >= end:
+        return True
+    if data[start] != 0:
+        return False
+    if isinstance(data, (bytes, bytearray)):
+        return data.count(0, start, end) == (end - start)
+    return all(b == 0 for b in memoryview(data)[start:end])
 
 
 @dataclass(frozen=True)
@@ -53,9 +69,11 @@ class Box:
     end: int
 
 
-def boxes(data, start, end):
+def boxes(data, start, end, *, allow_trailing_zeros=False):
     result = []
     while start < end:
+        if allow_trailing_zeros and _is_all_zero_padding(data, start, end):
+            break
         if start + 8 > end or len(result) >= 4096:
             invalid()
         size, kind = struct.unpack_from(">I4s", data, start)
@@ -96,7 +114,7 @@ def entries(data, box, width, *, maximum=MAX_DECODE_FRAMES):
     if count < 1 or box.start + 8 + count * width != box.end:
         invalid()
     if count > maximum:
-        invalid("host_video_limit", "video sample table exceeds configured entry limit")
+        invalid("host_video_limit", "video sample table exceeds configured entry limit", subcode="budget_limit")
     return [data[i:i + width] for i in range(box.start + 8, box.end, width)]
 
 
@@ -157,7 +175,7 @@ def inspect_container(
             max(MAX_CONTAINER_TABLE_ENTRIES, frame_limit, estimated),
         )
 
-    top = boxes(data, 0, len(data))
+    top = boxes(data, 0, len(data), allow_trailing_zeros=True)
     kinds = [b.kind for b in top]
     if kinds.count(b"ftyp") != 1 or kinds.count(b"moov") != 1 or b"mdat" not in kinds or b"moof" in kinds:
         invalid("host_video_format_unsupported")
@@ -190,7 +208,7 @@ def inspect_container(
     if width < 1 or height < 1:
         invalid("host_video_invalid", "video track declares non-positive dimensions")
     if width > 4096 or height > 4096:
-        invalid("host_video_limit", "video resolution exceeds supported limit")
+        invalid("host_video_limit", "video resolution exceeds supported limit", subcode="resolution_limit")
     mdhd = child(data, mdia, b"mdhd")
     version = data[mdhd.start] if mdhd.start < mdhd.end else -1
     if version not in (0, 1) or mdhd.end - mdhd.start < (24 if version == 0 else 36):
@@ -210,11 +228,11 @@ def inspect_container(
         invalid("host_video_invalid", "video track has no positive sample duration")
     duration_ms = (ticks * 1000 + timescale - 1) // timescale
     if duration_ms > duration_limit:
-        invalid("host_video_limit", "video duration exceeds configured limit")
+        invalid("host_video_limit", "video duration exceeds configured limit", subcode="duration_limit")
     if count > table_max:
-        invalid("host_video_limit", "video sample count exceeds container table limit")
+        invalid("host_video_limit", "video sample count exceeds container table limit", subcode="budget_limit")
     if enforce_decode_budget and (count > frame_limit or width * height * count > pixel_limit):
-        invalid("host_video_limit", "video frame or pixel count exceeds decode budget")
+        invalid("host_video_limit", "video frame or pixel count exceeds decode budget", subcode="budget_limit")
     stsz = child(data, table, b"stsz")
     if stsz.end - stsz.start < 12 or data[stsz.start:stsz.start + 4] != b"\0\0\0\0":
         invalid()
@@ -268,26 +286,11 @@ def inspect_container(
 
 
 def _scan_top_level_boxes_tolerant(data: bytes) -> tuple[Box, ...]:
-    """Scan valid top-level ISO BMFF boxes without failing on trailing zero padding."""
-    result: list[Box] = []
-    start, end = 0, len(data)
-    while start + 8 <= end and len(result) < 4096:
-        size, kind = struct.unpack_from(">I4s", data, start)
-        header = 8
-        if size == 1:
-            if start + 16 > end:
-                break
-            size, = struct.unpack_from(">Q", data, start + 8)
-            header = 16
-        elif size == 0:
-            if kind != b"mdat":
-                break
-            size = end - start
-        if size < header or start + size > end:
-            break
-        result.append(Box(kind, start + header, start + size))
-        start += size
-    return tuple(result)
+    """Scan valid top-level ISO BMFF boxes accepting all-zero EOF padding and rejecting non-zero garbage."""
+    try:
+        return tuple(boxes(data, 0, len(data), allow_trailing_zeros=True))
+    except TaskError:
+        return ()
 
 
 def probe_mp4_fast_path_info(data: bytes) -> Mp4FastPathProbe:

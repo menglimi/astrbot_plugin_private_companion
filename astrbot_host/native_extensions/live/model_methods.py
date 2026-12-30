@@ -570,11 +570,21 @@ class LiveModelMethods:
         return cleaned.strip()
 
     def _is_bili_meta_reply_line(self, line: str) -> bool:
+        """Filter empty lines or explicit structured skip/meta directives."""
         compact = re.sub('\\s+', '', str(line or ''))
         if not compact:
             return True
-        meta_patterns = ('消息已经发出', '消息已发出', '已经发出去了', '已经发送', '已发送', '我已经回应', '我刚刚回应', '温柔地回应', '希望没有冷落', '不要冷落', '处理了这条弹幕', '这条弹幕我没太看懂', '这条弹幕我没有太看懂', '弹幕我没太看懂', '弹幕我没有太看懂')
-        return any((pattern in compact for pattern in meta_patterns))
+        lowered = compact.lower()
+        if lowered in ('[skip]', '[no_reply]', '[noreply]', 'skip', 'no_reply'):
+            return True
+        if compact.startswith('{') and compact.endswith('}'):
+            try:
+                parsed = json.loads(compact)
+            except Exception:
+                return False
+            if isinstance(parsed, dict) and (parsed.get('skip') is True or parsed.get('reply') is False):
+                return True
+        return False
 
     def _dedupe_repeated_plain_text(self, text: str) -> str:
         cleaned = str(text or '').strip()

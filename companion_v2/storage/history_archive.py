@@ -201,6 +201,7 @@ class HistoryArchiveStore:
                 enable_wal=enable_wal,
                 read_only=read_only,
                 profile=self._profile,
+                db_path=self.path,
             )
             connection.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             yield connection

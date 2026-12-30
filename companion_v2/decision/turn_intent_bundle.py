@@ -150,7 +150,7 @@ _CORE_QUESTIONS: dict[str, dict[str, Any]] = {
             "口头打趣（如“有高马尾摸吗？”）、查看文字（如“看看这段代码”）、无图指代的“继续/好啊/可以”及非唱歌惯用语选 none。"
         ),
         "criteria": {
-            "none": "普通聊天、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
+            "none": "普通聊天、“有高马尾摸吗”等打趣、“看看这段代码”等文字请求、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
             # Laya encodes the label too. "text_only" attracts ordinary text inputs.
             "opt_out": "不方便听语音，只发文字，打字就好，不要语音。",
             "voice": "想听声音、用语音说给我听、读出来、ASMR、耳语哄睡。",
@@ -850,11 +850,21 @@ def render_turn_intent_state(
         "scope_kind": _normalize_scope_kind(facts.get("scope_kind")),
         "user_text": str(facts.get("user_text") or "")[:4000],
     }
-    for flag in ("mentioned", "native_wakeup", "mentions_others", "quoted_bot_message", "has_image", "has_audio", "has_video"):
+    for flag in ("mentioned", "native_wakeup", "mentions_others", "quoted_bot_message", "quoted_other", "has_image", "has_audio", "has_video"):
         if facts.get(flag) is True:
             model_facts[flag] = True
     if facts.get("speaker_id") is not None and str(facts.get("speaker_id")).strip():
         model_facts["speaker_id"] = str(facts["speaker_id"]).strip()[:64]
+    if facts.get("current_speaker"):
+        model_facts["current_speaker"] = str(facts["current_speaker"]).strip()[:48]
+    if facts.get("talking_to"):
+        model_facts["talking_to"] = str(facts["talking_to"]).strip()[:120]
+    if isinstance(facts.get("explicit_at_targets"), (list, tuple)) and facts["explicit_at_targets"]:
+        model_facts["explicit_at_targets"] = [str(x)[:48] for x in facts["explicit_at_targets"][:4]]
+    if facts.get("quoted_sender_name"):
+        model_facts["quoted_sender_name"] = str(facts["quoted_sender_name"]).strip()[:48]
+    if facts.get("quoted_text_preview"):
+        model_facts["quoted_text_preview"] = str(facts["quoted_text_preview"]).strip()[:120]
     if facts.get("candidate_reason"):
         model_facts["candidate_reason"] = str(facts["candidate_reason"])[:64]
     if model_facts["scope_kind"] == "group":
@@ -862,9 +872,16 @@ def render_turn_intent_state(
         if explicit_address:
             model_facts["address_context"] = explicit_address[:320]
         else:
-            called_directly = facts.get("candidate_reason") in {
-                "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote",
-            } or facts.get("quoted_bot_message") is True
+            called_directly = (
+                (
+                    facts.get("candidate_reason") in {
+                        "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote",
+                    }
+                    or facts.get("quoted_bot_message") is True
+                )
+                and not facts.get("quoted_other")
+                and not (facts.get("mentions_others") and not facts.get("mentioned"))
+            )
             address = (
                 "此消息@了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
                 if facts.get("mentioned")
@@ -873,7 +890,14 @@ def render_turn_intent_state(
                 else "此消息没有@机器人，机器人未被点名，群成员之间的交流默认旁听。"
             )
             if facts.get("mentions_others"):
-                address += "此消息@了其他群成员。"
+                other_names = [str(n).strip()[:32] for n in (facts.get("mentioned_other_names") or ()) if str(n).strip()]
+                if other_names:
+                    address += f"此消息@了其他群成员（{'、'.join(other_names[:3])}）。"
+                else:
+                    address += "此消息@了其他群成员。"
+            if facts.get("quoted_other"):
+                q_who = str(facts.get("quoted_sender_name") or "其他群成员").strip()[:48]
+                address += f"此消息引用了「{q_who}」的消息（非机器人）。"
             model_facts["address_context"] = address
         raw_sends = facts.get("recent_bot_send_returns")
         if isinstance(raw_sends, (list, tuple)) and raw_sends:
@@ -892,6 +916,8 @@ def render_turn_intent_state(
                         pass
                 if item.get("addressed_speaker_id") is not None and str(item.get("addressed_speaker_id")).strip():
                     entry["addressed_speaker_id"] = str(item["addressed_speaker_id"]).strip()[:64]
+                if isinstance(item.get("addressed_speaker_name"), str) and item["addressed_speaker_name"].strip():
+                    entry["addressed_speaker_name"] = item["addressed_speaker_name"].strip()[:48]
                 if isinstance(item.get("text"), str) and item["text"].strip():
                     entry["text"] = item["text"].strip()[:240]
                 if entry:
@@ -950,6 +976,10 @@ def render_turn_intent_state(
             dn = str(item.get("display_name") or "").strip()[:48]
             if dn:
                 cleaned_item["display_name"] = dn
+            if isinstance(item.get("to"), (list, tuple)) and item["to"]:
+                cleaned_item["to"] = [str(x)[:32] for x in item["to"][:3]]
+            if isinstance(item.get("reply_to"), str) and item["reply_to"].strip():
+                cleaned_item["reply_to"] = item["reply_to"].strip()[:80]
             recent_group_items.append(cleaned_item)
         model_facts["recent_group_messages"] = recent_group_items
     if isinstance(facts.get("recent_group_bot_messages"), (list, tuple)):

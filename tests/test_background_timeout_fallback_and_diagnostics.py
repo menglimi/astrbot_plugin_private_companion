@@ -69,7 +69,10 @@ from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics,
 from companion_v2.model_gateway.routing import ModelRouter, configuration_fields
 from companion_v2.model_gateway.service import (
     BACKGROUND_FALLBACK_RESERVE_SECONDS,
+    BACKGROUND_PRIMARY_FLOOR_SECONDS,
+    BACKGROUND_PRIMARY_SHARE,
     LocalModelGateway,
+    _background_attempt_timeout,
 )
 from companion_v2.proactive.service import (
     CONTACT_BUDGET_SECONDS,
@@ -352,6 +355,54 @@ class BackgroundTimeoutFailoverAndCircuitTests(ModelFixture, unittest.IsolatedAs
                 self.assertEqual(diag["error_code"], f"timeout_{int(round(first_timeout))}s")
                 row = self.runtime.read_one("SELECT receipt_ref FROM model_calls WHERE call_id = ?", (calls[0]["call_id"],))
                 self.assertTrue(is_released(row["receipt_ref"]))
+
+    async def test_tight_budget_background_timeout_protects_primary_floor_and_scales_proportionally(self):
+        # Pure split curve across ample, tight, and ultra-tight budgets.
+        self.assertEqual(_background_attempt_timeout(150.0, 180.0, reserve_for_fallback=True), 150.0)
+        self.assertEqual(_background_attempt_timeout(180.0, 180.0, reserve_for_fallback=True), 150.0)
+        self.assertEqual(_background_attempt_timeout(150.0, 100.0, reserve_for_fallback=True), 70.0)
+        self.assertEqual(_background_attempt_timeout(150.0, 75.0, reserve_for_fallback=True), 45.0)
+        self.assertAlmostEqual(_background_attempt_timeout(150.0, 60.0, reserve_for_fallback=True), 36.0)
+        self.assertEqual(_background_attempt_timeout(150.0, 52.8, reserve_for_fallback=True), float(BACKGROUND_PRIMARY_FLOOR_SECONDS))
+        self.assertEqual(_background_attempt_timeout(150.0, 44.9, reserve_for_fallback=True), float(BACKGROUND_PRIMARY_FLOOR_SECONDS))
+        self.assertEqual(_background_attempt_timeout(150.0, 40.0, reserve_for_fallback=True), float(BACKGROUND_PRIMARY_FLOOR_SECONDS))
+        self.assertEqual(_background_attempt_timeout(150.0, 28.0, reserve_for_fallback=True), 28.0)
+        # Never exceeds configured_timeout or remaining.
+        self.assertEqual(_background_attempt_timeout(20.0, 45.0, reserve_for_fallback=True), 20.0)
+        self.assertEqual(_background_attempt_timeout(150.0, 45.0, reserve_for_fallback=False), 45.0)
+
+        # End-to-end gateway dispatch with a tight 45s remaining deadline:
+        # primary receives >= 35s (not starved to 15s), and fallback still runs if primary times out.
+        self._setup_named_background_tasks(timeout_seconds=150, task_deadline_seconds=180, budget_tokens=50)
+        observed: list[tuple[str, float]] = []
+
+        async def slow_primary(envelope):
+            observed.append(("primary", envelope.provider_timeout_seconds))
+            self.clock.advance(timedelta(seconds=envelope.provider_timeout_seconds))
+            raise TimeoutError("simulated primary timeout")
+
+        async def ok_fallback(envelope):
+            observed.append(("fallback", envelope.provider_timeout_seconds))
+            return ProviderResponse("generated", ModelDraft("fallback draft", ()), Amount(10, 20), "fb-tight")
+
+        self.responses["primary"] = slow_primary
+        self.responses["fallback"] = ok_fallback
+        run = self._run_with_deadline("tight-budget-45s", kind="role.self_review", deadline_seconds=45)
+        completion = await self.gateway.generate(run, self.request())
+        self.tasks.finish(run.claim, TaskResult("succeeded")).unwrap()
+
+        self.assertEqual(completion.draft.text, "fallback draft")
+        self.assertEqual([name for name, _ in observed], ["primary", "fallback"])
+        self.assertGreaterEqual(observed[0][1], float(BACKGROUND_PRIMARY_FLOOR_SECONDS))
+        self.assertLessEqual(observed[0][1], 45.0)
+        self.assertAlmostEqual(
+            observed[0][1],
+            max(float(BACKGROUND_PRIMARY_FLOOR_SECONDS), 45.0 * BACKGROUND_PRIMARY_SHARE),
+            places=2,
+        )
+        # After primary consumes its 35s window, fallback receives the remaining ~10s budget.
+        self.assertAlmostEqual(observed[1][1], 45.0 - observed[0][1], places=2)
+        self.assertGreaterEqual(observed[1][1], 9.0)
 
     async def test_background_transport_timeout_and_socket_drop_failover_releases_hold(self):
         self._setup_named_background_tasks(budget_tokens=50)

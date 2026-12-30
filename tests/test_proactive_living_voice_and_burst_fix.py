@@ -545,7 +545,8 @@ class ProactiveLivingVoiceAndBurstFixTests(ContactScheduleFixture, unittest.Isol
 
         hard_drop = _MockLayaPrescreen("drop", 0.94)
         verdict_hard = await prescreen_proactive_draft(entry, laya_service=hard_drop, threshold=65)
-        self.assertTrue(verdict_hard.resolved)
+        # Soft-signal policy: Laya never unilaterally drops flagship drafts.
+        self.assertFalse(verdict_hard.resolved)
         self.assertEqual(verdict_hard.triage, "drop")
 
         fast_send = _MockLayaPrescreen("send", 0.83)

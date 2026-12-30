@@ -2,25 +2,29 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import math
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
 from companion_v2.adapters.astrbot.memory_owner import resolve_session_memory_companion_status
-from companion_v2.execution.models import TaskError, digest, require
+from companion_v2.execution.models import TaskError, digest, encode, normalize_utc, require, stamp
+from companion_v2.foundation.async_work import run_sqlite_work_shielded
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.storage.runtime import StorageOpenError
 
-from .management_identity import dashboard_operator
+from .management_identity import current_request_username, dashboard_operator
 from .browser_preferences import (
     BROWSER_PREFERENCE_KEYS,
     BROWSER_PREFERENCE_MAX_AGE,
@@ -34,6 +38,7 @@ from .display_names import display_names
 from .group_remarks import GroupRemarks
 from .identity_derivation import resolve_role_profile_name, role_display_name
 from .optional_modules import CottageModules
+from .proactive_vitality_api import _resolve_vitality_context
 from .search_catalog import build_search_catalog
 from .settings import HostControlError
 
@@ -61,9 +66,18 @@ DISPLAY_APPEARANCE_VALUES = {
 MAX_DISPLAY_PREFERENCES_BYTES = 8192
 MAX_HINT_PREFERENCES_BYTES = 2048
 MAX_ROOM_LAYOUT_BYTES = 65536
+MAX_ANIMATION_DOCUMENT_BYTES = 96 * 1024 * 1024
+MAX_YSM_BUILD_BODY_BYTES = 44 * 1024 * 1024
+MAX_ANIMATION_EXPORT_ITEMS = 8
+MAX_ANIMATION_EXPORT_TOTAL_BYTES = 128 * 1024 * 1024
+ANIMATION_EXPORT_TTL_SECONDS = 120.0
 ROOM_STYLE_IDS = frozenset(("classic", "cabin", "coastal", "french", "loft", "washitsu"))
 ROOM_ITEM_FIELDS = frozenset(("x", "y", "z", "rotation", "style", "model", "surface", "stored"))
 ROOM_ITEM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
+
+
+def _decode_json_bytes(raw: bytes):
+    return json.loads(raw.decode("utf-8"))
 
 
 def _valid_room_layout(layout):
@@ -213,7 +227,11 @@ class PageWebAPI:
         self._display_preferences_lock = asyncio.Lock()
         self._animation_lock = asyncio.Lock()
         self._ysm_builder = asyncio.Semaphore(1)
-        self._animation_exports = {}
+        self._animation_exports = OrderedDict()
+        self._animation_export_meta = {}
+        self._max_animation_export_items = MAX_ANIMATION_EXPORT_ITEMS
+        self._max_animation_export_bytes = MAX_ANIMATION_EXPORT_TOTAL_BYTES
+        self._animation_export_ttl = ANIMATION_EXPORT_TTL_SECONDS
         self._modules = CottageModules()
 
     def routes(self):
@@ -228,6 +246,8 @@ class PageWebAPI:
                  "Read registered optional UI extension cards"),
                 (PREFIX + "/page/world-globe", self.world_globe, ["GET"],
                  "Read sanitized read-only telemetry for the Cottage 3D world globe"),
+                (PREFIX + "/page/proactive-vitality", self.proactive_vitality, ["GET"],
+                 "Read proactive budget reservoir, cooldown, afterglow and vitality telemetry"),
                 (PREFIX + "/page/display-preferences", self.display_preferences, ["GET"],
                  "Read this Dashboard account's Companion display preferences"),
                 (PREFIX + "/page/display-preferences", self.save_display_preferences, ["POST"],
@@ -309,6 +329,341 @@ class PageWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
+    def _resolve_dashboard_window(
+        self,
+        *,
+        scope: str = "private",
+        role_id: str = "",
+        target_id: str = "",
+        bot_id: str = "",
+        window_id: str = "",
+    ) -> dict:
+        """Resolve authenticated Dashboard private window context for CEP v2 globe & room-sync."""
+        if scope != "private":
+            return {}
+        controller = self.controller
+        session = getattr(controller, "session", None)
+        runtime = (
+            getattr(controller, "runtime", None)
+            or getattr(getattr(session, "application", None), "runtime", None)
+        )
+        authority = getattr(controller, "authority", None)
+        clean_role = str(role_id or "").strip()
+        clean_target = str(target_id or "").strip()
+        clean_bot = str(bot_id or "").strip()
+        clean_window = str(window_id or "").strip()
+
+        def _extract_from_context(ctx_obj):
+            if ctx_obj is None:
+                return None
+            ctx_scope = getattr(ctx_obj, "scope", None)
+            kind = getattr(ctx_scope, "kind", None)
+            kind_val = getattr(kind, "value", kind)
+            if str(kind_val or "").strip().lower() != "private":
+                return None
+            ctx_key = str(getattr(ctx_obj, "key", "") or "").strip()
+            ctx_role = str(
+                getattr(getattr(getattr(ctx_obj, "role_binding", None), "role", None), "subject_id", "")
+                or clean_role
+            ).strip()
+            ctx_user = str(getattr(ctx_scope, "native_scope_id", "") or "").strip()
+            ctx_account = str(getattr(ctx_scope, "account_id", "") or "").strip()
+            ctx_bot = str(getattr(ctx_scope, "bot_id", "") or clean_bot).strip()
+            if not ctx_key:
+                return None
+            return {
+                "runtime": runtime,
+                "context": ctx_obj,
+                "window_id": ctx_key,
+                "role_id": ctx_role,
+                "user_id": ctx_user,
+                "account_id": ctx_account,
+                "bot_id": ctx_bot,
+            }
+
+        # 1. Exact private window match via authority(target_id, role_id)
+        if authority is not None and clean_target and clean_role:
+            try:
+                target = authority.target(clean_target)
+                if (
+                    getattr(target, "participant_id", None) not in (None, "", "*")
+                    and not getattr(target, "group_id", None)
+                    and (not clean_bot or getattr(target, "bot_id", None) == clean_bot)
+                ):
+                    ctx_obj = authority.context(clean_target, clean_role, read_only=True)
+                    resolved = _extract_from_context(ctx_obj)
+                    if resolved and (not clean_window or resolved["window_id"] == clean_window):
+                        return resolved
+            except Exception:
+                pass
+
+        # 2. Scan authorized private targets on authority matching role_id / bot_id / window_id
+        if authority is not None:
+            settings = getattr(controller, "settings", None)
+            raw_targets = getattr(settings, "all_targets", None)
+            if raw_targets is None:
+                raw_targets = getattr(settings, "targets", ()) or ()
+            raw_personas = getattr(settings, "personas", ()) or ()
+            projected = getattr(getattr(session, "bridge", None), "personas", {})
+            projected_items = projected.values() if isinstance(projected, dict) else (projected or ())
+            matches = []
+            for target in raw_targets:
+                if getattr(target, "group_id", None):
+                    continue
+                if getattr(target, "participant_id", None) in (None, "", "*"):
+                    continue
+                t_id = str(getattr(target, "target_id", "") or "").strip()
+                t_bot = str(getattr(target, "bot_id", "") or "").strip()
+                if not t_id or (clean_bot and t_bot != clean_bot):
+                    continue
+                if clean_target and t_id != clean_target:
+                    continue
+                cand_roles = []
+                if clean_role:
+                    cand_roles.append(clean_role)
+                else:
+                    for p in raw_personas:
+                        if getattr(p, "bot_id", None) == t_bot:
+                            rid = str(getattr(p, "role_id", "") or "").strip()
+                            if rid and rid not in cand_roles:
+                                cand_roles.append(rid)
+                    for p in projected_items:
+                        if getattr(p, "bot_id", None) == t_bot:
+                            rid = str(getattr(getattr(p, "role", None), "subject_id", "") or "").strip()
+                            if rid and rid not in cand_roles:
+                                cand_roles.append(rid)
+                for cand_role in cand_roles:
+                    try:
+                        ctx_obj = authority.context(t_id, cand_role, read_only=True)
+                    except TypeError:
+                        try:
+                            ctx_obj = authority.context(t_id, cand_role)
+                        except Exception:
+                            continue
+                    except Exception:
+                        continue
+                    resolved = _extract_from_context(ctx_obj)
+                    if resolved is None:
+                        continue
+                    if clean_window and resolved["window_id"] != clean_window:
+                        continue
+                    matches.append(resolved)
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                # Never guess user A's private window when multiple private targets share a role
+                # and the caller omitted both target_id and window_id.
+                if clean_target or clean_window:
+                    return matches[0]
+                return {}
+
+        # 3. Single-profile host fallback (strictly when authority is absent and explicit filters match)
+        if authority is None:
+            single_ctx = getattr(getattr(session, "profile", None), "target", None)
+            resolved = _extract_from_context(single_ctx)
+            if resolved is not None:
+                if (
+                    (not clean_role or resolved["role_id"] == clean_role)
+                    and (not clean_window or resolved["window_id"] == clean_window)
+                    and (not clean_bot or resolved["bot_id"] == clean_bot)
+                    and (not clean_target or clean_target in (
+                        resolved["user_id"], getattr(getattr(controller, "settings", None), "profile_id", None),
+                    ))
+                ):
+                    return resolved
+
+        # Never blindly pass through unverified client-supplied window_id values.
+        return {}
+
+    @staticmethod
+    def _validate_page_query_params(query_obj, *, allowed_fields, limits):
+        """Strictly validate Dashboard page query parameters (single-value, length, control chars)."""
+        raw_map = query_obj or {}
+        query = dict(raw_map)
+        unknown = set(query) - set(allowed_fields)
+        if unknown:
+            raise TaskError("page_request_invalid", "endpoint received unsupported query parameters")
+        cleaned = {}
+        getlist = getattr(raw_map, "getlist", None)
+        for field_name in allowed_fields:
+            if callable(getlist) and len(getlist(field_name)) > 1:
+                raise TaskError("page_request_invalid", f"duplicate {field_name} parameter")
+            raw_val = query.get(field_name)
+            val = str(raw_val or "").strip() if raw_val is not None else ""
+            limit = limits.get(field_name, 160)
+            if len(val) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+                raise TaskError("page_request_invalid", f"invalid {field_name} parameter")
+            cleaned[field_name] = val
+        return cleaned
+
+    @staticmethod
+    def _aggregate_proactive_vitality_from_db(
+        runtime,
+        *,
+        window_id: str,
+        window_days: int,
+        now: datetime | None = None,
+    ):
+        """Read-only SQLite aggregation from ``proactive_contacts`` strictly scoped to ``window_id``."""
+        if runtime is None or not hasattr(runtime, "read_all"):
+            return None
+        clean_window = str(window_id or "").strip()
+        if not clean_window:
+            # Fail-closed: never scan cross-user/cross-role proactive_contacts without an authenticated window_id.
+            return None
+        current_time = normalize_utc(now if isinstance(now, datetime) else datetime.now(timezone.utc), field="now")
+        cutoff = stamp(current_time - timedelta(days=window_days))
+        try:
+            rows = runtime.read_all(
+                """SELECT contact_id, origin_key, record_json, body, created_at
+                FROM proactive_contacts
+                WHERE origin_key = ? AND created_at >= ?
+                ORDER BY created_at DESC LIMIT 500""",
+                (clean_window, cutoff),
+            )
+        except Exception:
+            return None
+        if not rows:
+            return None
+        from companion_v2.proactive.afterglow import is_unanswered_afterglow
+
+        total = 0
+        sent = 0
+        self_abandoned = 0
+        judge_blocked = 0
+        short_sent = 0
+        voice_sent = 0
+        afterglow_count = 0
+        schedule_anchor_purposes = frozenset({"morning", "meal", "goodnight", "calendar", "schedule", "routine"})
+        schedule_sent = 0
+        schedule_repeats = 0
+        prev_schedule_purpose = None
+        recent_events = []
+        for row in rows:
+            try:
+                doc = json.loads(row["record_json"]) if row["record_json"] else {}
+            except (TypeError, ValueError):
+                doc = {}
+            if not isinstance(doc, dict) or doc.get("administrator_test") is True:
+                continue
+            decision = str(doc.get("decision") or "").strip().lower()
+            judge = doc.get("judge") if isinstance(doc.get("judge"), dict) else {}
+            judge_state = str(judge.get("state") or "").strip().lower()
+            judge_decision = str(judge.get("decision") or "").strip().lower()
+            # Skip still-pending judge drafts so in-flight items are not miscounted as judge_blocked.
+            if decision == "judge_pending" or judge_state == "pending":
+                continue
+            total += 1
+            purpose = str(doc.get("purpose") or "contact").strip().lower()
+            body = str(row["body"] or "").strip()
+            was_judge_blocked = bool(
+                judge
+                and (
+                    judge_decision == "drop"
+                    or (judge.get("allowed") is False and judge_decision not in ("", "withheld", "pending"))
+                )
+            )
+            if was_judge_blocked:
+                judge_blocked += 1
+                status = "judge_blocked"
+                prev_schedule_purpose = None
+            elif decision == "send" and body:
+                sent += 1
+                status = "delivered"
+                if len(body) <= 15:
+                    short_sent += 1
+                if doc.get("voice"):
+                    voice_sent += 1
+                if purpose in schedule_anchor_purposes:
+                    schedule_sent += 1
+                    if prev_schedule_purpose == purpose:
+                        schedule_repeats += 1
+                    prev_schedule_purpose = purpose
+                else:
+                    prev_schedule_purpose = None
+            else:
+                self_abandoned += 1
+                status = "self_abandoned"
+                prev_schedule_purpose = None
+            auto_origin = doc.get("automatic_origin")
+            diag_origin = doc.get("diagnostic_origin")
+            origin_blob = (
+                f"{purpose} {doc.get('origin') or ''} {doc.get('source_origin') or ''} "
+                f"{auto_origin or ''} {diag_origin or ''}"
+            ).lower()
+            if (
+                is_unanswered_afterglow(auto_origin)
+                or is_unanswered_afterglow(diag_origin)
+                or "afterglow" in origin_blob
+            ):
+                afterglow_count += 1
+            if len(recent_events) < 12:
+                recent_events.append({
+                    "at": str(row["created_at"] or ""),
+                    "outcome": status,
+                    "status": status,
+                    "kind": status,
+                    "purpose": purpose,
+                    "summary": str(doc.get("skip_reason") or purpose),
+                })
+        if total == 0:
+            return None
+        return {
+            "available": True,
+            "has_samples": True,
+            "window_days": window_days,
+            "sample_count": total,
+            "metrics": {
+                "delivery_rate": round(sent / total, 4),
+                "self_abandon_rate": round(self_abandoned / total, 4),
+                "judge_block_rate": round(judge_blocked / total, 4),
+                "short_message_ratio": round(short_sent / sent, 4) if sent else None,
+                "schedule_anchor_repeat_rate": round(schedule_repeats / schedule_sent, 4) if schedule_sent else 0.0,
+                "afterglow_active_count": afterglow_count,
+                "voice_attach_rate": round(voice_sent / sent, 4) if sent else None,
+            },
+            "period_reservoirs": [],
+            "cooldown": None,
+            "afterglow": {"active_count": afterglow_count} if afterglow_count else None,
+            "recent_events": recent_events,
+        }
+
+    def _require_dashboard_management_sync(self, username):
+        """Enforce V2 Dashboard management RBAC off the event loop when a runtime is present."""
+        from .management_identity import (
+            require_controller_management_operator,
+            require_management_operator,
+        )
+
+        operator = require_controller_management_operator(
+            self.controller,
+            username,
+            scope_id="page.management",
+            action="memory.manage",
+            allow_api_key=False,
+        )
+        if operator is not None:
+            return operator
+        app_runtime = getattr(
+            getattr(getattr(self.controller, "session", None), "application", None),
+            "runtime",
+            None,
+        )
+        if app_runtime is not None:
+            now_fn = getattr(self.controller, "now", None)
+            at = now_fn() if callable(now_fn) else datetime.now(timezone.utc)
+            if at is None:
+                at = datetime.now(timezone.utc)
+            return require_management_operator(
+                app_runtime,
+                username,
+                at=at,
+                scope_id="page.management",
+                action="memory.manage",
+                allow_api_key=False,
+            )
+        return None
+
     async def world_globe(self):
         """Return sanitized read-only globe telemetry (O(1) offline response when none registered)."""
         from urllib.parse import quote
@@ -324,18 +679,32 @@ class PageWebAPI:
                 or username.startswith("api_key:")
             ):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-            query = dict(request.query or {})
-            unknown = set(query) - {"role_id", "scope"}
-            if unknown:
-                raise TaskError("page_request_invalid", "world globe endpoint received unsupported query parameters")
-            raw_role = str(query.get("role_id") or "").strip()
-            if len(raw_role) > 160 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_role):
-                raise TaskError("page_request_invalid", "invalid role_id parameter")
-            raw_scope = str(query.get("scope") or "private").strip().lower()
+            cleaned = self._validate_page_query_params(
+                request.query,
+                allowed_fields=("role_id", "scope", "target_id", "bot_id", "window_id"),
+                limits={"role_id": 160, "target_id": 160, "bot_id": 160, "window_id": 256, "scope": 16},
+            )
+            raw_role = cleaned["role_id"]
+            raw_target = cleaned["target_id"]
+            raw_bot = cleaned["bot_id"]
+            raw_window = cleaned["window_id"]
+            raw_scope = (cleaned["scope"] or "private").lower()
             if raw_scope not in ("private", "group"):
                 raise TaskError("page_request_invalid", "scope must be 'private' or 'group'")
             if getattr(self.controller, "_terminated", False):
                 raise TaskError("staging_host_terminated", "plugin is stopped")
+
+            def _authorize_and_resolve_sync():
+                self._require_dashboard_management_sync(username)
+                return self._resolve_dashboard_window(
+                    scope=raw_scope,
+                    role_id=raw_role,
+                    target_id=raw_target,
+                    bot_id=raw_bot,
+                    window_id=raw_window,
+                )
+
+            resolved_window = await run_sqlite_work_shielded(_authorize_and_resolve_sync)
             bus = (
                 extension_bus_for(getattr(self.controller, "context", None))
                 or extension_bus_for(self.controller)
@@ -347,7 +716,14 @@ class PageWebAPI:
                     "provider": None,
                     "telemetry": None,
                 }))
-            payload = await bus.collect_world_globe(scope=raw_scope, role_id=raw_role)
+            effective_role = raw_role or str(resolved_window.get("role_id") or "")
+            payload = await bus.collect_world_globe(
+                scope=raw_scope,
+                role_id=effective_role,
+                window_id=str(resolved_window.get("window_id") or "") if raw_scope == "private" else "",
+                user_id=str(resolved_window.get("user_id") or "") if raw_scope == "private" else "",
+                account_id=str(resolved_window.get("account_id") or "") if raw_scope == "private" else "",
+            )
             provider = payload.get("provider")
             if isinstance(provider, dict) and not provider.get("route"):
                 pid = str(provider.get("plugin_id") or provider.get("id") or "").strip()
@@ -368,6 +744,309 @@ class PageWebAPI:
             return outcome_response(Outcome.success(payload))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
+
+    @staticmethod
+    def _enrich_vitality_snapshot_for_ui(snapshot: dict, *, window_days: int) -> dict:
+        """Attach Cottage dashboard KPI & period-reservoir aliases alongside native vitality schema."""
+        enriched = dict(snapshot)
+        enriched["available"] = True
+        enriched["window_days"] = window_days
+        hm = enriched.get("health_metrics") if isinstance(enriched.get("health_metrics"), dict) else {}
+        br = enriched.get("budget_reservoir") if isinstance(enriched.get("budget_reservoir"), dict) else {}
+        afterglow = enriched.get("afterglow") if isinstance(enriched.get("afterglow"), dict) else {}
+        if "metrics" not in enriched and hm:
+            total = int(hm.get("total_attempts") or 0)
+            sent = int(hm.get("sent_count") or 0)
+            enriched["sample_count"] = total
+            enriched["has_samples"] = bool(total > 0 or enriched.get("recent_events"))
+            enriched["metrics"] = {
+                "delivery_rate": hm.get("send_rate") if total > 0 else None,
+                "self_abandon_rate": hm.get("model_skip_rate") if total > 0 else None,
+                "judge_block_rate": hm.get("judge_drop_rate") if total > 0 else None,
+                "short_message_ratio": hm.get("short_fragment_ratio") if sent > 0 else None,
+                "schedule_anchor_repeat_rate": hm.get("schedule_anchor_repeat_rate"),
+                "afterglow_active_count": int(hm.get("afterglow_activations") or 0),
+                "voice_attach_rate": hm.get("voice_attach_rate") if sent > 0 else None,
+            }
+        else:
+            enriched.setdefault("sample_count", int(hm.get("total_attempts") or 0))
+            enriched.setdefault("has_samples", bool(enriched["sample_count"] > 0 or enriched.get("recent_events")))
+        periods = br.get("windows", br.get("periods"))
+        if "period_reservoirs" not in enriched and isinstance(periods, (list, tuple)):
+            period_labels = {"morning": "早间", "afternoon": "午后", "evening": "晚间"}
+            enriched["period_reservoirs"] = [
+                {
+                    "label": period_labels.get(str(p.get("name") or ""), str(p.get("label") or p.get("name") or "")),
+                    "remaining": p.get("remaining", 0),
+                    "capacity": p.get("effective_cap", p.get("capacity", p.get("allocated", 0))),
+                    "active": bool(p.get("active") or p.get("is_current")),
+                }
+                for p in periods
+                if isinstance(p, dict)
+            ]
+        elif "period_reservoirs" not in enriched:
+            enriched["period_reservoirs"] = []
+        if afterglow and "active_count" not in afterglow and hm:
+            enriched["afterglow"] = {
+                **afterglow,
+                "active_count": int(hm.get("afterglow_activations") or 0),
+            }
+        return enriched
+
+    async def proactive_vitality(self):
+        """Return unified read-only proactive vitality telemetry for the Companion Cottage dashboard."""
+        from companion_v2.proactive.vitality import (
+            PROACTIVE_VITALITY_SCHEMA,
+            RECENT_EVENTS_LIMIT,
+            build_proactive_vitality_snapshot,
+        )
+        from .web_api import outcome_response
+
+        try:
+            username = current_request_username(request)
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            req_plugin = getattr(request, "plugin_name", None)
+            if req_plugin is not None and req_plugin != PREFIX.lstrip("/"):
+                raise TaskError("page_request_invalid", "proactive vitality is only available to this plugin")
+            cleaned = self._validate_page_query_params(
+                request.query,
+                allowed_fields=("role_id", "target_id", "bot_id", "scope", "window_days", "limit"),
+                limits={"role_id": 160, "target_id": 160, "bot_id": 160, "scope": 16, "window_days": 8, "limit": 8},
+            )
+            raw_role = cleaned["role_id"]
+            raw_target = cleaned["target_id"]
+            raw_bot = cleaned["bot_id"]
+            raw_scope = (cleaned["scope"] or "private").lower()
+            if raw_scope not in ("private", "group"):
+                raise TaskError("page_request_invalid", "scope must be 'private' or 'group'")
+            raw_days = cleaned["window_days"] or "7"
+            try:
+                window_days = max(1, min(30, int(raw_days)))
+            except ValueError as exc:
+                raise TaskError("page_request_invalid", "window_days must be an integer") from exc
+            recent_limit = RECENT_EVENTS_LIMIT
+            if cleaned["limit"]:
+                try:
+                    parsed_limit = int(cleaned["limit"])
+                except ValueError as exc:
+                    raise TaskError("page_request_invalid", "limit must be an integer between 1 and 30") from exc
+                if not (1 <= parsed_limit <= 30):
+                    raise TaskError("page_request_invalid", "limit must be an integer between 1 and 30")
+                recent_limit = parsed_limit
+
+            controller = self.controller
+            if getattr(controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+
+            def _empty_unified(reason: str) -> dict:
+                return {
+                    "schema": PROACTIVE_VITALITY_SCHEMA,
+                    "connected": False,
+                    "reason": reason,
+                    "available": True,
+                    "has_samples": False,
+                    "window_days": window_days,
+                    "sample_count": 0,
+                    "budget_reservoir": None,
+                    "period_reservoirs": [],
+                    "cooldown": None,
+                    "afterglow": None,
+                    "health_metrics": None,
+                    "metrics": {
+                        "delivery_rate": None,
+                        "self_abandon_rate": None,
+                        "judge_block_rate": None,
+                        "short_message_ratio": None,
+                        "schedule_anchor_repeat_rate": None,
+                        "afterglow_active_count": 0,
+                        "voice_attach_rate": None,
+                    },
+                    "recent_events": [],
+                }
+
+            if raw_scope != "private":
+                return json_response(
+                    outcome_response(Outcome.success(_empty_unified("non_private_scope"))),
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            control_lock = getattr(controller, "_control_lock", None)
+
+            def _capture_host_state():
+                if getattr(controller, "_terminated", False):
+                    raise TaskError("staging_host_terminated", "plugin is stopped")
+                sess = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+                app_obj = getattr(sess, "application", None) if sess is not None else None
+                rt = getattr(controller, "runtime", None) or getattr(app_obj, "runtime", None)
+                now_fn = getattr(controller, "now", None)
+                obs_at = now_fn() if callable(now_fn) else datetime.now(timezone.utc)
+                multi_flag = bool(getattr(controller, "_multi_host", False))
+                settings_snap = getattr(controller, "settings", None)
+                if settings_snap is None and callable(getattr(controller, "resolved_settings", None)):
+                    try:
+                        settings_snap = controller.resolved_settings()
+                    except StorageOpenError:
+                        raise
+                    except Exception:
+                        settings_snap = None
+                auth_snap = getattr(controller, "authority", None)
+                sched = getattr(app_obj, "contact_schedule", None) if app_obj is not None else None
+                snap_bindings = {}
+                if sched is not None and callable(getattr(sched, "role_bindings", None)):
+                    try:
+                        snap_bindings = dict(sched.role_bindings().copy())
+                    except StorageOpenError:
+                        raise
+                    except Exception:
+                        snap_bindings = {}
+                return sess, rt, obs_at, snap_bindings, settings_snap, auth_snap, multi_flag
+
+            if control_lock is not None:
+                async with control_lock:
+                    (session, runtime, observed_at, bindings_snapshot,
+                     settings_snapshot, authority_snapshot, multi_host) = _capture_host_state()
+            else:
+                (session, runtime, observed_at, bindings_snapshot,
+                 settings_snapshot, authority_snapshot, multi_host) = _capture_host_state()
+
+            if session is None or runtime is None:
+                return json_response(
+                    outcome_response(Outcome.success(_empty_unified("staging_not_initialized"))),
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            def _collect_sync():
+                self._require_dashboard_management_sync(username)
+                application = getattr(session, "application", None)
+                proactive = getattr(application, "proactive", None)
+                has_custom_vitality_hook = any(
+                    callable(getattr(owner, attr, None))
+                    for owner in (application, proactive, controller)
+                    for attr in ("proactive_vitality_snapshot", "proactive_vitality")
+                )
+                has_native_vitality = proactive is not None
+                resolved = (
+                    self._resolve_dashboard_window(
+                        scope=raw_scope,
+                        role_id=raw_role,
+                        target_id=raw_target,
+                        bot_id=raw_bot,
+                    )
+                    if (has_custom_vitality_hook or not has_native_vitality)
+                    else {}
+                )
+                win_id = str(resolved.get("window_id") or "").strip()
+                ctx_obj = resolved.get("context")
+                missing_reason = "target_not_found" if (raw_role or raw_target or raw_bot) else "no_active_private_context"
+
+                # 1. Custom native provider hook if exposed on application/proactive/controller
+                if has_custom_vitality_hook and ctx_obj is not None:
+                    for owner in (application, proactive, controller):
+                        for attr in ("proactive_vitality_snapshot", "proactive_vitality"):
+                            fn = getattr(owner, attr, None)
+                            if callable(fn):
+                                try:
+                                    snap = fn(ctx_obj, window_days=window_days)
+                                except TypeError:
+                                    try:
+                                        snap = fn(ctx_obj)
+                                    except Exception:
+                                        snap = None
+                                except Exception:
+                                    snap = None
+                                if isinstance(snap, dict):
+                                    return self._enrich_vitality_snapshot_for_ui(
+                                        {**snap, "schema": snap.get("schema") or PROACTIVE_VITALITY_SCHEMA, "connected": True},
+                                        window_days=window_days,
+                                    )
+
+                # 2. Live proactive vitality projection (v6 reservoir + cooldown + afterglow + health)
+                if has_native_vitality:
+                    v_ctx, role_instruction = _resolve_vitality_context(
+                        controller,
+                        session,
+                        bindings_snapshot,
+                        role_id=raw_role,
+                        target_id=raw_target,
+                        settings=settings_snapshot,
+                        authority=authority_snapshot,
+                        multi_host=multi_host,
+                    )
+                    if v_ctx is None or (raw_bot and v_ctx.scope.bot_id != raw_bot):
+                        return _empty_unified(missing_reason)
+                    schedule = getattr(application, "contact_schedule", None)
+                    with runtime.read_snapshot():
+                        pref_outcome = proactive.preferences.read(v_ctx, observed_at=observed_at)
+                        if pref_outcome.failure is not None:
+                            return _empty_unified(pref_outcome.failure.code)
+                        snap = build_proactive_vitality_snapshot(
+                            runtime,
+                            v_ctx,
+                            pref_outcome.value,
+                            at=observed_at,
+                            budget=proactive.budget,
+                            rhythm=getattr(schedule, "rhythm", None),
+                            history=getattr(proactive, "history", None) or getattr(application, "background_history", None),
+                            schedule=schedule,
+                            role_instruction=role_instruction,
+                            recent_limit=recent_limit,
+                            lookback_hours=window_days * 24,
+                        )
+                    return self._enrich_vitality_snapshot_for_ui(snap, window_days=window_days)
+
+                # 3. Fail-closed metadata / SQLite fallback when proactive service is not mounted
+                if not win_id:
+                    return _empty_unified(missing_reason)
+                rt_for_query = resolved.get("runtime") or runtime
+                if rt_for_query is not None and hasattr(rt_for_query, "read_one"):
+                    candidate_key = f"proactive.vitality.window.v1:{win_id}"
+                    try:
+                        row = rt_for_query.read_one(
+                            "SELECT value FROM runtime_metadata WHERE key = ?",
+                            (candidate_key,),
+                        )
+                    except Exception:
+                        row = None
+                    if row is not None:
+                        try:
+                            loaded = json.loads(row["value"])
+                            if isinstance(loaded, dict):
+                                return self._enrich_vitality_snapshot_for_ui(
+                                    {**loaded, "schema": loaded.get("schema") or PROACTIVE_VITALITY_SCHEMA, "connected": True},
+                                    window_days=window_days,
+                                )
+                        except (TypeError, ValueError):
+                            pass
+                db_snapshot = self._aggregate_proactive_vitality_from_db(
+                    rt_for_query,
+                    window_id=win_id,
+                    window_days=window_days,
+                    now=observed_at,
+                )
+                if db_snapshot is not None:
+                    return self._enrich_vitality_snapshot_for_ui(
+                        {**db_snapshot, "schema": PROACTIVE_VITALITY_SCHEMA, "connected": True},
+                        window_days=window_days,
+                    )
+                return _empty_unified("proactive_service_unavailable")
+
+            snapshot = await run_sqlite_work_shielded(_collect_sync)
+            return json_response(
+                outcome_response(Outcome.success(snapshot)),
+                headers={"Cache-Control": "no-store"},
+            )
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "vitality_storage_unavailable",
+                "the proactive vitality store is not available",
+            ))
 
     async def search_catalog(self):
         """Return non-secret searchable metadata for global search and all-features overview."""
@@ -536,17 +1215,154 @@ class PageWebAPI:
             raise TaskError("staging_host_terminated", "plugin is stopped")
         return username.strip()
 
-    def _room_layout_path(self, username, scope):
+    def _parse_room_scope(self, scope):
         if type(scope) is not str or len(scope) > 2048:
             raise ValueError("invalid room scope")
         keys = json.loads(scope)
         if (type(keys) is not list or len(keys) != 4
                 or any(key is not None and (type(key) is not str or not key or len(key) > 512) for key in keys)):
             raise ValueError("invalid room scope")
+        return keys
+
+    def _room_layout_path(self, username, scope):
+        keys = self._parse_room_scope(scope)
         root = getattr(self.controller, "data_root", None)
         if root is None:
             raise TaskError("room_layout_unavailable", "the plugin data directory is unavailable")
         return Path(root) / "dashboard_room_layouts" / (digest([username, keys]) + ".json")
+
+    def _role_allows_legacy_room_sync_fallback(self, role_id: str, *, bot_id: str = "") -> bool:
+        """Allow legacy role-scoped ``extension.room-sync.v1:{role}`` read ONLY for single-user deployments."""
+        controller = self.controller
+        authority = getattr(controller, "authority", None)
+        if authority is None:
+            return True
+        settings = getattr(controller, "settings", None)
+        raw_targets = getattr(settings, "all_targets", None)
+        if raw_targets is None:
+            raw_targets = getattr(settings, "targets", ()) or ()
+        clean_bot = str(bot_id or "").strip()
+        participants: set[str] = set()
+        for target in raw_targets:
+            if getattr(target, "group_id", None):
+                continue
+            pid = str(getattr(target, "participant_id", "") or "").strip()
+            if not pid or pid == "*":
+                continue
+            t_bot = str(getattr(target, "bot_id", "") or "").strip()
+            if clean_bot and t_bot and t_bot != clean_bot:
+                continue
+            participants.add(pid)
+            if len(participants) > 1:
+                return False
+        return True
+
+    def _read_room_sync_state(self, scope_keys):
+        _, bot_id, target_id, role_id = scope_keys
+        resolved = self._resolve_dashboard_window(
+            scope="private",
+            role_id=role_id or "",
+            target_id=target_id or "",
+            bot_id=bot_id or "",
+        )
+        runtime = resolved.get("runtime")
+        window_id = resolved.get("window_id")
+        resolved_role = resolved.get("role_id") or (role_id or "")
+        if runtime is None or not hasattr(runtime, "read_one"):
+            return None
+        candidate_keys = []
+        if window_id:
+            candidate_keys.append(f"extension.room-sync.window.v1:{window_id}")
+        if resolved_role and self._role_allows_legacy_room_sync_fallback(
+            resolved_role,
+            bot_id=str(resolved.get("bot_id") or bot_id or ""),
+        ):
+            candidate_keys.append(f"extension.room-sync.v1:{resolved_role}")
+        for meta_key in candidate_keys:
+            try:
+                row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+            except Exception:
+                continue
+            if row is None:
+                continue
+            try:
+                loaded = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(loaded, dict):
+                return loaded
+        return None
+
+    def _write_room_sync_state(self, scope_keys, layout):
+        _, bot_id, target_id, role_id = scope_keys
+        resolved = self._resolve_dashboard_window(
+            scope="private",
+            role_id=role_id or "",
+            target_id=target_id or "",
+            bot_id=bot_id or "",
+        )
+        runtime = resolved.get("runtime")
+        window_id = resolved.get("window_id")
+        resolved_role = resolved.get("role_id") or (role_id or "")
+        if runtime is None or not window_id or not hasattr(runtime, "transaction"):
+            return None
+        meta_key = f"extension.room-sync.window.v1:{window_id}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with runtime.transaction() as conn:
+            row = conn.execute("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,)).fetchone()
+            current = {
+                "schema": "companion.room-sync.v1",
+                "role_id": resolved_role,
+                "revision": 0,
+                "updated_at": None,
+                "house_style": None,
+                "room_layout": {},
+                "furniture": {},
+                "metadata": {},
+            }
+            if row is not None:
+                try:
+                    loaded = json.loads(row["value"])
+                    if isinstance(loaded, dict):
+                        current.update(loaded)
+                except (TypeError, ValueError):
+                    pass
+            updated = dict(current)
+            updated["role_id"] = resolved_role or updated.get("role_id") or ""
+            updated["house_style"] = layout["houseStyle"]
+            raw_room_layout = updated.get("room_layout")
+            merged_layout = dict(raw_room_layout) if isinstance(raw_room_layout, dict) else {}
+            merged_layout["version"] = layout["version"]
+            merged_layout["house_style"] = layout["houseStyle"]
+            updated["room_layout"] = merged_layout
+            raw_furn = updated.get("furniture")
+            merged_furn = dict(raw_furn) if isinstance(raw_furn, dict) else {}
+            merged_furn["cottage_items"] = sorted(layout["items"].keys())[:64]
+            updated["furniture"] = merged_furn
+            try:
+                prev_rev = int(current.get("revision") or 0)
+            except (TypeError, ValueError):
+                prev_rev = 0
+            updated["revision"] = max(0, prev_rev) + 1
+            updated["updated_at"] = now_iso
+            updated["source_plugin"] = PREFIX.lstrip("/")
+            encoded = encode(updated)
+            if len(encoded.encode("utf-8")) > MAX_ROOM_LAYOUT_BYTES:
+                return None
+            conn.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (meta_key, encoded),
+            )
+        return {
+            "revision": updated["revision"],
+            "source_plugin": PREFIX.lstrip("/"),
+            "scope": "private",
+            "window_id": window_id,
+            "role_id": resolved_role,
+            "house_style": updated["house_style"],
+            "updated_at": now_iso,
+        }
 
     async def room_layout(self):
         from .web_api import outcome_response
@@ -555,22 +1371,59 @@ class PageWebAPI:
             username = self._display_preferences_identity(query_fields=("scope",))
             if len(request.query.getlist("scope")) != 1:
                 raise ValueError("room scope is required")
-            path = self._room_layout_path(username, request.query.get("scope"))
+            raw_scope = request.query.get("scope")
+            scope_keys = self._parse_room_scope(raw_scope)
+            path = self._room_layout_path(username, raw_scope)
 
             def read():
+                self._require_dashboard_management_sync(username)
+                layout = None
+                file_mtime = None
                 try:
+                    stat = path.stat()
+                    file_mtime = stat.st_mtime
                     with path.open("rb") as stream:
                         raw = stream.read(MAX_ROOM_LAYOUT_BYTES + 1)
                 except FileNotFoundError:
-                    return None
-                if len(raw) > MAX_ROOM_LAYOUT_BYTES:
-                    raise ValueError("stored room layout is too large")
-                layout = json.loads(raw.decode("utf-8"))
-                if not _valid_room_layout(layout):
-                    raise ValueError("invalid stored room layout")
+                    raw = None
+                if raw is not None:
+                    if len(raw) > MAX_ROOM_LAYOUT_BYTES:
+                        raise ValueError("stored room layout is too large")
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if not _valid_room_layout(parsed):
+                        raise ValueError("invalid stored room layout")
+                    layout = parsed
+                synced = self._read_room_sync_state(scope_keys)
+                if isinstance(synced, dict):
+                    try:
+                        synced_style = synced.get("house_style")
+                        synced_rev = int(synced.get("revision") or 0)
+                        synced_src = str(synced.get("source_plugin") or "")
+                        if (
+                            synced_rev > 0
+                            and isinstance(synced_style, str)
+                            and synced_style in ROOM_STYLE_IDS
+                            and synced_src != PREFIX.lstrip("/")
+                        ):
+                            synced_ts = None
+                            raw_updated = synced.get("updated_at")
+                            if isinstance(raw_updated, str) and raw_updated:
+                                try:
+                                    parsed_dt = datetime.fromisoformat(raw_updated.replace("Z", "+00:00"))
+                                    if parsed_dt.tzinfo is None:
+                                        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                                    synced_ts = parsed_dt.timestamp()
+                                except ValueError:
+                                    synced_ts = None
+                            if layout is None:
+                                layout = {"version": 1, "houseStyle": synced_style, "items": {}}
+                            elif synced_ts is not None and (file_mtime is None or synced_ts > file_mtime):
+                                layout = {**layout, "houseStyle": synced_style}
+                    except (TypeError, ValueError):
+                        pass
                 return layout
 
-            layout = await asyncio.to_thread(read)
+            layout = await run_sqlite_work_shielded(read)
             return json_response(outcome_response(Outcome.success({"layout": layout})),
                                  headers={"Cache-Control": "no-store"})
         except TaskError as error:
@@ -579,6 +1432,7 @@ class PageWebAPI:
             return outcome_response(Outcome.failed("room_layout_unavailable", "the room layout could not be read"))
 
     async def save_room_layout(self):
+        from .extension_bus import extension_bus_for
         from .web_api import outcome_response
 
         try:
@@ -589,10 +1443,34 @@ class PageWebAPI:
             value = json.loads(raw.decode("utf-8"))
             if type(value) is not dict or set(value) != {"scope", "layout"} or not _valid_room_layout(value["layout"]):
                 raise ValueError("invalid room layout")
+            scope_keys = self._parse_room_scope(value["scope"])
             path = self._room_layout_path(username, value["scope"])
             layout = value["layout"]
             payload = json.dumps(layout, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            await asyncio.to_thread(self._write_room_layout, path, payload)
+
+            def _save_and_sync():
+                self._require_dashboard_management_sync(username)
+                self._write_room_layout(path, payload)
+                try:
+                    return self._write_room_sync_state(scope_keys, layout)
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] room-sync metadata bridge skipped after local layout save error_type=%s",
+                        type(exc).__name__,
+                    )
+                    return None
+
+            sync_event = await run_sqlite_work_shielded(_save_and_sync)
+            if sync_event is not None:
+                bus = (
+                    extension_bus_for(getattr(self.controller, "context", None))
+                    or extension_bus_for(self.controller)
+                )
+                if bus is not None and hasattr(bus, "emit_event_nowait"):
+                    try:
+                        bus.emit_event_nowait("room.state_synced", sync_event)
+                    except Exception:
+                        pass
             return outcome_response(Outcome.success({"saved": True}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -603,6 +1481,7 @@ class PageWebAPI:
 
     @staticmethod
     def _write_room_layout(path, payload):
+        import time as _time
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name("." + path.name + "." + uuid4().hex + ".tmp")
         try:
@@ -610,7 +1489,14 @@ class PageWebAPI:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            for attempt in range(6):
+                try:
+                    os.replace(temporary, path)
+                    return
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    _time.sleep(0.02 * (attempt + 1))
         finally:
             try:
                 temporary.unlink(missing_ok=True)
@@ -707,19 +1593,28 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             raw = await request.body()
-            if len(raw) > 96 * 1024 * 1024:
+            if len(raw) > MAX_ANIMATION_DOCUMENT_BYTES:
                 raise ValueError("animation document too large")
-            body = json.loads(raw.decode("utf-8"))
+            body = await asyncio.to_thread(_decode_json_bytes, raw)
             if type(body) is not dict or type(body.get("value")) is not dict:
                 raise ValueError("invalid animation document")
             path = self._animation_path(username, body.get("scope"), body.get("key"))
             version = uuid4().hex
+
+            def _encode_document(doc_value):
+                return json.dumps(
+                    {"version": version, "value": doc_value},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
 
             def save():
                 current = self._animation_document(path)
                 if current["version"] != body.get("version"):
                     return False
                 value = body["value"]
+                kept_legacy = False
                 if body.get("key") == "resident" and body.get("view") == "ysm":
                     value = self._ysm_resident(value)
                     if value is None:
@@ -728,9 +1623,12 @@ class PageWebAPI:
                     legacy = previous.get("paper") if previous.get("ysm") else previous
                     if legacy:
                         value["paper"] = legacy
-                payload = json.dumps({"version": version, "value": value}, ensure_ascii=False,
-                                     allow_nan=False, separators=(",", ":")).encode("utf-8")
-                if len(payload) > 96 * 1024 * 1024:
+                        kept_legacy = True
+                payload = _encode_document(value)
+                if len(payload) > MAX_ANIMATION_DOCUMENT_BYTES and kept_legacy:
+                    value.pop("paper", None)
+                    payload = _encode_document(value)
+                if len(payload) > MAX_ANIMATION_DOCUMENT_BYTES:
                     raise ValueError("combined resident document too large")
                 self._write_room_layout(path, payload)
                 return True
@@ -744,10 +1642,45 @@ class PageWebAPI:
         except (OSError, ValueError, OverflowError, RecursionError):
             return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查模型大小和数据目录"))
 
+    def _evict_animation_export(self, key):
+        content = self._animation_exports.pop(key, None)
+        meta = self._animation_export_meta.pop(key, None)
+        if meta is not None and meta[1] is not None:
+            meta[1].cancel()
+        return content
+
+    def _prune_animation_exports(self, now=None):
+        current = time.monotonic() if now is None else now
+        expired = [key for key, (expires_at, _handle) in list(self._animation_export_meta.items())
+                   if expires_at <= current or key not in self._animation_exports]
+        for key in expired:
+            self._evict_animation_export(key)
+
     def _stage_animation_bytes(self, username, content):
+        if not isinstance(content, (bytes, bytearray)):
+            raise ValueError("invalid export bytes")
+        content = bytes(content)
+        if len(content) > self._max_animation_export_bytes:
+            raise ValueError("export is too large")
+        now = time.monotonic()
+        self._prune_animation_exports(now)
+        total_bytes = sum(len(item) for item in self._animation_exports.values())
+        while self._animation_exports and (
+            len(self._animation_exports) >= self._max_animation_export_items
+            or total_bytes + len(content) > self._max_animation_export_bytes
+        ):
+            oldest_key = next(iter(self._animation_exports))
+            removed = self._evict_animation_export(oldest_key)
+            if removed is not None:
+                total_bytes -= len(removed)
         ticket = uuid4().hex
-        self._animation_exports[(username, ticket)] = content
-        asyncio.get_running_loop().call_later(120, self._animation_exports.pop, (username, ticket), None)
+        key = (username, ticket)
+        self._animation_exports[key] = content
+        self._animation_exports.move_to_end(key)
+        handle = asyncio.get_running_loop().call_later(
+            self._animation_export_ttl, self._evict_animation_export, key
+        )
+        self._animation_export_meta[key] = (now + self._animation_export_ttl, handle)
         return {"ticket": ticket}
 
     async def build_room_ysm(self):
@@ -757,9 +1690,9 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             raw = await request.body()
-            if len(raw) > 44 * 1024 * 1024:
+            if len(raw) > MAX_YSM_BUILD_BODY_BYTES:
                 raise ValueError("request too large")
-            payload = json.loads(raw.decode("utf-8"))
+            payload = await asyncio.to_thread(_decode_json_bytes, raw)
             if type(payload) is not dict:
                 raise ValueError("invalid request")
             self._room_layout_path(username, payload.pop("scope", None))
@@ -768,7 +1701,7 @@ class PageWebAPI:
                 raise ValueError("image too large")
             async with self._ysm_builder:
                 from .room_ysm import SheetError, agent_handoff, build_resident
-                from .room_ysm_import import PackError, PublishedPackError, import_resident
+                from .room_ysm_import import PackError, PublishedPackError, import_resident, sanitize_pack_error_text
                 try:
                     if action == "import" and set(payload) == {"zip"}:
                         module = await asyncio.to_thread(import_resident, payload["zip"])
@@ -784,7 +1717,8 @@ class PageWebAPI:
                     code = "room_ysm_sheet_invalid" if isinstance(error, SheetError) else "room_ysm_pack_invalid"
                     if isinstance(error, PublishedPackError):
                         code = "room_ysm_published"
-                    return outcome_response(Outcome.failed(code, str(error), details={"hint": str(error)}))
+                    safe_hint = sanitize_pack_error_text(str(error))
+                    return outcome_response(Outcome.failed(code, safe_hint, details={"hint": safe_hint}))
             return json_response(outcome_response(Outcome.success(result)), headers={"Cache-Control": "no-store"})
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -801,9 +1735,9 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             body = await request.body()
-            if len(body) > 96 * 1024 * 1024:
+            if len(body) > MAX_ANIMATION_DOCUMENT_BYTES:
                 raise ValueError("export is too large")
-            payload = json.loads(body.decode("utf-8"))
+            payload = await asyncio.to_thread(_decode_json_bytes, body)
             if type(payload) is not dict or type(payload.get("data")) is not str:
                 raise ValueError("invalid export")
             content = await asyncio.to_thread(base64.b64decode, payload["data"], validate=True)
@@ -819,7 +1753,8 @@ class PageWebAPI:
 
         try:
             username = self._display_preferences_identity(query_fields=("ticket",))
-            content = self._animation_exports.pop((username, request.query.get("ticket")), None)
+            self._prune_animation_exports()
+            content = self._evict_animation_export((username, request.query.get("ticket")))
             if content is None:
                 raise TaskError("room_animation_export_expired", "下载已过期，请重新导出")
             return stream_response(iter([content]), content_type="application/octet-stream",

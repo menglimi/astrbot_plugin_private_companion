@@ -34,7 +34,7 @@ from .prompts import (contact_schema, CONTACT_SELF_CHECK_INSTRUCTION, CROSS_TIME
                       split_proactive_role_instruction)
 
 
-HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
+HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate", "arc_continuation",
                               "confirmed_background_message", "last_confirmed_reply",
                               "confirmed_reply_context"})
 

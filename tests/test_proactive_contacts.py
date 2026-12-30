@@ -83,7 +83,7 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_relationship_candidate_is_the_only_saved_and_prompted_origin(self):
         app = await self.enabled()
-        self.settings(app, {"chat.enabled": True, "care.enabled": True}).unwrap()
+        self.settings(app, {"automatic_enabled": True, "chat.enabled": True, "care.enabled": True}).unwrap()
         opportunity = self.opportunity("mixed-chat-relationship-candidates")
         role_instruction = "這是原角色人格，保持自然。"
         intents = (
@@ -132,7 +132,9 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = segmented
 
         task = (await self.contact(app)).unwrap().task
-        await self.until(lambda: len(self.sent) == 2)
+        await self.until(
+            lambda: [row["state"] for row in app.proactive._delivery_rows(task.task_id)] == ["delivered", "delivered"]
+        )
 
         self.assertIn(marker, self.called[0].original.user_instruction)
         self.assertEqual([message.text for message in self.sent], ["第一句。", "第二句。"])
@@ -983,3 +985,63 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(json.loads(row["record_json"])["segmentation_settings"].get("role_sleepy", False))
         intent = next(item for item in self.called[-1].original.context.materials if item.purpose == "contact_intent")
         self.assertEqual(json.loads(intent.payload)["role_state"]["sleep"], "睡得很好，不困了")
+
+    async def test_near_expiry_admitted_opportunity_gets_minimum_execution_deadline_floor(self):
+        from datetime import datetime
+        from companion_v2.proactive.service import (
+            CONTACT_BUDGET_SECONDS,
+            PLAN_BUDGET_SECONDS,
+            _admitted_contact_deadline,
+        )
+
+        # Pure helper invariants: near-expiry gets floored, generous windows & 7-day cap preserved.
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(seconds=52), at=NOW, two_stage=False),
+            NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(seconds=52), at=NOW, two_stage=True),
+            NOW + timedelta(seconds=PLAN_BUDGET_SECONDS + CONTACT_BUDGET_SECONDS),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(minutes=10), at=NOW, two_stage=False),
+            NOW + timedelta(minutes=10),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(days=10), at=NOW, two_stage=False),
+            NOW + timedelta(days=7),
+        )
+
+        # End-to-end contact admitted with only 52s left on the opportunity window,
+        # whose model generation takes 60s (past opportunity.expires_at but well
+        # within the CONTACT_BUDGET_SECONDS execution floor): succeeds & delivers.
+        app = await self.enabled()
+        near_expiry_opp = replace(
+            self.opportunity("near-expiry-floor"),
+            opened_at=NOW - timedelta(minutes=4, seconds=8),
+            expires_at=NOW + timedelta(seconds=52),
+        )
+
+        async def slow_compose(_envelope):
+            self.clock.advance(timedelta(seconds=60))
+            return answered('{"decision":"send","text":"刚好忙完手头的事，来问一句。"}')
+
+        self.model_behavior = slow_compose
+        task = (await self.contact(app, near_expiry_opp)).unwrap().task
+        self.model_behavior = None
+        self.assertEqual(task.spec.deadline_at, NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS))
+        row = app.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE task_id = ?", (task.task_id,))
+        self.assertEqual(
+            datetime.fromisoformat(json.loads(row["record_json"])["expires_at"]),
+            NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS),
+        )
+        await self.delivery_state(app, task.task_id, "delivered")
+
+        # Already-expired opportunity is still rejected at admission.
+        now_after = self.clock.now()
+        expired_opp = replace(
+            self.opportunity("already-expired"),
+            opened_at=now_after - timedelta(minutes=5),
+            expires_at=now_after,
+        )
+        self.assertEqual((await self.contact(app, expired_opp)).failure.code, "opportunity_not_current")

@@ -39,6 +39,7 @@ from companion_v2.role_work.journal.models import JournalKind, JournalState
 from companion_v2.role_work.journal.triggers import JournalTriggerReceipt
 
 from .body_clock import (
+    ACTIVE_CHAT_SLEEP_QUIET_MINUTES,
     TZ_RECONCILED_CHECKPOINT_PREFIX,
     classify_calendar_alarm as _classify_calendar_alarm,
 )
@@ -775,8 +776,21 @@ class RoleLifeRuntime:
             if alarm_at is not None and alarm_at < natural_due:
                 due_at = alarm_at
                 target = max(1, min(1440, round((due_at - now).total_seconds() / 60)))
-        receipt = sleep_receipt(kind=sleep_kind, base_need_minutes=base_need, target_minutes=target,
-            workload_score=profile["workload_score"], sleep_debt_minutes=profile["sleep_debt_minutes"])
+        homeostasis_enabled = (
+            bool(effective_settings.get("homeostasis_enabled", True))
+            if isinstance(effective_settings, dict)
+            else True
+        )
+        hom = clock.homeostasis(self.context, now=now) if homeostasis_enabled else None
+        receipt = sleep_receipt(
+            kind=sleep_kind,
+            base_need_minutes=base_need,
+            target_minutes=target,
+            workload_score=profile["workload_score"],
+            sleep_debt_minutes=profile["sleep_debt_minutes"],
+            activity_engagement=hom.activity_engagement if hom is not None else None,
+            allostatic_strain=hom.allostatic_strain if hom is not None else None,
+        )
         work = RoleWorkSpec("sleep", self.context.key, request_id, due_at=due_at)
         checkpoint = "已按日程设置起床闹钟" if alarm_at is not None and due_at == alarm_at else ""
         resolved_label = default_sleep_title(sleep_kind) if label is None or not str(label).strip() else str(label)
@@ -937,24 +951,7 @@ class RoleLifeRuntime:
         return adjusted
 
     def _start_due_nap(self, now):
-        if not self.settings["sleep_enabled"]:
-            return False
-        zone = ZoneInfo(self.settings["sleep_timezone"])
-        local_now = now.astimezone(zone)
-        local_minutes = local_now.hour * 60 + local_now.minute
-        if not in_nap_window(local_minutes):
-            return False
-        clock = self.app.role_state.body_clock
-        if not nap_ready(clock.profile(self.context, now=now), local_minutes=local_minutes):
-            return False
-        today = local_now.date()
-        if any(item.sleep and item.sleep.kind == "nap" and item.started_at.astimezone(zone).date() == today
-               for item in clock.episodes(self.context)):
-            return False
-        if clock.chat_active_for_nap(self.context, now=now):
-            return False
-        self.start_sleep("daily-nap-" + today.isoformat(), 25, label=default_sleep_title("nap"), sleep_kind="nap")
-        return True
+        return self._start_due_nap_sleep(now, private_only=False)
 
     def _start_due_night_sleep(self, now):
         schedule_day, due = self._next_sleep_day, self._next_sleep
@@ -991,10 +988,15 @@ class RoleLifeRuntime:
             self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
             return False
         delta_after_due = max(0.0, (now - due).total_seconds() / 60.0)
+        clock = self.app.role_state.body_clock
         if now < closes_at and not night_sleep_ready(
-            self.app.role_state.body_clock.profile(self.context, now=now),
+            clock.profile(self.context, now=now),
             base_need_minutes=settings["sleep_minutes"],
             delta_after_due_minutes=delta_after_due,
+        ):
+            return False
+        if clock.private_chat_recently_active(
+            self.context, now=now, quiet_minutes=ACTIVE_CHAT_SLEEP_QUIET_MINUTES
         ):
             return False
         effective_request_id = request_id
@@ -1011,6 +1013,45 @@ class RoleLifeRuntime:
             self.owner, timezone_id, bedtime, variation, after_day=schedule_day,
         )
         self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
+        return True
+
+    def _start_due_nap_sleep(self, now, *, private_only: bool = True):
+        settings = self.settings
+        if not settings or not settings.get("sleep_enabled"):
+            return False
+        if not self.app.life_runtime.owns_sleep_schedule(self):
+            return False
+        sleep_tz = ZoneInfo(settings["sleep_timezone"])
+        local_now = now.astimezone(sleep_tz)
+        local_minutes = local_now.hour * 60 + local_now.minute
+        if not in_nap_window(local_minutes):
+            return False
+        clock = self.app.role_state.body_clock
+        if clock.chat_active_for_nap(self.context, now=now, private_only=private_only) or clock.private_chat_recently_active(
+            self.context, now=now, quiet_minutes=ACTIVE_CHAT_SLEEP_QUIET_MINUTES
+        ):
+            return False
+        profile = clock.profile(self.context, now=now)
+        homeostasis_enabled = bool(settings.get("homeostasis_enabled", True))
+        bimodal_enabled = homeostasis_enabled and bool(settings.get("homeostasis_bimodal_nap_enabled", True))
+        hom = clock.homeostasis(self.context, now=now) if homeostasis_enabled else None
+        if not nap_ready(
+            profile,
+            local_minutes=local_minutes,
+            allostatic_strain=hom.allostatic_strain if hom is not None else None,
+            bimodal_enabled=bimodal_enabled,
+            use_homeostasis=homeostasis_enabled,
+        ):
+            return False
+        today = local_now.date().isoformat()
+        if any(
+            item.sleep
+            and item.sleep.kind == "nap"
+            and item.started_at.astimezone(sleep_tz).date().isoformat() == today
+            for item in clock.episodes(self.context)
+        ):
+            return False
+        self.start_sleep("daily-nap-" + today, 25, label=default_sleep_title("nap"), sleep_kind="nap")
         return True
 
     def wake(self, identifier, *, expected_revision, operation_id):
@@ -1386,7 +1427,7 @@ class RoleLifeRuntime:
             busy = self._workers or bool(active_records) or pending_sleep
             if not busy and self._start_due_night_sleep(now):
                 return
-            if not busy and self._start_due_nap(now):
+            if not busy and self._start_due_nap_sleep(now):
                 return
             if not busy and not self.in_bedtime_quiet_window(now):
                 self.advance_calendar_work(None, now)

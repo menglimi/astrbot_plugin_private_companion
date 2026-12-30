@@ -1,6 +1,5 @@
 """The single cottage page manages internal services with Dashboard authority."""
 
-import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -223,6 +222,48 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config, saved)
         with self.assertRaises(WebAPIError):
             await api.extension_save_mappings(rows)
+
+    async def test_mihome_save_mappings_strips_whitespace_around_aliases_and_permissions(self):
+        from astrbot_host.native_extensions.reality.mihome_web_api import WebAPIError
+
+        service = await self.enable("reality")
+        api = service.mihome_web_api
+        api._device_snapshot = [{"did": did, "name": name, "model": "ouxim.switch.sw1a02"}
+                                for did, name in [("100", "客厅灯"), ("200", "书房灯")]]
+        config = service.mihome_config
+        config["device_map"] = json.dumps({"客厅灯": "100"})
+        config["control_tool"] = {"enable": True, "admin_only": True, "allowed_devices": []}
+        initial = (await self.call())["data"]["extensions"]["reality"]["management"]["mihome"]
+        rows = [
+            {"alias": " 客厅灯 ", "did": "100", "allowed": True},
+            {"alias": "   ", "did": "200", "allowed": False},
+        ]
+        saved = await self.call(PREFIX + "/action", body={
+            "extension_id": "reality",
+            "action": "mihome_save_mappings",
+            "payload": {"mappings": rows, "mapping_revision": initial["mapping_revision"]},
+        })
+        self.assertEqual(saved["status"], "ok", saved)
+        persisted = json.loads(service.config.path.read_text(encoding="utf-8"))["mihome"]
+        self.assertEqual(json.loads(persisted["device_map"]), {"客厅灯": "100"})
+        self.assertEqual(persisted["control_tool"]["allowed_devices"], ["客厅灯"])
+
+        next_revision = saved["data"]["management"]["mihome"]["mapping_revision"]
+        revoked = await self.call(PREFIX + "/action", body={
+            "extension_id": "reality",
+            "action": "mihome_save_mappings",
+            "payload": {"mappings": [{"alias": "客厅灯\t", "did": "100", "allowed": False}],
+                        "mapping_revision": next_revision},
+        })
+        self.assertEqual(revoked["status"], "ok", revoked)
+        persisted = json.loads(service.config.path.read_text(encoding="utf-8"))["mihome"]
+        self.assertEqual(persisted["control_tool"]["allowed_devices"], [])
+
+        with self.assertRaises(WebAPIError):
+            await api.extension_save_mappings(
+                [{"alias": "   ", "did": "200", "allowed": True}],
+                revision=revoked["data"]["management"]["mihome"]["mapping_revision"],
+            )
 
     async def test_mihome_device_status_and_power_actions_reach_the_page_provider(self):
         service = await self.enable("reality")

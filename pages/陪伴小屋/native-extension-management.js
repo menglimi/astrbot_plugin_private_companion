@@ -394,10 +394,14 @@ window.CompanionNativeExtensionManagement = (() => {
             continue;
           }
           const observedAt = power.observed_at * 1000;
-          if (previous?.observedAt > observedAt) continue;
+          const rttStaleFallback = power.stale === true && previous?.observedSource === "client"
+            && power.on === previous.properties?.on
+            && previous.observedAt - observedAt <= 5000;
+          if (previous?.observedAt > observedAt && !rttStaleFallback) continue;
           const stale = power.stale || (previous?.observedAt === observedAt && previous.stale);
           this.mihomeStatus[alias] = {
-            properties:{...previous?.properties, on:power.on}, observedAt, stale,
+            properties:{...previous?.properties, on:power.on}, observedAt, observedSource:"server", stale,
+            ...(typeof power.writable === "boolean" ? {writable:power.writable} : {}),
             powerUnavailable:stale && previous?.powerUnavailable,
           };
         }
@@ -476,8 +480,9 @@ window.CompanionNativeExtensionManagement = (() => {
       const authorized = allowed.has(primary);
       const locked = (supportsPower || adjustable) && aliases.length > 0 && !authorized;
       const {tone, on, html} = this.mihomeReadout(primary, offline, locked, supportsPower, adjustable);
+      const powerSig = this.mihomePowerSignature(primary, on, readonly, offline);
       const switchMarkup = supportsPower && controlEnabled && !locked && primary
-        ? `<div data-native-mihome-switch>${this.mihomePowerControl(primary, on, readonly, offline)}</div>` : "";
+        ? `<div data-native-mihome-switch data-power-sig="${powerSig}">${this.mihomePowerControl(primary, on, readonly, offline)}</div>` : "";
       const allowMarkup = locked
         ? `<button class="mihome-allow" type="button" data-native-mihome-allow="${escape(primary)}"><i data-lucide="unlock"></i>允许此设备</button>`
         : "";
@@ -505,6 +510,13 @@ window.CompanionNativeExtensionManagement = (() => {
         <div class="mihome-feedback${feedback?.failed ? " is-error" : ""}" role="status"${feedback ? "" : " hidden"}>${escape(feedback?.message)}</div>
         ${sheet}
       </article>`;
+    }
+    mihomePowerSignature(alias, on, readonly, offline) {
+      if (this.mihomeStatus[alias]?.writable === false) return "none";
+      const known = typeof on === "boolean";
+      if (!known && !offline && (!readonly || this.mihomeStatus[alias]?.powerUnavailable)) return "segment";
+      if (known) return `switch:${on}:${offline ? "1" : "0"}`;
+      return `toggle:${offline ? "1" : "0"}`;
     }
     mihomePowerControl(alias, on, readonly, offline) {
       if (this.mihomeStatus[alias]?.writable === false) return "";
@@ -1075,19 +1087,48 @@ window.CompanionNativeExtensionManagement = (() => {
         if (this.current()) this.mihomeRefreshNotice(this.mihomeRefreshInfo || "每 30 秒更新开关状态");
         this.scheduleMihomeRefresh(MIHOME_REFRESH_MS);
       }
-      // 只更新读数和开关，保留展开的调节面板和正在编辑的数值。
+      // 只在读数或开关状态真正变化时原地更新，保留展开面板、编辑数值与按钮焦点。
       for (const card of this.root.querySelectorAll("[data-native-mihome-row]")) {
         if (card.dataset.power === "false" || ["offline", "locked"].includes(card.dataset.tone)) continue;
         const alias = card.dataset.nativeMihomeAlias;
         const {tone, on, html} = this.mihomeReadout(alias, false, false);
-        card.dataset.tone = tone;
-        card.querySelector(".mihome-readout").innerHTML = html;
+        if (card.dataset.tone !== tone) card.dataset.tone = tone;
+        const readout = card.querySelector(".mihome-readout");
+        if (readout && readout.innerHTML !== html) readout.innerHTML = html;
         const control = card.querySelector("[data-native-mihome-switch]");
-        if (control && !control.querySelector(`[role="switch"][aria-checked="${on}"]`)) {
+        if (!control) continue;
+        const nextSig = this.mihomePowerSignature(alias, on, true, false);
+        if (control.dataset?.powerSig === nextSig) continue;
+        const switchButton = nextSig.startsWith("switch:")
+          ? control.querySelector?.('[role="switch"][data-native-mihome-power-toggle]')
+          : null;
+        if (switchButton) {
+          switchButton.setAttribute("aria-checked", String(on));
+          const textNode = switchButton.querySelector?.(".mihome-switch-text");
+          if (textNode) textNode.textContent = on ? "开" : "关";
+        } else {
+          const hadFocus = typeof document !== "undefined" && document.activeElement && control.contains?.(document.activeElement);
           control.innerHTML = this.mihomePowerControl(alias, on, true, false);
+          if (hadFocus) control.querySelector?.("button:not([disabled])")?.focus?.();
         }
+        if (control.dataset) control.dataset.powerSig = nextSig;
       }
       this.filterMihome();
+    }
+    mihomeConfirmedObservedAt(record, alias, expectedOn, previous) {
+      const devices = Array.isArray(record?.management?.mihome?.devices) ? record.management.mihome.devices : [];
+      const device = devices.find(item => !item?.missing_from_cloud && Array.isArray(item?.aliases) && item.aliases.includes(alias));
+      const power = device?.power_state;
+      if (power && power.on === expectedOn && !power.stale && Number.isFinite(power.observed_at)) {
+        const serverObservedAt = power.observed_at * 1000;
+        const minObservedAt = previous?.observedSource === "server" ? (previous.observedAt || 0) : 0;
+        const notStale = Date.now() - serverObservedAt <= 3 * MIHOME_REFRESH_MS;
+        if (serverObservedAt >= minObservedAt && notStale) {
+          return {observedAt:serverObservedAt, observedSource:"server"};
+        }
+      }
+      const fallback = Math.max(Date.now(), previous?.observedAt ? previous.observedAt + 1 : 0);
+      return {observedAt:fallback, observedSource:"client"};
     }
     async run(action, payload) {
       if (this.busy || this.blocked || !this.current()) return;
@@ -1174,18 +1215,26 @@ window.CompanionNativeExtensionManagement = (() => {
           if (["true", "1", "false", "0"].includes(power)) values.on = power === "true" || power === "1";
           const powerUnavailable = typeof values.on !== "boolean";
           if (powerUnavailable) delete values.on;
-          if (powerUnavailable && this.mihomeStatus[alias]) {
-            const previous = this.mihomeStatus[alias];
+          const previous = this.mihomeStatus[alias];
+          const writableMeta = typeof previous?.writable === "boolean" ? {writable:previous.writable} : {};
+          if (powerUnavailable && previous) {
             this.mihomeStatus[alias] = {...previous, properties:{...previous.properties, ...values}, stale:true, powerUnavailable};
-          } else this.mihomeStatus[alias] = {properties:values, powerUnavailable};
+          } else if (powerUnavailable) {
+            this.mihomeStatus[alias] = {properties:values, powerUnavailable};
+          } else {
+            const stamp = this.mihomeConfirmedObservedAt(record, alias, values.on, previous);
+            this.mihomeStatus[alias] = {...writableMeta, properties:values, ...stamp, stale:false, powerUnavailable:false};
+          }
           if (!result.available) this.mihomeFeedback = {alias, failed:true, message:"暂未读到设备状态，请核对连接后重试。"};
         }
         if (action === "mihome_control_power") {
           const {alias, is_on} = payload;
           const confirmed = record.result?.confirmed === true;
           const previous = this.mihomeStatus[alias];
+          const writableMeta = typeof previous?.writable === "boolean" ? {writable:previous.writable} : {};
+          const stamp = confirmed ? this.mihomeConfirmedObservedAt(record, alias, is_on, previous) : null;
           this.mihomeStatus[alias] = confirmed
-            ? {properties:{...previous?.properties, on:is_on}}
+            ? {...writableMeta, properties:{...previous?.properties, on:is_on}, ...stamp, stale:false}
             : {...previous, stale:true, powerUnavailable:true};
           this.mihomeFeedback = {alias, failed:!confirmed, message:confirmed
             ? (is_on ? "已确认开启。" : "已确认关闭。")
