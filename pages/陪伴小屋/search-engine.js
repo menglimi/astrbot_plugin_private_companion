@@ -2133,8 +2133,8 @@
         sectionTitle: "Laya 决策模型",
         field: "laya_connection_mode",
         label: "Laya 接入方式、服务端点与调用超时",
-        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI / Google Gemini Decision (gemini-decision-1) 并配置超时与代理。",
-        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "JEV", "决策模型", "Workers AI", "Google Gemini Decision", "gemini-decision-1", "gemini_decision", "/v1beta/decisions"],
+        help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI / Google Gemini Decision 并配置超时（远程保底 5.0 秒、Gemini Decision 远程保底 6.5 秒）与代理。",
+        aliases: ["Laya 地址", "Laya 超时", "timeout_seconds", "laya.timeout_seconds", "Laya 接入方式", "TypeSafe Jev", "JEV", "决策模型", "Workers AI", "Google Gemini Decision", "gemini-decision-1", "gemini-decision-2", "gemini_decision", "/v1beta/decisions"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"], [data-laya-field="timeout_seconds"]' },
       },
       {
