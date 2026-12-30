@@ -1400,7 +1400,8 @@ class MobileGatewayAuthV2Mixin:
             except (TypeError, ValueError):
                 return self._mobile_json_error_v2('二维码有效期参数无效', 400, code='invalid_ttl')
         try:
-            issued = self._mobile_issue_qr_code(
+            issued = await asyncio.to_thread(
+                self._mobile_issue_qr_code,
                 base_url=_clean_text(payload.get('base_url') or payload.get('url'), 300),
                 ttl_seconds=ttl,
                 user_id=_clean_text(payload.get('user_id'), 120),
@@ -1864,12 +1865,38 @@ class MobileGatewayAuthV2Mixin:
 
         return signals
 
-    async def _mobile_build_presence(self, user_id: str) -> dict[str, Any]:
+    async def _mobile_build_presence(
+        self,
+        user_id: str,
+        *,
+        auth: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         now = time.time()
-        ext_signals = await self._presence_collect_external_signals(user_id, now)
-        return await asyncio.to_thread(self._presence_snapshot, user_id, now, ext_signals)
+        avatar_resolver = getattr(self, '_mobile_resolve_avatar', None)
+        if callable(avatar_resolver):
+            ext_signals, avatar = await asyncio.gather(
+                self._presence_collect_external_signals(user_id, now),
+                avatar_resolver(user_id, auth=auth),
+            )
+        else:
+            ext_signals = await self._presence_collect_external_signals(user_id, now)
+            avatar = None
+        return await asyncio.to_thread(
+            self._presence_snapshot,
+            user_id,
+            now,
+            ext_signals,
+            avatar=avatar,
+        )
 
-    def _presence_snapshot(self, user_id: str, now: float, ext_signals: dict[str, Any]) -> dict[str, Any]:
+    def _presence_snapshot(
+        self,
+        user_id: str,
+        now: float,
+        ext_signals: dict[str, Any],
+        *,
+        avatar: Any = None,
+    ) -> dict[str, Any]:
         persona = self._mobile_persona_read(user_id)
         role_name = _clean_text(persona.get('bot_name'), 24) if isinstance(persona, dict) else ''
         mood = 'calm_warm'
@@ -2228,11 +2255,13 @@ class MobileGatewayAuthV2Mixin:
                             pass
 
         together_ext = self.native_extension('together') if callable(getattr(self, 'native_extension', None)) else None
-        avatar_url = '/avatar' if together_ext is not None else ''
+        avatar_url = avatar.avatar_url if avatar is not None else ''
+        avatar_version = avatar.version if avatar is not None else ''
 
         return {
             'role_name': role_name,
             'avatar_url': avatar_url,
+            'avatar_version': avatar_version,
             'mood': mood,
             'mood_label': mood_label,
             'mood_emoji': mood_emoji,
@@ -2264,22 +2293,54 @@ class MobileGatewayAuthV2Mixin:
             'source': source,
         }
 
+    @staticmethod
+    def _same_mobile_session(original: dict[str, Any] | None, current: dict[str, Any] | None) -> bool:
+        if not isinstance(original, dict) or not isinstance(current, dict):
+            return False
+        return all(
+            original.get(key) == current.get(key)
+            for key in (
+                'user_id',
+                'device_id',
+                'pairing_id',
+                'snapshot_session_ref',
+                'snapshot_subject_ref',
+                'snapshot_context_key',
+                'snapshot_persona_id',
+                'pairing_hash',
+            )
+        )
+
     async def mobile_companion_presence(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
+        token = self._mobile_token_from_request()
         user_id = _clean_text(auth.get('user_id'), 120)
-        data = await self._mobile_build_presence(user_id)
+        data = await self._mobile_build_presence(user_id, auth=auth)
+        if not self._same_mobile_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
         return ({'ok': True, 'data': data}, 200)
 
-    def _mobile_broadcast_event(self, user_id: str, event_type: str, data: dict[str, Any]) -> int:
+    def _mobile_broadcast_event(
+        self,
+        user_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        window_id: str = '',
+        authorized: Any = None,
+    ) -> int:
         uid = _clean_text(user_id, 120)
         if not uid:
+            return 0
+        if callable(authorized) and not authorized():
             return 0
         with self._mobile_state_lock:
             clients = [
                 (ws, self._mobile_event_ws_meta.get(id(ws), {}).get('loop'))
                 for ws in self._mobile_event_ws_clients.get(uid, ())
+                if not window_id or self._mobile_event_ws_meta.get(id(ws), {}).get('window_id') in ('', None, window_id)
             ]
         if not clients:
             return 0
@@ -2385,7 +2446,10 @@ class MobileGatewayAuthV2Mixin:
                         if mtype == 'ping':
                             await ws.send_json({'type': 'pong', 'server_time': time.time()})
                         elif mtype == 'request_presence':
-                            presence = await self._mobile_build_presence(user_id)
+                            presence = await self._mobile_build_presence(user_id, auth=auth)
+                            if not self._same_mobile_session(auth, self._mobile_authorize(token=session_token)):
+                                await ws.close(code=4001, message=b'session_inactive')
+                                break
                             await ws.send_json({'type': 'presence_update', 'data': presence})
                         elif mtype == 'ext_action':
                             ns = _clean_text(parsed.get('namespace'), 65).lower()

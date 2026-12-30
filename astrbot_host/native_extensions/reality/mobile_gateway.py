@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+from collections.abc import Mapping
 import contextvars
 import functools
 import hashlib
@@ -46,6 +47,12 @@ from .mobile_gateway_auth_v2 import (
     _clean_device_id,
 )
 from .travel_fusion import TravelFusionEngine
+from .mobile_avatar import (
+    MobileAvatarResolver,
+    ResolvedMobileAvatar,
+    build_avatar_aiohttp_response,
+    build_together_browser_placeholder_response,
+)
 try:
     from quart import request
 except Exception:
@@ -208,7 +215,7 @@ MOBILE_PROXY_MAX_WS_BYTES = 16 * 1024 * 1024
 MOBILE_GAME_PROXY_PREFIX = '/game-proxy'
 MOBILE_GAME_PROXY_ROOM_PREFIX = '/game-proxy/s'
 MOBILE_PROXY_ALLOWED_EXACT: dict[str, tuple[str, ...]] = {
-    'together': ('/avatar',),
+    'together': (),
     'game': (),
     'ext_game': (),
 }
@@ -324,7 +331,262 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         self._mobile_travel: dict[str, dict[str, Any]] = {}
         from .mobile_snapshot_owner import MobileSnapshotOwner
         self._mobile_snapshot_owner = MobileSnapshotOwner(self)
+        self._mobile_avatar_resolver = MobileAvatarResolver(self)
         self._mobile_v2_init()
+
+    def _mobile_get_avatar_resolver(self) -> MobileAvatarResolver:
+        resolver = getattr(self, '_mobile_avatar_resolver', None)
+        if resolver is None:
+            resolver = MobileAvatarResolver(self)
+            self._mobile_avatar_resolver = resolver
+        return resolver
+
+    async def _mobile_resolve_avatar(
+        self,
+        user_id: str,
+        *,
+        auth: dict[str, Any] | None = None,
+        allow_network: bool = True,
+    ) -> ResolvedMobileAvatar | None:
+        return await self._mobile_get_avatar_resolver().resolve(
+            user_id,
+            auth=auth,
+            allow_network=allow_network,
+        )
+
+    @staticmethod
+    def _mobile_extract_request_cookie(aio_request: Any, name: str) -> str:
+        cookies = getattr(aio_request, 'cookies', None)
+        if cookies is not None and hasattr(cookies, 'get'):
+            val = cookies.get(name)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        raw_hdr = str((getattr(aio_request, 'headers', None) or {}).get('Cookie')
+                      or (getattr(aio_request, 'headers', None) or {}).get('cookie') or '')
+        for part in raw_hdr.split(';'):
+            k, sep, v = part.strip().partition('=')
+            if sep and k.strip() == name and v.strip():
+                return v.strip()
+        return ''
+
+    def _mobile_lookup_together_room_for_ticket(self, raw_ticket: str) -> dict[str, Any] | None:
+        ticket_token = _clean(raw_ticket, 160)
+        if not ticket_token:
+            return None
+        together = self.native_extension('together') if callable(getattr(self, 'native_extension', None)) else None
+        if together is None:
+            return None
+        ticket_store = getattr(together, 'ticket_store', None)
+        ticket_obj = ticket_store.get(ticket_token) if ticket_store is not None and callable(getattr(ticket_store, 'get', None)) else None
+        rooms = getattr(together, 'rooms', None)
+        rooms_map = rooms if isinstance(rooms, dict) else {}
+        active_room = None
+        if ticket_obj is not None and getattr(ticket_obj, 'room_id', ''):
+            cand = rooms_map.get(ticket_obj.room_id)
+            if cand is not None and not getattr(cand, 'integration_closed', False):
+                active_room = cand
+        if active_room is None:
+            for cand in list(rooms_map.values()):
+                if not getattr(cand, 'integration_closed', False) and getattr(cand, 'ticket_token', '') == ticket_token:
+                    active_room = cand
+                    break
+        if ticket_obj is None and active_room is None:
+            return None
+        room_id = _clean(getattr(active_room, 'room_id', '') or getattr(ticket_obj, 'room_id', ''), 160)
+        is_guest = bool(ticket_obj is not None and getattr(ticket_obj, 'invitation_id', ''))
+        owner_uid = _clean(
+            getattr(active_room, 'user_id', '') or ('' if is_guest else getattr(ticket_obj, 'user_id', '')),
+            120,
+        )
+        native_v2 = getattr(active_room, 'native_v2', None) or getattr(ticket_obj, 'native_v2', None)
+        bot_id = _clean(getattr(native_v2, 'account_id', '') or getattr(native_v2, 'bot_id', ''), 80)
+        protocol = _clean(getattr(native_v2, 'platform', ''), 64).lower()
+        return {
+            'room_id': room_id,
+            'ticket_hash': self._mobile_token_key(ticket_token),
+            'owner_user_id': owner_uid,
+            'bot_id': bot_id,
+            'protocol': protocol,
+        }
+
+    def _mobile_attach_together_avatar_cookie(self, aio_request: Any, stream: Any, raw_path_only: str) -> None:
+        if not raw_path_only.startswith('/join/') or not hasattr(stream, 'set_cookie'):
+            return
+        ticket_seg = unquote(raw_path_only[len('/join/'):].split('/', 1)[0]).strip()
+        room_info = self._mobile_lookup_together_room_for_ticket(ticket_seg)
+        if room_info is None:
+            return
+        cookie_val = self._mobile_mint_extension_cookie(
+            'together_avatar',
+            user_id=room_info['owner_user_id'],
+            ttl_seconds=6 * 3600,
+            extra={
+                'room_id': room_info['room_id'],
+                'ticket_hash': room_info['ticket_hash'],
+                'bot_id': room_info['bot_id'],
+                'protocol': room_info['protocol'],
+            },
+        )
+        if not cookie_val:
+            return
+        req_headers = getattr(aio_request, 'headers', None) or {}
+        forwarded_proto = str(req_headers.get('X-Forwarded-Proto') or req_headers.get('x-forwarded-proto') or '').split(',')[0].strip().lower()
+        is_https = str(getattr(aio_request, 'scheme', '') or '').lower() == 'https' or forwarded_proto == 'https'
+        stream.set_cookie(
+            'companion_together_avatar',
+            cookie_val,
+            path='/avatar',
+            httponly=True,
+            samesite='Lax',
+            secure=is_https,
+            max_age=6 * 3600,
+        )
+
+    def _mobile_authorize_together_avatar_request(self, aio_request: Any) -> dict[str, Any] | None:
+        """Authorize a Together browser room `<img src="/avatar">` request via signed cookie or live ticket."""
+        together = self.native_extension('together') if callable(getattr(self, 'native_extension', None)) else None
+        if together is None:
+            return None
+        raw_query = getattr(aio_request, 'query', None) or {}
+        if hasattr(raw_query, 'get'):
+            q_ticket = _clean(raw_query.get('room_ticket') or raw_query.get('ticket'), 160)
+            if q_ticket:
+                return self._mobile_lookup_together_room_for_ticket(q_ticket)
+
+        raw_cookie = self._mobile_extract_request_cookie(aio_request, 'companion_together_avatar')
+        if not raw_cookie:
+            return None
+        verified = self._mobile_verify_extension_cookie('together_avatar', raw_cookie)
+        if not isinstance(verified, dict) or not verified.get('valid'):
+            return None
+        extra = verified.get('extra') if isinstance(verified.get('extra'), dict) else {}
+        room_id = _clean(extra.get('room_id'), 160)
+        ticket_hash = _clean(extra.get('ticket_hash'), 80)
+        if not room_id and not ticket_hash:
+            return None
+
+        # Verify the room or ticket is still live (closes cleanly on room teardown / ticket expiry).
+        rooms = getattr(together, 'rooms', None)
+        rooms_map = rooms if isinstance(rooms, dict) else {}
+        live_room = None
+        if room_id:
+            cand = rooms_map.get(room_id)
+            if cand is not None and not getattr(cand, 'integration_closed', False):
+                live_room = cand
+        if live_room is None and ticket_hash:
+            for cand in list(rooms_map.values()):
+                if getattr(cand, 'integration_closed', False):
+                    continue
+                tok = getattr(cand, 'ticket_token', '')
+                if tok and hmac.compare_digest(self._mobile_token_key(tok), ticket_hash):
+                    live_room = cand
+                    break
+        live_ticket = None
+        if live_room is None and ticket_hash:
+            ticket_store = getattr(together, 'ticket_store', None)
+            prune = getattr(ticket_store, 'prune', None)
+            if callable(prune):
+                try:
+                    prune()
+                except Exception:
+                    pass
+            stored = getattr(ticket_store, '_tickets', None)
+            if isinstance(stored, dict):
+                for tok, item in list(stored.items()):
+                    if not getattr(item, 'expired', False) and hmac.compare_digest(self._mobile_token_key(tok), ticket_hash):
+                        live_ticket = item
+                        break
+        if live_room is None and live_ticket is None:
+            return None
+        native_v2 = getattr(live_room, 'native_v2', None) or getattr(live_ticket, 'native_v2', None)
+        owner_uid = _clean(
+            getattr(live_room, 'user_id', '')
+            or ('' if (live_ticket is not None and getattr(live_ticket, 'invitation_id', '')) else getattr(live_ticket, 'user_id', ''))
+            or verified.get('user_id'),
+            120,
+        )
+        return {
+            'room_id': _clean(getattr(live_room, 'room_id', '') or room_id, 160),
+            'owner_user_id': owner_uid,
+            'bot_id': _clean(getattr(native_v2, 'account_id', '') or extra.get('bot_id'), 80),
+            'protocol': _clean(getattr(native_v2, 'platform', '') or extra.get('protocol'), 64).lower(),
+        }
+
+    @staticmethod
+    def _mobile_read_together_default_svg_sync() -> bytes | None:
+        svg_path = Path(__file__).resolve().parent.parent / 'together' / 'web' / 'default-avatar.svg'
+        try:
+            if svg_path.is_file() and not svg_path.is_symlink():
+                return svg_path.read_bytes()
+        except OSError:
+            return None
+        return None
+
+    async def _mobile_aiohttp_avatar(self, aio_request: Any) -> Any:
+        if web is None:
+            return None
+        method = str(getattr(aio_request, 'method', 'GET') or 'GET').upper()
+        explicit_token = self._extract_explicit_aiohttp_token(aio_request, allow_query_token=True)
+        if explicit_token:
+            auth = self._mobile_authorize_aiohttp_request(aio_request, allow_query_token=True)
+            if not auth:
+                if method == 'HEAD':
+                    return web.Response(
+                        status=401,
+                        headers={
+                            'Cache-Control': 'no-store',
+                            'X-Content-Type-Options': 'nosniff',
+                            'Referrer-Policy': 'no-referrer',
+                        },
+                    )
+                return self._mobile_aiohttp_response(
+                    self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
+                )
+            user_id = _clean(auth.get('user_id'), 120)
+            resolved = await self._mobile_resolve_avatar(user_id, auth=auth)
+            if not self._same_mobile_session(auth, self._mobile_authorize(token=explicit_token)):
+                if method == 'HEAD':
+                    return web.Response(
+                        status=401,
+                        headers={
+                            'Cache-Control': 'no-store',
+                            'X-Content-Type-Options': 'nosniff',
+                            'Referrer-Policy': 'no-referrer',
+                        },
+                    )
+                return self._mobile_aiohttp_response(
+                    self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+                )
+            return build_avatar_aiohttp_response(aio_request, resolved)
+
+        # Together room browser/WebView path (signed room cookie from `/join/{ticket}` or live `?ticket=`).
+        room_auth = self._mobile_authorize_together_avatar_request(aio_request)
+        if room_auth is None:
+            if method == 'HEAD':
+                return web.Response(
+                    status=401,
+                    headers={
+                        'Cache-Control': 'no-store',
+                        'X-Content-Type-Options': 'nosniff',
+                        'Referrer-Policy': 'no-referrer',
+                    },
+                )
+            return self._mobile_aiohttp_response(
+                self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
+            )
+        resolved = None
+        if room_auth['owner_user_id']:
+            resolved = await self._mobile_resolve_avatar(room_auth['owner_user_id'], auth=None)
+        if resolved is None and room_auth['bot_id'] and room_auth['protocol']:
+            resolved = await self._mobile_get_avatar_resolver().resolve_for_bot_qq(
+                room_auth['bot_id'],
+                protocol=room_auth['protocol'],
+                scope_key=f"together_room|{room_auth['room_id']}|{room_auth['bot_id']}",
+            )
+        if resolved is not None:
+            return build_avatar_aiohttp_response(aio_request, resolved)
+        svg_bytes = await asyncio.to_thread(self._mobile_read_together_default_svg_sync)
+        return build_together_browser_placeholder_response(aio_request, svg_bytes)
 
     def _mobile_extension_bus(self) -> Any:
         try:
@@ -536,17 +798,48 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return False
 
         default_sk = session_key
+        clean_ns = _clean(namespace, 64).lower()
+        window_id = auth.get('snapshot_context_key', '') if auth else ''
+
+        def _push_event(event_type: str, data: Mapping[str, Any] | None = None) -> int:
+            if not auth or not uid or not clean_ns or not isinstance(data, Mapping):
+                return 0
+            raw_type = _clean(event_type, 100)
+            if not raw_type:
+                return 0
+            expected_prefix = f'ext.{clean_ns}.'
+            if raw_type.startswith(expected_prefix):
+                scoped_type = raw_type
+            elif raw_type.startswith('ext.'):
+                return 0
+            else:
+                scoped_type = f'{expected_prefix}{raw_type}'
+            bc = getattr(self, '_mobile_broadcast_event', None)
+            if not callable(bc):
+                return 0
+            return int(bc(
+                uid,
+                scoped_type,
+                dict(data),
+                window_id=window_id,
+                authorized=(lambda: self._mobile_is_session_key_active(default_sk)) if window_id else None,
+            ))
+
         return {
             'authenticated': bool(auth),
             'session_token': tok_str,
             'user_id': uid,
             'device_id': device_id,
             'platform': platform,
-            'headers': dict(headers) if isinstance(headers, dict) else {},
+            'headers': {key: value for key, value in (headers or {}).items()
+                        if key.lower() in ('content-type', 'accept', 'accept-language')},
+            'window_id': window_id,
+            'persona_id': auth.get('snapshot_persona_id', '') if auth else '',
             'cookie_ttl_seconds': MOBILE_EXT_COOKIE_DEFAULT_TTL_SECONDS,
             'is_session_active': _is_session_active,
             'mint_cookie': _mint_cookie,
             'verify_cookie': lambda cookie_value: self._mobile_verify_extension_cookie(namespace, cookie_value),
+            'push_event': _push_event,
         }
 
     def _discover_external_game_provider(self) -> tuple[str, Any] | None:
@@ -3062,7 +3355,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         import tempfile
         try:
             payload = audio_b64.split(',', 1)[1] if (',' in audio_b64 and audio_b64.lower().startswith('data:')) else audio_b64
-            raw_bytes = base64.b64decode(payload, validate=True)
+            raw_bytes = await asyncio.to_thread(base64.b64decode, payload, None, True)
         except Exception:
             return ''
         if not raw_bytes or len(raw_bytes) > 10 * 1024 * 1024:
@@ -3135,10 +3428,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         }
         suffix = ext_map.get(str(mime_type or '').lower(), '.m4a')
         tmp_path = None
-        try:
+
+        def _write_temp_audio() -> str:
             with tempfile.NamedTemporaryFile(prefix='mobile-moment-', suffix=suffix, delete=False) as handle:
                 handle.write(raw_bytes)
-                tmp_path = handle.name
+                return handle.name
+
+        def _remove_temp_audio(path: str) -> None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+        try:
+            tmp_path = await asyncio.to_thread(_write_temp_audio)
             out = get_text(tmp_path)
             if inspect.isawaitable(out):
                 out = await asyncio.wait_for(out, timeout=15.0)
@@ -3147,10 +3450,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return ''
         finally:
             if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                await asyncio.to_thread(_remove_temp_audio, tmp_path)
 
     def _mobile_moment_dedup_lookup(self, user_id: str, idempotency_key: str, *, now: float) -> dict[str, Any] | None:
         if not user_id or not idempotency_key:
@@ -3773,18 +4073,33 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return self._mobile_game_unavailable_error()
         side = _clean(payload.get("side"), 32)
         difficulty = _clean(payload.get("difficulty"), 32)
+        raw_ai_fill = payload.get("ai_fill")
+        if not isinstance(raw_ai_fill, bool) and isinstance(payload.get("fill_ai"), bool):
+            raw_ai_fill = payload.get("fill_ai")
+        clean_options = self._sanitize_mobile_game_options(payload.get("options"))
         create_kwargs: dict[str, Any] = {"via_mobile_gateway": True}
         if side:
             create_kwargs["side"] = side
         if difficulty:
             create_kwargs["difficulty"] = difficulty
+        if isinstance(raw_ai_fill, bool):
+            create_kwargs["ai_fill"] = raw_ai_fill
+        if clean_options:
+            create_kwargs["options"] = clean_options
         try:
+            filtered_create_kwargs = create_kwargs
+            try:
+                sig = inspect.signature(create_callback)
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    filtered_create_kwargs = {k: v for k, v in create_kwargs.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                pass
             response = await asyncio.wait_for(
                 create_callback(
                     self._mobile_token_from_request(),
                     request_id,
                     game_type,
-                    **create_kwargs,
+                    **filtered_create_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )
@@ -3839,6 +4154,30 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result.setdefault("uncertain", False)
         return ({"ok": True, "data": result}, 200)
 
+    @staticmethod
+    def _sanitize_mobile_game_options(raw_options: Any) -> dict[str, Any]:
+        if not isinstance(raw_options, Mapping):
+            return {}
+        sanitized: dict[str, Any] = {}
+        for raw_key, raw_val in raw_options.items():
+            if len(sanitized) >= 16:
+                break
+            if not isinstance(raw_key, str):
+                continue
+            key = _clean(raw_key, 48)
+            if not key or key.startswith("__") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", key):
+                continue
+            if isinstance(raw_val, bool):
+                sanitized[key] = raw_val
+            elif isinstance(raw_val, int):
+                sanitized[key] = raw_val
+            elif isinstance(raw_val, float):
+                if math.isfinite(raw_val):
+                    sanitized[key] = raw_val
+            elif isinstance(raw_val, str):
+                sanitized[key] = _clean(raw_val, 128)
+        return sanitized
+
     async def mobile_rematch_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
@@ -3856,6 +4195,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         force = payload.get('force') is True
         side = _clean(payload.get('side'), 32)
         difficulty = _clean(payload.get('difficulty'), 32)
+        raw_ai_fill = payload.get('ai_fill')
+        if not isinstance(raw_ai_fill, bool) and isinstance(payload.get('fill_ai'), bool):
+            raw_ai_fill = payload.get('fill_ai')
+        clean_options = self._sanitize_mobile_game_options(payload.get('options'))
         callback = getattr(self.v2_host_api(), 'companion_v2_mobile_game_rematch', None)
         if not callable(callback):
             return self._mobile_json_error('当前版本暂不支持游戏房间再来一局', 503)
@@ -3864,12 +4207,23 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             rematch_kwargs['side'] = side
         if difficulty:
             rematch_kwargs['difficulty'] = difficulty
+        if isinstance(raw_ai_fill, bool):
+            rematch_kwargs['ai_fill'] = raw_ai_fill
+        if clean_options:
+            rematch_kwargs['options'] = clean_options
+        filtered_rematch_kwargs = rematch_kwargs
+        try:
+            sig = inspect.signature(callback)
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                filtered_rematch_kwargs = {k: v for k, v in rematch_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
         try:
             response = await asyncio.wait_for(
                 callback(
                     self._mobile_token_from_request(),
                     resolved_room_id,
-                    **rematch_kwargs,
+                    **filtered_rematch_kwargs,
                 ),
                 timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
             )
@@ -4034,7 +4388,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         return ''
 
     def _mobile_room_proxy_headers(self, aio_request: Any, upstream: str) -> dict[str, str]:
-        """Forward browser headers while satisfying the upstream origin check."""
+        """Forward browser headers while keeping mobile credentials strictly on the gateway side."""
         forward_headers: dict[str, str] = {}
         for key in (
             'Range',
@@ -4043,7 +4397,6 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'Accept-Encoding',
             'If-None-Match',
             'If-Modified-Since',
-            'Authorization',
             'Referer',
             'User-Agent',
             'X-Together-Room',
@@ -4248,6 +4601,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if parsed_target.scheme != parsed_upstream.scheme or parsed_target.netloc != parsed_upstream.netloc:
             return web.Response(status=400, text='非法代理路径', content_type='text/plain')
         forward_headers = self._mobile_room_proxy_headers(aio_request, upstream)
+        for sensitive_key in list(forward_headers.keys()):
+            if sensitive_key.lower() in {'authorization', 'x-companion-mobile-token', 'cookie'}:
+                forward_headers.pop(sensitive_key, None)
         body = await aio_request.read() if aio_request.can_read_body else None
         shared_session = self._mobile_proxy_session
         if shared_session is not None and not getattr(shared_session, 'closed', False):
@@ -4299,6 +4655,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'Last-Modified',
                     'Content-Encoding',
                     'Vary',
+                    'X-Content-Type-Options',
                 ):
                     value = response.headers.get(header)
                     if value:
@@ -4315,6 +4672,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 stream = web.StreamResponse(status=response.status, reason=response.reason)
                 for header, value in passthrough_headers.items():
                     stream.headers[header] = value
+                if service == 'together' and response.status == 200 and raw_path_only.startswith('/join/'):
+                    self._mobile_attach_together_avatar_cookie(aio_request, stream, raw_path_only)
                 await stream.prepare(aio_request)
                 prepared = True
                 async for chunk in response.content.iter_chunked(64 * 1024):
@@ -4616,21 +4975,31 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return result
         return self._mobile_aiohttp_response(result)
 
-    async def _mobile_room_ws_proxy(self, aio_request: Any) -> Any:
+    async def _mobile_room_ws_proxy(self, aio_request: Any, *, forced_service: str = '') -> Any:
         if web is None or aiohttp is None:
             return web.Response(status=503, text='aiohttp unavailable', content_type='text/plain')
-        referer = str(aio_request.headers.get('Referer') or '')
-        service = (
-            'ext_game'
-            if ('/game-proxy/' in referer or '/room/' in referer) and self._mobile_room_upstream('ext_game')
-            else 'together'
-        )
+        if forced_service in {'ext_game', 'game', 'together'}:
+            service = forced_service
+        else:
+            referer = str(aio_request.headers.get('Referer') or '')
+            service = (
+                'ext_game'
+                if ('/game-proxy/' in referer or '/room/' in referer) and self._mobile_room_upstream('ext_game')
+                else 'together'
+            )
         upstream = self._mobile_room_upstream(service)
         if not upstream:
-            return web.Response(status=503, text='together 房间服务不可用', content_type='text/plain')
+            label = 'game' if service in {'ext_game', 'game'} else 'together'
+            return web.Response(status=503, text=f'{label} 房间服务不可用', content_type='text/plain')
         server_ws = web.WebSocketResponse(heartbeat=20.0, autoping=True, max_msg_size=MOBILE_PROXY_MAX_WS_BYTES)
         await server_ws.prepare(aio_request)
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
+        shared_session = self._mobile_proxy_session
+        if shared_session is not None and not getattr(shared_session, 'closed', False):
+            session = shared_session
+            close_session = False
+        else:
+            session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10.0))
+            close_session = True
         upstream_ws = None
         try:
             headers = {'Origin': upstream}
@@ -4665,7 +5034,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         except Exception as exc:
             logger.warning('[RealityCompanion] 房间 WS 代理失败: %s', _clean(exc, 160))
         finally:
-            for closer in (upstream_ws, session):
+            closers = (upstream_ws, session) if close_session else (upstream_ws,)
+            for closer in closers:
                 try:
                     if closer is not None:
                         await closer.close()
@@ -4835,7 +5205,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
-        return ({'ok': True, **self._mobile_persona_read(_clean(auth.get('user_id'), 120))}, 200)
+        token = self._mobile_token_from_request()
+        user_id = _clean(auth.get('user_id'), 120)
+        persona, avatar = await asyncio.gather(
+            asyncio.to_thread(self._mobile_persona_read, user_id),
+            self._mobile_resolve_avatar(user_id, auth=auth),
+        )
+        if not self._same_mobile_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        return ({
+            'ok': True,
+            **persona,
+            'avatar_url': avatar.avatar_url if avatar is not None else '',
+            'avatar_version': avatar.version if avatar is not None else '',
+        }, 200)
 
     async def mobile_set_persona(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -4846,10 +5229,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if type(name) is not str or not name.strip() or len(name.strip()) > 12 or any(char in name for char in '\r\n\x00'):
             return self._mobile_json_error('称呼应为 1 到 12 个字符', 400)
         user_id = _clean(auth.get('user_id'), 120)
+        token = self._mobile_token_from_request()
         user = self._user(user_id, create=True)
         user['mobile_bot_name'] = name.strip()
         await asyncio.to_thread(self._save_data_sync)
-        return ({'ok': True, 'bot_name': name.strip(), 'source': 'v2_mobile_alias'}, 200)
+        avatar = await self._mobile_resolve_avatar(user_id, auth=auth)
+        if not self._same_mobile_session(auth, self._mobile_authorize(token=token)):
+            return self._mobile_json_error_v2('配对已变更', 401, code='session_replaced')
+        return ({
+            'ok': True,
+            'bot_name': name.strip(),
+            'source': 'v2_mobile_alias',
+            'avatar_url': avatar.avatar_url if avatar is not None else '',
+            'avatar_version': avatar.version if avatar is not None else '',
+        }, 200)
 
     async def mobile_device_status(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -5964,13 +6357,15 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             app.router.add_route('GET', path, self._mobile_events_ws_handler)
         for path in ('/ext/{namespace}/{action}', *(f'{route_prefix}/ext/{{namespace}}/{{action}}' for route_prefix in legacy_prefixes)):
             app.router.add_route('POST', path, self._mobile_aiohttp_ext_action)
+        for path in ('/avatar', *(f'{route_prefix}/avatar' for route_prefix in legacy_prefixes)):
+            app.router.add_route('GET', path, self._mobile_aiohttp_avatar)
+            app.router.add_route('HEAD', path, self._mobile_aiohttp_avatar)
         for path in ('/snapshot', *(f'{route_prefix}/snapshot' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, functools.partial(self._mobile_aiohttp_dispatch, handler=self.mobile_snapshot))
         if self._mobile_proxy_rooms_enabled() and aiohttp is not None:
             proxy_routes = (
                 ('*', '/join/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
                 ('GET', '/media/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
-                ('GET', '/avatar', functools.partial(self._mobile_room_proxy, service='together')),
                 ('*', '/api/novels/{tail:.*}', functools.partial(self._mobile_room_proxy, service='together')),
                 ('*', '/assets/{name}', self._mobile_room_assets_proxy),
                 ('*', '/game-proxy/assets/{name:.+}', self._mobile_game_assets_proxy),
@@ -5981,6 +6376,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 ('GET', '/game-proxy/room/{access_token}', self._mobile_game_room_proxy),
                 ('*', '/api/room/{tail:.*}', self._mobile_game_room_proxy),
                 ('GET', '/room/{access_token}', self._mobile_game_room_proxy),
+                ('GET', '/game-proxy/ws', functools.partial(self._mobile_room_ws_proxy, forced_service='ext_game')),
+                ('GET', '/game-proxy/s/ws', functools.partial(self._mobile_room_ws_proxy, forced_service='ext_game')),
+                ('GET', '/together-proxy/ws', functools.partial(self._mobile_room_ws_proxy, forced_service='together')),
                 ('GET', '/ws', self._mobile_room_ws_proxy),
             )
             for method, path, handler in proxy_routes:
@@ -6097,6 +6495,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     + list(self._mobile_location_enrich_tasks.values())
                     + list(self._mobile_amap_inflight.values())
                 )
+                if hasattr(self, '_mobile_avatar_resolver') and self._mobile_avatar_resolver is not None:
+                    self._mobile_avatar_resolver.clear()
                 for task in tasks_to_cancel:
                     if isinstance(task, asyncio.Task) and not task.done():
                         task.cancel()
