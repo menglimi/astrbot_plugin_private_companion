@@ -1487,9 +1487,21 @@ class AstrBotTextProvider:
         native_stream = None
         base_client = None
         response = None
+        native = None
+        payload = None
         response_format_downgraded = False
+        prompt_cache_key_downgraded = False
         reasoning_keys = ()
         diagnostics = ResponseDiagnostics()
+
+        def _outbound_prompt_cache_key_sent() -> bool:
+            if self.kind not in ("openai", "openai_responses"):
+                return False
+            if _mapping_has_prompt_cache_key(payload):
+                return True
+            if not prompt_cache_key_downgraded and _provider_has_custom_prompt_cache_key(self.config, native):
+                return True
+            return False
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
             anthropic_native = self.kind == "native" and self.is_anthropic
@@ -1605,12 +1617,14 @@ class AstrBotTextProvider:
                     return ProviderResponse("generated", captured_output=capture(response),
                         usage=usage, receipt_ref=receipt,
                         diagnostics=replace(diagnostics, parse_state="captured"),
-                        response_format_downgraded=response_format_downgraded)
+                        response_format_downgraded=response_format_downgraded,
+                        prompt_cache_key_sent=False)
                 if verified_refusal:
                     return ProviderResponse("generated",
                         captured_output=CapturedModelOutput("", "refusal"), usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"),
-                        response_format_downgraded=response_format_downgraded)
+                        response_format_downgraded=response_format_downgraded,
+                        prompt_cache_key_sent=False)
                 draft, calls, salvaged_plain = _decode_with_controlled_fallback(
                     response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
                 )
@@ -1618,7 +1632,8 @@ class AstrBotTextProvider:
                     receipt_ref=receipt, diagnostics=replace(diagnostics,
                         parse_state=_wire_parse_state(response, wire, draft, calls, salvaged_plain_text=salvaged_plain),
                         visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
-                    response_format_downgraded=response_format_downgraded)
+                    response_format_downgraded=response_format_downgraded,
+                    prompt_cache_key_sent=False)
             if self.kind in ("openai", "openai_responses"):
                 native.client = self._configure_openai_client(envelope.provider_timeout_seconds)
                 native.client = _DeveloperRequestTrace(native.client, self.provider_id,
@@ -1924,7 +1939,8 @@ class AstrBotTextProvider:
                            status_code if status_code is not None else "unavailable")
             return ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref=receipt,
                                     failure=ModelFailure.PREPARATION,
-                                    diagnostics=diagnostics)
+                                    diagnostics=diagnostics,
+                                    prompt_cache_key_sent=False)
         failure = ModelFailure.TRANSPORT
         async def dispatch_once():
             nonlocal transcript, native_stream
@@ -1961,7 +1977,6 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
-            prompt_cache_key_downgraded = False
             prefix_tools_downgraded = False
             empty_stream_nonstream_retried = False
             while True:
@@ -2104,24 +2119,28 @@ class AstrBotTextProvider:
             await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
                                           envelope.original.host_role_instruction)
             failure = ModelFailure.WIRE_DECODE
+            pck_sent = _outbound_prompt_cache_key_sent()
             if wire.output_format == "memory_reflection":
                 if logger.isEnabledFor(DEBUG):
                     logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=captured body=%s",
                                  self.provider_id, _developer_completion(observed[-1]))
                 return ProviderResponse("generated", captured_output=capture(observed[-1]), usage=usage, receipt_ref=receipt,
-                                        diagnostics=replace(diagnostics, parse_state="captured"))
+                                        diagnostics=replace(diagnostics, parse_state="captured"),
+                                        prompt_cache_key_sent=pck_sent)
             if verified_refusal:
                 logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=refusal",
                              self.provider_id)
                 return ProviderResponse("generated", captured_output=CapturedModelOutput("", "refusal"),
-                                        usage=usage, receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"))
+                                        usage=usage, receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"),
+                                        prompt_cache_key_sent=pck_sent)
             if wire.output_format != "conversation" and observed:
                 ceiling = capture(observed[-1])
                 if ceiling.finish_reason == "length":
                     logger.debug("[CompanionV2][开发者追踪] 模型正文被输出上限截断 provider=%s output_format=%s",
                                  self.provider_id, wire.output_format)
                     return ProviderResponse("generated", captured_output=ceiling, usage=usage, receipt_ref=receipt,
-                                            diagnostics=replace(diagnostics, parse_state="captured"))
+                                            diagnostics=replace(diagnostics, parse_state="captured"),
+                                            prompt_cache_key_sent=pck_sent)
             if structured_tool is not None:
                 names = list(response.tools_call_name or ())
                 arguments = list(response.tools_call_args or ())
@@ -2133,14 +2152,16 @@ class AstrBotTextProvider:
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
                             visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
-                        response_format_downgraded=response_format_downgraded)
+                        response_format_downgraded=response_format_downgraded,
+                        prompt_cache_key_sent=pck_sent)
                 if not names and isinstance(response.completion_text, str):
                     draft, calls = decode_text_response(response.completion_text, wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics,
                             parse_state=_wire_parse_state(response, wire, draft, calls),
                             visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
-                        response_format_downgraded=response_format_downgraded)
+                        response_format_downgraded=response_format_downgraded,
+                        prompt_cache_key_sent=pck_sent)
             draft, calls, salvaged_plain = _decode_with_controlled_fallback(
                 response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
             )
@@ -2153,8 +2174,10 @@ class AstrBotTextProvider:
                                         response, wire, draft, calls, salvaged_plain_text=salvaged_plain
                                     ),
                                     visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
-                 response_format_downgraded=response_format_downgraded)
+                 response_format_downgraded=response_format_downgraded,
+                 prompt_cache_key_sent=pck_sent)
         except Exception as error:
+            pck_sent = _outbound_prompt_cache_key_sent()
             logger.debug("[CompanionV2][开发者追踪] 模型回复处理失败 provider=%s stage=%s error_type=%s",
                          self.provider_id, failure.value, type(error).__name__, exc_info=True)
             raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
@@ -2177,7 +2200,8 @@ class AstrBotTextProvider:
                     return ProviderResponse("generated", captured_output=CapturedModelOutput("", "refusal"),
                                             usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
                                             diagnostics=replace(diagnostics, finish_reason="content_filter",
-                                                                parse_state="refusal"))
+                                                                parse_state="refusal"),
+                                            prompt_cache_key_sent=pck_sent)
             if transcript is not None and transcript.ended and transcript.finish == "content_filter":
                 try:
                     self._current()
@@ -2188,7 +2212,8 @@ class AstrBotTextProvider:
                 else:
                     return ProviderResponse("generated", captured_output=CapturedModelOutput("", "refusal"),
                                             usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
-                                            diagnostics=replace(diagnostics, parse_state="refusal"))
+                                            diagnostics=replace(diagnostics, parse_state="refusal"),
+                                            prompt_cache_key_sent=pck_sent)
             if parse_failed and verified_refusal:
                 try:
                     self._current()
@@ -2199,7 +2224,8 @@ class AstrBotTextProvider:
                 else:
                     return ProviderResponse("generated", captured_output=CapturedModelOutput("", "refusal"),
                                             usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
-                                            diagnostics=replace(diagnostics, parse_state="refusal"))
+                                            diagnostics=replace(diagnostics, parse_state="refusal"),
+                                            prompt_cache_key_sent=pck_sent)
             final_failure = ModelFailure.NATIVE_PARSE if parse_failed else (native_failure or failure)
             if native_failure is not None:
                 diagnostics = replace(diagnostics, parse_state="native_rejected")
@@ -2221,7 +2247,8 @@ class AstrBotTextProvider:
                     self.provider_id, envelope.model_override or self.model,
                     final_failure.value, error_type, task_error_code or "unavailable", status_label)
                 return ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref=receipt,
-                                        failure=final_failure, diagnostics=diagnostics)
+                                        failure=final_failure, diagnostics=diagnostics,
+                                        prompt_cache_key_sent=False)
             logger.warning(
                 "[CompanionV2] 模型适配器结果未知 provider=%s phase=%s failure=%s "
                 "error_type=%s task_error_code=%s status_code=%s completion_present=%s "
@@ -2235,4 +2262,5 @@ class AstrBotTextProvider:
                 diagnostics.parsed.chars if diagnostics.parsed is not None else "unavailable")
             return ProviderResponse("unknown", usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
                                     failure=final_failure, diagnostics=diagnostics,
-                                    response_format_downgraded=response_format_downgraded)
+                                    response_format_downgraded=response_format_downgraded,
+                                    prompt_cache_key_sent=pck_sent)

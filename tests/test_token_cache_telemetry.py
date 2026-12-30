@@ -1435,3 +1435,190 @@ def test_gateway_discarded_call_recorded_as_error_with_amount_tokens():
         close_all_stores()
         fx.tearDown()
         fx.doCleanups()
+
+
+def test_gateway_telemetry_records_real_outbound_prompt_cache_key_state():
+    """Real outbound prompt_cache_key_sent from AstrBotTextProvider drives pck telemetry accurately."""
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+
+    from astrbot.core.agent.tool import FunctionTool, ToolSet as AstrToolSet
+    from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+    from openai.types.chat import ChatCompletion, ChatCompletionMessage
+    from openai.types.chat.chat_completion import Choice
+    from openai.types.completion_usage import CompletionUsage
+
+    from companion_v2.adapters.astrbot.provider import (
+        AstrBotTextProvider,
+        UsageTariff,
+        _PROMPT_CACHE_KEY_UNSUPPORTED,
+        provider_fingerprint,
+    )
+    from companion_v2.conversation.foreground import ModelDraft
+    from companion_v2.execution.models import ProviderBinding, TaskResult
+    from companion_v2.model_gateway.models import Amount, ModelEnvelope, ProviderResponse
+    from tests.test_model_gateway import ModelFixture
+
+    with pytest.raises(ValueError, match="prompt_cache_key_sent"):
+        ProviderResponse("generated", ModelDraft("ok", ()), Amount(10, 0), "r1", prompt_cache_key_sent="yes")  # type: ignore[arg-type]
+
+    class _Http400Error(Exception):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            self.status_code = 400
+
+    def _completion(content: str = '{"items":[]}') -> ChatCompletion:
+        return ChatCompletion(
+            id="chatcmpl-pck-1",
+            choices=[Choice(finish_reason="stop", index=0, message=ChatCompletionMessage(
+                role="assistant", content=content,
+            ))],
+            created=1,
+            model="gpt-4o-mini",
+            object="chat.completion",
+            usage=CompletionUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+        )
+
+    def _make_adapter(*, provider_id: str, enable_pck: str, behavior):
+        calls: list[dict] = []
+
+        class _Client:
+            def __init__(self, max_retries=2, timeout=None):
+                self.max_retries = max_retries
+                self.timeout = timeout
+                self.base_url = NS(host="relay.example.invalid")
+                self.chat = NS(completions=NS(create=self._create))
+
+            def with_options(self, *, max_retries=None, timeout=None):
+                return _Client(
+                    max_retries=self.max_retries if max_retries is None else max_retries,
+                    timeout=timeout,
+                )
+
+            async def _create(self, **kwargs):
+                calls.append(dict(kwargs))
+                return await behavior(kwargs)
+
+        cfg = {
+            "id": provider_id,
+            "type": "openai_chat_completion",
+            "model": "gpt-4o-mini",
+            "key": ["sk-test-not-a-real-key"],
+            "api_base": "https://relay.example.invalid/v1",
+            "enable_prompt_cache_key": enable_pck,
+        }
+        native = ProviderOpenAIOfficial(cfg, {})
+        native.client = _Client()
+        ctx = NS(get_provider_by_id=lambda pid: native if pid == provider_id else None)
+        adapter = AstrBotTextProvider(
+            ctx,
+            bridge=NS(verify_role=AsyncMock(return_value=True)),
+            binding=ProviderBinding("model.text", provider_id, "4.29.4", provider_fingerprint(native)),
+            provider_id=provider_id,
+            version="4.29.4",
+            provider_type=ProviderOpenAIOfficial,
+            function_tool_type=FunctionTool,
+            tool_set_type=AstrToolSet,
+            tariff=UsageTariff(3, 1, 9),
+            maximum_output_tokens=16384,
+            streaming=False,
+        )
+        return adapter, calls
+
+    fx = ModelFixture()
+    fx.setUp()
+    try:
+        close_all_stores()
+        _PROMPT_CACHE_KEY_UNSUPPORTED.clear()
+
+        bg_req = replace(
+            fx.request(),
+            output_format="calendar_planning",
+            response_format="json_object",
+            prefix_cache_key="",
+        )
+        env = ModelEnvelope(
+            bg_req, "task prompt", 256, "cfg",
+            before_dispatch=lambda: None,
+            keepalive_streaming=False,
+        )
+
+        async def _run_all():
+            # 1) Background OpenAI request with prompt_cache_key injected -> prompt_cache_key_sent=True
+            adapter_ok, calls_ok = _make_adapter(
+                provider_id="pck-enabled",
+                enable_pck="on",
+                behavior=lambda _kw: asyncio.sleep(0, result=_completion()),
+            )
+            resp_ok = await adapter_ok.generate(env)
+            assert resp_ok.status == "generated"
+            assert resp_ok.prompt_cache_key_sent is True
+            assert "prompt_cache_key" in (calls_ok[0].get("extra_body") or calls_ok[0])
+
+            # 2) Upstream rejects prompt_cache_key with HTTP 400 and adapter strips it -> prompt_cache_key_sent=False
+            async def _reject_pck(kwargs):
+                eb = kwargs.get("extra_body") or {}
+                if "prompt_cache_key" in kwargs or "prompt_cache_key" in eb:
+                    raise _Http400Error("unknown parameter: prompt_cache_key")
+                return _completion()
+
+            adapter_stripped, calls_stripped = _make_adapter(
+                provider_id="pck-stripped",
+                enable_pck="on",
+                behavior=_reject_pck,
+            )
+            resp_stripped = await adapter_stripped.generate(env)
+            assert resp_stripped.status == "generated"
+            assert len(calls_stripped) == 2
+            assert resp_stripped.prompt_cache_key_sent is False
+
+            # 3) Provider disables prompt_cache_key -> prompt_cache_key_sent=False even if prefix_cache_key set
+            adapter_off, _ = _make_adapter(
+                provider_id="pck-disabled",
+                enable_pck="off",
+                behavior=lambda _kw: asyncio.sleep(0, result=_completion()),
+            )
+            resp_off = await adapter_off.generate(replace(
+                env, original=replace(bg_req, prefix_cache_key="fg-key-ignored"),
+            ))
+            assert resp_off.status == "generated"
+            assert resp_off.prompt_cache_key_sent is False
+
+            # 4) LocalModelGateway telemetry prefers explicit resp.prompt_cache_key_sent over empty orig_req.prefix_cache_key,
+            #    respects explicit False over populated prefix_cache_key, and falls back when None.
+            run1 = fx.model_run("gw-pck-sent-true", kind="fixture.read")
+            fx.responses["primary"] = ProviderResponse(
+                "generated", ModelDraft("ok1", ()), Amount(15, 0), "rcpt-1", prompt_cache_key_sent=True,
+            )
+            await fx.gateway.generate(run1, replace(fx.request(), prefix_cache_key=""))
+            fx.tasks.finish(run1.claim, TaskResult("succeeded")).unwrap()
+
+            run2 = fx.model_run("gw-pck-sent-false", kind="fixture.read")
+            fx.responses["primary"] = ProviderResponse(
+                "generated", ModelDraft("ok2", ()), Amount(15, 0), "rcpt-2", prompt_cache_key_sent=False,
+            )
+            await fx.gateway.generate(run2, replace(fx.request(), prefix_cache_key="fg-key-not-sent"))
+            fx.tasks.finish(run2.claim, TaskResult("succeeded")).unwrap()
+
+            run3 = fx.model_run("gw-pck-legacy-none", kind="fixture.read")
+            fx.responses["primary"] = ProviderResponse(
+                "generated", ModelDraft("ok3", ()), Amount(15, 0), "rcpt-3",
+            )
+            await fx.gateway.generate(run3, replace(fx.request(), prefix_cache_key="legacy-fg-key"))
+            fx.tasks.finish(run3.claim, TaskResult("succeeded")).unwrap()
+
+        asyncio.run(_run_all())
+
+        store = get_store_for_directory(fx.runtime._data_root)
+        assert store.flush(timeout=5.0) is True
+        items = store.recent(limit=10)["items"]
+        assert len(items) == 3
+        # recent() returns newest-first: run3 (True), run2 (False), run1 (True)
+        by_order = [item["prompt_cache_key_present"] for item in items]
+        assert by_order == [True, False, True]
+    finally:
+        _PROMPT_CACHE_KEY_UNSUPPORTED.clear()
+        close_all_stores()
+        fx.tearDown()
+        fx.doCleanups()

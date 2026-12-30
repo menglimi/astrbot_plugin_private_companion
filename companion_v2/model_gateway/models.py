@@ -464,10 +464,13 @@ class ProviderResponse:
     captured_output: CapturedModelOutput | None = None
     diagnostics: ResponseDiagnostics | None = None
     response_format_downgraded: bool = False
+    prompt_cache_key_sent: bool | None = None
 
     def __post_init__(self):
         if type(self.response_format_downgraded) is not bool:
             raise ValueError("response_format_downgraded must be an explicit boolean")
+        if self.prompt_cache_key_sent is not None and type(self.prompt_cache_key_sent) is not bool:
+            raise ValueError("prompt_cache_key_sent must be an explicit boolean or None")
         if self.diagnostics is not None and not isinstance(self.diagnostics, ResponseDiagnostics):
             raise ValueError("provider diagnostics must contain only trusted response metadata")
         if self.status not in ("generated", "not_started", "unknown"):

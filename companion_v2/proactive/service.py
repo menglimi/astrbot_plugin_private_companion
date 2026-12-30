@@ -144,6 +144,29 @@ PLAN_PROVIDER_TIMEOUT_SECONDS = PLAN_BUDGET_SECONDS - PLAN_MARGIN_SECONDS
 INFLIGHT_PROACTIVE_KINDS = (PLAN_KIND, CONTACT_KIND, JUDGE_KIND)
 
 
+def _admitted_contact_deadline(
+    opportunity_expires_at: datetime,
+    *,
+    at: datetime,
+    two_stage: bool = False,
+) -> datetime:
+    """Guarantee an already-admitted proactive task a viable execution window.
+
+    ``opportunity.expires_at`` bounds when an opportunity may be admitted. Once
+    admitted near the tail of that window (e.g. ~50s before expiry), extending
+    the task execution deadline to at least the configured stage budget keeps
+    pre-compose checks and large-context primary calls from being starved while
+    preserving the 7-day upper cap.
+    """
+    min_budget_seconds = (
+        PLAN_BUDGET_SECONDS + CONTACT_BUDGET_SECONDS
+        if two_stage
+        else CONTACT_BUDGET_SECONDS
+    )
+    floored = max(opportunity_expires_at, at + timedelta(seconds=min_budget_seconds))
+    return min(floored, at + timedelta(days=7))
+
+
 def is_cooldown_exempt_origin(origin):
     """True only for time-critical reminders/alerts or explicit burst continuations."""
     if not isinstance(origin, dict):
@@ -2888,7 +2911,11 @@ class ProactiveContacts:
                                         segmentation_settings["role_energy"] = state_summary["energy"]
                                     if humanized.is_sleepy(state_summary):
                                         segmentation_settings.setdefault("role_sleepy", True)
-                            deadline = min(opportunity.expires_at, at + timedelta(days=7))
+                            deadline = _admitted_contact_deadline(
+                                opportunity.expires_at,
+                                at=at,
+                                two_stage=two_stage,
+                            )
                             proactive_policy, voice_reply_always = _build_proactive_voice_policy(presentation)
                             job = replace(job, presentation_settings={key: presentation[key] for key in TEXT_DEFAULTS},
                                           voice_policy=proactive_policy,
@@ -3983,8 +4010,7 @@ class ProactiveContacts:
                         reason="主动人格判定模型档未注册，本次不发送",
                     ),
                 }
-            judge_deadline = min(job.intent.thought.opportunity.expires_at,
-                                 at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+            judge_deadline = min(deadline, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
             if judge_deadline <= at:
                 pre_sig = signature_for(job.intent.purpose, "", review_context={
                     "role_instruction": job.role_instruction,
@@ -6208,7 +6234,8 @@ class ProactiveContacts:
         if JUDGE_KIND not in self.gateway.router.profiles:
             return PersonaJudge.denied(signature, "judge_profile_unavailable",
                 reason="主动人格判定模型档未注册，本次不发送"), None
-        deadline = min(job.intent.thought.opportunity.expires_at, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
+        effective_expiry = job.deadline_at or job.intent.thought.opportunity.expires_at
+        deadline = min(effective_expiry, at + timedelta(seconds=JUDGE_TIMEOUT_SECONDS))
         if deadline <= at:
             return PersonaJudge.denied(signature, "judge_window_closed",
                 reason="本次机会已无可判定时间，不发送未判定的正文"), None
