@@ -331,6 +331,12 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "segmentation.strip_trailing_bubble_comma": (
         "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
     ),
+    "segmentation.allow_short_lead_bubble": (
+        "短首泡", "短反应起手", "2-4字起手", "首条短气泡", "allow_short_lead_bubble",
+    ),
+    "segmentation.strip_trailing_bubble_period": (
+        "去尾句号", "气泡句号", "剥离句号", "strip_trailing_bubble_period",
+    ),
     "runtime.tool_result_epoch_min_chars": (
         "工具检查点字符阈值", "KV批量冻结", "tool_result_epoch_min_chars",
     ),

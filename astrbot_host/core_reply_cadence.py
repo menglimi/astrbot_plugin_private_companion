@@ -733,6 +733,7 @@ async def prefetch_core_reply_passive_cadence_io(
         assistant_turns,
         current_user_text=current_user_text,
         recent_user_turns=user_turns,
+        dialogue_view=dialogue_view,
         reply_length_preference=settings.reply_length_preference,
         opener_diversity_enabled=settings.opener_diversity_enabled,
     )
@@ -933,6 +934,7 @@ async def prepare_core_reply_passive_cadence(
         assistant_turns,
         current_user_text=current_user_text,
         recent_user_turns=user_turns,
+        dialogue_view=dialogue_view,
         reply_length_preference=settings.reply_length_preference,
         opener_diversity_enabled=settings.opener_diversity_enabled,
     )

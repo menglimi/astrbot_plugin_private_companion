@@ -61,6 +61,8 @@ DEFAULT_POST_REPLY_STICKER_EMOTION_FLOOR = 0.50
 DEFAULT_POST_REPLY_STICKER_PLACEMENT_MODE = "after_text"
 POST_REPLY_STICKER_PLACEMENT_MODES = frozenset({"after_text", "natural_mixed"})
 POST_REPLY_STICKER_PLACEMENTS = frozenset({"after_text", "before_text", "standalone"})
+DEFAULT_POST_REPLY_STICKER_DELAY_MIN_SECONDS = 2.0
+DEFAULT_POST_REPLY_STICKER_DELAY_MAX_SECONDS = 5.5
 
 DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED = False
 DEFAULT_CONTEXT_BORROW_MAX_ITEMS = 8
@@ -84,6 +86,22 @@ def normalize_post_reply_sticker_placement_mode(value: Any) -> str:
     return DEFAULT_POST_REPLY_STICKER_PLACEMENT_MODE
 
 
+def compute_post_reply_sticker_delay_seconds(
+    *,
+    seed: Any = None,
+    min_seconds: float = DEFAULT_POST_REPLY_STICKER_DELAY_MIN_SECONDS,
+    max_seconds: float = DEFAULT_POST_REPLY_STICKER_DELAY_MAX_SECONDS,
+) -> float:
+    """Deterministic human-like jitter delay (2.0-5.5s) for independent after_text sticker bubbles."""
+    lo = max(0.0, float(min_seconds))
+    hi = max(lo, float(max_seconds))
+    if hi <= lo:
+        return round(lo, 2)
+    digest_bytes = hashlib.sha256(str(seed or "sticker-delay").encode("utf-8", errors="replace")).digest()
+    fraction = int.from_bytes(digest_bytes[:8], "big") / float((1 << 64) - 1)
+    return round(lo + (hi - lo) * fraction, 2)
+
+
 @dataclass(frozen=True)
 class PostReplyStickerDecision:
     """Result of evaluating whether to attach a post-reply sticker."""
@@ -97,6 +115,8 @@ class PostReplyStickerDecision:
     placement: str = DEFAULT_POST_REPLY_STICKER_PLACEMENT_MODE
     source: str = "catalog"
     widened_cooldown: bool = False
+    delivery_mode: str = "separate_message"
+    delay_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -624,8 +644,16 @@ class PostReplyStickerMatcher:
             placement: str = "after_text",
             source: str = "catalog",
             widened: bool = False,
+            delivery_mode: str = "separate_message",
+            delay_seconds: float = 0.0,
         ):
             elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+            eff_delay = float(delay_seconds)
+            if selected and placement == "after_text" and eff_delay <= 0.0:
+                eff_delay = compute_post_reply_sticker_delay_seconds(
+                    seed=f"{scope_key}:{item_id}:{seed if seed is not None else reply_text[:48]}"
+                )
+            eff_mode = delivery_mode if selected else "separate_message"
             return PostReplyStickerDecision(
                 selected=selected,
                 item_id=item_id,
@@ -636,6 +664,8 @@ class PostReplyStickerMatcher:
                 placement=placement,
                 source=source,
                 widened_cooldown=widened,
+                delivery_mode=eff_mode,
+                delay_seconds=eff_delay if selected else 0.0,
             )
 
         if already_has_media:
@@ -887,6 +917,8 @@ __all__ = [
     "DEFAULT_CONTEXT_BORROW_PROBABILITY",
     "DEFAULT_CONTEXT_BORROW_TTL_SECONDS",
     "DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED",
+    "DEFAULT_POST_REPLY_STICKER_DELAY_MAX_SECONDS",
+    "DEFAULT_POST_REPLY_STICKER_DELAY_MIN_SECONDS",
     "DEFAULT_POST_REPLY_STICKER_EMOTION_FLOOR",
     "DEFAULT_POST_REPLY_STICKER_MARGIN",
     "DEFAULT_POST_REPLY_STICKER_MIN_SCORE",
@@ -902,5 +934,6 @@ __all__ = [
     "PostReplyStickerMatcher",
     "SUPPRESSED_TURN_POSTURES",
     "choose_post_reply_sticker_placement",
+    "compute_post_reply_sticker_delay_seconds",
     "normalize_post_reply_sticker_placement_mode",
 ]

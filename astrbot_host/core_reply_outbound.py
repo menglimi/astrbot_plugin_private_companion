@@ -157,6 +157,14 @@ class GroupScrollDistanceTracker:
             self._message_seqs.pop(evicted_key, None)
         return seq
 
+    def message(self, group_key: str, message_id: str) -> int | None:
+        key = str(group_key or "").strip()
+        mid = str(message_id or "").strip()
+        if not key or not mid:
+            return None
+        msg_map = self._message_seqs.get(key)
+        return msg_map.get(mid) if msg_map else None
+
     def new_human_messages_since(
         self,
         group_key: str,
@@ -679,6 +687,18 @@ def _group_scroll_key(event, prepared):
     return key or str(getattr(event, "unified_msg_origin", "") or "").strip()
 
 
+def observe_group_scroll_bot_send(event, prepared, message_id) -> None:
+    """Record a delayed bot bubble (e.g. post-reply sticker) on the scroll tracker only."""
+    if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
+        gkey = _group_scroll_key(event, prepared)
+        if gkey:
+            _GROUP_SCROLL_TRACKER.observe_message(
+                gkey,
+                message_id=str(message_id),
+                is_bot=True,
+            )
+
+
 def observe_group_send(event, state, message_id, *, now: datetime | None = None):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
@@ -912,6 +932,13 @@ def resolve_multitarget_route(bundle, attrs):
         "quote_msg_id": str(matched.get("quote_msg_id") or ""),
         "display_name": str(matched.get("display_name") or ""),
     }
+
+
+def begin_memory_delivery(event):
+    """Initialize the per-turn delivered segment list on ``event.extra``."""
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        setter(MEMORY_OUTGOING_SEGMENTS_EXTRA, [])
 
 
 def record_memory_outgoing_segment(
@@ -2500,6 +2527,43 @@ def attach_post_reply_sticker_to_message(
             )
             output = [*chain[:first_text_idx], sticker_img, *chain[first_text_idx:]]
         else:
+            # Default after_text for owned catalog stickers delivers as an
+            # independent delayed (2.0-5.5s) pure-image bubble guarded by turn
+            # epoch so it never glues awkwardly onto the text bubble or steals a
+            # newer frame. Ephemeral context-borrowed stickers deliberately omit
+            # _companion_v2_reaction_attachment.
+            inline_after = bool(cfg.get("post_reply_sticker_inline_after_text", False))
+            if decision.source == "catalog" and not inline_after:
+                turn_id = str(
+                    (core.get("turn_id") if isinstance(core, Mapping) else "")
+                    or prepared.get("turn_id")
+                    or prepared.get("event_id")
+                    or ""
+                ).strip()
+                try:
+                    from .core_reply_reaction_delivery import (
+                        _current_group_turn_epoch,
+                        current_session_turn_epoch,
+                    )
+                    group_epoch, _ = _current_group_turn_epoch(event, core)
+                    session_epoch, _ = current_session_turn_epoch(event)
+                except Exception:
+                    group_epoch, session_epoch = 0, 0
+                try:
+                    object.__setattr__(
+                        sticker_img,
+                        "_companion_v2_reaction_attachment",
+                        {
+                            "delivery_mode": "separate_message",
+                            "post_reply_sticker": True,
+                            "delay_seconds": float(decision.delay_seconds),
+                            "turn_epoch": group_epoch,
+                            "session_epoch": session_epoch,
+                            "turn_id": turn_id,
+                        },
+                    )
+                except Exception:
+                    pass
             output = [*chain, sticker_img]
         return _derive(message, output)
     return message

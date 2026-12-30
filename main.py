@@ -6416,19 +6416,35 @@ class PrivateCompanionV2StagingPlugin(Star):
         rel = getattr(session, "release_ephemeral_turn_for_prepared", None)
         if not callable(rel):
             return
-        tail = state.get("_post_delivery_task") if isinstance(state, dict) else None
-        if tail is not None and callable(getattr(tail, "done", None)) and not tail.done():
-            if isinstance(state, dict) and state.get("_ephemeral_tail_release_task") is not tail:
-                state["_ephemeral_tail_release_task"] = tail
+        pending_tail_tasks: list[Any] = []
+        if isinstance(state, dict):
+            tail = state.get("_post_delivery_task")
+            if tail is not None and callable(getattr(tail, "done", None)) and not tail.done():
+                pending_tail_tasks.append(tail)
+            deferred_stickers = state.get("_deferred_sticker_tasks")
+            if isinstance(deferred_stickers, set):
+                for stk_task in tuple(deferred_stickers):
+                    if stk_task is not None and callable(getattr(stk_task, "done", None)) and not stk_task.done():
+                        pending_tail_tasks.append(stk_task)
+        if pending_tail_tasks:
+            attached = state.setdefault("_ephemeral_tail_release_tasks", set())
+            attached_any = False
+            for pending_task in pending_tail_tasks:
+                if pending_task in attached:
+                    attached_any = True
+                    continue
+                attached.add(pending_task)
                 try:
-                    tail.add_done_callback(
+                    pending_task.add_done_callback(
                         lambda _t, _ev=event, _prep=prepared: self._release_ephemeral_turn_when_delivery_done(
                             _ev, _prep
                         )
                     )
+                    attached_any = True
                 except Exception:
-                    rel(prepared)
-            return
+                    attached.discard(pending_task)
+            if attached_any:
+                return
         try:
             rel(prepared)
         except Exception:

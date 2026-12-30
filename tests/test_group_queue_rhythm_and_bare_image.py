@@ -560,14 +560,25 @@ class GroupAutoSendQuoteAndScrollDistanceTests(unittest.IsolatedAsyncioTestCase)
         )
         self.assertIs(res_never, msg)
 
-        # Elapsed >= 25s also triggers adaptive auto-quote even if scrolled == 0.
+        # Under default "smart_pushed", 30s elapsed with 0 scrolled messages stays unquoted
+        # (avoids clutter on adjacent replies), while >=60s or explicit "auto" (25s) quotes.
         tracker.clear()
         seq_new = tracker.observe_message(umo)
         ev.set_extra(GROUP_INBOUND_SEQ_EXTRA, seq_new)
         ev.set_extra(GROUP_INBOUND_MONOTONIC_EXTRA, time.monotonic() - 30.0)
-        res_slow = prepare_core_reply_outbound_message(ev, self._prepared(settings={}), msg)
-        self.assertIsInstance(res_slow.chain[0], Reply)
-        self.assertEqual(res_slow.chain[0].id, "8001")
+        res_smart_30 = prepare_core_reply_outbound_message(ev, self._prepared(settings={}), msg)
+        self.assertIs(res_smart_30, msg)
+
+        res_slow_auto = prepare_core_reply_outbound_message(
+            ev, self._prepared(settings={"group_auto_quote_policy": "auto"}), msg,
+        )
+        self.assertIsInstance(res_slow_auto.chain[0], Reply)
+        self.assertEqual(res_slow_auto.chain[0].id, "8001")
+
+        ev.set_extra(GROUP_INBOUND_MONOTONIC_EXTRA, time.monotonic() - 65.0)
+        res_smart_65 = prepare_core_reply_outbound_message(ev, self._prepared(settings={}), msg)
+        self.assertIsInstance(res_smart_65.chain[0], Reply)
+        self.assertEqual(res_smart_65.chain[0].id, "8001")
         tracker.clear()
 
     async def test_group_auto_send_always_attaches_reply_quote_and_optional_caption(self):

@@ -578,7 +578,7 @@ def validate(values):
     expected = set(segmentation_defaults) | {"streaming", "part_gap_ms"}
     legacy_required = expected - {
         "split_words", "match_width_variants", "rule_regex", "streaming_mode",
-        "strip_trailing_bubble_comma",
+        "strip_trailing_bubble_comma", "allow_short_lead_bubble", "strip_trailing_bubble_period",
     }
     voice = set(voice_settings())
     optional_voice_fields = {

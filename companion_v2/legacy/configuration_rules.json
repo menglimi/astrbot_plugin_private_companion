@@ -2938,6 +2938,8 @@
     "segmentation.max_segments": 5,
     "segmentation.prompt": "",
     "segmentation.strip_trailing_bubble_comma": true,
+    "segmentation.allow_short_lead_bubble": true,
+    "segmentation.strip_trailing_bubble_period": false,
     "voice_reply.enabled": false,
     "voice_reply.singsing_enabled": false,
     "voice_reply.trigger_mode": "always",

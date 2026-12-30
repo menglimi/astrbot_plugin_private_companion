@@ -45,8 +45,8 @@ def build_group_eavesdrop_non_recipient_framing(
     return (
         f"{GROUP_EAVESDROP_NON_RECIPIENT_HEADER}"
         f"本轮触发消息是「{speaker}」在群里面向大家或他人说的话{relation}，并不是直接@你或在问你/针对你。"
-        "你只是顺耳听见后自然凑过来搭句茬：可以按角色性格随口吐槽、接梗、附和或轻声点评，"
-        "但不要把这句话当成对你的直接提问、挑衅或指责，也不必替自己解释辩解。"
+        "你只是顺耳听见后轻搭一茬、不抢麦：按角色性格随口吐槽、接梗、附和或轻声点一句即可，说到位就收，"
+        "不要把这句话当成对你的直接提问、挑衅或指责，也不必展开长篇大论或替自己解释辩解。"
     )
 INSTRUCTION = (
     "当前是群聊，面向本群像熟人一样自然接话；current_group_speaker 标明本轮发言账号，group_conversation_history 保留各自账号与原时间，不同 speaker_id 代表不同成员，同名账号按 ID 区分，不串人、不把前人话头安到当前发言者身上。"

@@ -3520,6 +3520,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         )
         if eavesdrop_line:
             perception_parts["group_eavesdrop_non_recipient"] = eavesdrop_line
+
+    # Zone C on-demand oral retelling cue when search/fetch tools ran in chat posture (0 KV drift).
+    recent_tool_names = prepared.get("recent_search_tool_names")
+    if isinstance(recent_tool_names, (list, tuple)) and recent_tool_names:
+        from companion_v2.conversation.passive_cadence import build_tool_oral_retelling_cue
+        explicit_cadence = str(prepared.get("cadence_posture") or "").strip().lower()
+        tb_retell = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        raw_posture = str(
+            getattr(tb_retell, "turn_posture", None)
+            or (tb_retell.get("turn_posture") if isinstance(tb_retell, Mapping) else None)
+            or ""
+        ).strip().lower()
+        if explicit_cadence != "practical_task" and raw_posture != "serious" and (explicit_cadence or raw_posture):
+            cadence_posture = explicit_cadence or "casual_banter"
+            retell_cue = build_tool_oral_retelling_cue(tool_names=recent_tool_names, posture=cadence_posture)
+            if retell_cue:
+                perception_parts["tool_oral_retelling"] = retell_cue
+
     # Zone C lightweight probabilistic style micro-facet (0 KV-Cache prefix drift).
     if pres_settings.get("style_micro_facet_enabled") is True:
         from companion_v2.conversation.humanized_expression import select_zone_c_style_micro_facet

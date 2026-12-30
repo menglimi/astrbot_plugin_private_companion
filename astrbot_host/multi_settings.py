@@ -190,6 +190,14 @@ class MultiHostSettings:
             data["common"].pop("streaming")
         if self.common.segmentation == SegmentationPolicy():
             data["common"].pop("segmentation")
+        elif isinstance(data["common"].get("segmentation"), dict):
+            # Late-added segmentation presentation switches: preserve installation
+            # fingerprints for existing custom segmentation configs at default values.
+            seg_dict = data["common"]["segmentation"]
+            if seg_dict.get("allow_short_lead_bubble") is True:
+                seg_dict.pop("allow_short_lead_bubble", None)
+            if seg_dict.get("strip_trailing_bubble_period") is False:
+                seg_dict.pop("strip_trailing_bubble_period", None)
         if self.common.forward_intake == ForwardIntakePolicy():
             data["common"].pop("forward_intake")
         elif self.common.forward_intake.parse_nested:
