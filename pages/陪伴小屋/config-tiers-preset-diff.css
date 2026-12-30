@@ -717,6 +717,8 @@
 
 .preset-diff-dialog::backdrop {
   background: var(--scrim);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .preset-diff-dialog[open] {
@@ -745,7 +747,7 @@
 
 .preset-diff-head {
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr) 32px;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
   align-items: start;
   gap: var(--sp-3);
   padding: var(--sp-5) var(--sp-5) var(--sp-4);
@@ -824,6 +826,7 @@
   gap: var(--sp-3);
   padding: var(--sp-4) var(--sp-5);
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -995,6 +998,29 @@
   }
 }
 
+@media (max-width: 860px), (pointer: coarse) {
+  .preset-diff-dialog {
+    width: min(620px, calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2))));
+    max-width: calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2)));
+    max-height: calc(92dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .preset-diff-card {
+    max-height: calc(92dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .preset-diff-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .preset-diff-actions {
+    padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+  }
+  .preset-diff-actions .button {
+    min-height: 44px;
+  }
+}
+
 @media (max-width: 760px) {
   .cfg-rail-tier-note {
     display: none;
@@ -1026,9 +1052,10 @@
     padding: var(--sp-3);
   }
   .preset-diff-head {
-    grid-template-columns: 32px minmax(0, 1fr) 28px;
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    align-items: center;
     gap: var(--sp-2);
-    padding: var(--sp-4) var(--sp-4) var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
   }
   .preset-diff-body {
     padding: var(--sp-3) var(--sp-4);
