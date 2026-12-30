@@ -1299,10 +1299,40 @@ class MultiHostSession:
         self.runtime.proactive_driving_quiet_check = _proactive_driving_quiet_check
         self.application.link_extension_proactive_contact = _link_extension_proactive_contact
         self.runtime.link_extension_proactive_contact = _link_extension_proactive_contact
+        def _list_active_cep_activities(*, owner_key="", role_id="", window_id="", now=None):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is None:
+                return ()
+            try:
+                snap_fn = getattr(bus.activity_events, "snapshot_active_activities", None)
+                # When filtering by canonical owner_key, do not pre-filter by role_id so
+                # window_id-only active sessions (role_id="") stay visible before end.
+                query_role_id = "" if owner_key else role_id
+                if callable(snap_fn):
+                    items = snap_fn(role_id=query_role_id, window_id=window_id, now=now)
+                else:
+                    items = bus.activity_events.list_active_activities(
+                        role_id=query_role_id, window_id=window_id, now=now
+                    )
+                if owner_key:
+                    return tuple(
+                        item
+                        for item in items
+                        if self._resolve_homeostasis_owner_key(item) == owner_key
+                    )
+                return tuple(items)
+            except Exception:
+                return ()
+
+        self.application.list_active_cep_activities = _list_active_cep_activities
+        self.runtime.list_active_cep_activities = _list_active_cep_activities
         self._extension_bus_tokens = []
+        self._activity_bus_tokens = []
         self._bg_research_wakeup_token = None
         self._bind_extension_media_moment_subscriber(native_context)
         self._bind_background_research_wakeup_subscriber(native_context)
+        self._bind_homeostasis_activity_subscriber(native_context)
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -5077,6 +5107,186 @@ class MultiHostSession:
         except Exception:
             pass
 
+    def _resolve_homeostasis_owner_key(self, payload) -> str:
+        """Resolve canonical role owner digest for a CEP activity payload (multi-bot safe)."""
+        if not isinstance(payload, Mapping):
+            return ""
+        from companion_v2.execution.models import digest
+        from companion_v2.foundation.refs import RoleOwnerRef
+        from companion_v2.role_work.state.ownership import role_owner
+
+        win_id = str(payload.get("window_id") or "").strip()
+        role_id = str(payload.get("role_id") or "").strip()
+        meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+        bot_id = str(meta.get("bot_id") or "").strip()
+
+        def _snapshot_values(mapping) -> tuple:
+            if not isinstance(mapping, Mapping):
+                return ()
+            for _ in range(3):
+                try:
+                    return tuple(mapping.values())
+                except RuntimeError:
+                    continue
+            return ()
+
+        # 1) Exact window match (unambiguous across multi-bot installations, verified against explicit bot_id).
+        state_maint = getattr(self.application, "state_maintenance", None)
+        bindings = getattr(state_maint, "bindings", None)
+        if isinstance(bindings, Mapping) and win_id:
+            direct = bindings.get(win_id)
+            if direct:
+                ctx = direct[0]
+                if bot_id and ctx.scope.bot_id != bot_id:
+                    return ""
+                return digest(role_owner(ctx))
+
+        life_rt = getattr(self.application, "life_runtime", None)
+        routines = getattr(life_rt, "routines", None)
+        if isinstance(routines, Mapping) and win_id:
+            direct_routine = routines.get(win_id)
+            if direct_routine is not None and getattr(direct_routine, "context", None) is not None:
+                ctx = direct_routine.context
+                if bot_id and ctx.scope.bot_id != bot_id:
+                    return ""
+                return digest(role_owner(ctx))
+
+        # Inspect configured installation topology before any role-only fallback so cold-start
+        # partial in-memory bindings or unknown window_ids can never cross-attribute across bots.
+        settings = getattr(self, "settings", None)
+        canonical_fn = getattr(settings, "canonical_role_id", None)
+        norm_role = (
+            str(canonical_fn(role_id) or "").strip()
+            if role_id and callable(canonical_fn)
+            else role_id
+        )
+        all_bot_ids: set[str] = set()
+        persona_role_bots: set[str] = set()
+        for t in tuple(getattr(settings, "all_targets", ()) or ()):
+            bid = str(getattr(t, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+        for ab in tuple(getattr(settings, "account_bindings", ()) or ()):
+            bid = str(getattr(ab, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+        for p in tuple(getattr(settings, "personas", ()) or ()):
+            bid = str(getattr(p, "bot_id", "") or "").strip()
+            if bid:
+                all_bot_ids.add(bid)
+            if role_id and bid:
+                p_role = str(getattr(p, "role_id", "") or "").strip()
+                p_norm = (
+                    str(canonical_fn(p_role) or "").strip()
+                    if p_role and callable(canonical_fn)
+                    else p_role
+                )
+                if p_role == role_id or (norm_role and p_norm == norm_role):
+                    persona_role_bots.add(bid)
+        for entry in _snapshot_values(bindings):
+            if entry:
+                bid = str(getattr(getattr(entry[0], "scope", None), "bot_id", "") or "").strip()
+                if bid:
+                    all_bot_ids.add(bid)
+        for routine in _snapshot_values(routines):
+            ctx = getattr(routine, "context", None)
+            if ctx is not None:
+                bid = str(getattr(getattr(ctx, "scope", None), "bot_id", "") or "").strip()
+                if bid:
+                    all_bot_ids.add(bid)
+
+        # If an explicit window_id missed Step 1 and no bot_id was provided, refuse to guess
+        # across bots unless configuration proves a single bot owns the installation (or role).
+        if win_id and not bot_id:
+            if len(all_bot_ids) > 1 and len(persona_role_bots) != 1:
+                return ""
+
+        # 2) Role-scoped match: refuse whenever multiple bots could own this role without bot_id.
+        if role_id:
+            if not bot_id:
+                if len(persona_role_bots) > 1:
+                    return ""
+                if not persona_role_bots and len(all_bot_ids) > 1:
+                    return ""
+                if len(persona_role_bots) == 1:
+                    bot_id = next(iter(persona_role_bots))
+
+            candidates: set[str] = set()
+            for entry in _snapshot_values(bindings):
+                if not entry:
+                    continue
+                ctx = entry[0]
+                ctx_role = ctx.role_binding.role.subject_id
+                ctx_norm = (
+                    str(canonical_fn(ctx_role) or "").strip()
+                    if callable(canonical_fn)
+                    else ctx_role
+                )
+                role_match = ctx_role == role_id or (norm_role and ctx_norm == norm_role)
+                if role_match and (not bot_id or ctx.scope.bot_id == bot_id):
+                    candidates.add(digest(role_owner(ctx)))
+            for routine in _snapshot_values(routines):
+                ctx = getattr(routine, "context", None)
+                if ctx is None:
+                    continue
+                ctx_role = ctx.role_binding.role.subject_id
+                ctx_norm = (
+                    str(canonical_fn(ctx_role) or "").strip()
+                    if callable(canonical_fn)
+                    else ctx_role
+                )
+                role_match = ctx_role == role_id or (norm_role and ctx_norm == norm_role)
+                if role_match and (not bot_id or ctx.scope.bot_id == bot_id):
+                    candidates.add(digest(role_owner(ctx)))
+            if len(candidates) == 1:
+                return next(iter(candidates))
+            if len(candidates) > 1:
+                return ""
+
+            # 3) Fall back to canonical RoleOwnerRef only when bot_id is explicit or unique.
+            if not bot_id and len(all_bot_ids) == 1:
+                bot_id = next(iter(all_bot_ids))
+            if bot_id:
+                return digest(RoleOwnerRef(self.runtime.installation_id, bot_id, norm_role or role_id))
+        return ""
+
+    def _bind_homeostasis_activity_subscriber(self, native_context) -> None:
+        from companion_v2.role_work.life.homeostasis import (
+            bump_homeostasis_epoch,
+            record_cep_homeostasis_event,
+        )
+        from .extension_bus import extension_bus_for
+
+        bus = extension_bus_for(native_context)
+        if bus is None:
+            return
+
+        try:
+            async def _async_hook(payload):
+                # Resolve owner_key on the event-loop thread before offloading SQLite I/O.
+                if not isinstance(payload, Mapping):
+                    return False
+                owner_key = self._resolve_homeostasis_owner_key(payload)
+                if not owner_key:
+                    return False
+                phase = str(payload.get("phase") or "").strip().lower()
+                if phase == "start":
+                    bump_homeostasis_epoch(self.runtime)
+                    return True
+                return await asyncio.to_thread(
+                    record_cep_homeostasis_event, self.runtime, str(owner_key), payload
+                )
+
+            token = bus.activity_events.subscribe(
+                _async_hook,
+                extension_id="companion_host.homeostasis",
+                phases=("start", "end"),
+                subscriber_id="companion_host.homeostasis_activity",
+            )
+            self._activity_bus_tokens.append((bus.activity_events, token))
+        except Exception:
+            pass
+
     def _bind_background_research_wakeup_subscriber(self, native_context) -> None:
         from .core_reply_background_research import (
             BACKGROUND_RESEARCH_EVENT_TOPIC,
@@ -5302,6 +5512,13 @@ class MultiHostSession:
                 pass
         if hasattr(self, "_extension_bus_tokens"):
             self._extension_bus_tokens.clear()
+        for act_bus, token in tuple(getattr(self, "_activity_bus_tokens", ()) or ()):
+            try:
+                act_bus.unsubscribe(token)
+            except Exception:
+                pass
+        if hasattr(self, "_activity_bus_tokens"):
+            self._activity_bus_tokens.clear()
         await self.account_recovery.close()
         rhythm_runtime = getattr(self, "group_rhythm", None)
         if rhythm_runtime is not None:

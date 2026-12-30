@@ -947,6 +947,20 @@ def read_body_clock_projection(
     state = _clean_text(raw.get("state"), limit=32)
     if not state:
         return None
+    engagement_val = _finite_float(raw.get("activity_engagement"))
+    strain_val = _finite_float(raw.get("allostatic_strain"))
+    if (engagement_val is None or strain_val is None) and callable(getattr(body_clock, "homeostasis", None)):
+        try:
+            cfg_fn = getattr(body_clock, "_homeostasis_config", None)
+            enabled = bool(cfg_fn(context).enabled) if callable(cfg_fn) else True
+            if enabled:
+                hom = body_clock.homeostasis(context, now=now)
+                if engagement_val is None:
+                    engagement_val = _finite_float(getattr(hom, "activity_engagement", None))
+                if strain_val is None:
+                    strain_val = _finite_float(getattr(hom, "allostatic_strain", None))
+        except Exception:
+            pass
     return {
         "state": state,
         "is_sleeping": state == "sleeping",
@@ -958,6 +972,8 @@ def read_body_clock_projection(
         "target_minutes": raw.get("target_minutes") if isinstance(raw.get("target_minutes"), int) else None,
         "sleep_debt_minutes": _finite_float(raw.get("sleep_debt_minutes")),
         "workload_score": _finite_float(raw.get("workload_score")),
+        **({"activity_engagement": engagement_val} if engagement_val is not None else {}),
+        **({"allostatic_strain": strain_val} if strain_val is not None else {}),
     }
 
 

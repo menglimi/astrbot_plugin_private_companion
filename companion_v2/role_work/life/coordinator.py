@@ -658,6 +658,19 @@ class RoleLifeCoordinator:
             profile = self.app.role_state.body_clock.profile(
                 routine.context, now=now, sleep_enabled=settings["sleep_enabled"]
             )
+        if settings.get("homeostasis_enabled", True):
+            hom = self.app.role_state.body_clock.homeostasis(routine.context, now=now)
+            profile = {
+                **profile,
+                "activity_engagement": hom.activity_engagement,
+                "allostatic_strain": hom.allostatic_strain,
+                "engagement_sleep_bonus": hom.engagement_sleep_bonus,
+                "energy_attractor": hom.energy_attractor,
+                "mood_tide": hom.mood_tide,
+                "afternoon_dip": hom.afternoon_dip,
+                **({"borbely_sleep_pressure": hom.borbely_sleep_pressure} if hom.borbely_sleep_pressure is not None else {}),
+                "recovery_breakdown": dict(hom.recovery_breakdown),
+            }
         planned_minutes = recommended_sleep_minutes(settings["sleep_minutes"],
             profile["sleep_debt_minutes"], profile["workload_score"])
         next_wake = next_at + timedelta(minutes=planned_minutes) if next_at else None

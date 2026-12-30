@@ -142,7 +142,7 @@ SLIM_TRAILING_META_RULE = (
     "在最末尾附单行不可见 <pc_meta>{...}</pc_meta>（无信号整块省略，只写变化键）："
     'closing:true（私聊自然收尾不追问）；'
     'boundary:"push"|"harassment"（仅持续越界骚扰）；'
-    'state_delta:{"needs_maintain":bool,"mood_shift":"…","activity":"…","location":"…"}（角色真实换地点/忙闲/心境变化填 true，纯闲聊玩梗标 false）；'
+    'state_delta:{"needs_maintain":bool,"mood_shift":"…","activity":"…","location":"…"}（角色真实换地点/忙闲/心境变化填 true，纯闲聊玩梗标 false；可选 chat_load:"soothing"|"light"|"engaged"|"taxing"，常态 light 省略）；'
     'room_hint:{"room":"…","mood":"…","surprise":"…"}；'
     'life_lease:{"activity":"…","minutes":5..240,"callback":bool} 或 {"pause":true}|{"resume":true}|{"done":true}（明确说起正要去/正在做有持续时长的事、临时停下来聊或恢复原事时填写；仅私聊亲口答应忙完主动回来找对方时加 "callback":true）；'
     'reaction:{"intent":"…","appropriate":bool}（图库表情开启时）；'

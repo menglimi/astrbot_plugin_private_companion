@@ -11,12 +11,13 @@ import json
 import threading
 import time
 
-from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
+from companion_v2.execution.models import TaskContext, TaskError, encode, stamp
 from companion_v2.storage.native_conversation_schema import (
     OPEN_TURN_STATES,
     ensure_native_conversation_schema,
 )
 from companion_v2.storage.native_dedup import (
+    has_unhashed_context_rows,
     matching_context_hashes,
     resolve_context_json,
     resolve_role_instruction,
@@ -824,3 +825,164 @@ class NativeConversationTurns:
 
     def contexts(self, *, kind=None, open_only=False):
         return context_rows(self.runtime, kind=kind, open_only=open_only)
+
+
+def _private_role_context_hashes(runtime, context) -> tuple[str, ...]:
+    owner = _role_owner_key(context)
+    if owner is None:
+        return ()
+    inst, bot, role_id = owner
+    return matching_context_hashes(
+        runtime,
+        """scope_kind = 'private'
+           AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+           AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+           AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?""",
+        (role_id, bot, inst),
+    )
+
+
+def has_open_private_turn_for_role(runtime, context, *, at: datetime) -> bool:
+    """True when any private native turn for this role is currently prepared or running."""
+    if runtime is None or not turns_available(runtime):
+        return False
+    owner_key = _role_owner_key(context)
+    if owner_key is None:
+        return False
+    running_cutoff = open_turn_cutoff(at)
+    prepared_cutoff = open_turn_cutoff(at, state="prepared")
+    hashes = _private_role_context_hashes(runtime, context)
+    if hashes:
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            rows = runtime.read_all(
+                f"""SELECT generation_state, phase_at
+                    FROM conversation_native_turns
+                    WHERE context_hash IN ({marks})
+                      AND scope_kind = 'private'
+                      AND generation_state IN ('prepared', 'running')""",
+                chunk,
+            )
+            for row in rows:
+                phase_at = row["phase_at"] or ""
+                cutoff = prepared_cutoff if row["generation_state"] == "prepared" else running_cutoff
+                if phase_at > cutoff:
+                    return True
+    if not has_unhashed_context_rows(runtime, "conversation_native_turns"):
+        return False
+    rows = runtime.read_all(
+        """SELECT context_json, role_binding_key, generation_state, phase_at
+           FROM conversation_native_turns
+           WHERE scope_kind = 'private'
+             AND generation_state IN ('prepared', 'running')
+             AND (context_hash = '' OR context_hash IS NULL)""",
+        (),
+    )
+    for row in rows:
+        candidate = _role_owner_from_json(row["role_binding_key"])
+        if candidate is None:
+            candidate = _role_owner_from_json(resolve_context_json(runtime, row["context_json"]))
+        if candidate != owner_key:
+            continue
+        phase_at = row["phase_at"] or ""
+        cutoff = prepared_cutoff if row["generation_state"] == "prepared" else running_cutoff
+        if phase_at > cutoff:
+            return True
+    return False
+
+
+def has_recent_private_turn_for_role(
+    runtime,
+    context,
+    *,
+    cutoff_at: datetime,
+    now_at: datetime,
+    lookback_hours: int = 2,
+) -> bool:
+    """True when any private native turn for this role was active in ``[cutoff_at, now_at]``.
+
+    Uses indexed ``context_key`` / ``context_hash`` existence lookups bounded by
+    ``lookback_hours`` with ``SELECT 1 ... LIMIT 1`` (zero full-history scan, zero
+    ``USE TEMP B-TREE``, and zero shadowing by newer failed/aborted turns). Skips the
+    legacy unhashed fallback in O(1) via ``has_unhashed_context_rows``.
+    """
+    if runtime is None or not turns_available(runtime):
+        return False
+    owner_key = _role_owner_key(context)
+    if owner_key is None:
+        return False
+    cutoff_s = stamp(cutoff_at)
+    now_s = stamp(now_at)
+    lookback_s = stamp(cutoff_at - timedelta(hours=max(1, int(lookback_hours))))
+
+    def _row_recent(row) -> bool:
+        for field in ("last_sent_at", "phase_at", "observed_at"):
+            ts = row[field] or ""
+            if cutoff_s <= ts <= now_s:
+                return True
+        return False
+
+    scope_kind_val = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    if scope_kind_val == "private":
+        direct_rows = runtime.read_all(
+            """SELECT 1
+               FROM conversation_native_turns
+               WHERE context_key = ?
+                 AND scope_kind = 'private'
+                 AND observed_at >= ? AND observed_at <= ?
+                 AND (
+                   (last_sent_at >= ? AND last_sent_at <= ?)
+                   OR (phase_at >= ? AND phase_at <= ?)
+                   OR (observed_at >= ? AND observed_at <= ?)
+                 )
+               LIMIT 1""",
+            (context.key, lookback_s, now_s, cutoff_s, now_s, cutoff_s, now_s, cutoff_s, now_s),
+        )
+        if direct_rows:
+            return True
+
+    hashes = _private_role_context_hashes(runtime, context)
+    if hashes:
+        for start in range(0, len(hashes), 400):
+            chunk = hashes[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            rows = runtime.read_all(
+                f"""SELECT 1
+                    FROM conversation_native_turns
+                    WHERE context_hash IN ({marks})
+                      AND scope_kind = 'private'
+                      AND observed_at >= ? AND observed_at <= ?
+                      AND (
+                        (last_sent_at >= ? AND last_sent_at <= ?)
+                        OR (phase_at >= ? AND phase_at <= ?)
+                        OR (observed_at >= ? AND observed_at <= ?)
+                      )
+                    LIMIT 1""",
+                (*chunk, lookback_s, now_s, cutoff_s, now_s, cutoff_s, now_s, cutoff_s, now_s),
+            )
+            if rows:
+                return True
+
+    if not has_unhashed_context_rows(runtime, "conversation_native_turns"):
+        return False
+
+    for hash_predicate in ("context_hash = ''", "context_hash IS NULL"):
+        legacy_rows = runtime.read_all(
+            f"""SELECT scope_kind, observed_at, phase_at, last_sent_at, role_binding_key, context_json
+                FROM conversation_native_turns
+                WHERE {hash_predicate}
+                  AND observed_at >= ? AND observed_at <= ?""",
+            (lookback_s, now_s),
+        )
+        for row in legacy_rows:
+            if row["scope_kind"] and row["scope_kind"] != "private":
+                continue
+            candidate = _role_owner_from_json(row["role_binding_key"])
+            if candidate is None:
+                candidate = _role_owner_from_json(resolve_context_json(runtime, row["context_json"]))
+            if candidate != owner_key:
+                continue
+            if _row_recent(row):
+                return True
+    return False

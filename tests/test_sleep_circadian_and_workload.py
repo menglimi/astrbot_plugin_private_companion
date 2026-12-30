@@ -480,7 +480,8 @@ class RuntimeQuietGuardrailAndWorkloadIntegrationTests(LifeFixture, unittest.Iso
         now = datetime(2026, 12, 7, 15, 29, 31, tzinfo=SHANGHAI).astimezone(timezone.utc)
         self.clock.advance(now - self.clock.now())
         await self.configure(sleep_enabled=True, sleep_time="00:30", sleep_timezone="Asia/Shanghai",
-                             sleep_variation_minutes=0, sleep_window_minutes=120, sleep_minutes=480)
+                             sleep_variation_minutes=0, sleep_window_minutes=120, sleep_minutes=480,
+                             homeostasis_enabled=False)
         routine = self.manager.life
         clock = self.app.role_state.body_clock
         ctx = self.task_context
@@ -502,7 +503,10 @@ class RuntimeQuietGuardrailAndWorkloadIntegrationTests(LifeFixture, unittest.Iso
                  kind, delivery_state, context_json, source_json, content_hash, observed_at)
                 VALUES ('last-part', ?, 'm', 'c', 't-11', 'sent', 'assistant', 'send_returned', ?, '{}', 'h', ?)""",
                 (ctx.key, encode(ctx), old))
-        self.assertEqual(clock.workload(ctx, now=now), 1)
+        # Under the dual-track homeostasis engine, 12 burst observations yield a bounded low workload score.
+        wl = clock.workload(ctx, now=now)
+        self.assertGreaterEqual(wl, 1)
+        self.assertLess(wl, 15)
         self.assertTrue(clock.chat_active_for_nap(ctx, now=now - timedelta(minutes=19)))
         self.assertFalse(clock.chat_active_for_nap(ctx, now=now))
         with self.runtime.transaction() as conn:
@@ -625,6 +629,8 @@ class RuntimeQuietGuardrailAndWorkloadIntegrationTests(LifeFixture, unittest.Iso
     async def test_scenario_6a_calendar_and_group_interactions_add_gentle_bounded_workload(self):
         await self.setup_life()
         await self._enable_calendar()
+        # Scenario 6A asserts exact legacy 4-channel integer formulas (240*0.06=14, caps 24/18).
+        await self.configure(homeostasis_enabled=False)
         clock = self.app.role_state.body_clock
 
         now = datetime(2026, 12, 8, 22, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)

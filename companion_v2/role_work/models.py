@@ -87,6 +87,8 @@ class RoleSleepReceipt:
     quality_max: int = 92
     wake_until: datetime | None = None
     oversleep_minutes: int = 0
+    activity_engagement: float | None = None
+    allostatic_strain: float | None = None
 
     def __post_init__(self):
         if self.kind not in ("night", "nap", "manual"):
@@ -101,6 +103,15 @@ class RoleSleepReceipt:
             value = getattr(self, name)
             if type(value) is not int or not 0 <= value <= maximum:
                 raise ReferenceValidationError(f"{name} is out of range")
+        for name in ("activity_engagement", "allostatic_strain"):
+            value = getattr(self, name)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ReferenceValidationError(f"{name} must be a number from 0 to 100")
+                fval = float(value)
+                if not (0.0 <= fval <= 100.0):
+                    raise ReferenceValidationError(f"{name} is out of range")
+                object.__setattr__(self, name, round(fval, 2))
         if self.quality_min > self.quality_max:
             raise ReferenceValidationError("sleep quality range is reversed")
         if self.wake_until is not None:

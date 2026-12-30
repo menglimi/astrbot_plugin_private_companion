@@ -337,7 +337,7 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         name="idx_native_obs_kind_hash_obs_delivery",
         statement=(
             "CREATE INDEX IF NOT EXISTS idx_native_obs_kind_hash_obs_delivery "
-            "ON conversation_native_observations(kind, context_hash, delivery_state, observed_at)"
+            "ON conversation_native_observations(kind, context_hash, delivery_state, observed_at, turn_id)"
         ),
     ),
     HotIndexSpec(
@@ -579,6 +579,15 @@ def supports_json_extract(connection: sqlite3.Connection) -> bool:
         return False
 
 
+def _normalize_index_sql(sql: str) -> str:
+    cleaned = re.sub(r"\bIF\s+NOT\s+EXISTS\b", "", str(sql or ""), flags=re.IGNORECASE)
+    cleaned = " ".join(cleaned.split())
+    cleaned = re.sub(r"\s*\(\s*", "(", cleaned)
+    cleaned = re.sub(r"\s*\)\s*", ")", cleaned)
+    cleaned = re.sub(r"\s*,\s*", ", ", cleaned)
+    return cleaned.strip().lower()
+
+
 def _install_index_specs(
     connection: sqlite3.Connection,
     specs: tuple[HotIndexSpec, ...],
@@ -598,22 +607,39 @@ def _install_index_specs(
             )
         }
     )
-    present_indexes = (
-        existing_indexes
-        if existing_indexes is not None
-        else {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
-            )
-        }
-    )
+    existing_sql_map: dict[str, str] = {}
+    if existing_indexes is not None:
+        present_indexes = existing_indexes
+        candidate_names = [
+            spec.name for spec in specs if spec.table in present_tables and spec.name in present_indexes
+        ]
+        if candidate_names:
+            marks = ",".join("?" for _ in candidate_names)
+            try:
+                rows = connection.execute(
+                    f"SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IN ({marks})",
+                    tuple(candidate_names),
+                ).fetchall()
+                existing_sql_map = {row[0]: _normalize_index_sql(row[1] or "") for row in rows}
+            except sqlite3.Error:
+                existing_sql_map = {}
+    else:
+        rows = connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        ).fetchall()
+        present_indexes = {row[0] for row in rows}
+        existing_sql_map = {row[0]: _normalize_index_sql(row[1] or "") for row in rows}
 
-    pending = [
-        spec
-        for spec in specs
-        if spec.table in present_tables and spec.name not in present_indexes
-    ]
+    pending: list[tuple[HotIndexSpec, bool]] = []
+    for spec in specs:
+        if spec.table not in present_tables:
+            continue
+        if spec.name not in present_indexes:
+            pending.append((spec, False))
+        else:
+            existing_sql = existing_sql_map.get(spec.name)
+            if existing_sql and existing_sql != _normalize_index_sql(spec.statement):
+                pending.append((spec, True))
     if not pending:
         return ()
 
@@ -621,7 +647,7 @@ def _install_index_specs(
     has_json1: bool | None = json1_available
     created: list[str] = []
 
-    for spec in pending:
+    for spec, needs_rebuild in pending:
         if version < spec.min_sqlite_version:
             logger.info(
                 "Skipping SQLite hot index %s (requires SQLite %s, running %s)",
@@ -636,17 +662,39 @@ def _install_index_specs(
             if not has_json1:
                 logger.info("Skipping SQLite JSON hot index %s (json_extract unavailable)", spec.name)
                 continue
-        try:
-            connection.execute(spec.statement)
-            created.append(spec.name)
-            present_indexes.add(spec.name)
-        except sqlite3.OperationalError as error:
-            logger.warning(
-                "Skipping optional SQLite hot index %s on %s: %s",
-                spec.name,
-                spec.table,
-                type(error).__name__,
-            )
+        if needs_rebuild:
+            sp_name = "_hot_idx_rebuild"
+            try:
+                connection.execute(f"SAVEPOINT {sp_name}")
+                connection.execute(f'DROP INDEX IF EXISTS "{spec.name}"')
+                connection.execute(spec.statement)
+                connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+                created.append(spec.name)
+                present_indexes.add(spec.name)
+            except sqlite3.Error as error:
+                try:
+                    connection.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except sqlite3.Error:
+                    pass
+                logger.warning(
+                    "Skipping optional SQLite hot index %s on %s: %s",
+                    spec.name,
+                    spec.table,
+                    type(error).__name__,
+                )
+        else:
+            try:
+                connection.execute(spec.statement)
+                created.append(spec.name)
+                present_indexes.add(spec.name)
+            except sqlite3.OperationalError as error:
+                logger.warning(
+                    "Skipping optional SQLite hot index %s on %s: %s",
+                    spec.name,
+                    spec.table,
+                    type(error).__name__,
+                )
     return tuple(created)
 
 
