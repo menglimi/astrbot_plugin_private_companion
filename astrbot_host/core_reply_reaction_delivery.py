@@ -39,6 +39,76 @@ DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS = 18.0
 _GROUP_TURN_EPOCH_MAX_KEYS = 512
 _GROUP_TURN_EPOCHS: OrderedDict[str, tuple[int, str]] = OrderedDict()
 _GROUP_TURN_EPOCH_SEQ = 0
+_SESSION_TURN_EPOCHS: OrderedDict[str, tuple[int, str]] = OrderedDict()
+_SESSION_TURN_EPOCH_SEQ = 0
+
+
+def record_session_turn_epoch(event, turn_id: str) -> int:
+    """Advance the monotonic per-session turn epoch for cross-turn ordering."""
+    global _SESSION_TURN_EPOCH_SEQ
+    umo = _reaction_event_umo(event)
+    if not umo:
+        return 0
+    cleaned_turn = str(turn_id or "").strip()
+    existing = _SESSION_TURN_EPOCHS.get(umo)
+    if existing is not None and cleaned_turn and existing[1] == cleaned_turn:
+        _SESSION_TURN_EPOCHS.move_to_end(umo)
+        return existing[0]
+    _SESSION_TURN_EPOCH_SEQ += 1
+    _SESSION_TURN_EPOCHS[umo] = (_SESSION_TURN_EPOCH_SEQ, cleaned_turn)
+    _SESSION_TURN_EPOCHS.move_to_end(umo)
+    while len(_SESSION_TURN_EPOCHS) > _GROUP_TURN_EPOCH_MAX_KEYS:
+        _SESSION_TURN_EPOCHS.popitem(last=False)
+    return _SESSION_TURN_EPOCH_SEQ
+
+
+def current_session_turn_epoch(event) -> tuple[int, str]:
+    umo = _reaction_event_umo(event)
+    if not umo:
+        return (0, "")
+    return _SESSION_TURN_EPOCHS.get(umo, (0, ""))
+
+
+def is_session_turn_epoch_superseded(event, *, epoch: int, turn_id: str = "") -> bool:
+    """Return True when a newer user turn started on this session after ``epoch``."""
+    if int(epoch or 0) <= 0:
+        return False
+    cur_epoch, cur_turn = current_session_turn_epoch(event)
+    cleaned_turn = str(turn_id or "").strip()
+    return cur_epoch > int(epoch) and (not cleaned_turn or cur_turn != cleaned_turn)
+
+
+def is_deferred_bubble_superseded(event, core, part) -> bool:
+    """Guard delayed post-reply stickers & trailing bubbles against frame-stealing."""
+    if isinstance(core, dict) and (
+        core.get("soft_barge_in_aborted")
+        or core.get("silent_suppressed")
+        or core.get("recall_aborted")
+    ):
+        return True
+    chain = getattr(part, "chain", None) or ()
+    meta = None
+    for comp in chain:
+        candidate = getattr(comp, "_companion_v2_reaction_attachment", None)
+        if isinstance(candidate, dict):
+            meta = candidate
+            break
+    if isinstance(meta, dict):
+        turn_id = str(meta.get("turn_id") or "").strip()
+        session_epoch = int(meta.get("session_epoch") or 0)
+        if session_epoch > 0 and is_session_turn_epoch_superseded(event, epoch=session_epoch, turn_id=turn_id):
+            return True
+        group_epoch = int(meta.get("turn_epoch") or 0)
+        if group_epoch > 0 and _is_deferred_group_reaction_superseded(
+            event, core, {"turn_id": turn_id, "_group_epoch_at_defer": group_epoch}
+        ):
+            return True
+    elif isinstance(core, dict):
+        turn_id = str(core.get("turn_id") or (core.get("prepared") or {}).get("turn_id") or "").strip()
+        session_epoch = int(core.get("_session_turn_epoch") or 0)
+        if session_epoch > 0 and is_session_turn_epoch_superseded(event, epoch=session_epoch, turn_id=turn_id):
+            return True
+    return False
 
 
 def _reaction_event_umo(event) -> str:
@@ -68,6 +138,7 @@ def _is_group_reaction_event(event, core=None) -> bool:
 def _record_group_turn_activity(event, turn_id: str) -> int:
     """Advance the per-group turn epoch when a new group turn starts or finishes."""
     global _GROUP_TURN_EPOCH_SEQ
+    record_session_turn_epoch(event, turn_id)
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
     if not _is_group_reaction_event(event, core):
         return 0
@@ -136,8 +207,9 @@ def _deferred_reaction_staleness_budget(reaction: dict, *, max_staleness_seconds
 
 
 def clear_reaction_group_turn_epochs() -> None:
-    """Reset per-group reaction turn epochs (primarily for test isolation)."""
+    """Reset per-group and per-session turn epochs (primarily for test isolation)."""
     _GROUP_TURN_EPOCHS.clear()
+    _SESSION_TURN_EPOCHS.clear()
 
 
 def _positive_seconds(value, fallback: float) -> float:

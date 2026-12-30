@@ -50,8 +50,8 @@ DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
 DEFAULT_CLARITY_FORCE_QUOTE_DISTANCE = 8
 DEFAULT_CLARITY_FORCE_QUOTE_ELAPSED_SECONDS = 60.0
 DEFAULT_PREV_SELF_LIFT_DISTANCE = 3
-RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "probabilistic"
-GROUP_AUTO_QUOTE_POLICIES = frozenset(("probabilistic", "auto", "always", "never"))
+RECOMMENDED_GROUP_AUTO_QUOTE_POLICY = "smart_pushed"
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("smart_pushed", "probabilistic", "auto", "always", "never"))
 _SCROLL_TRACKER_MAX_GROUPS = 512
 
 # Purely structural skip protocol controls (Message #46 design lock-in):
@@ -154,6 +154,14 @@ class GroupScrollDistanceTracker:
             self._snippets.pop(evicted_key, None)
             self._message_seqs.pop(evicted_key, None)
         return seq
+
+    def message(self, group_key: str, message_id: str) -> int | None:
+        key = str(group_key or "").strip()
+        mid = str(message_id or "").strip()
+        if not key or not mid:
+            return None
+        msg_map = self._message_seqs.get(key)
+        return msg_map.get(mid) if msg_map else None
 
     def new_human_messages_since(
         self,
@@ -547,6 +555,18 @@ def _group_scroll_key(event, prepared):
     return key or str(getattr(event, "unified_msg_origin", "") or "").strip()
 
 
+def observe_group_scroll_bot_send(event, prepared, message_id) -> None:
+    """Record a delayed bot bubble (e.g. post-reply sticker) on the scroll tracker only."""
+    if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
+        gkey = _group_scroll_key(event, prepared)
+        if gkey:
+            _GROUP_SCROLL_TRACKER.observe_message(
+                gkey,
+                message_id=str(message_id),
+                is_bot=True,
+            )
+
+
 def observe_group_send(event, state, message_id):
     prepared = state.get("prepared")
     if message_id and isinstance(prepared, Mapping) and prepared.get("channel") == "group":
@@ -762,6 +782,13 @@ def resolve_multitarget_route(bundle, attrs):
         "quote_msg_id": str(matched.get("quote_msg_id") or ""),
         "display_name": str(matched.get("display_name") or ""),
     }
+
+
+def begin_memory_delivery(event):
+    """Initialize the per-turn delivered segment list on ``event.extra``."""
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        setter(MEMORY_OUTGOING_SEGMENTS_EXTRA, [])
 
 
 def record_memory_outgoing_segment(
@@ -1144,17 +1171,15 @@ def prepare_core_reply_outbound_message(
     # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
     # Also support explicit short message aliases (``m1``..``m16``) strictly against
     # the turn's immutable ``message_alias_map`` so the model never fabricates IDs.
+    # Multi-bubble cross-thread routing: an explicit inline ``[mK]`` prefix on ANY
+    # bubble takes precedence for that bubble, while turn-level ``quote_alias``
+    # applies only to the first bubble of the route so untagged follow-up bubbles
+    # never repeat quotes.
     alias_map = prepared.get("message_alias_map") if isinstance(prepared.get("message_alias_map"), Mapping) else None
     alias_meta = prepared.get("message_alias_meta") if isinstance(prepared.get("message_alias_meta"), Mapping) else None
     requested_alias = ""
     explicit_inline_alias = False
-    if isinstance(route, Mapping) and route.get("quote_alias"):
-        requested_alias = str(route.get("quote_alias")).strip()
-    elif isinstance(core, Mapping) and core.get("quote_alias"):
-        requested_alias = str(core.get("quote_alias")).strip()
-    elif prepared.get("quote_alias"):
-        requested_alias = str(prepared.get("quote_alias")).strip()
-    elif prepared.get("channel") == "group" and alias_map and text:
+    if prepared.get("channel") == "group" and alias_map and text:
         inline_match = _LEADING_MESSAGE_ALIAS_RE.match(text)
         if inline_match:
             candidate_alias = inline_match.group(1)
@@ -1180,22 +1205,44 @@ def prepare_core_reply_outbound_message(
                 chain = new_chain
                 text = stripped_text
                 message = text if isinstance(message, str) else _derive(message, chain)
+    if not requested_alias:
+        if isinstance(route, Mapping) and route.get("quote_alias") and is_first_for_route:
+            requested_alias = str(route.get("quote_alias")).strip()
+        elif isinstance(core, Mapping) and core.get("quote_alias") and is_first_for_route:
+            requested_alias = str(core.get("quote_alias")).strip()
+        elif prepared.get("quote_alias") and is_first_for_route:
+            requested_alias = str(prepared.get("quote_alias")).strip()
     alias_resolved_id = resolve_short_message_alias(requested_alias, alias_map) if requested_alias else ""
     alias_distance = None
+    alias_speaker_id = ""
     if alias_resolved_id and isinstance(alias_meta, Mapping):
         clean_alias = requested_alias[1:-1].strip() if requested_alias.startswith("[") and requested_alias.endswith("]") else requested_alias
         meta_entry = alias_meta.get(clean_alias)
         if isinstance(meta_entry, Mapping) and meta_entry.get("recalled"):
             alias_resolved_id = ""
-        elif isinstance(meta_entry, Mapping) and type(meta_entry.get("distance_from_latest")) is int:
-            alias_distance = max(0, meta_entry["distance_from_latest"])
+        elif isinstance(meta_entry, Mapping):
+            if type(meta_entry.get("distance_from_latest")) is int:
+                alias_distance = max(0, meta_entry["distance_from_latest"])
+            alias_speaker_id = str(
+                meta_entry.get("speaker_id") or meta_entry.get("sender_id") or ""
+            ).strip()
+    explicit_alias_mentions_override: tuple[str, ...] | None = None
     if (
         explicit_inline_alias
         and alias_resolved_id
-        and not native_quote
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
         native_quote = alias_resolved_id
+    if explicit_inline_alias and alias_resolved_id and alias_speaker_id:
+        trigger_sender_id = str(inputs[0][1]).strip() if (inputs and inputs[0][1]) else ""
+        if (
+            settings.get("reply_mention_speaker_enabled", False)
+            and text.strip()
+            and (is_first_for_route or not settings.get("reply_quote_first_part_only", True))
+        ):
+            explicit_alias_mentions_override = (alias_speaker_id,)
+        elif trigger_sender_id and alias_speaker_id != trigger_sender_id:
+            explicit_alias_mentions_override = ()
 
     anchor_id = ""
     steering_anchor = (
@@ -1248,7 +1295,7 @@ def prepare_core_reply_outbound_message(
         and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
     ):
-        auto_policy = str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower()
+        auto_policy = str(settings.get("group_auto_quote_policy", "smart_pushed") or "smart_pushed").strip().lower()
         if auto_policy != "never":
             dist_threshold = settings.get(
                 "group_auto_quote_distance_threshold",
@@ -1309,7 +1356,7 @@ def prepare_core_reply_outbound_message(
         and (not requested_alias or alias_resolved_id)
         and settings.get("reply_quote_enabled") is not False
         and settings.get("reply_quote_group_enabled", True) is not False
-        and str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower() != "never"
+        and str(settings.get("group_auto_quote_policy", "smart_pushed") or "smart_pushed").strip().lower() != "never"
     ):
         is_multitarget_route = (
             isinstance(route, Mapping)
@@ -1494,7 +1541,16 @@ def prepare_core_reply_outbound_message(
             core["_pending_auto_send_bundled"] = True
 
     quote = bool(quote_id) and not any(isinstance(component, Reply) for component in output)
-    mentions = [account for account in (behavior_mentions or native_mentions or (plan.mentions if plan else ()))
+    candidate_mentions = (
+        behavior_mentions
+        if behavior_mentions
+        else (
+            explicit_alias_mentions_override
+            if explicit_alias_mentions_override is not None
+            else (native_mentions or (plan.mentions if plan else ()))
+        )
+    )
+    mentions = [account for account in candidate_mentions
                 if not any(isinstance(component, At)
                            and str(getattr(component, "qq", "")) == account for component in output)]
     mention_components = [At(qq=account) for account in mentions]
@@ -2193,6 +2249,43 @@ def attach_post_reply_sticker_to_message(
             )
             output = [*chain[:first_text_idx], sticker_img, *chain[first_text_idx:]]
         else:
+            # Default after_text for owned catalog stickers delivers as an
+            # independent delayed (2.0-5.5s) pure-image bubble guarded by turn
+            # epoch so it never glues awkwardly onto the text bubble or steals a
+            # newer frame. Ephemeral context-borrowed stickers deliberately omit
+            # _companion_v2_reaction_attachment.
+            inline_after = bool(cfg.get("post_reply_sticker_inline_after_text", False))
+            if decision.source == "catalog" and not inline_after:
+                turn_id = str(
+                    (core.get("turn_id") if isinstance(core, Mapping) else "")
+                    or prepared.get("turn_id")
+                    or prepared.get("event_id")
+                    or ""
+                ).strip()
+                try:
+                    from .core_reply_reaction_delivery import (
+                        _current_group_turn_epoch,
+                        current_session_turn_epoch,
+                    )
+                    group_epoch, _ = _current_group_turn_epoch(event, core)
+                    session_epoch, _ = current_session_turn_epoch(event)
+                except Exception:
+                    group_epoch, session_epoch = 0, 0
+                try:
+                    object.__setattr__(
+                        sticker_img,
+                        "_companion_v2_reaction_attachment",
+                        {
+                            "delivery_mode": "separate_message",
+                            "post_reply_sticker": True,
+                            "delay_seconds": float(decision.delay_seconds),
+                            "turn_epoch": group_epoch,
+                            "session_epoch": session_epoch,
+                            "turn_id": turn_id,
+                        },
+                    )
+                except Exception:
+                    pass
             output = [*chain, sticker_img]
         return _derive(message, output)
     return message

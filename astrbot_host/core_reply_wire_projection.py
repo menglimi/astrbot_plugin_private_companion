@@ -2303,6 +2303,127 @@ def _project_evict_submitted_generated_images(
     return (projected if projected is not None else messages), evicted
 
 
+def _inject_post_tool_oral_retelling_cue(
+    messages: list[Any],
+    event: Any,
+) -> list[Any]:
+    """Record current-turn search/fetch tool names and attach Zone C oral retelling cue copy-on-write.
+
+    Never mutates active-turn ``role == "tool"`` payloads (preserving strict wire
+    fidelity for tool results) and triggers only when an explicit non-serious
+    conversational posture is active on ``prepared``.
+    """
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return messages
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = getter(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return messages
+    if not isinstance(core, dict):
+        return messages
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return messages
+
+    turn_start = _current_turn_start(messages)
+    if turn_start >= len(messages):
+        return messages
+
+    # Align posture resolution strictly with core_reply_perception: require an
+    # explicit conversational posture (cadence_posture or turn_intent_bundle),
+    # and never fire on serious/practical tasks or generic unstyled turns.
+    explicit_cadence = str(prepared.get("cadence_posture") or "").strip().lower()
+    tb_retell = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    raw_bundle_posture = str(
+        getattr(tb_retell, "turn_posture", None)
+        or (tb_retell.get("turn_posture") if isinstance(tb_retell, Mapping) else None)
+        or ""
+    ).strip().lower()
+    if explicit_cadence == "practical_task" or raw_bundle_posture == "serious":
+        return messages
+    if not explicit_cadence and not raw_bundle_posture:
+        return messages
+    posture = explicit_cadence or "casual_banter"
+
+    from companion_v2.conversation.passive_cadence import (
+        TOOL_ORAL_RETELLING_HEADER,
+        build_tool_oral_retelling_cue,
+    )
+
+    call_id_to_name: dict[str, str] = {}
+    tool_names: list[str] = []
+    cue = ""
+    for idx in range(turn_start, len(messages)):
+        msg = messages[idx]
+        role = str(_value(msg, "role") or "").strip().lower()
+        if role == "assistant":
+            raw_calls = _value(msg, "tool_calls")
+            if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
+                for call in raw_calls:
+                    cid = _value(call, "id")
+                    cname = _call_name(call)
+                    if cid and cname:
+                        call_id_to_name[str(cid)] = str(cname)
+        elif role == "tool":
+            tname = _value(msg, "name")
+            if not tname:
+                cid = _value(msg, "tool_call_id") or _value(msg, "call_id")
+                if cid:
+                    tname = call_id_to_name.get(str(cid), "")
+            if isinstance(tname, str) and tname.strip():
+                clean_tname = tname.strip()
+                tool_names.append(clean_tname)
+                if not cue:
+                    cue = build_tool_oral_retelling_cue(
+                        tool_names=(clean_tname,), posture=posture
+                    )
+
+    if not tool_names or not cue:
+        return messages
+
+    if isinstance(prepared, dict):
+        prepared["recent_search_tool_names"] = tuple(dict.fromkeys(tool_names))
+
+    # Deduplicate across the entire current turn (including Zone C perception_parts
+    # already injected by core_reply_perception).
+    for idx in range(turn_start, len(messages)):
+        c_existing = _value(messages[idx], "content")
+        if isinstance(c_existing, str) and TOOL_ORAL_RETELLING_HEADER in c_existing:
+            return messages
+        if isinstance(c_existing, list):
+            for part in c_existing:
+                if _value(part, "type") == "text":
+                    txt = _value(part, "text")
+                    if isinstance(txt, str) and TOOL_ORAL_RETELLING_HEADER in txt:
+                        return messages
+
+    # Anchor copy-on-write onto the current turn's Zone C user message as a
+    # temporary (_no_save) text part, leaving all role=="tool" payloads 100% verbatim.
+    user_msg = messages[turn_start]
+    if str(_value(user_msg, "role") or "").strip().lower() != "user":
+        return messages
+    content = _value(user_msg, "content")
+    if isinstance(content, str):
+        new_content: Any = f"{content}\n\n{cue}" if content.strip() else cue
+        projected = list(messages)
+        projected[turn_start] = _clone_message_update(user_msg, "content", new_content)
+        return projected
+    if isinstance(content, list):
+        from astrbot.core.agent.message import TextPart
+        as_dict = isinstance(user_msg, Mapping)
+        temp_part = TextPart(text=cue).mark_as_temp()
+        projected = list(messages)
+        projected[turn_start] = _clone_message_update(
+            user_msg,
+            "content",
+            [*content, temp_part.model_dump() if as_dict else temp_part],
+        )
+        return projected
+    return messages
+
+
 def project_wire_messages(
     messages: Any,
     *,
@@ -2638,6 +2759,9 @@ def project_wire_messages(
                     banter_prompt_blocks_stripped,
                     _event_ref(event),
                 )
+
+    if event is not None and working:
+        working = _inject_post_tool_oral_retelling_cue(working, event)
 
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,

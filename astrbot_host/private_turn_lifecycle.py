@@ -124,6 +124,11 @@ def _mark_event_soft_aborted(event: Any) -> None:
             state = getter(CORE_REPLY_CONTEXT_EXTRA)
             if isinstance(state, dict):
                 state["soft_barge_in_aborted"] = True
+                try:
+                    from .core_reply import cancel_deferred_sticker_tasks
+                    cancel_deferred_sticker_tasks(state)
+                except Exception:
+                    pass
         except Exception:
             pass
 
