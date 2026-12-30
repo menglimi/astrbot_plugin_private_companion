@@ -47,6 +47,8 @@ from .store import (
     clear_laya_settings_cache,
     resolve_decision_capability_tier,
     resolve_decision_context_limits,
+    resolve_decision_wait_budget,
+    resolve_effective_timeout_mode,
 )
 from .turn_intent_bundle import (
     TurnIntentBundle,
@@ -94,7 +96,9 @@ __all__ = [
     "render_turn_intent_state",
     "resolve_decision_capability_tier",
     "resolve_decision_context_limits",
+    "resolve_decision_wait_budget",
     "resolve_effective_timeout",
+    "resolve_effective_timeout_mode",
     "shutdown_laya_ledger_writer",
     "shutdown_laya_ledger_writer_async",
     "unregister_laya_decision_port",

@@ -240,12 +240,18 @@ class LayaDecisionPort:
                 try:
                     raw_cfg = raw_reader()
                     if isinstance(raw_cfg, Mapping):
+                        from .store import resolve_decision_wait_budget
+
                         parent_t = coerce_positive_timeout(raw_cfg.get("timeout_seconds"))
-                        mode_str = str(raw_cfg.get("mode") or "")
                         if parent_t is not None:
                             outer_timeout = max(
                                 effective_timeout,
-                                resolve_effective_timeout(parent_t, effective_timeout, mode=mode_str),
+                                resolve_decision_wait_budget(
+                                    raw_cfg,
+                                    effective_timeout,
+                                    astrbot_context=getattr(service, "astrbot_context", None),
+                                    margin=0.0,
+                                ),
                             )
                 except Exception:
                     pass

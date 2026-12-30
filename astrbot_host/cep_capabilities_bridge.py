@@ -1278,16 +1278,30 @@ class CepCapabilitiesBridge:
     @staticmethod
     def _inspect_decision_backend(backend: Any, *, lane: str) -> dict[str, Any]:
         """Inspect readiness, per-lane breaker state, and configured timeout without leaking secrets."""
+        from companion_v2.decision.store import resolve_effective_timeout_mode
+
         info: dict[str, Any] = {
             "configured": True,
             "breaker_open": False,
             "mode": "",
+            "timeout_mode": "",
             "model": "",
             "prefer_noul": False,
             "parent_timeout": None,
         }
+        resolver = getattr(backend, "_resolve_service", None)
+        target_svc = backend
+        if callable(resolver):
+            try:
+                resolved = resolver()
+                if resolved is not None:
+                    target_svc = resolved
+            except Exception:
+                target_svc = backend
+        astrbot_ctx = getattr(target_svc, "astrbot_context", None)
         lane_breaker_checked = False
         fallback_breaker_open = False
+        status_doc: Mapping[str, Any] | None = None
         status_fn = getattr(backend, "readiness_status", None)
         if not callable(status_fn):
             status_fn = getattr(backend, "status", None)
@@ -1295,6 +1309,7 @@ class CepCapabilitiesBridge:
             try:
                 st = status_fn()
                 if isinstance(st, Mapping):
+                    status_doc = st
                     info["mode"] = str(st.get("mode") or "")
                     info["model"] = str(st.get("remote_model") or st.get("model") or "")
                     if st.get("enabled") is False:
@@ -1316,6 +1331,29 @@ class CepCapabilitiesBridge:
                         fallback_breaker_open = True
             except Exception:
                 pass
+        raw_cfg: Mapping[str, Any] | None = None
+        raw_store = getattr(target_svc, "store", None)
+        raw_reader = getattr(raw_store, "raw", None)
+        if callable(raw_reader):
+            try:
+                cand_cfg = raw_reader()
+                if isinstance(cand_cfg, Mapping):
+                    raw_cfg = cand_cfg
+            except Exception:
+                raw_cfg = None
+        cfg_source = status_doc if status_doc is not None else raw_cfg
+        info["timeout_mode"] = resolve_effective_timeout_mode(
+            cfg_source,
+            mode=info["mode"],
+            capability_tier=str((status_doc or {}).get("capability_tier") or ""),
+            astrbot_context=astrbot_ctx,
+        )
+        if not info["mode"] and isinstance(raw_cfg, Mapping):
+            info["mode"] = str(raw_cfg.get("mode") or "")
+        if info["parent_timeout"] is None and isinstance(raw_cfg, Mapping):
+            parent_t = coerce_positive_timeout(raw_cfg.get("timeout_seconds"))
+            if parent_t is not None:
+                info["parent_timeout"] = parent_t
 
         breaker_fn = getattr(backend, "breaker_state", None)
         if callable(breaker_fn):
@@ -1342,7 +1380,7 @@ class CepCapabilitiesBridge:
                 info["prefer_noul"] = bool(prefers_fn(target_svc))
             except Exception:
                 pass
-        elif info["mode"] == "gemini_decision":
+        elif info["timeout_mode"] == "gemini_decision" or info["mode"] == "gemini_decision":
             info["prefer_noul"] = True
 
         return info
@@ -1461,7 +1499,11 @@ class CepCapabilitiesBridge:
             try:
                 effective_timeout = max(
                     req.timeout_seconds,
-                    resolve_effective_timeout(meta["parent_timeout"], req.timeout_seconds, mode=meta["mode"]),
+                    resolve_effective_timeout(
+                        meta["parent_timeout"],
+                        req.timeout_seconds,
+                        mode=meta.get("timeout_mode") or meta["mode"],
+                    ),
                 )
             except Exception:
                 effective_timeout = req.timeout_seconds

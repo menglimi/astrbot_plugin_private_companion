@@ -522,6 +522,166 @@ class GD2TimeoutFloorFallbackAndPortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_effective_timeout(15.0, 3.0, mode="local"), 3.0)
         self.assertEqual(resolve_effective_timeout(6.0, 8.0, mode="local"), 8.0)
 
+    async def test_astrbot_gemini_decision_provider_and_qzone_afterglow_prescreen_cep_honors_6_5s_floor(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock, patch
+
+        from astrbot.core.provider.sources.gemini_decision_source import GeminiDecisionProvider
+        from astrbot_host.cep_capabilities_bridge import CepCapabilitiesBridge
+        from companion_v2.decision.port import LayaDecisionPort
+        from companion_v2.decision.store import resolve_effective_timeout_mode
+        from companion_v2.proactive.persona_judge import _resolve_prescreen_wait_budget
+        from companion_v2.qzone.hybrid_gate import QzoneHybridGate
+
+        gd_provider = GeminiDecisionProvider(
+            {"id": "gd_relay", "type": "gemini_decision", "model": "gd2-relay-fast", "key": "test-key"},
+            {},
+        )
+        sysone_provider = NS(
+            provider_config={"id": "sysone_jev", "type": "system_one", "model": "jev-latest"},
+            model="jev-latest",
+            meta=lambda: NS(id="sysone_jev", type="system_one"),
+        )
+        astrbot_ctx = NS(
+            provider_manager=NS(
+                curr_decision_provider_inst=gd_provider,
+                decision_provider_insts=[gd_provider, sysone_provider],
+            )
+        )
+
+        # 1) Direct GeminiDecisionProvider (with relay alias model & no .provider_type attr) resolves to gemini_decision.
+        self.assertEqual(resolve_effective_timeout_mode(provider=gd_provider), "gemini_decision")
+        self.assertEqual(resolve_effective_timeout_mode(provider=sysone_provider), "remote")
+
+        # 2) LayaDecisionClient under mode="astrbot" honors 6.5s for GeminiDecisionProvider and 5.0s for SystemOne.
+        astrbot_gd_client = LayaDecisionClient(
+            mode="astrbot",
+            astrbot_context=astrbot_ctx,
+            astrbot_provider_id="gd_relay",
+            timeout_seconds=18,
+        )
+        self.assertEqual(astrbot_gd_client._effective_timeout(3.0), GEMINI_DECISION_MIN_TIMEOUT_SECONDS)
+        astrbot_sysone_client = LayaDecisionClient(
+            mode="astrbot",
+            astrbot_context=astrbot_ctx,
+            astrbot_provider_id="sysone_jev",
+            timeout_seconds=18,
+        )
+        self.assertEqual(astrbot_sysone_client._effective_timeout(3.0), REMOTE_DECISION_MIN_TIMEOUT_SECONDS)
+
+        # 3) persona_judge._resolve_prescreen_wait_budget honors 6.5s for mode="astrbot" -> GeminiDecisionProvider.
+        astrbot_gd_cfg = {
+            "enabled": True,
+            "mode": "astrbot",
+            "astrbot_provider_id": "gd_relay",
+            "timeout_seconds": 18,
+        }
+        fake_svc = NS(store=NS(raw=lambda: dict(astrbot_gd_cfg)), astrbot_context=astrbot_ctx)
+        self.assertAlmostEqual(_resolve_prescreen_wait_budget(fake_svc, 3.0), 7.0, places=2)
+
+        # 4) LayaDecisionService.classify_questions & LayaDecisionPort.classify_questions honor 6.5s outer wait_for
+        #    under mode="astrbot" -> GeminiDecisionProvider.
+        with TemporaryDirectory(prefix="companion-gd-astrbot-timeout-") as tmp:
+            store = LayaSettingsStore(Path(tmp), "private", "role-gd")
+            store.update(
+                store.raw()["revision"],
+                {"enabled": True, "mode": "astrbot", "astrbot_provider_id": "gd_relay", "timeout_seconds": 18},
+            )
+
+            class _StubAstrbotClient:
+                supports_astrbot_context = True
+                supports_mutate_breaker = True
+                supports_lane_isolation = True
+                supports_question_chunking = True
+                supports_extended_transport = True
+
+                def __init__(self, **kwargs):
+                    self.mode = kwargs["mode"]
+                    self.capability_tier = "gemini_decision"
+                    self.last_trace = {}
+
+                async def classify_questions(self, _state, _questions, **_kw):
+                    return {"answers": {"h": {"type": "choice", "choice": "yes", "probabilities": {"yes": 0.9, "no": 0.1}}}}
+
+            svc = LayaDecisionService(
+                store,
+                client_factory=_StubAstrbotClient,
+                astrbot_context=astrbot_ctx,
+            )
+            seen_wait_for: list[float] = []
+            real_wait_for = asyncio.wait_for
+
+            async def _spy_wait_for(coro, timeout=None, *args, **kwargs):
+                if timeout is not None:
+                    seen_wait_for.append(float(timeout))
+                return await real_wait_for(coro, timeout, *args, **kwargs)
+
+            questions = {"h": {"type": "choice", "instructions": "q", "criteria": {"yes": "y", "no": "n"}}}
+            with patch("companion_v2.decision.service.asyncio.wait_for", side_effect=_spy_wait_for):
+                res = await svc.classify_questions(
+                    "{}",
+                    questions,
+                    timeout_seconds=3.0,
+                    question_plan={"heads": ["h"]},
+                )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(seen_wait_for, [6.85])
+
+            port = LayaDecisionPort(lambda: svc)
+            port_wait_for: list[float] = []
+
+            async def _spy_port_wait_for(coro, timeout=None, *args, **kwargs):
+                if timeout is not None:
+                    port_wait_for.append(float(timeout))
+                return await real_wait_for(coro, timeout, *args, **kwargs)
+
+            with patch("companion_v2.decision.port.asyncio.wait_for", side_effect=_spy_port_wait_for):
+                port_res = await port.classify_questions("{}", questions, timeout_seconds=3.0)
+            self.assertEqual(port_res["status"], "ok")
+            self.assertEqual(port_wait_for, [7.0])
+
+            # 6) CepCapabilitiesBridge._inspect_decision_backend promotes mode="astrbot" -> GeminiDecisionProvider.
+            meta = CepCapabilitiesBridge._inspect_decision_backend(port, lane="realtime_chat")
+            self.assertEqual(meta["mode"], "astrbot")
+            self.assertEqual(meta["timeout_mode"], "gemini_decision")
+            self.assertEqual(
+                resolve_effective_timeout(meta["parent_timeout"], 3.0, mode=meta["timeout_mode"]),
+                GEMINI_DECISION_MIN_TIMEOUT_SECONDS,
+            )
+
+        # 7) QzoneHybridGate removes hardcoded 5.0s outer wait_for across gemini_decision,
+        #    mode="astrbot" -> GeminiDecisionProvider, fallback, and local modes.
+        for label, cfg, expected_timeout in (
+            ("direct_gd2", {"enabled": True, "mode": "gemini_decision", "timeout_seconds": 18}, 7.0),
+            ("astrbot_gd2", astrbot_gd_cfg, 7.0),
+            (
+                "gd2_with_remote_fallback",
+                {"enabled": True, "mode": "gemini_decision", "timeout_seconds": 18, "fallback_mode": "remote"},
+                12.0,
+            ),
+            ("local_mode", {"enabled": True, "mode": "local", "timeout_seconds": 18}, 4.0),
+        ):
+            with self.subTest(qzone_case=label):
+                qzone_waits: list[float] = []
+
+                async def _spy_qzone_wait(coro, timeout=None, *args, **kwargs):
+                    if timeout is not None:
+                        qzone_waits.append(float(timeout))
+                    return await real_wait_for(coro, timeout, *args, **kwargs)
+
+                q_svc = NS(
+                    store=NS(raw=lambda c=cfg: dict(c)),
+                    astrbot_context=astrbot_ctx,
+                    classify_qzone_gate=AsyncMock(return_value={"status": "ok", "choice": "like_only"}),
+                )
+                gate = QzoneHybridGate(laya_resolver=lambda _ctx, s=q_svc: s, jev_timeout_seconds=3.5)
+                with patch("companion_v2.qzone.hybrid_gate.asyncio.wait_for", side_effect=_spy_qzone_wait):
+                    choice = await gate._classify_with_jev(NS(), "comment_triage", {"comment_text": "hi"})
+                self.assertEqual(choice, "like_only")
+                self.assertEqual(qzone_waits, [expected_timeout])
+
     async def test_all_classify_wrappers_failover_and_multimodal_strips_images_on_text_fallback(self) -> None:
         calls: list[dict] = []
 

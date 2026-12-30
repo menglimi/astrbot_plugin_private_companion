@@ -3082,11 +3082,16 @@ class LayaDecisionClient:
     ) -> float:
         """Resolve per-call timeout with remote floor protection while keeping local sub-second snappy."""
         from companion_v2.decision.client import resolve_effective_timeout
+        from companion_v2.decision.store import resolve_effective_timeout_mode
 
+        timeout_mode = resolve_effective_timeout_mode(
+            mode=self.mode,
+            capability_tier=self.capability_tier,
+        )
         return resolve_effective_timeout(
             self.timeout_seconds,
             timeout_seconds,
-            mode=self.mode,
+            mode=timeout_mode,
         )
 
     def _lane_concurrency_limit(self, lane: str) -> int:
