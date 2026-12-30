@@ -135,7 +135,7 @@ class ModelWire:
                 + 256 * ((self.audio_duration_ms + 999) // 1000))
 
 
-def _proactive_prefix_messages(request, system_prefix):
+def _proactive_prefix_messages(request, system_prefix, *, preserve_verbatim: bool = False):
     from companion_v2.proactive.cache_sharing import (
         MAX_PERSONA_EXAMPLE_TURNS,
         PROACTIVE_SESSION_START_ANCHOR,
@@ -148,11 +148,15 @@ def _proactive_prefix_messages(request, system_prefix):
         extract_role_profile_section,
         merge_role_profile_into_prefix,
     )
+    from companion_v2.role_work.background_prefix import normalize_l0_background_prefix
 
+    if not preserve_verbatim:
+        system_prefix = normalize_l0_background_prefix(system_prefix)
     if "【角色稳定档案】" not in system_prefix and "【角色稳定档案】" in (request.role_instruction or ""):
         profile_section = extract_role_profile_section(request.role_instruction)
         if profile_section:
-            system_prefix = merge_role_profile_into_prefix(system_prefix, profile_section)
+            merged_prefix = merge_role_profile_into_prefix(system_prefix, profile_section)
+            system_prefix = merged_prefix if preserve_verbatim else normalize_l0_background_prefix(merged_prefix)
 
     example_turns = strip_begin_dialogs_boundary_turns(
         normalize_multi_turn_messages(
@@ -185,9 +189,9 @@ def build_wire(envelope, *, model_name=""):
             raise ValueError("private writing does not offer executable tools")
         from companion_v2.proactive.cache_sharing import PROACTIVE_SESSION_START_ANCHOR, normalize_multi_turn_messages
         from companion_v2.proactive.reactive_continuation import MAX_REACTIVE_HISTORY_TURNS
-
-        system_prefix = (request.shared_system_prefix or request.role_instruction or "").strip()
-        messages = _proactive_prefix_messages(request, system_prefix)
+        has_shared = bool(request.shared_system_prefix)
+        system_prefix = request.shared_system_prefix if has_shared else (request.role_instruction or "")
+        messages = _proactive_prefix_messages(request, system_prefix, preserve_verbatim=has_shared)
         history_turns = normalize_multi_turn_messages(
             request.multi_turn_history,
             max_turns=MAX_REACTIVE_HISTORY_TURNS,
@@ -395,7 +399,7 @@ def build_wire(envelope, *, model_name=""):
         if use_shared_prefix:
             from companion_v2.proactive.cache_sharing import PROACTIVE_SESSION_START_ANCHOR, normalize_multi_turn_messages
 
-            messages = _proactive_prefix_messages(request, request.shared_system_prefix)
+            messages = _proactive_prefix_messages(request, request.shared_system_prefix, preserve_verbatim=True)
             normalized_turns = normalize_multi_turn_messages(request.multi_turn_history)
             if normalized_turns:
                 if normalized_turns[0][0] == "assistant" and messages[-1]["role"] in ("system", "assistant"):

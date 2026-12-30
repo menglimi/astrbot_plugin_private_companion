@@ -85,23 +85,49 @@ def _mark_prompt_cache_key_unsupported(provider_id: str, model: str) -> None:
             _PROMPT_CACHE_KEY_UNSUPPORTED.popitem(last=False)
 
 
-def _background_prompt_cache_key(envelope, *, allow_fg_key: bool = True) -> str | None:
+def _role_sticky_key_candidates(original) -> tuple[str, ...]:
+    """Return ordered role identifier keys for foreground sticky cache-key lookup."""
+    role_binding = getattr(original, "role_binding", None)
+    role_ref = getattr(role_binding, "role", None)
+    candidates: list[str] = []
+    for raw in (
+        getattr(role_ref, "subject_id", None),
+        getattr(role_ref, "role_id", None),
+        getattr(role_ref, "key", None),
+    ):
+        if isinstance(raw, str) and raw.strip() and raw.strip() not in candidates:
+            candidates.append(raw.strip())
+    return tuple(candidates)
+
+
+def _background_prompt_cache_key(
+    envelope,
+    *,
+    allow_fg_key: bool = True,
+    provider_id: str = "",
+) -> str | None:
     """Build a deterministic role-level ``prompt_cache_key`` for background tasks.
 
-    When a reactive-continuation proactive request carries the foreground
-    session's sticky ``prefix_cache_key`` verified on the same provider
-    (``allow_fg_key=True``), reuse it directly so OpenAI-compatible multi-node
-    relays route ``proactive.speak`` to the exact same warm KV-Cache replica as
-    foreground chat. Cross-provider calls pass ``allow_fg_key=False`` and fall
-    back to the provider-local ``pc-bg:<role_digest>`` key.
+    Reuses the active foreground sticky ``prefix_cache_key`` whenever verified
+    on the exact same provider (across ALL background task families: ``proactive_prose``,
+    ``role_state``, ``calendar_planning``, ``role_expression_learning``, ``journal_*``,
+    ``proactive_plan``, ``proactive_contact``) so cold background tasks share the
+    warm foreground KV-Cache replica instead of landing on cold nodes. Cross-provider
+    calls fall back cleanly to the provider-local ``pc-bg:<role_digest>`` key.
     """
     original = getattr(envelope, "original", None)
     if original is None or getattr(original, "output_format", "conversation") == "conversation":
         return None
-    if allow_fg_key and getattr(original, "output_format", "") == "proactive_prose":
+    if allow_fg_key:
         fg_key = str(getattr(original, "prefix_cache_key", "") or "").strip()
         if fg_key:
             return fg_key
+        if provider_id:
+            from companion_v2.role_work.background_prefix import lookup_foreground_sticky_cache_key
+            for cand in _role_sticky_key_candidates(original):
+                sticky = lookup_foreground_sticky_cache_key(cand, provider_id)
+                if sticky is not None and sticky[0]:
+                    return sticky[0]
     role_binding = getattr(original, "role_binding", None)
     role_ref = getattr(role_binding, "role", None)
     role_key = getattr(role_ref, "key", None) or getattr(role_ref, "role_id", None)
@@ -1779,23 +1805,30 @@ class AstrBotTextProvider:
                 temperature = self._request_temperature(envelope.original.output_format)
                 if temperature is not None:
                     payload["temperature"] = temperature
-                fg_cache_key = (
-                    str(getattr(envelope.original, "prefix_cache_key", "") or "").strip()
-                    if getattr(envelope.original, "output_format", "") == "proactive_prose"
-                    else ""
+                fg_cache_key = str(getattr(envelope.original, "prefix_cache_key", "") or "").strip()
+                fg_cache_provider = str(getattr(envelope.original, "prefix_cache_provider_id", "") or "").strip()
+                fg_same_provider = (
+                    (bool(fg_cache_provider) and (fg_cache_provider == self.provider_id))
+                    if fg_cache_key
+                    else True
                 )
-                fg_cache_provider = (
-                    str(getattr(envelope.original, "prefix_cache_provider_id", "") or "").strip()
-                    if getattr(envelope.original, "output_format", "") == "proactive_prose"
-                    else ""
-                )
-                fg_same_provider = bool(fg_cache_provider) and (fg_cache_provider == self.provider_id)
                 fg_cache_key_explicit = bool(
                     fg_cache_key
                     and getattr(envelope.original, "prefix_cache_key_explicit", False)
                     and fg_same_provider
                 )
-                bg_cache_key = _background_prompt_cache_key(envelope, allow_fg_key=fg_same_provider)
+                if not fg_cache_key and self.provider_id:
+                    from companion_v2.role_work.background_prefix import lookup_foreground_sticky_cache_key
+                    for _rk in _role_sticky_key_candidates(envelope.original):
+                        _sticky = lookup_foreground_sticky_cache_key(_rk, self.provider_id)
+                        if _sticky is not None:
+                            fg_cache_key_explicit = bool(_sticky[1])
+                            break
+                bg_cache_key = _background_prompt_cache_key(
+                    envelope,
+                    allow_fg_key=fg_same_provider,
+                    provider_id=self.provider_id,
+                )
                 if (
                     bg_cache_key
                     and not _mapping_has_prompt_cache_key(payload)

@@ -142,6 +142,44 @@ _WILDCARD_TARGET_TABLES = frozenset({"runtime_metadata", "conversation_routes", 
 logger = logging.getLogger(__name__)
 
 
+async def _finalize_proactive_ability_signals(
+    ability_signals,
+    *,
+    win_check,
+    win_key: str,
+    account_id: str = "",
+    role_id: str = "",
+    scope_key: str = "",
+):
+    """Re-verify proactive.ability grants off the event loop and fail-closed on empty/revoked versions."""
+    if not callable(win_check) or not str(win_key or "").strip():
+        return []
+    verified = []
+    clean_acct = str(account_id or "").strip()
+    clean_role = str(role_id or "").strip()
+    clean_scope = str(scope_key or "").strip()
+    if clean_acct or clean_role or clean_scope:
+        probe_ver = "proactive.ability:host_ctx:" + json.dumps(
+            [clean_acct, clean_role, clean_scope], ensure_ascii=False, separators=(",", ":"),
+        )
+    else:
+        probe_ver = "proactive.ability:"
+    for sig in ability_signals:
+        if not isinstance(sig, dict):
+            continue
+        if callable(win_check) and win_key:
+            lookup_id = str(sig.get("extension_id") or sig.get("source_plugin") or "").strip()
+            if not lookup_id:
+                continue
+            auth_ver = await asyncio.to_thread(win_check, lookup_id, win_key, probe_ver)
+            if not auth_ver:
+                continue
+            sig["_authorization_version"] = auth_ver
+            sig["source_plugin"] = lookup_id
+        verified.append(sig)
+    return verified
+
+
 def persona_conversation(conversation_id, role):
     # Native conversation IDs alone would let raw sources from persona A appear
     # to belong to B after a switch. Preserve an immutable scope for each role.
@@ -1166,7 +1204,16 @@ class MultiHostSession:
                             role_id=rid,
                             window_ids=tuple(w for w in (win_key, scope_key) if w),
                         )
-                        results.extend(ability_signals)
+                        win_check = getattr(bus, "proactive_window", None)
+                        verified_signals = await _finalize_proactive_ability_signals(
+                            ability_signals,
+                            win_check=win_check,
+                            win_key=win_key,
+                            account_id=uid,
+                            role_id=rid,
+                            scope_key=scope_key,
+                        )
+                        results.extend(verified_signals)
                 return results
 
             self.application.contact_schedule.bind_extension_proactive_poller(

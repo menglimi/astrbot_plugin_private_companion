@@ -11,8 +11,11 @@ Pure ``companion_v2`` module: never imports host packages.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
 import re
+import threading
+import time
 
 from companion_v2.conversation.role_system_prefix import (
     PrefixChannel,
@@ -42,6 +45,91 @@ _BACKGROUND_EXPRESSION_SECTION_RE = re.compile(
 )
 
 _BACKGROUND_PREFIX_BUILDER = RoleSystemPrefixBuilder(volatile_policy=VolatilePolicy.WARN)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_STICKY_KEY_LOCK = threading.Lock()
+_STICKY_KEY_MAX_ENTRIES = 128
+_STICKY_KEY_TTL_SECONDS = 3600.0
+# Maps (role_key, provider_id) -> (cache_key, is_explicit, updated_monotonic)
+_FOREGROUND_STICKY_CACHE_KEYS: OrderedDict[tuple[str, str], tuple[str, bool, float]] = OrderedDict()
+
+
+def record_foreground_sticky_cache_key(
+    role_key: str,
+    provider_id: str,
+    cache_key: str,
+    *,
+    is_explicit: bool = False,
+    now: float | None = None,
+) -> None:
+    """Record the active foreground sticky ``prompt_cache_key`` for ``(role_key, provider_id)``.
+
+    Allows cold background tasks (``state-task``, ``journal``, ``growth``,
+    ``expression-learn``, ``calendar-plan``) running on the exact same provider
+    to route to the same warm KV-Cache replica as foreground chat.
+    """
+    rk = str(role_key or "").strip()
+    pid = str(provider_id or "").strip()
+    ck = str(cache_key or "").strip()[:128]
+    if not (rk and pid and ck):
+        return
+    ts = time.monotonic() if now is None else float(now)
+    key = (rk, pid)
+    with _STICKY_KEY_LOCK:
+        _FOREGROUND_STICKY_CACHE_KEYS[key] = (ck, bool(is_explicit), ts)
+        _FOREGROUND_STICKY_CACHE_KEYS.move_to_end(key)
+        while len(_FOREGROUND_STICKY_CACHE_KEYS) > _STICKY_KEY_MAX_ENTRIES:
+            _FOREGROUND_STICKY_CACHE_KEYS.popitem(last=False)
+
+
+def lookup_foreground_sticky_cache_key(
+    role_key: str,
+    provider_id: str,
+    *,
+    ttl_seconds: float = _STICKY_KEY_TTL_SECONDS,
+    now: float | None = None,
+) -> tuple[str, bool] | None:
+    """Return ``(cache_key, is_explicit)`` if a fresh foreground key exists for ``(role_key, provider_id)``."""
+    rk = str(role_key or "").strip()
+    pid = str(provider_id or "").strip()
+    if not (rk and pid):
+        return None
+    ts = time.monotonic() if now is None else float(now)
+    key = (rk, pid)
+    with _STICKY_KEY_LOCK:
+        entry = _FOREGROUND_STICKY_CACHE_KEYS.get(key)
+        if entry is None:
+            return None
+        ck, is_explicit, updated = entry
+        if ttl_seconds > 0 and (ts - updated) > ttl_seconds:
+            _FOREGROUND_STICKY_CACHE_KEYS.pop(key, None)
+            return None
+        _FOREGROUND_STICKY_CACHE_KEYS.move_to_end(key)
+        return ck, is_explicit
+
+
+def clear_foreground_sticky_cache_keys() -> None:
+    with _STICKY_KEY_LOCK:
+        _FOREGROUND_STICKY_CACHE_KEYS.clear()
+
+
+def normalize_l0_background_prefix(text: str) -> str:
+    """Canonicalize cold L0 background role instructions to eliminate Byte-0 drift.
+
+    Normalizes CRLF/CR line endings, strips leading/trailing whitespace and
+    inline ``begin_dialogs`` blocks, trims trailing line spaces, and collapses
+    excess blank lines (``\\n{3,}`` -> ``\\n\\n``). Captured foreground
+    ``shared_system_prefix`` strings are kept verbatim by callers so prefix
+    bytes remain identical to the foreground request.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    from companion_v2.proactive.cache_sharing import extract_begin_dialogs
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized, _ = extract_begin_dialogs(normalized)
+    lines = [line.rstrip() for line in normalized.split("\n")]
+    cleaned = "\n".join(lines).strip()
+    return _MULTI_BLANK_RE.sub("\n\n", cleaned)
 
 
 def get_background_prefix_builder() -> RoleSystemPrefixBuilder:
@@ -53,12 +141,11 @@ def split_background_role_instruction(role_instruction: str) -> tuple[str, str]:
     """Keep the stable persona + 【角色稳定档案】 prefix identical across background tasks.
 
     Any trailing 【回复表达】 / 【表达偏好】 block attached to ``role_instruction`` is
-    extracted into ``user_instruction`` (``round_guidance``) so all background channels
-    share a byte-identical Zone A system prompt prefix.
+    extracted into ``user_instruction`` (``round_guidance``) and leading whitespace /
+    inline ``begin_dialogs`` dumps are normalized so all background channels share
+    a byte-identical L0 Zone A system prompt prefix.
     """
     if not isinstance(role_instruction, str) or not role_instruction:
-        return role_instruction, ""
-    if "【回复表达】" not in role_instruction and "【表达偏好】" not in role_instruction:
         return role_instruction, ""
     extracted: list[str] = []
 
@@ -68,9 +155,12 @@ def split_background_role_instruction(role_instruction: str) -> tuple[str, str]:
             extracted.append(block)
         return ""
 
-    cleaned = _BACKGROUND_EXPRESSION_SECTION_RE.sub(_collect, role_instruction).strip()
-    if not extracted or not cleaned:
-        return role_instruction, ""
+    working = role_instruction
+    if "【回复表达】" in working or "【表达偏好】" in working:
+        working = _BACKGROUND_EXPRESSION_SECTION_RE.sub(_collect, working)
+    cleaned = normalize_l0_background_prefix(working)
+    if not cleaned:
+        return normalize_l0_background_prefix(role_instruction), ""
     return cleaned, "\n\n".join(extracted)
 
 
@@ -160,6 +250,10 @@ __all__ = [
     "PrefixChannel",
     "apply_background_zone_prefix",
     "build_background_zone_a",
+    "clear_foreground_sticky_cache_keys",
     "get_background_prefix_builder",
+    "lookup_foreground_sticky_cache_key",
+    "normalize_l0_background_prefix",
+    "record_foreground_sticky_cache_key",
     "split_background_role_instruction",
 ]

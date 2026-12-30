@@ -70,6 +70,7 @@ _PRIVATE_WIRE_KEYS = frozenset({
     "_turn_continuation",
     "_no_save",
     "_is_begin_dialog",
+    "_synthetic_source",
     "_pc_compaction_summary",
 })
 

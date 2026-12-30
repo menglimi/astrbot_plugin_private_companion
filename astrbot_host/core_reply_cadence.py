@@ -156,34 +156,24 @@ def _turns_from_request_contexts(req: Any) -> tuple[tuple[str, ...], tuple[str, 
     contexts = getattr(req, "contexts", None)
     if not isinstance(contexts, (list, tuple)):
         return (), (), []
-    from companion_v2.proactive.cache_sharing import is_begin_dialogs_boundary_message
+    from companion_v2.conversation.begin_dialogs_isolation import strip_synthetic_begin_dialogs
 
+    filtered_contexts = strip_synthetic_begin_dialogs(contexts)
     items: list[dict[str, str]] = []
-    start_idx = max(0, len(contexts) - 24)
-    for idx in range(start_idx, len(contexts)):
-        message = contexts[idx]
-        prev_message = contexts[idx - 1] if idx > 0 else None
+    start_idx = max(0, len(filtered_contexts) - 24)
+    for idx in range(start_idx, len(filtered_contexts)):
+        message = filtered_contexts[idx]
         if isinstance(message, Mapping):
-            if (
-                message.get("_no_save")
-                or message.get("_is_begin_dialog")
-                or message.get("_turn_continuation")
-            ):
+            if message.get("_no_save") or message.get("_turn_continuation"):
                 continue
             role = message.get("role")
             raw_content = message.get("content")
         else:
-            if (
-                getattr(message, "_no_save", False)
-                or getattr(message, "_is_begin_dialog", False)
-                or getattr(message, "_turn_continuation", False)
-            ):
+            if getattr(message, "_no_save", False) or getattr(message, "_turn_continuation", False):
                 continue
             role = getattr(message, "role", None)
             raw_content = getattr(message, "content", None)
         if role not in ("user", "assistant"):
-            continue
-        if is_begin_dialogs_boundary_message(message, prev_message=prev_message):
             continue
         text = _extract_part_text(raw_content)
         if text.strip():

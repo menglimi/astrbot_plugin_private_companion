@@ -105,9 +105,10 @@ def read_cottage_ui_theme(controller, *, default: str = _DEFAULT_COTTAGE_UI_THEM
 # The non-window-bound v2 provider contracts remain host-managed.
 WINDOW_CAPABILITIES = frozenset({
     "external_state.write", "external_state.read", "role_identity.read",
-    "room_state.sync", "media_moment.submit", "proactive.signal", "artifacts.read",
-    "album.write", "device_context.read", "memory.sync", "role_context.read", "role_activities.read",
-    "image.generate", "scene_chat.reply", "scene_chat.deliver", "afterglow.record",
+    "room_state.sync", "media_moment.submit", "proactive.signal", "proactive.ability",
+    "artifacts.read", "album.write", "device_context.read", "memory.sync",
+    "role_context.read", "role_activities.read", "image.generate",
+    "scene_chat.reply", "scene_chat.deliver", "afterglow.record",
     "decision.infer", "media.vision.read", "media.vision.write",
 })
 
@@ -921,6 +922,79 @@ class WindowGrants:
             _check(canon_cap in allowed, "capability_denied")
         receipt = {**identity, "authorization_version": current, "capabilities": allowed}
         return {**resolved, "entry": entry, "authorization_version": current}, receipt
+
+    def has_authorized_window(
+        self,
+        entry,
+        *,
+        capability: str = "",
+        account_id: str = "",
+        bot_account_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
+        require_account: bool = True,
+    ) -> bool:
+        """Return True when at least one active, manual WindowGrant matches *entry* and *capability*.
+
+        Security invariants:
+        - When ``require_account`` is True, a non-empty target ``account_id``
+          (matching the window's private ``user_id``) is mandatory; wildcard
+          authorization across arbitrary users is strictly refused.
+        - ``account_id`` matches strictly against ``identity["user_id"]`` and
+          never against the bot's own platform ``identity["account_id"]``.
+        """
+        if entry is None or entry.plugin is None or entry.plugin_id != entry.extension_id:
+            return False
+        if not plugin_active(self.api.controller, entry.plugin_id, entry.plugin):
+            return False
+        canon_cap = canonical_window_capability(capability) if capability else ""
+        if canon_cap and canon_cap not in (_canonical_window_caps(entry.capabilities) & WINDOW_CAPABILITIES):
+            return False
+        clean_account = str(account_id or "").strip()
+        clean_bot_account = str(bot_account_id or "").strip()
+        if require_account and not clean_account:
+            return False
+        clean_role = str(role_id or "").strip()
+        wanted_windows = {str(w).strip() for w in (window_ids or ()) if str(w).strip()}
+        for row in self._rows(entry.extension_id).values():
+            if row.get("grant_source") == "auto_default":
+                continue
+            if not row.get("capabilities") or row.get("plugin_id") != entry.extension_id:
+                continue
+            if clean_role and clean_role != row.get("selection", {}).get("role_id"):
+                continue
+            try:
+                identity, resolved = private_window(self.api, row["selection"])
+            except TaskError:
+                continue
+            if row.get("identity") != digest(identity):
+                continue
+            if clean_account and identity.get("user_id") != clean_account:
+                continue
+            if clean_bot_account and identity.get("account_id") != clean_bot_account:
+                continue
+            if wanted_windows:
+                resolved_ctx = resolved.get("context") if isinstance(resolved, dict) else None
+                window_candidates = {
+                    str(identity.get("window_id") or "").strip(),
+                    str(identity.get("session_id") or "").strip(),
+                    str(getattr(resolved_ctx, "key", "") or "").strip(),
+                    str(getattr(getattr(resolved_ctx, "scope", None), "key", "") or "").strip(),
+                }
+                window_candidates.discard("")
+                if not (wanted_windows & window_candidates):
+                    continue
+            allowed = (
+                _canonical_window_caps(entry.capabilities)
+                & WINDOW_CAPABILITIES
+                & _canonical_window_caps(row["capabilities"])
+            )
+            if not allowed:
+                continue
+            if canon_cap and canon_cap not in allowed:
+                continue
+            return True
+        return False
 
     def permits_memory_sync(self, payload):
         """Recheck a forwarded identity without passing credentials to the memory plugin."""

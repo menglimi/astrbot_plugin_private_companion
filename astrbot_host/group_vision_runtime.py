@@ -410,36 +410,114 @@ async def download_group_image_bytes(
     return None
 
 
+DEFAULT_GROUP_VISION_THINKING_EFFORT = "minimal"
+
+
+def _resolve_host_caption_provider_id(native_context: Any, *, umo: Any = None) -> str:
+    """Read AstrBot's dedicated image-captioning provider ID if configured."""
+    getter = getattr(native_context, "get_config", None)
+    if not callable(getter):
+        return ""
+    try:
+        cfg = getter(umo=umo) if umo else getter()
+    except TypeError:
+        try:
+            cfg = getter()
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    if not isinstance(cfg, Mapping):
+        return ""
+    for section_key, field_keys in (
+        ("provider_settings", ("default_image_caption_provider_id", "image_caption_provider_id")),
+        ("provider_ltm_settings", ("image_caption_provider_id",)),
+    ):
+        section = cfg.get(section_key)
+        if not isinstance(section, Mapping):
+            continue
+        for field in field_keys:
+            val = str(section.get(field) or "").strip()
+            if val:
+                return val
+    top_val = str(cfg.get("default_image_caption_provider_id") or cfg.get("image_caption_provider_id") or "").strip()
+    return top_val
+
+
+def _lookup_provider_by_id(native_context: Any, req_id: str) -> tuple[str, Any | None]:
+    if not req_id:
+        return "", None
+    getter = getattr(native_context, "get_provider_by_id", None)
+    if callable(getter):
+        try:
+            prov = getter(req_id)
+            if prov is not None and callable(getattr(prov, "text_chat", None)):
+                return req_id, prov
+        except Exception:
+            pass
+    all_fn = getattr(native_context, "get_all_providers", None)
+    if callable(all_fn):
+        try:
+            for prov in all_fn() or ():
+                meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                pid = str(getattr(meta, "id", "") or getattr(prov, "provider_id", "") or "")
+                if pid == req_id and callable(getattr(prov, "text_chat", None)):
+                    return pid, prov
+        except Exception:
+            pass
+    return "", None
+
+
+def resolve_group_vision_thinking_effort(controller: Any = None) -> str:
+    """Resolve independent thinking effort for background group image pre-captioning.
+
+    Never touches foreground chat thinking effort. Defaults to ``"minimal"`` so
+    30-char background sticker/photo captions stop inheriting foreground
+    ``reasoning_effort="high"`` and burning thousands of hidden thinking tokens.
+    """
+    from .aux_llm import THINKING_EFFORT_CHOICES
+
+    base = getattr(controller, "controller", controller) if controller is not None else None
+    cfg = getattr(base, "config", None) if base is not None else None
+    if isinstance(cfg, Mapping):
+        for section_name in ("media", "runtime", "model"):
+            section = cfg.get(section_name)
+            if isinstance(section, Mapping):
+                raw = str(section.get("group_vision_thinking_effort") or "").strip().lower()
+                if raw in THINKING_EFFORT_CHOICES:
+                    return raw
+        raw_top = str(cfg.get("group_vision_thinking_effort") or "").strip().lower()
+        if raw_top in THINKING_EFFORT_CHOICES:
+            return raw_top
+    return DEFAULT_GROUP_VISION_THINKING_EFFORT
+
+
 def resolve_group_vision_provider(
     native_context: Any,
     *,
     configured_provider_id: str = "",
     event: Any = None,
 ) -> tuple[str, Any | None]:
-    """Resolve the multimodal provider for companion-owned background group vision."""
+    """Resolve the multimodal provider for companion-owned background group vision.
+
+    Resolution order (never mutating foreground chat provider settings):
+    1. Explicit plugin ``group_vision_provider_id``;
+    2. AstrBot's dedicated ``default_image_caption_provider_id`` / ``image_caption_provider_id``;
+    3. Fallback to current chat provider ``get_using_provider(umo)``.
+    """
     if native_context is None:
         return "", None
     req_id = str(configured_provider_id or "").strip()
     if req_id:
-        getter = getattr(native_context, "get_provider_by_id", None)
-        if callable(getter):
-            try:
-                prov = getter(req_id)
-                if prov is not None and callable(getattr(prov, "text_chat", None)):
-                    return req_id, prov
-            except Exception:
-                pass
-        all_fn = getattr(native_context, "get_all_providers", None)
-        if callable(all_fn):
-            try:
-                for prov in all_fn() or ():
-                    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
-                    pid = str(getattr(meta, "id", "") or getattr(prov, "provider_id", "") or "")
-                    if pid == req_id and callable(getattr(prov, "text_chat", None)):
-                        return pid, prov
-            except Exception:
-                pass
+        pid, prov = _lookup_provider_by_id(native_context, req_id)
+        if prov is not None:
+            return pid, prov
     umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+    host_caption_id = _resolve_host_caption_provider_id(native_context, umo=umo)
+    if host_caption_id:
+        pid, prov = _lookup_provider_by_id(native_context, host_caption_id)
+        if prov is not None:
+            return pid, prov
     using_fn = getattr(native_context, "get_using_provider", None)
     if callable(using_fn):
         try:
@@ -489,6 +567,7 @@ def make_host_vision_caller(
         default_thinking_cap = 512 if is_sticker_prompt else 1024
         user_cap = configured_thinking_output_cap(controller=controller)
         effective_thinking_cap = min(user_cap, default_thinking_cap) if user_cap is not None else default_thinking_cap
+        vision_effort = resolve_group_vision_thinking_effort(controller)
         resp = await asyncio.wait_for(
             safe_aux_text_chat(
                 provider,
@@ -496,7 +575,7 @@ def make_host_vision_caller(
                 image_urls=[data_url],
                 max_tokens=base_max_tokens,
                 model_name=model_name,
-                thinking_effort="follow",
+                thinking_effort=vision_effort,
                 thinking_output_cap=effective_thinking_cap,
                 controller=controller,
                 task_kind="vision",

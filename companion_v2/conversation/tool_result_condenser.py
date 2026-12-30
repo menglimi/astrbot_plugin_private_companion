@@ -72,6 +72,8 @@ class ToolCondenserConfig:
     ttl_seconds: float = 1800.0
     max_handles: int = 128
     max_payload_chars: int = 262_144
+    epoch_batch_min_chars: int = 0
+    epoch_batch_min_items: int = 0
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -89,6 +91,10 @@ class ToolCondenserConfig:
             raise ValueError("ttl_seconds must be a positive finite float")
         if type(self.max_handles) is not int or self.max_handles < 1:
             raise ValueError("max_handles must be an integer >= 1")
+        if type(self.epoch_batch_min_chars) is not int or self.epoch_batch_min_chars < 0:
+            raise ValueError("epoch_batch_min_chars must be an integer >= 0")
+        if type(self.epoch_batch_min_items) is not int or self.epoch_batch_min_items < 0:
+            raise ValueError("epoch_batch_min_items must be an integer >= 0")
         if type(self.max_payload_chars) is not int or self.max_payload_chars < 1000:
             raise ValueError("max_payload_chars must be an integer >= 1000")
 

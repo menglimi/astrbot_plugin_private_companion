@@ -2413,7 +2413,9 @@ class StateMaintenance:
                     and job["calendar"].get("state") != "unavailable"
                     and self._calendar(spec.context, job["at"], start=job["at"] - SETTLED_ROUTINE_LOOKBACK) != job["recent_calendar"]):
                 raise TaskError("state_material_changed", "recent calendar changed during maintenance")
-            if self.service.body_clock.read(spec.context, now=job["at"]) != job["sleep_execution"]:
+            sleep_cfg = self.service.body_clock.sleep_settings(spec.context)
+            sleep_enabled = True if sleep_cfg is None else bool(sleep_cfg.get("sleep_enabled", False))
+            if self.service.body_clock.read(spec.context, now=job["at"], sleep_enabled=sleep_enabled) != job["sleep_execution"]:
                 raise TaskError("state_material_changed", "physical sleep changed in another window")
             if self._skills_changed(job, spec.context, at):
                 raise TaskError("state_material_changed", "the role's skills changed during maintenance")
@@ -2449,26 +2451,58 @@ class StateMaintenance:
         # Pre-flight foreground busy gate: defer periodic background state
         # maintenance BEFORE preparing/firing a 37k-char LLM call instead of
         # burning 26s of inference only to discard on state_foreground_busy.
-        if not manual and not intervention and self.foreground_busy(context):
-            retry_at = self.tasks.now() + timedelta(seconds=60)
-            logger.info(
-                "[CompanionV2] 状态维护前置忙检跳过：前台会话活跃，延迟至 %s 再执行",
-                stamp(retry_at),
-            )
-            return {"state": "deferred", "reason": "state_foreground_busy", "retry_at": stamp(retry_at)}
-        job = self.prepare(context, instruction, request_id, intervention=intervention,
-                           expected_input_epoch=expected_input_epoch,
-                           combined_calendar_job=combined_calendar_job)
-        if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
-            return {"state": "skipped", "reason": "state_review_changed"}
-        if not manual:
-            gated = await self._maybe_skip_by_background_gate(context, job, request_id)
-            if gated is not None:
-                return gated
-        self.pending[key] = job
+        _SUBMIT_RACE_RETRY_CODES = frozenset({
+            "state_material_changed",
+            "state_changed",
+            "state_inputs_changed",
+        })
+        max_submit_attempts = 2
+        background_gate_checked = False
+        for submit_attempt in range(max_submit_attempts):
+            if not manual and not intervention and self.foreground_busy(context):
+                retry_at = self.tasks.now() + timedelta(seconds=60)
+                logger.info(
+                    "[CompanionV2] 状态维护前置忙检跳过：前台会话活跃，延迟至 %s 再执行",
+                    stamp(retry_at),
+                )
+                return {"state": "deferred", "reason": "state_foreground_busy", "retry_at": stamp(retry_at)}
+            job = self.prepare(context, instruction, request_id, intervention=intervention,
+                               expected_input_epoch=expected_input_epoch,
+                               combined_calendar_job=combined_calendar_job)
+            if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
+                return {"state": "skipped", "reason": "state_review_changed"}
+            if not manual and not background_gate_checked:
+                background_gate_checked = True
+                gated = await self._maybe_skip_by_background_gate(context, job, request_id)
+                if gated is not None:
+                    return gated
+            self.pending[key] = job
+            try:
+                require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,
+                    job["at"], job["at"] + timedelta(seconds=STATE_BUDGET_SECONDS))))
+            except TaskError as error:
+                self.pending.pop(key, None)
+                if error.code not in _SUBMIT_RACE_RETRY_CODES or (
+                    intervention and error.code == "state_inputs_changed"
+                ):
+                    raise
+                if submit_attempt + 1 < max_submit_attempts:
+                    logger.info(
+                        "[CompanionV2] 状态维护提交前检测到并发状态变化(%s)，重新快照重试一次",
+                        error.code,
+                    )
+                    continue
+                if manual or intervention:
+                    raise
+                retry_at = self.tasks.now() + timedelta(seconds=30)
+                logger.info(
+                    "[CompanionV2] 状态维护提交前状态仍在并发变化(%s)，已优雅顺延至 %s",
+                    error.code,
+                    stamp(retry_at),
+                )
+                return {"state": "deferred", "reason": error.code, "retry_at": stamp(retry_at)}
+            break
         try:
-            require(self.tasks.submit(TaskSpec(key, context, KIND, digest(job), request_id,
-                job["at"], job["at"] + timedelta(seconds=STATE_BUDGET_SECONDS))))
             result = require(await self.runner.run(context, key))
             task = require(self.tasks.read(context, key))
             response = {"task_id": key, "state": task.state, "reason": task.reason}

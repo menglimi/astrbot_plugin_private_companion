@@ -691,15 +691,23 @@ def _resolve_daily_pinned_zone_b_card(
                 )
                 return card, active_pinned, (dict(pinned_fps) if isinstance(pinned_fps, Mapping) else None)
         elif getattr(ctx, "key", "") and cache is not None:
-            active_titles = sorted(title for title in ZONE_B_PINNABLE_TITLES if by_title.get(title))
-            policy_revision = getattr(getattr(ctx, "actor", None), "policy_revision", None)
-            outfit_rendered = render_daily_pinned_micro_card(today_outfit=effective_outfit)
-            section = "daily_scene_card:" + digest((active_titles, policy_revision, outfit_rendered))
+            actor_policy_rev = str(
+                prepared.get("policy_revision")
+                or getattr(getattr(ctx, "actor", None), "policy_revision", "")
+                or ""
+            ).strip()
+            role_rev = str(getattr(getattr(ctx, "role_binding", None), "revision", "") or "").strip()
+            rev_token = ":".join(part for part in (actor_policy_rev, role_rev) if part)
+            priv_section = (
+                f"daily_private_zone_b_card:r{rev_token}"
+                if rev_token
+                else "daily_private_zone_b_card"
+            )
             card, pinned_fps = cache.get_or_pin_with_meta(
                 role_key=str(ctx.key),
                 scope_kind=scope_str,
                 local_day=local_day,
-                section=section,
+                section=priv_section,
                 loader=_load_card_and_fps,
             )
             return (
