@@ -7,9 +7,39 @@
 """
 
 import json
+import threading
+from weakref import WeakKeyDictionary
 
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.models import AuthorizationTier
+
+
+_GROUP_SENSITIVE_EPOCH_LOCK = threading.Lock()
+_GROUP_SENSITIVE_EPOCHS: WeakKeyDictionary[object, int] = WeakKeyDictionary()
+_GROUP_SENSITIVE_CACHE: WeakKeyDictionary[object, tuple[int, dict[str, bool]]] = WeakKeyDictionary()
+
+
+def group_sensitive_tools_epoch(runtime) -> int:
+    """Return process-local monotonic revision for group sensitive-tool opt-ins."""
+    if runtime is None:
+        return 0
+    with _GROUP_SENSITIVE_EPOCH_LOCK:
+        try:
+            return int(_GROUP_SENSITIVE_EPOCHS.get(runtime, 0))
+        except TypeError:
+            return 0
+
+
+def _bump_group_sensitive_tools_epoch(runtime) -> None:
+    if runtime is None:
+        return
+    with _GROUP_SENSITIVE_EPOCH_LOCK:
+        try:
+            next_epoch = int(_GROUP_SENSITIVE_EPOCHS.get(runtime, 0)) + 1
+            _GROUP_SENSITIVE_EPOCHS[runtime] = next_epoch
+            _GROUP_SENSITIVE_CACHE.pop(runtime, None)
+        except TypeError:
+            pass
 
 
 PRIVACY_ACTIONS = frozenset((
@@ -60,21 +90,37 @@ def group_sensitive_tools_allowed(runtime, context) -> bool:
     group_id = str(getattr(scope, "native_scope_id", "") or "").strip()
     if not group_id or runtime is None or not callable(getattr(runtime, "read_one", None)):
         return False
+    epoch = group_sensitive_tools_epoch(runtime)
+    with _GROUP_SENSITIVE_EPOCH_LOCK:
+        try:
+            cached = _GROUP_SENSITIVE_CACHE.get(runtime)
+        except TypeError:
+            cached = None
+        if cached is not None and cached[0] == epoch:
+            return bool(cached[1].get(group_id) is True)
     try:
         row = runtime.read_one(
             "SELECT value FROM runtime_metadata WHERE key = ?",
             (GROUP_SENSITIVE_TOOLS_METADATA_KEY,),
         )
+    except RuntimeError:
+        raise
     except Exception:
         return False
-    if row is None:
-        return False
-    try:
-        allowlist = json.loads(row["value"])
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(allowlist, dict):
-        return False
+    allowlist: dict[str, bool] = {}
+    if row is not None:
+        try:
+            parsed = json.loads(row["value"])
+            if isinstance(parsed, dict):
+                allowlist = {str(k): bool(v) for k, v in parsed.items()}
+        except (TypeError, ValueError):
+            allowlist = {}
+    with _GROUP_SENSITIVE_EPOCH_LOCK:
+        try:
+            if int(_GROUP_SENSITIVE_EPOCHS.get(runtime, 0)) == epoch:
+                _GROUP_SENSITIVE_CACHE[runtime] = (epoch, allowlist)
+        except TypeError:
+            pass
     return bool(allowlist.get(group_id) is True)
 
 
@@ -106,4 +152,5 @@ def set_group_sensitive_tools_allowed(runtime, group_id: str, allowed: bool) -> 
             (GROUP_SENSITIVE_TOOLS_METADATA_KEY,
              json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
         )
-        return dict(stored)
+    _bump_group_sensitive_tools_epoch(runtime)
+    return dict(stored)

@@ -3821,8 +3821,13 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
     if runtime is None or context is None:
         return ""
     try:
-        from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+        from companion_v2.relationships.affect_dynamics import (
+            AffectDynamicsStore,
+            pair_from_context,
+            project_affect_zone_c_hint,
+        )
         from companion_v2.relationships.reply_temperature import (
+            REPLY_TEMPERATURE_PREFIX,
             boundary_clamp_from_harassment,
             harassment_lookup_keys,
             project_reply_temperature,
@@ -3841,7 +3846,13 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
             if not settings.enabled:
                 return ""
             already_recorded = isinstance(prepared, dict) and bool(prepared.get("_affect_turn_recorded"))
+            turn_semantics = prepared.get("turn_semantics")
             if not already_recorded:
+                piggyback = (
+                    turn_semantics.get("affect_appraisal") or turn_semantics.get("micro_affect")
+                    if isinstance(turn_semantics, Mapping)
+                    else None
+                )
                 dynamics, _signal = store.record_turn(
                     role_id,
                     user_key,
@@ -3849,7 +3860,8 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
                     at=now,
                     bot_id=bot_id,
                     turn_intent_bundle=prepared.get("laya_turn_bundle"),
-                    turn_semantics=prepared.get("turn_semantics"),
+                    turn_semantics=turn_semantics,
+                    piggyback=piggyback,
                 )
                 if isinstance(prepared, dict):
                     prepared["_affect_turn_recorded"] = True
@@ -3884,9 +3896,22 @@ async def _compute_reply_temperature_hint(prepared, application, query_text, *, 
                 enabled=settings.enabled,
                 include_milestone=settings.show_milestone,
             )
-            return projection.hint
+            if clamp.forced_guarded or clamp.harassment_active or clamp.cooldown_active:
+                return projection.hint
+            zone_c_mixed = project_affect_zone_c_hint(dynamics, at=now, settings=settings)
+            if not zone_c_mixed:
+                return projection.hint
+            if projection.hint:
+                return f"{projection.hint} {zone_c_mixed}"
+            return f"{REPLY_TEMPERATURE_PREFIX}{zone_c_mixed}"
 
-        return await asyncio.to_thread(_compute_hint) or ""
+        try:
+            from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        except ImportError:
+            async def run_sqlite_work_shielded(fn, /, *args, **kwargs):
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+        return await run_sqlite_work_shielded(_compute_hint) or ""
     except Exception as error:
         logger.debug("[CompanionV2] 互动情绪温度提示降级 error_type=%s", type(error).__name__)
         return ""
