@@ -1468,15 +1468,35 @@ class AstrBotTextProvider:
             return False
         return extract_error_status_code(error) in (400, 404, 422)
 
+    _CONVERSATION_TEMPERATURE_FORMATS = frozenset(("conversation", "proactive_prose"))
+    _CREATIVE_BACKGROUND_TEMPERATURE_FORMATS = frozenset((
+        "journal",
+        "proactive_contact",
+        "proactive_plan",
+        "poke_reply",
+        "content_authoring",
+        "role_reading",
+        "role_expression_learning",
+        "role_state",
+        "role_growth_progress",
+    ))
+
     def _request_temperature(self, output_format):
         """这一轮实际写进 payload 的 temperature；None 表示不写这个键。
 
-        后台结构化任务默认**不写**（模型页的「温度锁 0」默认关闭）；开启后锁 0。
-        对话与自由文本续写（proactive_prose）按对话温度处理，绝不锁 0 抹平语感。
+        - 对话与自由文本续写（conversation / proactive_prose）：沿用 conversation_temperature；
+        - 需要真人感与文风的后台创作/表达类任务（日记/梦境、主动消息与话题构思、戳一戳回复、
+          画面构思、读书感悟、表达学习、内心状态与成长心路）：即使开启 background_temperature_locked
+          也始终返回 None 听 Provider 默认，绝不锁 0 抹平灵气；
+        - 纯客观抽取 / 质检判定 / 日程与工具动作类后台任务（如 memory_reflection、calendar_planning、
+          phone_action、image_review、role_expression_review、journal_selection/derivatives、
+          role_self_review、screen_interpretation 等）：默认不写温度，仅在用户手动开启 background_temperature_locked 时锁 0.0。
         """
-        if output_format not in ("conversation", "proactive_prose"):
-            return 0.0 if self.background_temperature_locked else None
-        return self.conversation_temperature
+        if output_format in self._CONVERSATION_TEMPERATURE_FORMATS:
+            return self.conversation_temperature
+        if output_format in self._CREATIVE_BACKGROUND_TEMPERATURE_FORMATS:
+            return None
+        return 0.0 if self.background_temperature_locked else None
 
     async def generate(self, envelope):
         receipt = "astrbot-model-" + uuid4().hex
