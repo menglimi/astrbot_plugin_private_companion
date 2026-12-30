@@ -324,7 +324,7 @@ test("private_reply_decision_enabled is in Laya Control Center matrix, ALL prese
   const html = h.root.innerHTML;
   assert.match(html, /data-laya-hub-row="private_reply_decision_enabled"/);
   assert.match(html, /私聊决定是否回复 \/ 等待/);
-  assert.match(html, /本页可控：<b>15 \/ 26 项<\/b>/);
+  assert.match(html, /本页可控：<b>16 \/ 31 项<\/b>/);
   assert.match(html, /data-laya-preset="auto_laya"/);
   // 24h health pulse renders human-readable Chinese labels for private_reply_decision, dsh_completion & renamed state_background_gate
   assert.match(html, /私聊接话判断<\/span><b>40%<\/b>/);
@@ -500,7 +500,7 @@ test("10 built-in auto-linked gates, 11 turn_intent_bundle subsystems, and fixed
   await drain();
 
   const html = h.root.innerHTML;
-  // When memory_companion is NOT detected (Zero Ghost Settings), 12 built-in gates show (memory_companion_gates hidden) + 21 bundle subsystems
+  // When memory_companion is NOT detected (Zero Ghost Settings), 12 built-in gates show (memory_companion_gates hidden) + 22 bundle subsystems
   assert.match(html, /自动随 Laya 启用的 12 项内置门控/);
   assert.match(html, /单次意图汇总下游联动（21 类内置子系统）/);
   for (const gateId of [
@@ -647,4 +647,116 @@ test("360px / 375px mobile & 1440px desktop Playwright audit: collapsible drawer
     await browser.close();
     h.hub.unmount();
   }
+});
+
+test("Zero Ghost Settings & Laya dual-zone completeness: installed=true vs installed=false dynamic gating, 5 runtime knobs & peer framing", async () => {
+  // 1) installed=false (no memory_companion, no ecosystem plugins detected)
+  const hAbsent = createModernHubHarness({
+    overrides: {
+      "targets/t1/roles/r1/model/laya": {
+        enabled: true,
+        mode: "gemini_decision",
+        remote_model: "gemini-decision-1",
+        default_model: "gemini-decision-1",
+        request_format: "native",
+        turn_intent_bundle_enabled: true,
+        followup_confidence_threshold: 65,
+        background_max_concurrency: 2,
+        multimodal_image_enabled: true,
+        max_retries: 2,
+        breaker_failure_threshold: 4,
+        breaker_cooldown_seconds: 60,
+        decision_fields: {
+          turn_state: true, dialogue_act: true, reply_intent: true,
+          reply_style: true, response_mode: true, split_decision: true, tool_need: true,
+        },
+        memory_companion_laya: { detected: false, source: "absent" },
+        ecosystem_laya: {
+          map_companion: { detected: false },
+          video_watch: { detected: false },
+          game_companion: { detected: false },
+        },
+        revision: 7,
+      },
+    },
+  });
+  hAbsent.hub.mount(hAbsent.root, { scopeKind: "private", harassmentApi: "targets/t1/roles/r1/reply/harassment" });
+  await drain();
+  const absentHtml = hAbsent.root.innerHTML;
+  assert.doesNotMatch(absentHtml, /data-laya-mc-card/, "Uninstalled extensions must produce ZERO ghost cards");
+  assert.doesNotMatch(absentHtml, /data-laya-eco-plugin=/, "Uninstalled sibling plugins must produce ZERO ghost cards");
+  assert.doesNotMatch(absentHtml, /data-laya-auto-gate="memory_companion_gates"/, "Uninstalled MC auto-gate must be hidden");
+  assert.match(absentHtml, /12 项自动联动把关/);
+  assert.match(absentHtml, /自动随 Laya 启用的 12 项内置门控/);
+  // group_laya_peer_framing_enabled is owned here; engine-room resilience knobs show as read-only summary pointing to models/laya (Dual-Zone SSOT)
+  assert.match(absentHtml, /data-laya-hub-row="group_laya_peer_framing_enabled"/);
+  assert.match(absentHtml, /data-laya-engine-summary/);
+  assert.doesNotMatch(absentHtml, /data-laya-adv-number="laya\.background_max_concurrency"/);
+  assert.doesNotMatch(absentHtml, /data-laya-adv-bool="laya\.multimodal_image_enabled"/);
+  assert.doesNotMatch(absentHtml, /data-laya-adv-number="laya\.max_retries"/);
+  assert.doesNotMatch(absentHtml, /data-laya-adv-number="laya\.breaker_failure_threshold"/);
+  assert.doesNotMatch(absentHtml, /data-laya-adv-number="laya\.breaker_cooldown_seconds"/);
+  hAbsent.hub.unmount();
+
+  // 2) installed=true (MC detected with all 9 fields + map_companion detected; video_watch & game_companion absent)
+  const hInstalled = createModernHubHarness({
+    overrides: {
+      "targets/t1/roles/r1/model/laya": {
+        enabled: true,
+        mode: "gemini_decision",
+        remote_model: "gemini-decision-1",
+        default_model: "gemini-decision-1",
+        request_format: "native",
+        turn_intent_bundle_enabled: true,
+        followup_confidence_threshold: 65,
+        decision_fields: {
+          turn_state: true, dialogue_act: true, reply_intent: true,
+          reply_style: true, response_mode: true, split_decision: true, tool_need: true,
+        },
+        memory_companion_laya: {
+          detected: true,
+          source: "snapshot",
+          recall_gate_mode: "auto",
+          recall_gate_timeout_seconds: 1.2,
+          write_gate_engine: "auto_jev",
+          write_gate_async_timeout_seconds: 4.5,
+          enable_p5_b1_recall_gate: true,
+          enable_p5_b1_bridge_gate: true,
+          summary_worthiness_gate_enabled: true,
+          temporal_llm_fallback_enabled: true,
+          first_person_verifier_timeout_seconds: 28.0,
+        },
+        ecosystem_laya: {
+          map_companion: { detected: true, scene_auto_decision_gate: "laya_auto", scene_decision_timeout_seconds: 8.0 },
+          video_watch: { detected: false },
+          game_companion: { detected: false },
+        },
+        revision: 8,
+      },
+    },
+  });
+  hInstalled.hub.mount(hInstalled.root, { scopeKind: "private", harassmentApi: "targets/t1/roles/r1/reply/harassment" });
+  await drain();
+  const installedHtml = hInstalled.root.innerHTML;
+  assert.match(installedHtml, /data-laya-mc-card/);
+  assert.match(installedHtml, /13 项自动联动把关/);
+  assert.match(installedHtml, /自动随 Laya 启用的 13 项内置门控/);
+  assert.match(installedHtml, /data-laya-auto-gate="memory_companion_gates"/);
+  for (const mcKey of [
+    "recall_gate.mode",
+    "recall_gate.timeout_seconds",
+    "memory_capture.write_gate_engine",
+    "private_companion_bridge.enable_p5_b1_recall_gate",
+    "private_companion_bridge.enable_p5_b1_bridge_gate",
+    "memory_summary.worthiness_gate_enabled",
+    "memory_capture.write_gate_async_timeout_seconds",
+    "retrieval.temporal_llm_fallback_enabled",
+    "memory_assertions.first_person_verifier_timeout_seconds",
+  ]) {
+    assert.match(installedHtml, new RegExp(`data-laya-mc-key="${mcKey.replace(/\./g, "\\.")}"`));
+  }
+  assert.match(installedHtml, /data-laya-eco-plugin="map_companion"/);
+  assert.doesNotMatch(installedHtml, /data-laya-eco-plugin="video_watch"/);
+  assert.doesNotMatch(installedHtml, /data-laya-eco-plugin="game_companion"/);
+  hInstalled.hub.unmount();
 });

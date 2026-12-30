@@ -210,22 +210,18 @@ test("模型与连接顶栏锚定在首行并均衡分组，Laya 页面分组对
   await flush();
 
   assert.match(node.innerHTML, /class="model-laya-master"[^>]*data-enabled="1"/);
-  assert.match(node.innerHTML, /<details class="model-laya-guide">/);
+  assert.match(node.innerHTML, /<details class="model-laya-guide"/);
   assert.match(node.innerHTML, /NeoHorse-Jev-4B/);
   assert.match(node.innerHTML, /100% · 140 ms/);
   assert.match(node.innerHTML, /class="model-laya-presets"[\s\S]*data-laya-preset="laya"/);
-  assert.match(node.innerHTML, /data-laya-range="followup_confidence_threshold"/);
+  assert.match(node.innerHTML, /data-laya-business-handoff/);
   assert.doesNotMatch(node.innerHTML, /<label[^>]*>[\s\S]*?<label class="model-switch"/);
 
-  // 实时 input（未触发 change）即刻解锁「保存 Laya 配置」并同步数字框与提示胶囊
+  // 实时 input（未触发 change）即刻解锁「保存 Laya 配置」，恢复原值重新禁用
   saveBtnStub.disabled = true;
-  node.fire("input", "[data-laya-range]", {layaRange: "followup_confidence_threshold", value: "52"});
-  assert.equal(saveBtnStub.disabled, false, "实时拖动滑块时应立即解锁保存按钮");
-  assert.equal(numInputStub.value, "52");
-  assert.equal(recPillStub.textContent, "52% · 推荐 40–55%");
-
-  // 恢复原值时再次锁定保存按钮
-  node.fire("input", "[data-laya-range]", {layaRange: "followup_confidence_threshold", value: "45"});
+  node.fire("input", "[data-laya-field]", {layaField: "timeout_seconds", value: "25", valueAsNumber: 25, type: "number"});
+  assert.equal(saveBtnStub.disabled, false, "实时修改超时秒数时应立即解锁保存按钮");
+  node.fire("input", "[data-laya-field]", {layaField: "timeout_seconds", value: "12", valueAsNumber: 12, type: "number"});
   assert.equal(saveBtnStub.disabled, true, "回到原始未改动值时应重新禁用保存按钮");
 
   // 文本输入框实时 input 同样立即解锁保存按钮
