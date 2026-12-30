@@ -6145,8 +6145,18 @@ class PrivateCompanionV2StagingPlugin(Star):
                 send_attempted = (tracked["send_attempts"] if tracked is not None else state.get("send_attempts", 0)) > 0
                 send_unknown = (tracked["unknown_sends"] if tracked is not None else state.get("send_unknown", 0)) > 0
                 send_returned = (tracked["send_returns"] if tracked is not None else state.get("send_returns", 0)) > 0
-                send_state = ("denied" if state.get("denial_notified") else "unknown" if send_unknown
-                              else "returned" if send_returned else "failed" if state.get("send_failed") else "not_started")
+                send_ambiguous = (
+                    (tracked.get("ambiguous_sends", 0) if tracked is not None else state.get("send_ambiguous_ack", 0)) > 0
+                    or state.get("send_ambiguous_ack", 0) > 0
+                )
+                send_state = (
+                    "denied" if state.get("denial_notified")
+                    else "unknown" if send_unknown
+                    else "returned" if send_returned
+                    else "ambiguous_ack" if send_ambiguous
+                    else "failed" if state.get("send_failed")
+                    else "not_started"
+                )
                 finish_core_reply_telemetry(event, delivery=state)
                 restore_core_reply_event(event)
                 await remember_returned_generated_images(event)

@@ -392,8 +392,55 @@ FAILURE_REASONS = {
     409: "conflict", 413: "payload_too_large", 422: "unprocessable", 429: "rate_limited",
 }
 _CONTROL_CHARS = {code: " " for code in (*range(0, 32), *range(127, 160))}
-_BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
-_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@]+@")
+_SENSITIVE_KEY_EXACT = frozenset({
+    "api_key", "apikey", "secret_key", "secretkey", "access_key", "accesskey",
+    "auth_key", "authkey", "private_key", "privatekey", "client_secret", "clientsecret",
+    "access_token", "accesstoken", "refresh_token", "refreshtoken", "id_token", "idtoken",
+    "session_token", "sessiontoken", "x_api_key", "x_auth_key", "authorization",
+    "proxy_authorization", "auth", "token", "secret", "password", "passwd",
+    "session_id", "sessionid", "signature", "credential", "cookie", "set_cookie",
+})
+_SENSITIVE_KEY_SUFFIXES = (
+    "api_key", "secret_key", "access_key", "auth_key", "private_key",
+    "access_token", "refresh_token", "id_token", "session_token",
+    "client_secret", "session_id", "token", "secret", "password", "passwd",
+    "authorization", "signature",
+)
+_DIAGNOSTIC_PROSE_WORDS = frozenset({
+    "invalid", "invalid_api_key", "invalid_token", "invalid_key", "invalid_auth",
+    "insufficient_quota", "insufficient_balance", "insufficient_funds", "quota_exceeded",
+    "authentication", "authorization", "unauthenticated", "unauthorized", "forbidden",
+    "expired", "expired_token", "token_expired", "missing", "required", "revoked",
+    "disabled", "suspended", "inactive", "denied", "failed", "failure", "error",
+    "rejected", "blocked", "not", "no", "is", "are", "was", "has", "cannot", "must",
+    "incorrect", "wrong", "bad", "empty", "null", "none", "true", "false",
+    "credentials", "credential", "header", "headers", "api", "value", "format",
+    "check", "refused", "policy", "the", "your", "this", "please", "request",
+    "access", "account", "user", "client", "service", "server", "upstream", "parameter",
+})
+_AUTH_HEADER_KEYS = frozenset({"authorization", "proxy_authorization"})
+_COOKIE_KEYS = frozenset({"cookie", "set_cookie"})
+_USERINFO = re.compile(r"(?i)(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,15}://)[^/?#\s@]+@")
+_KV_HEADER_START = re.compile(
+    r"""(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]{1,47})(?:\\{0,7}["'])?\s*([=:])\s*"""
+)
+_AUTH_SCHEME_VALUE = re.compile(
+    r"""([A-Za-z][A-Za-z0-9_-]{1,31})\s+"""
+    r"""(?:[A-Za-z0-9_.-]+\s*=\s*(?:[^\s,"'\\&}\]]+|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|$))"""
+    r"""(?:\s*,\s*[A-Za-z0-9_.-]+\s*=\s*(?:[^\s,"'\\&}\]]+|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|$)))*"""
+    r"""|[^\s,;"'\\&}\]]+)"""
+)
+_COOKIE_BARE_VALUE = re.compile(r"""[^\s,;"'\\&}\]]+(?:\s*;\s*[^\s,;"'\\&}\]]+)*""")
+_BARE_SECRET_VALUE = re.compile(r"""[^\s,;"'\\&}\]]+""")
+_BEARER_START = re.compile(r"(?i)\bBearer\s+")
+_QUERY_KEY_PARAM = re.compile(r"(?i)([?&]key=)[^&\s\"'<>]+")
+_GENERIC_SECRET_TOKEN = re.compile(
+    r"(?i)(?:\bsk-(?:proj-)?[A-Za-z0-9._-]{8,}"
+    r"|\b(?:pk|pst|abk|gh[pousr])[_-][A-Za-z0-9._-]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
+    r"|\bAIza[0-9A-Za-z_-]{20,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b)"
+)
 _RETRY_AFTER = re.compile(r"[0-9]{1,6}")
 _IMAGE_RESULT_DEPTH = 4
 _FAILED_IMAGE_STATES = frozenset({
@@ -610,14 +657,204 @@ def failure_scope(status: int, detail: str) -> str:
     return SCOPE_ENDPOINT
 
 
+def _is_sensitive_key_name(raw_key: str) -> bool:
+    norm = raw_key.lower().replace("-", "_")
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    return any(norm.endswith("_" + suffix) for suffix in _SENSITIVE_KEY_SUFFIXES)
+
+
+def _scan_quoted_value_end(text: str, start: int) -> int | None:
+    """Scan a quoted or JSON-escaped quoted string value in O(N) time without regex backtracking.
+
+    Handles plain quotes (``"..."`` / ``'...'`` with ``\\"`` escapes) and multi-level
+    JSON-escaped quotes (``\\"...\\"``, ``\\\\\\"...\\\\\\"``) using exact backslash-run
+    parity for delimiter vs. escaped-inner-quote disambiguation.
+    Returns the end offset right after the closing delimiter, or ``None`` if ``text[start:]``
+    does not begin with a quote delimiter.
+    """
+    n = len(text)
+    if start >= n:
+        return None
+    j = start
+    while j < n and text[j] == "\\" and (j - start) < 7:
+        j += 1
+    if j >= n or text[j] not in ('"', "'"):
+        return None
+    k = j - start
+    if (k + 1) & k != 0:
+        return None
+    quote = text[j]
+    step = k + 1
+    cycle = step * 2
+    i = j + 1
+    while i < n:
+        ch = text[i]
+        if ch in ("\r", "\n"):
+            return i
+        if ch == "\\":
+            bs_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            bs_count = i - bs_start
+            if i < n and text[i] == quote:
+                if bs_count % step != k:
+                    # Outer enclosing quote delimiter; stop before it.
+                    return bs_start
+                if bs_count % cycle == k:
+                    return i + 1
+                i += 1
+            continue
+        if ch == quote:
+            return i + 1 if k == 0 else i
+        i += 1
+    return n
+
+
+def _redact_kv_pairs(text: str) -> str:
+    """Linear O(N) redaction for sensitive key=value / header: value / JSON escaped pairs."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _KV_HEADER_START.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        key_raw, sep = match.group(1), match.group(2)
+        val_start = match.end()
+        norm_key = key_raw.lower().replace("-", "_")
+        if not _is_sensitive_key_name(key_raw) or val_start >= n:
+            out.append(text[pos:val_start])
+            pos = val_start
+            continue
+        quoted_end = _scan_quoted_value_end(text, val_start)
+        if quoted_end is not None:
+            out.append(text[pos:val_start])
+            out.append("***")
+            pos = quoted_end
+            continue
+        if norm_key in _AUTH_HEADER_KEYS:
+            scheme_match = _AUTH_SCHEME_VALUE.match(text, val_start)
+            if scheme_match is not None:
+                scheme = scheme_match.group(1)
+                if scheme.lower() in _DIAGNOSTIC_PROSE_WORDS:
+                    out.append(text[pos:val_start])
+                    pos = val_start
+                    continue
+                val_end = scheme_match.end()
+                out.append(text[pos:val_start])
+                out.append("***")
+                pos = val_end
+                continue
+        if norm_key in _COOKIE_KEYS:
+            cookie_match = _COOKIE_BARE_VALUE.match(text, val_start)
+            if cookie_match is not None:
+                out.append(text[pos:val_start])
+                out.append("***")
+                pos = cookie_match.end()
+                continue
+        bare_match = _BARE_SECRET_VALUE.match(text, val_start)
+        if bare_match is None:
+            out.append(text[pos:val_start])
+            pos = val_start
+            continue
+        raw_val = bare_match.group(0)
+        if sep == ":" and raw_val.rstrip(".,!?;:)]}").lower() in _DIAGNOSTIC_PROSE_WORDS:
+            out.append(text[pos:bare_match.end()])
+            pos = bare_match.end()
+            continue
+        out.append(text[pos:val_start])
+        out.append("***")
+        pos = bare_match.end()
+    return "".join(out)
+
+
+def _scan_bare_bearer_end(text: str, start: int) -> int:
+    """Scan a bare Bearer token value in O(N), consuming embedded escaped quotes without crossing delimiters."""
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ch in ",;&}]":
+            break
+        if ch in ('"', "'"):
+            break
+        if ch == "\\":
+            bs_start = i
+            while i < n and text[i] == "\\":
+                i += 1
+            bs_count = i - bs_start
+            if i < n and text[i] in ('"', "'"):
+                next_idx = i + 1
+                if bs_count == 1 and (
+                    next_idx >= n
+                    or text[next_idx].isspace()
+                    or text[next_idx] in ",;:}])"
+                ):
+                    return bs_start
+                i = next_idx
+                continue
+            continue
+        i += 1
+    return i
+
+
+def _redact_bearer_tokens(text: str) -> str:
+    """Linear O(N) redaction for standalone Bearer tokens including quoted/escaped payloads."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _BEARER_START.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        val_start = match.end()
+        quoted_end = _scan_quoted_value_end(text, val_start)
+        if quoted_end is not None:
+            out.append(text[pos:match.start()])
+            out.append("Bearer ***")
+            pos = quoted_end
+            continue
+        bare_end = _scan_bare_bearer_end(text, val_start)
+        if bare_end > val_start:
+            out.append(text[pos:match.start()])
+            out.append("Bearer ***")
+            pos = bare_end
+            continue
+        out.append(text[pos:val_start])
+        pos = val_start
+    return "".join(out)
+
+
 def _redact(value: str, secrets) -> str:
-    """Remove every configured secret, bearer token and URL userinfo."""
+    """Remove every configured secret, auth header, credential pair, bearer token, JWT and URL userinfo."""
     result = value
     for secret in secrets:
         if isinstance(secret, str) and len(secret) >= 4 and secret in result:
             result = result.replace(secret, "***")
-    result = _USERINFO.sub(r"\1***@", result)
-    return _BEARER.sub("Bearer ***", result)
+    if "://" in result and "@" in result:
+        result = _USERINFO.sub(r"\1***@", result)
+    if "=" in result:
+        result = _QUERY_KEY_PARAM.sub(r"\1***", result)
+    if "=" in result or ":" in result:
+        result = _redact_kv_pairs(result)
+    if "bearer" in result.lower():
+        result = _redact_bearer_tokens(result)
+    return _GENERIC_SECRET_TOKEN.sub("***", result)
+
+
+def _sanitize_log_detail(detail, secrets=(), *, max_chars: int = MAX_ERROR_DETAIL_CHARS) -> str:
+    """Return a single-line, redacted, length-bounded error detail safe for logs."""
+    if not isinstance(detail, str) or not detail.strip():
+        return ""
+    scan_budget = max(MAX_ERROR_BODY_BYTES, max_chars * 4)
+    flattened = _flatten(detail[:scan_budget])
+    cleaned = _flatten(_redact(flattened, secrets))
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return cleaned
 
 
 def _secrets(config, invocation):
@@ -626,6 +863,9 @@ def _secrets(config, invocation):
     if isinstance(headers, dict):
         values.extend(headers.values())
     values.extend((invocation.prompt, invocation.negative_prompt))
+    nai_prompt = invocation.envelope.get("nai_prompt")
+    if isinstance(nai_prompt, dict):
+        values.extend((nai_prompt.get("positive"), nai_prompt.get("negative")))
     arguments = invocation.envelope.get("arguments")
     if isinstance(arguments, dict):
         values.append(arguments.get("prompt"))
@@ -2471,6 +2711,7 @@ class OutputRoutingBackend:
                     prompt=flattened_prompt,
                     parameters=stripped_parameters,
                 )
+            attempt_started = time.monotonic()
             try:
                 result = await backend.execute(effective_invocation, references, dispatch)
                 self._clear_gateway_cooldown(self._endpoint_cooldown_key(route_id, backend))
@@ -2517,14 +2758,30 @@ class OutputRoutingBackend:
                 diagnostics.append(diagnostic)
                 reason = str(diagnostic.get("reason") or getattr(failure, "reason", "") or "")
                 scope = diagnostic.get("scope") or getattr(failure, "scope", "")
+                status_code = diagnostic.get("status", 0)
+                ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
+                safe_detail = _sanitize_log_detail(
+                    diagnostic.get("detail", ""),
+                    _secrets(_backend_config(backend), effective_invocation),
+                )
+                logger.warning(
+                    "[CompanionV2][image] endpoint rejected op=%s route=%s endpoint_id=%s "
+                    "status=%s reason=%s scope=%s elapsed_ms=%d detail=%s",
+                    invocation.operation,
+                    route_id,
+                    ep_id,
+                    status_code,
+                    reason,
+                    scope,
+                    int((time.monotonic() - attempt_started) * 1000),
+                    safe_detail or "-",
+                )
                 if reason in GATEWAY_COOLDOWN_REASONS:
-                    ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
                     self._record_gateway_cooldown(
                         ep_id,
                         str(diagnostic.get("retry_after") or getattr(failure, "retry_after", "") or ""),
                     )
                 elif reason in ACCOUNT_COOLDOWN_REASONS:
-                    ep_id = str(diagnostic.get("endpoint_id") or self._endpoint_cooldown_key(route_id, backend) or "")
                     self._record_account_cooldown(
                         ep_id,
                         str(diagnostic.get("retry_after") or getattr(failure, "retry_after", "") or ""),
@@ -2588,6 +2845,21 @@ class OutputRoutingBackend:
                     continue
                 if dispatched:
                     if _is_timeout_failure(exc):
+                        timeout_detail = _sanitize_log_detail(
+                            exc.diagnostics[0].get("detail", "")
+                            if isinstance(exc, NativeImageError) and exc.diagnostics and isinstance(exc.diagnostics[0], dict)
+                            else type(exc).__name__,
+                            _secrets(_backend_config(backend), effective_invocation),
+                        )
+                        logger.warning(
+                            "[CompanionV2][image] endpoint timed out op=%s route=%s endpoint_id=%s "
+                            "elapsed_ms=%d detail=%s",
+                            invocation.operation,
+                            route_id,
+                            ep_key or route_id,
+                            int((time.monotonic() - attempt_started) * 1000),
+                            timeout_detail or "-",
+                        )
                         if ep_key:
                             self._record_gateway_cooldown(ep_key)
                         if timeout_failover:

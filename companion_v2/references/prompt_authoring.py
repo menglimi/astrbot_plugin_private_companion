@@ -1726,6 +1726,195 @@ async def author_scene_image_prompt(
     )
 
 
+_SINGLE_FRAME_POSITIVE_RE = re.compile(
+    r"\b(?:single\s+(?:continuous\s+)?(?:frame|scene|image)|full\s+frame|one\s+continuous\s+scene|unified\s+scene)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PANEL_INTENT_RE = re.compile(
+    r"\b(?:4koma|2koma|comic(?:\s+strip)?|manga|split[\s-]*screen|multi[\s-]*panel|"
+    r"two\s+panels?|diptych|collage|storyboard|grid\s+layout)\b"
+    r"|四格|两格|二格|漫画分镜|多格分镜|拼图|分镜",
+    re.IGNORECASE,
+)
+_SINGLE_FRAME_ANTI_SPLIT_NEGATIVE_TAGS = (
+    "split screen",
+    "2koma",
+    "4koma",
+    "comic",
+    "manga",
+    "multiple panels",
+    "two panels",
+    "diptych",
+    "collage",
+    "grid",
+)
+_EN_ORDINAL_GE2 = r"(?:second|third|fourth|fifth|2nd|3rd|4th|5th)"
+_EN_ORDINAL_1 = r"(?:first|1st)"
+_EN_ORDINAL_ANY = r"(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)"
+_EN_REF_NOUN = r"(?:image|img|photo|picture|pic)"
+_EN_NUM_ANY = r"(?:1[0-2]|[1-9])(?![\dA-Za-z]|[./:]\d|-[A-Za-z])"
+_EN_NUM_GE2 = r"(?:1[0-2]|[2-9])(?![\dA-Za-z]|[./:]\d|-[A-Za-z])"
+_CJK_ORDINAL_NUM_ANY = r"(?:十[一二]?|[一二三四五六七八九]|1[0-2]|[1-9])(?!\d)"
+_CJK_ORDINAL_NUM_GE2 = r"(?:十[一二]?|[二三四五六七八九]|1[0-2]|[2-9])(?!\d)"
+# Structural boundary grammar (zero fragile character wordlists):
+# - Chinese numerals (一..十二) require an explicit structural particle or punctuation boundary
+#   right after the numeral so natural compounds like 原图五官/八字刘海/二人合照/四肢/十字架/
+#   三角形/一模一样/图一乐 can never match.
+# - Arabic digits (1..12) reject resolution/ratio/unit suffixes (2D/3D/4K/2.5D/3:4/3/4/1张/3个).
+_CJK_HAN_BOUNDARY = r"(?=$|[\s,，。；;：:、!！?？\)）\]】]|[中里内上]?的|[中里内上和与及为是])"
+_CJK_ARABIC_BOUNDARY = r"(?![\dA-Za-z张个位名只种幅号]|[./:]\d|-[A-Za-z])"
+_CJK_NUM_ANY = rf"(?:(?:十[一二]?|[一二三四五六七八九]){_CJK_HAN_BOUNDARY}|(?:1[0-2]|[1-9]){_CJK_ARABIC_BOUNDARY})"
+_CJK_NUM_GE2 = rf"(?:(?:十[一二]?|[二三四五六七八九]){_CJK_HAN_BOUNDARY}|(?:1[0-2]|[2-9]){_CJK_ARABIC_BOUNDARY})"
+_CJK_LONG_NOUN = r"(?:图片|照片|底图|原图|图)"
+_CJK_MULTI_NOUN = r"(?:图片|照片|底图|原图)"
+_CJK_NON_REF_TU_STEM = r"(?<![意视构地企版试星插拼蓝画热路线截草配美修生发看改绘图])"
+
+# Unambiguous English reference pointers (explicit ref/reference, image/img + 1..12, or #1..12).
+_EN_REF_EXPLICIT = (
+    rf"(?:(?:the\s+)?{_EN_ORDINAL_ANY}\s+ref(?:erence)?(?:\s+{_EN_REF_NOUN})?"
+    rf"|ref(?:erence)?(?:\s+{_EN_REF_NOUN})?\s*#?\s*{_EN_NUM_ANY}"
+    rf"|(?:image|img)\s*#?\s*{_EN_NUM_ANY}"
+    rf"|(?:photo|picture|pic)\s*#\s*{_EN_NUM_ANY})"
+)
+# Contextual English ordinal image pointer ("the first image", "the second image") used only
+# when multi-ref context is already established (references_trimmed or paired ordinals).
+_EN_REF_ORDINAL_IMAGE = rf"(?:the\s+{_EN_ORDINAL_ANY}\s+(?:image|img))"
+_EN_REF_CORE = rf"(?:{_EN_REF_EXPLICIT}|{_EN_REF_ORDINAL_IMAGE})"
+
+# CJK reference pointers: longest-first noun alternation + compound-stem exclusion on bare 图.
+_CJK_ORDINAL_CARD = rf"第\s*{_CJK_ORDINAL_NUM_ANY}\s*张\s*(?:参考)?{_CJK_LONG_NOUN}"
+_CJK_EXPLICIT_REF = rf"参考{_CJK_LONG_NOUN}\s*{_CJK_NUM_ANY}"
+_CJK_STANDALONE_REF = rf"(?:{_CJK_MULTI_NOUN}|{_CJK_NON_REF_TU_STEM}图)\s*{_CJK_NUM_ANY}"
+_CJK_REF_IN_PAREN = rf"(?:{_CJK_ORDINAL_CARD}|{_CJK_EXPLICIT_REF}|(?:图片|照片|底图|原图|图)\s*{_CJK_NUM_ANY})"
+
+_MULTI_REF_EXPLICIT_GE2_RE = re.compile(
+    rf"(?:"
+    rf"\b(?:the\s+)?{_EN_ORDINAL_GE2}\s+ref(?:erence)?(?:\s+{_EN_REF_NOUN})?\b"
+    rf"|\bref(?:erence)?(?:\s+{_EN_REF_NOUN})?\s*#?\s*{_EN_NUM_GE2}\b"
+    rf"|\b(?:image|img)\s*#?\s*{_EN_NUM_GE2}\b"
+    rf"|\b(?:photo|picture|pic)\s*#\s*{_EN_NUM_GE2}\b"
+    rf"|第\s*{_CJK_ORDINAL_NUM_GE2}\s*张\s*(?:参考)?{_CJK_LONG_NOUN}"
+    rf"|参考{_CJK_LONG_NOUN}\s*{_CJK_NUM_GE2}"
+    rf"|(?:{_CJK_MULTI_NOUN}|{_CJK_NON_REF_TU_STEM}图)\s*{_CJK_NUM_GE2}"
+    rf")",
+    re.IGNORECASE,
+)
+_EN_PAIRED_ORDINAL_1_RE = re.compile(rf"\bthe\s+{_EN_ORDINAL_1}\s+(?:image|img)\b", re.IGNORECASE)
+_EN_PAIRED_ORDINAL_GE2_RE = re.compile(rf"\bthe\s+{_EN_ORDINAL_GE2}\s+(?:image|img)\b", re.IGNORECASE)
+
+_PAREN_REF_INDEX_RE = re.compile(
+    rf"\s*[\(（]\s*(?:{_EN_REF_CORE}|{_CJK_REF_IN_PAREN})\s*[\)）]",
+    re.IGNORECASE,
+)
+_EN_PREP_REF_PHRASE_RE = re.compile(
+    rf"(?:^|\s+)(?:as\s+)?(?:shown\s+in|seen\s+in|depicted\s+in|taken\s+from|based\s+on|"
+    rf"referencing|matching|from|in|of|per|using)\s+{_EN_REF_CORE}\b",
+    re.IGNORECASE,
+)
+_EN_POSSESSIVE_REF_RE = re.compile(rf"\b{_EN_REF_CORE}(?:'s|’s)\s+", re.IGNORECASE)
+_EN_LEAD_LABEL_REF_RE = re.compile(
+    rf"\b{_EN_REF_CORE}\s*(?::|\b(?:is|shows|depicts|provides|represents)\b)\s*",
+    re.IGNORECASE,
+)
+_EN_BARE_REF_RE = re.compile(rf"\b{_EN_REF_CORE}\b", re.IGNORECASE)
+_CJK_PREFIX_STRIP_RE = re.compile(
+    rf"(?:来自|取自|参照|参考|按照|根据|采用|使用|用|从|以)(?:{_CJK_ORDINAL_CARD}|(?:参考)?{_CJK_LONG_NOUN}\s*{_CJK_NUM_ANY})"
+    rf"(?:\s*(?:[中里内上]?的|[:：为是]))?"
+)
+_CJK_KEEP_PREP_REF_RE = re.compile(
+    rf"(搭配|[在和与及把将按])(?:{_CJK_ORDINAL_CARD}|(?:参考)?{_CJK_LONG_NOUN}\s*{_CJK_NUM_ANY})"
+    rf"(?:\s*(?:[中里内上]?的|[:：为是]))?"
+)
+_CJK_STANDALONE_REF_PHRASE_RE = re.compile(
+    rf"(?:{_CJK_ORDINAL_CARD}|{_CJK_EXPLICIT_REF}|{_CJK_STANDALONE_REF})(?:\s*(?:[中里内上]?的|[:：为是]))?"
+)
+
+
+def detect_multi_reference_prompt(prompt: str) -> bool:
+    """Return True when *prompt* structurally references multiple numbered reference images."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        return False
+    if _EXPLICIT_PANEL_INTENT_RE.search(prompt):
+        return False
+    if _MULTI_REF_EXPLICIT_GE2_RE.search(prompt):
+        return True
+    return bool(_EN_PAIRED_ORDINAL_1_RE.search(prompt) and _EN_PAIRED_ORDINAL_GE2_RE.search(prompt))
+
+
+def _merge_anti_split_negative(negative: str) -> str:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in (negative, ", ".join(_SINGLE_FRAME_ANTI_SPLIT_NEGATIVE_TAGS)):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for chunk in re.split(r"[,，\n]+", raw):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(token)
+    return ", ".join(ordered)
+
+
+def adapt_prompt_for_single_reference_fallback(
+    prompt: str,
+    negative: str = "",
+    *,
+    references_trimmed: bool = False,
+) -> tuple[str, str, bool]:
+    """Rewrite multi-reference edit prompts when dispatched to a single-reference backend.
+
+    When a multi-reference edit request is downgraded/trimmed to a single-reference
+    backend (such as NAI dropping a secondary ``scene`` or ``pose`` reference),
+    leaving ordinal reference pointers (e.g. ``first reference image (图一)`` /
+    ``second reference image (图二)``) in the prompt encourages split-screen or
+    multi-panel outputs. This structural rewrite strips numbered reference-image
+    pointers, appends a single-frame composition constraint, and merges
+    anti-split-panel exclusions into the negative prompt unless the user prompt
+    explicitly requests comic/manga/panel framing.
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        return prompt, negative, False
+    has_multi_ref = detect_multi_reference_prompt(prompt)
+    if not references_trimmed and not has_multi_ref:
+        return prompt, negative, False
+
+    explicit_panel_intent = bool(_EXPLICIT_PANEL_INTENT_RE.search(prompt))
+    if explicit_panel_intent:
+        return prompt, negative, False
+    cleaned = prompt
+    cleaned = _PAREN_REF_INDEX_RE.sub("", cleaned)
+    cleaned = _EN_POSSESSIVE_REF_RE.sub("", cleaned)
+    cleaned = _EN_PREP_REF_PHRASE_RE.sub("", cleaned)
+    cleaned = _EN_LEAD_LABEL_REF_RE.sub("", cleaned)
+    cleaned = _EN_BARE_REF_RE.sub("", cleaned)
+    cleaned = _CJK_PREFIX_STRIP_RE.sub("", cleaned)
+    cleaned = _CJK_KEEP_PREP_REF_RE.sub(r"\1", cleaned)
+    cleaned = _CJK_STANDALONE_REF_PHRASE_RE.sub("", cleaned)
+
+    # Collapse residual whitespace, orphaned connectors and punctuation cleanly.
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", cleaned)
+    cleaned = re.sub(r"(?:^|(?<=[,，。；;：:]))\s*[把将]\s*[、,，和与及]+\s*", "", cleaned)
+    cleaned = re.sub(r"(?:^|(?<=[,，。；;：:]))\s*[和与及、]+\s*", "", cleaned)
+    cleaned = re.sub(r"([,，、])\s*([,，、])+", r"\1", cleaned)
+    cleaned = re.sub(r"\(\s*\)|（\s*）", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip(" ,，;；、")
+    if not cleaned:
+        cleaned = prompt.strip()
+
+    if not explicit_panel_intent and not _SINGLE_FRAME_POSITIVE_RE.search(cleaned):
+        if cleaned.endswith((".", "!", "?", "。")):
+            cleaned = f"{cleaned} Single continuous scene, full frame."
+        else:
+            cleaned = f"{cleaned}, single continuous scene, full frame"
+
+    adapted_negative = negative if explicit_panel_intent else _merge_anti_split_negative(negative)
+    return cleaned, adapted_negative, (cleaned != prompt or adapted_negative != negative)
+
+
 def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
     """Defensive sanitizer for NAI prompts that accidentally carry raw JSON or massive CJK dumps.
 
@@ -1826,6 +2015,7 @@ __all__ = [
     "NAI_WEIGHT_SYNTAX_RE",
     "PROMPT_AUTHORING_KIND",
     "TAG_BASED_BACKENDS",
+    "adapt_prompt_for_single_reference_fallback",
     "author_daily_outfit_prompt",
     "author_scene_image_prompt",
     "build_deterministic_daily_outfit_tags",
@@ -1833,6 +2023,7 @@ __all__ = [
     "compact_visual_persona",
     "detect_cross_backend_nai_weight_warnings",
     "detect_image_prompt_mode",
+    "detect_multi_reference_prompt",
     "extract_appearance_tags",
     "find_nai_weight_expressions",
     "infer_scene_includes_character",

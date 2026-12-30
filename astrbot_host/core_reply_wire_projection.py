@@ -26,13 +26,11 @@ import inspect
 import json
 import logging
 from pathlib import Path
-import posixpath
 import re
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 try:
     from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -2068,31 +2066,18 @@ def _normalize_submitted_image_refs(raw: Any) -> set[str]:
     if not stripped or stripped.lower().startswith("data:"):
         return set()
     keys: set[str] = {stripped}
-    lowered = stripped.lower()
-    if lowered.startswith(("http://", "https://")):
+    if stripped.lower().startswith(("http://", "https://")):
         return keys
-    candidate = stripped
-    if lowered.startswith("file://"):
-        try:
-            parsed = urlparse(stripped)
-            path_part = unquote(parsed.path or "")
-            if parsed.netloc and parsed.netloc.lower() != "localhost":
-                candidate = f"//{parsed.netloc}{path_part}"
-            elif re.match(r"^/[A-Za-z]:/", path_part):
-                candidate = path_part[1:]
-            else:
-                candidate = path_part
-        except Exception:
-            candidate = stripped
-    slashed = candidate.replace("\\", "/")
+    from .core_reply_media import normalize_media_locator
+
+    canonical = normalize_media_locator(stripped, fold_long=False)
+    if canonical:
+        keys.add(canonical)
+    slashed = stripped.replace("\\", "/")
     if slashed:
-        norm = posixpath.normpath(slashed)
         keys.add(slashed)
-        keys.add(norm)
         if _WINDOWS_DRIVE_PREFIX_RE.match(slashed):
             keys.add(slashed.lower())
-        if _WINDOWS_DRIVE_PREFIX_RE.match(norm):
-            keys.add(norm.lower())
     return keys
 
 
@@ -2220,7 +2205,11 @@ def _project_evict_submitted_generated_images(
     if not submitted:
         return messages, 0
 
-    from .core_reply_media import _clone_message_content, _clone_part_with_text, _make_text_part
+    from companion_v2.model_gateway.media_budget import (
+        clone_message_content as _clone_message_content,
+        clone_part_with_text as _clone_part_with_text,
+    )
+    from .core_reply_media import astrbot_make_text_part as _make_text_part
 
     projected: list[Any] | None = None
     evicted = 0

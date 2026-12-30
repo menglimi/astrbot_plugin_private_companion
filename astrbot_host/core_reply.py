@@ -690,7 +690,7 @@ class _ReplyReceipts:
         self.pending = {}
         self.stream_started_at = None
         self.sequence = 0
-        self.counts = {"returned": 0, "failed": 0, "unknown": 0}
+        self.counts = {"returned": 0, "failed": 0, "unknown": 0, "ambiguous_ack": 0}
 
     def observe(self, stage, part=None):
         if stage == "stream_started":
@@ -771,6 +771,8 @@ def enqueue_session_post_delivery(
                 await previous
             except BaseException:
                 pass
+        if is_core_reply_turn_discarded(event) or state.get("send_unknown"):
+            return None
         try:
             return await coro_factory()
         except asyncio.CancelledError:
@@ -1973,7 +1975,7 @@ def prepare_core_reply_event(
             except Exception:
                 pass
 
-        def _record_qq_send(*, had_record: bool) -> None:
+        def _record_qq_send(_result=None, *, had_record: bool = False) -> None:
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
                 state["_qq_last_send_had_record"] = had_record
@@ -2026,21 +2028,34 @@ def prepare_core_reply_event(
                     notify_delivery("failed")
                     observe_core_behavior_delivery(event, part, "failed")
                     raise
+                ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                if ambiguous_code is not None:
+                    state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                    notify_part("unknown", continuing=True, ambiguous=True)
+                    observe_core_behavior_delivery(event, part, "unknown")
+                    logger.warning(
+                        "[CompanionV2] 延迟表情发送返回模糊回执，不重发当前项并结束本次附带发送 "
+                        "code=%s event_ref=%s",
+                        ambiguous_code,
+                        str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                    )
+                    _record_qq_send(had_record=attachment_has_record)
+                    return False, None
                 state["send_unknown"] += 1
-                notify_delivery("unknown")
+                notify_part("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
                 raise
             if send_result is False:
                 release_pending_voice_claim(event)
                 state["send_failed"] += 1
-                notify_delivery("failed")
+                notify_part("failed")
                 observe_core_behavior_delivery(event, part, "failed")
                 raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
             _record_qq_send(had_record=attachment_has_record)
             _observe_outbound_images(wire, part)
             state["send_returns"] += 1
             record_core_reply_delivery(event, part)
-            notify_delivery("returned")
+            notify_part("returned", result=send_result, part=part)
             observe_core_behavior_delivery(event, part, "returned")
             try:
                 from .core_reply_reaction_delivery import observe_core_reaction_returned
@@ -2097,16 +2112,17 @@ def prepare_core_reply_event(
                     anchored = [Reply(id=anchor_id), *raw_items]
                     chain = derive(anchored) if callable(derive) else MessageChain(chain=anchored)
             parts = native_reply_messages(event, chain)
-            delivered_any = False
+            progressed_any = False
+            voice_claim_committed = False
             for part in parts:
                 if state.get("silent_suppressed") or state.get("recall_aborted"):
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 if private_reply_interrupted(state, has_media=True):
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 current_has_record = any(
                     isinstance(component, Record) for component in getattr(part, "chain", ())
                 )
@@ -2116,15 +2132,16 @@ def prepare_core_reply_event(
                     wire = await native_wire_message(event, part)
                     assert_core_reply_connection(event)
                 except BaseException:
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state, has_media=True):
-                    if is_voice and not delivered_any:
+                if (is_core_reply_turn_discarded(event) or private_reply_interrupted(state, has_media=True)
+                        or (callable(state.get("invalidated")) and state["invalidated"]())):
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
-                    return delivered_any
+                    return progressed_any
                 state["send_attempts"] += 1
-                notify_delivery("started", part=wire)
+                notify_part("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     if current_has_record:
@@ -2150,17 +2167,17 @@ def prepare_core_reply_event(
                         send_result = await send_wire(wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
-                        if is_voice and not delivered_any:
+                        if is_voice and not voice_claim_committed:
                             release_pending_voice_claim(event)
                         state["send_failed"] += 1
-                        notify_delivery("failed")
+                        notify_part("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         raise
-                    state["send_unknown"] += 1
-                    notify_delivery("unknown")
-                    observe_core_behavior_delivery(event, part, "unknown")
                     ambiguous_code = extract_ambiguous_onebot_send_code(error)
                     if ambiguous_code is not None:
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        observe_core_behavior_delivery(event, part, "unknown")
                         logger.warning(
                             "[CompanionV2] 延迟媒体发送返回模糊回执，不重发当前项并继续后续发送 "
                             "code=%s has_record=%s event_ref=%s",
@@ -2168,23 +2185,28 @@ def prepare_core_reply_event(
                             current_has_record,
                             str(state.get("prepared", {}).get("event_ref") or "unknown"),
                         )
-                        if is_voice and not delivered_any:
+                        if is_voice and not voice_claim_committed:
                             commit_pending_voice_claim(event)
+                            voice_claim_committed = True
+                        progressed_any = True
                         _record_qq_send(had_record=current_has_record)
                         continue
+                    state["send_unknown"] += 1
+                    notify_part("unknown")
+                    observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
-                    if is_voice and not delivered_any:
+                    if is_voice and not voice_claim_committed:
                         release_pending_voice_claim(event)
                     if is_optional_singing_message(part):
                         record_receipt("failed")
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
-                    notify_delivery("failed")
+                    notify_part("failed")
                     observe_core_behavior_delivery(event, part, "failed")
-                    return delivered_any
-                delivered_any = True
+                    return progressed_any
+                progressed_any = True
                 _record_qq_send(had_record=current_has_record)
                 if not current_has_record:
                     _observe_outbound_images(wire, part)
@@ -2192,7 +2214,8 @@ def prepare_core_reply_event(
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                    voice_claim_committed = True
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
                 if is_reaction:
                     try:
@@ -2200,9 +2223,9 @@ def prepare_core_reply_event(
                         observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                     except Exception:
                         pass
-            if is_voice and not delivered_any:
+            if is_voice and not voice_claim_committed:
                 release_pending_voice_claim(event)
-            return delivered_any
+            return progressed_any
 
         async def deliver_post_text_media(
             *,
@@ -2998,7 +3021,7 @@ def prepare_core_reply_event(
                 notify_delivery("started", part=wire)
                 from .core_reply_behavior import observe_core_behavior_delivery
                 image_delivery = state.get("_generated_image_delivery")
-                observe_generated_image_send(image_delivery, part, "started")
+                observe_generated_image_send(image_delivery, part, "started", state=state)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     if current_has_record:
@@ -3040,20 +3063,20 @@ def prepare_core_reply_event(
                     if is_definite_platform_rejection(error):
                         release_pending_voice_claim(event)
                         state["send_failed"] += 1
-                        notify_delivery("failed")
-                        observe_generated_image_send(image_delivery, part, "failed")
+                        notify_part("failed")
+                        observe_generated_image_send(image_delivery, part, "failed", state=state)
                         observe_core_behavior_delivery(event, part, "failed")
                         raise
-                    state["send_unknown"] += 1
-                    notify_delivery("unknown")
-                    observe_generated_image_send(image_delivery, part, "unknown")
-                    observe_core_behavior_delivery(event, part, "unknown")
                     ambiguous_code = extract_ambiguous_onebot_send_code(error)
                     if ambiguous_code is not None:
                         # NTQQ/SnowLuma ``result=241`` frequently delivers the
                         # bubble even though OneBot returns an error ack. Never
-                        # resend the current bubble (anti-dup), and never crash
-                        # RespondStage and kill subsequent bubbles/voice either.
+                        # resend the current bubble (anti-dup), and never poison
+                        # global ``send_unknown`` or kill subsequent bubbles/voice.
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        observe_generated_image_send(image_delivery, part, "ambiguous_ack", state=state)
+                        observe_core_behavior_delivery(event, part, "unknown")
                         logger.warning(
                             "[CompanionV2] 平台返回模糊发送回执，不重发当前分段并继续后续收尾 "
                             "code=%s has_record=%s event_ref=%s",
@@ -3065,6 +3088,10 @@ def prepare_core_reply_event(
                             commit_pending_voice_claim(event)
                         _record_qq_send(had_record=current_has_record)
                         continue
+                    state["send_unknown"] += 1
+                    notify_part("unknown")
+                    observe_generated_image_send(image_delivery, part, "unknown", state=state)
+                    observe_core_behavior_delivery(event, part, "unknown")
                     raise
                 if send_result is False:
                     release_pending_voice_claim(event)
@@ -3073,8 +3100,8 @@ def prepare_core_reply_event(
                         observe_core_behavior_delivery(event, part, "failed")
                         break
                     state["send_failed"] += 1
-                    notify_delivery("failed")
-                    observe_generated_image_send(image_delivery, part, "failed")
+                    notify_part("failed")
+                    observe_generated_image_send(image_delivery, part, "failed", state=state)
                     observe_core_behavior_delivery(event, part, "failed")
                     raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
                 result = send_result
@@ -3094,9 +3121,9 @@ def prepare_core_reply_event(
                 record_core_reply_delivery(event, part)
                 if current_has_record:
                     commit_pending_voice_claim(event)
-                notify_delivery("returned")
+                notify_part("returned", result=send_result, part=part)
                 observe_core_behavior_delivery(event, part, "returned")
-                observe_generated_image_send(image_delivery, part, "returned")
+                observe_generated_image_send(image_delivery, part, "returned", state=state)
                 from .core_reply_outbound import (
                     format_sent_text_with_sticker_marker,
                     record_same_target_reply_confirmed,
@@ -3160,15 +3187,29 @@ def prepare_core_reply_event(
             except Exception:
                 pass  # Diagnostics must never change the send result.
 
-        def notify_delivery(stage: str, *, part=None) -> None:
-            record_receipt(stage, part)
+        def notify_part(stage: str, *, result=None, part=None, continuing=False, ambiguous=False) -> None:
+            # This runs at the actual platform boundary, including managed
+            # bubbles dispatched while a tool has cleared event.get_result().
+            notify_delivery(stage, part=part, continuing=continuing, ambiguous=ambiguous)
+            observe = state.get("_group_part_observer")
+            if observe is not None:
+                obs_stage = "ambiguous_ack" if (ambiguous and stage == "unknown") else stage
+                observe(obs_stage, result=result, part=part)
+
+        def notify_delivery(stage: str, *, part=None, continuing=False, ambiguous=False) -> None:
+            obs_stage = "ambiguous_ack" if (ambiguous and stage == "unknown") else stage
+            record_receipt(obs_stage, part)
+            if stage in {"finished", "denied"} and not continuing:
+                observe = state.get("_group_part_observer")
+                if observe is not None:
+                    observe(stage)
             callback = state.get("on_delivery")
-            if callback is not None:
+            if callback is not None and not (stage == "finished" and continuing):
                 try:
-                    callback(stage)
+                    callback(obs_stage)
                 except Exception:
                     pass
-            if stage in {"denied", "unknown", "failed"}:
+            if stage in {"denied", "unknown", "failed"} and not continuing:
                 finish_core_reply_presence(event, force=True)
 
         def notify_sent(text: str) -> None:
@@ -3386,6 +3427,18 @@ def prepare_core_reply_event(
                             notify_delivery("unknown")
                     raise
                 except BaseException as error:
+                    ambiguous_code = extract_ambiguous_onebot_send_code(error)
+                    if ambiguous_code is not None and not state.get("denial_notified"):
+                        state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                        notify_part("unknown", continuing=True, ambiguous=True)
+                        _record_qq_send(had_record=False)
+                        logger.warning(
+                            "[CompanionV2] 流式平台发送返回模糊回执，不重发并正常结束本段 "
+                            "code=%s event_ref=%s",
+                            ambiguous_code,
+                            state.get("prepared", {}).get("event_ref", "unknown"),
+                        )
+                        return None
                     if (stream_started and state["send_unknown"] == unknown_before
                             and not state.get("denial_notified")):
                         if is_definite_platform_rejection(error):
@@ -3422,6 +3475,7 @@ def prepare_core_reply_event(
         state["_streaming_wrapper"] = authorized_streaming
         state["_authorize_delivery"] = authorize_delivery
         state["_notify_delivery"] = notify_delivery
+        state["_notify_part"] = notify_part
         state["_notify_sent"] = notify_sent
         state["_deliver_deferred_reaction"] = deliver_deferred_reaction
         state["_dispatch_post_text_delivery"] = dispatch_post_text_delivery
@@ -3477,6 +3531,7 @@ def prepare_core_reply_event(
         send_attempts=0,
         send_returns=0,
         send_unknown=0,
+        send_ambiguous_ack=0,
         send_failed=0,
         _presence_finished=False,
         _presence_agent_running=False,
@@ -3489,6 +3544,9 @@ def prepare_core_reply_event(
     watch_core_reply_connection(event)
     from .core_reply_idempotency import begin_core_reply_delivery_turn, reset_core_reply_delivery_net
     if begin_core_reply_delivery_turn(event):
+        for key in ("_native_send_outcomes", "_native_send_ambiguous_media",
+                    "_generated_image_review_ledger"):
+            state.pop(key, None)
         # A new turn may legitimately repeat the last turn's words.  Re-entering
         # prepare with the same snapshot keeps the net instead of losing dedupe.
         reset_core_reply_delivery_net(event)

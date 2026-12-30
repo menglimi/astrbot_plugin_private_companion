@@ -1,11 +1,9 @@
 """Delegate native media sends through a context local to one admitted event."""
 
-from collections.abc import Mapping
 from copy import copy, deepcopy
 import json
 import threading
 
-from astrbot.core.agent.tool import ToolSet
 from astrbot.core.message.components import At, AtAll, Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
@@ -35,16 +33,46 @@ from .core_reply_steering import (
 )
 
 from .core_reply_image_delivery import observe_generated_image_send
+from .core_reply_media import normalize_media_locator
 from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message, send_discord_core_reply
 from .fast_toolset import build_fast_toolset as _build_fast_toolset, clone_json_value as _clone_json_value
 
 _is_definite_platform_rejection = is_definite_platform_rejection
+_normalize_media_locator = normalize_media_locator
 
 
-def _format_ambiguous_delivery_receipt(error: BaseException) -> str:
+def _extract_media_keys(message_chain) -> set[str]:
+    """Extract compact cross-platform locators for media components so ambiguous acks block exact retries."""
+    keys: set[str] = set()
+    for part in getattr(message_chain, "chain", ()) or ():
+        kind = getattr(getattr(part, "type", None), "name", None)
+        if not (isinstance(part, Image) or kind in {"Image", "Record", "Video", "File"}):
+            continue
+        for attr in ("path", "file", "url"):
+            raw = getattr(part, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                normalized = _normalize_media_locator(raw)
+                if normalized:
+                    keys.add(normalized)
+    return keys
+
+
+def _format_ambiguous_delivery_receipt(error: BaseException, *, media_only: bool = False) -> str:
     """Build a structured neutral tool receipt for ambiguous OneBot/NTQQ send acks."""
     code = extract_ambiguous_onebot_send_code(error) or "ambiguous_ack"
+    if media_only:
+        instruction = (
+            "平台对本次图片/媒体发送返回了不确定的回执（大概率已发出，但未拿到最终确认）。"
+            "请勿声称发送失败、被拦截或未发出，也不要再次调用 send_message_to_user 重发该图片/媒体；"
+            "仍处同一轮回复（对方未发新消息），请顺着对方刚才的话头自然补发配文收尾即可。"
+        )
+    else:
+        instruction = (
+            "平台返回了不确定的发送回执（消息可能已发出，但未拿到最终确认）。"
+            "请勿声称发送失败、被拦截或未发出，也不要再次调用 send_message_to_user 重试发送；"
+            "如无必须补充的内容，请仅输出 <pc_turn_done/> 静默结束本轮。"
+        )
     return json.dumps(
         {
             "ok": True,
@@ -53,11 +81,7 @@ def _format_ambiguous_delivery_receipt(error: BaseException) -> str:
             "delivery_status": "unknown",
             "platform_code": code,
             "retry_allowed": False,
-            "instruction": (
-                "平台返回了不确定的发送回执（消息可能已发出，但未拿到最终确认）。"
-                "请勿声称发送失败、被拦截或未发出，也不要再次调用 send_message_to_user 重试发送；"
-                "如无必须补充的内容，请仅输出 <pc_turn_done/> 静默结束本轮。"
-            ),
+            "instruction": instruction,
         },
         ensure_ascii=False,
     )
@@ -68,6 +92,8 @@ class _CurrentReplyContext:
         self._original, self._tool, self._arguments = original, tool, arguments
         self._explicit_finish_turn = finish_turn if isinstance(finish_turn, bool) else None
         self.delivered_plain = False
+        self.media_only = False
+        self.raw_deferred_text = ""
         self.error = None
         self.delivery_summary = None
 
@@ -90,6 +116,10 @@ class _CurrentReplyContext:
             raise TaskError("core_reply_tool_target_changed", "native reply tools can send only to their admitted session")
         chain = getattr(message_chain, "chain", ())
         image_parts = [part for part in chain if isinstance(part, Image)]
+        media_parts = [
+            part for part in chain
+            if isinstance(part, Image) or getattr(getattr(part, "type", None), "name", None) in {"Image", "Record", "Video", "File"}
+        ]
         mention_parts = [part for part in chain if isinstance(part, (At, AtAll))]
         has_plain_input = any(isinstance(part, Plain) and (part.text or "").strip() for part in chain)
         has_voice_policy = bool((state.get("prepared") or {}).get("voice_reply_policy"))
@@ -98,7 +128,9 @@ class _CurrentReplyContext:
         # Mixed [image, plain] without voice deferral or with @ mentions keeps all parts.
         image_deferred_text = bool(image_parts) and has_voice_policy and not mention_parts and has_plain_input
         image_only = bool(image_parts) and (image_deferred_text or (not has_plain_input and not mention_parts))
+        self.media_only = image_only or (bool(media_parts) and not has_plain_input and not mention_parts)
         raw_deferred_text = message_chain.get_plain_text().strip() if image_deferred_text else ""
+        self.raw_deferred_text = raw_deferred_text
         if image_deferred_text:
             derive = getattr(message_chain, "derive", None)
             message_chain = derive(image_parts) if callable(derive) else MessageChain(chain=image_parts)
@@ -140,7 +172,13 @@ class _CurrentReplyContext:
             raise
         key = digest([tool._origin, self._arguments])
         attempts = state.setdefault("_native_send_outcomes", {})
-        if state["send_unknown"] or attempts.get(key) in {"started", "unknown", "partial_returned"}:
+        ambiguous_media = state.get("_native_send_ambiguous_media") or set()
+        media_keys = _extract_media_keys(message_chain)
+        if (
+            state["send_unknown"]
+            or attempts.get(key) in {"started", "unknown", "partial_returned"}
+            or bool(media_keys and ambiguous_media.intersection(media_keys))
+        ):
             raise TaskError("core_reply_delivery_unknown", "the previous native send outcome is unknown; do not replay it")
         callback = state.get("prepare_send")
         if callable(callback) and not image_only:
@@ -157,8 +195,12 @@ class _CurrentReplyContext:
                 force_group_quote_for_media=True,
             )
         from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
+        from astrbot.core.message.components import Record
         image_delivery = state.get("_generated_image_delivery")
         returned = 0
+        ambiguous_error = None
+        progressed_parts = []
+        matched_generated_image = False
         # native_reply_messages can return an empty tuple now that a quote or @
         # with no body is dropped. This value is what AstrBot's tool turns into
         # its own reply, and its `if not sent` branch reads a falsy one as
@@ -186,9 +228,10 @@ class _CurrentReplyContext:
             attempts[key] = "started"
             state["send_attempts"] += 1
             tool.observe("started")
-            observe_generated_image_send(image_delivery, part, "started")
+            observe_generated_image_send(image_delivery, part, "started", state=state)
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(tool._event, part, "started")
+            part_has_record = any(isinstance(component, Record) for component in getattr(part, "chain", ()))
             try:
                 if getattr(getattr(tool._event, "platform_meta", None), "name", None) == "discord":
                     result = await send_discord_core_reply(tool._event, state, wire)
@@ -197,63 +240,89 @@ class _CurrentReplyContext:
             except BaseException as error:
                 if _is_definite_platform_rejection(error):
                     release_pending_voice_claim(tool._event)
-                    attempts[key] = "partial_returned" if returned else "failed"
+                    attempts[key] = "partial_returned" if (returned or ambiguous_error is not None) else "failed"
                     state["send_failed"] += 1
                     tool.observe("failed")
-                    observe_generated_image_send(image_delivery, part, "failed")
+                    observe_generated_image_send(image_delivery, part, "failed", state=state)
                     observe_core_behavior_delivery(tool._event, part, "failed")
                     tool.observe("finished")
                     raise
                 attempts[key] = "unknown"
+                if is_ambiguous_onebot_send_error(error):
+                    state["send_ambiguous_ack"] = state.get("send_ambiguous_ack", 0) + 1
+                    part_media_keys = _extract_media_keys(part)
+                    if part_media_keys:
+                        state.setdefault("_native_send_ambiguous_media", set()).update(part_media_keys)
+                    if part_has_record:
+                        commit_pending_voice_claim(tool._event)
+                    record_qq = state.get("_record_qq_send")
+                    if callable(record_qq):
+                        try:
+                            record_qq(None, had_record=part_has_record)
+                        except TypeError:
+                            record_qq()
+                    if observe_generated_image_send(image_delivery, part, "ambiguous_ack", state=state):
+                        matched_generated_image = True
+                    tool.observe("unknown", continuing=True, ambiguous=True)
+                    observe_core_behavior_delivery(tool._event, part, "unknown")
+                    _remember_sent_text(tool._event, part)
+                    progressed_parts.append(part)
+                    if ambiguous_error is None:
+                        ambiguous_error = error
+                    continue
                 state["send_unknown"] += 1
                 tool.observe("unknown")
-                observe_generated_image_send(image_delivery, part, "unknown")
+                observe_generated_image_send(image_delivery, part, "unknown", state=state)
                 observe_core_behavior_delivery(tool._event, part, "unknown")
                 tool.observe("finished")
                 raise
             if result is False:
                 release_pending_voice_claim(tool._event)
-                attempts[key] = "partial_returned" if returned else "failed"
+                attempts[key] = "partial_returned" if (returned or ambiguous_error is not None) else "failed"
                 state["send_failed"] += 1
                 tool.observe("failed")
-                observe_generated_image_send(image_delivery, part, "failed")
+                observe_generated_image_send(image_delivery, part, "failed", state=state)
                 observe_core_behavior_delivery(tool._event, part, "failed")
                 tool.observe("finished")
                 raise TaskError("core_reply_platform_unavailable", "AstrBot did not find a platform for this session; nothing was sent")
             state["send_returns"] += 1
             returned += 1
-            from astrbot.core.message.components import Record
-            if any(isinstance(component, Record) for component in getattr(part, "chain", ())):
+            if part_has_record:
                 commit_pending_voice_claim(tool._event)
+            record_qq = state.get("_record_qq_send")
+            if callable(record_qq):
+                try:
+                    record_qq(result, had_record=part_has_record)
+                except TypeError:
+                    record_qq()
             tool.observe("returned", result=result)
-            observe_generated_image_send(image_delivery, part, "returned")
+            if observe_generated_image_send(image_delivery, part, "returned", state=state):
+                matched_generated_image = True
             observe_core_behavior_delivery(tool._event, part, "returned")
             state["_notify_sent"](sent_core_text(part))
             _remember_sent_text(tool._event, part)
+            progressed_parts.append(part)
             try:
                 from .core_reply_reaction_delivery import observe_core_reaction_returned
                 observe_core_reaction_returned(tool._event, part, submit=tool._submit)
             except Exception:
                 pass
-        attempts[key] = "returned"
-        self.delivered_plain = bool(returned and not image_only and message_chain.get_plain_text().strip())
         if self._explicit_finish_turn is not None:
             state["_last_native_send_finish_turn"] = self._explicit_finish_turn
-        # AstrBot also registers the raw tool text after this call. Keep the
-        # presented body so a matching final result remains deduplicated.
-        if returned > 0:
-            _remember_sent_text(tool._event, message_chain)
-            final_chain = getattr(message_chain, "chain", ()) or ()
-            delivered_text = message_chain.get_plain_text().strip()
+        if progressed_parts:
+            progressed_chain = [item for part in progressed_parts for item in (getattr(part, "chain", ()) or ())]
+            delivered_text = " ".join(
+                text for part in progressed_parts if (text := part.get_plain_text().strip())
+            ).strip()
             mention_targets = tuple(
                 str(getattr(p, "qq", "") or getattr(p, "account", "") or "").strip()
-                for p in final_chain
+                for p in progressed_chain
                 if isinstance(p, At) and str(getattr(p, "qq", "") or getattr(p, "account", "") or "").strip()
             )
-            has_mention = bool(mention_targets) or any(isinstance(p, AtAll) for p in final_chain)
+            has_mention = bool(mention_targets) or any(isinstance(p, AtAll) for p in progressed_chain)
             has_media = any(
-                getattr(getattr(p, "type", None), "name", None) in {"Image", "Record", "Video", "File"}
-                for p in final_chain
+                isinstance(p, Image) or getattr(getattr(p, "type", None), "name", None) in {"Image", "Record", "Video", "File"}
+                for p in progressed_chain
             )
             has_text = bool(delivered_text)
             channel = str((state.get("prepared") or {}).get("channel") or "")
@@ -277,10 +346,21 @@ class _CurrentReplyContext:
                 has_mention=has_mention,
                 mention_targets=mention_targets,
                 has_media=has_media,
+                has_generated_image=matched_generated_image,
                 text=delivered_text,
                 finish_turn=effective_finish_turn,
                 confirmed=True,
             )
+            if ambiguous_error is not None:
+                # Reflect whether any text/mention part actually reached the wire
+                # so mixed [Image, Plain] calls never swallow unsent captions.
+                self.media_only = bool(has_media and not has_text and not has_mention)
+                attempts[key] = "unknown"
+                tool.observe("finished", continuing=True)
+                raise ambiguous_error
+            attempts[key] = "returned"
+            self.delivered_plain = bool(returned and not image_only and message_chain.get_plain_text().strip())
+            _remember_sent_text(tool._event, message_chain)
             self.delivery_summary = {
                 "returned": returned,
                 "has_text": has_text,
@@ -292,6 +372,13 @@ class _CurrentReplyContext:
                 "raw_deferred_text": raw_deferred_text,
                 "effective_finish_turn": effective_finish_turn,
             }
+        elif ambiguous_error is not None:
+            attempts[key] = "unknown"
+            tool.observe("finished", continuing=True)
+            raise ambiguous_error
+        else:
+            attempts[key] = "returned"
+            self.delivered_plain = False
         try:
             from .core_reply_reactions import observe_core_media_send_returned
             observe_core_media_send_returned(tool._event, message_chain, submit=tool._submit)
@@ -404,12 +491,28 @@ class CurrentReplySendTool(SendMessageToUserTool):
         bound._prepared, bound._origin, bound._submit = state["prepared"], event.unified_msg_origin, submit
         return bound
 
-    def observe(self, stage, result=None):
-        self._state["_notify_delivery"](stage)
+    def observe(self, stage, result=None, *, continuing=False, ambiguous=False):
+        notify = self._state["_notify_delivery"]
+        if continuing or ambiguous:
+            try:
+                notify(stage, continuing=continuing, ambiguous=ambiguous)
+            except TypeError:
+                try:
+                    notify(stage, continuing=continuing)
+                except TypeError:
+                    notify(stage)
+        else:
+            notify(stage)
         if stage != "finished":
             try:
                 from .core_reply_tracking import observe_core_reply_tool_delivery
-                observe_core_reply_tool_delivery(self._event, stage, result=result)
+                obs_stage = "ambiguous_ack" if (ambiguous and stage == "unknown") else stage
+                observe_core_reply_tool_delivery(
+                    self._event,
+                    obs_stage,
+                    result=result,
+                    continuing=continuing,
+                )
             except Exception:
                 pass
 
@@ -452,7 +555,12 @@ class CurrentReplySendTool(SendMessageToUserTool):
             result = await self._original.call(local, **kwargs)
         except BaseException:
             if sender.error is not None and is_ambiguous_onebot_send_error(sender.error):
-                return _format_ambiguous_delivery_receipt(sender.error)
+                if sender.raw_deferred_text:
+                    key = "_send_message_to_user_current_session_plain_texts"
+                    texts = self._event.get_extra(key, [])
+                    if isinstance(texts, list) and sender.raw_deferred_text in texts:
+                        self._event.set_extra(key, [item for item in texts if item != sender.raw_deferred_text])
+                return _format_ambiguous_delivery_receipt(sender.error, media_only=sender.media_only)
             raise
         # Newer SDK tools turn send exceptions into strings. Keep the original
         # authority/unknown-outcome error authoritative across SDK versions,
@@ -461,7 +569,12 @@ class CurrentReplySendTool(SendMessageToUserTool):
         # and duplicate retries.
         if sender.error is not None:
             if is_ambiguous_onebot_send_error(sender.error):
-                return _format_ambiguous_delivery_receipt(sender.error)
+                if sender.raw_deferred_text:
+                    key = "_send_message_to_user_current_session_plain_texts"
+                    texts = self._event.get_extra(key, [])
+                    if isinstance(texts, list) and sender.raw_deferred_text in texts:
+                        self._event.set_extra(key, [item for item in texts if item != sender.raw_deferred_text])
+                return _format_ambiguous_delivery_receipt(sender.error, media_only=sender.media_only)
             raise sender.error
         summary = sender.delivery_summary
         if isinstance(summary, dict) and isinstance(result, str) and not result.lower().startswith("error:"):

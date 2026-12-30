@@ -2027,6 +2027,7 @@ class CoreReplyToolSession:
                 if isinstance(raw_caption, str):
                     hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
             await _validate_tool_arguments_async(offered.spec.parameters_json, arguments)
+            requested_action = action
             image_call_id = native_call_id(wrapper, action, native_arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
@@ -2161,9 +2162,6 @@ class CoreReplyToolSession:
                         if not self.state.get("_image_scene_context"):
                             await prepare_image_scene_context(self)
                         append_image_scene_context(self, action, arguments)
-                if action == "qzone.post.publish":
-                    from .core_reply_image_delivery import observe_generated_image_publication
-                    observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
                     from .core_reply_followup_guard import mark_active_turn_heavy
                     mark_active_turn_heavy(self.event, reason=action)
@@ -2172,6 +2170,13 @@ class CoreReplyToolSession:
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)
                 else:
                     result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                    if (
+                        action == "qzone.post.publish"
+                        and isinstance(result, Mapping)
+                        and result.get("state") in {"succeeded", "unknown"}
+                    ):
+                        from .core_reply_image_delivery import observe_generated_image_publication
+                        observe_generated_image_publication(self, arguments)
             elif offered.owner == "authoring":
                 from .core_reply_authoring import execute_core_authoring
                 result = await execute_core_authoring(self, wrapper, native_call_id(wrapper, action, arguments),
@@ -2286,7 +2291,12 @@ class CoreReplyToolSession:
                     from .core_reply_image_delivery import offer_generated_images_async
                     artifact_ids = result.get("artifact_ids", ())
                     if len(artifact_ids) == len(images):
-                        await offer_generated_images_async(self, native_tool_name(action), call_id, artifact_ids)
+                        await offer_generated_images_async(
+                            self,
+                            native_tool_name(requested_action),
+                            call_id,
+                            artifact_ids,
+                        )
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -2476,6 +2486,10 @@ class CoreReplyToolSession:
                 result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
                 return encode(result)
 
+        from .core_reply import (
+            is_ambiguous_onebot_send_error,
+            is_definite_platform_rejection,
+        )
         from .core_reply_steering import (
             claim_steering_first_bubble,
             mark_steering_side_effect_executed,
@@ -2495,19 +2509,103 @@ class CoreReplyToolSession:
         )
         if "send_attempts" in self.state:
             self.state["send_attempts"] += 1
+        notify = self.state.get("_notify_part") or self.state.get("_notify_delivery")
+        if callable(notify):
+            notify("started")
         try:
             send_result = await send_fn(outbound)
-        except BaseException:
-            if "send_unknown" in self.state:
-                self.state["send_unknown"] += 1
-            raise
+        except BaseException as error:
+            if is_definite_platform_rejection(error):
+                send_result = False
+            elif is_ambiguous_onebot_send_error(error):
+                self.state["send_ambiguous_ack"] = self.state.get("send_ambiguous_ack", 0) + 1
+                if callable(notify):
+                    try:
+                        notify("unknown", continuing=True, ambiguous=True)
+                    except TypeError:
+                        try:
+                            notify("unknown", continuing=True)
+                        except TypeError:
+                            notify("unknown")
+                record_qq = self.state.get("_record_qq_send")
+                if callable(record_qq):
+                    try:
+                        record_qq(had_record=False)
+                    except TypeError:
+                        record_qq()
+                from .core_reply_idempotency import record_turn_delivery
+                record_turn_delivery(
+                    self.event,
+                    tool=f"companion_v2_{action.replace('.', '_')}",
+                    target_session=getattr(self.event, "unified_msg_origin", ""),
+                    current_session=getattr(self.event, "unified_msg_origin", ""),
+                    modality="media_and_text" if clean_caption else "media_only",
+                    has_text=bool(clean_caption),
+                    has_mention=False,
+                    has_media=True,
+                    has_generated_image=True,
+                    finish_turn=False,
+                    confirmed=False,
+                )
+                if clean_caption:
+                    from .core_reply_native_send import _remember_sent_text
+                    _remember_sent_text(self.event, MessageChain(chain=[_AstrPlain(clean_caption)]))
+                ambiguous_summary = (
+                    "图片与配文已同气泡发送，平台返回了模糊回执（大概率已送达，请勿重画或重复发送相同配文）；"
+                    "如无必须补充的新内容，请仅输出 <pc_turn_done/> 静默结束本轮。"
+                    if clean_caption
+                    else "图片已发送，平台返回了模糊回执（大概率已送达，请勿重画或重发），请直接自然配文回应。"
+                )
+                ambiguous_payload = {
+                    **result,
+                    "delivery_status": "ambiguous_ack",
+                    "delivered": None,
+                    "delivered_image_count": 0,
+                    "delivery_mode": "auto_send",
+                    "non_fatal_ambiguous_ack": True,
+                    "status_summary": ambiguous_summary,
+                    "retry_disposition": "stop",
+                }
+                if prefs.get("inspect_generated_image", False):
+                    allowed_contents = [
+                        ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
+                        for comp, img, b64 in image_pairs
+                        if id(comp) in allowed_ids
+                    ]
+                    if allowed_contents:
+                        return CallToolResult(
+                            content=[TextContent(type="text", text=encode(ambiguous_payload)), *allowed_contents]
+                        )
+                return encode(ambiguous_payload)
+            else:
+                self.state["send_unknown"] = self.state.get("send_unknown", 0) + 1
+                if callable(notify):
+                    notify("unknown")
+                if not isinstance(error, Exception):
+                    raise
+                return encode({
+                    **result,
+                    "delivery_status": "unknown",
+                    "delivered": None,
+                    "delivered_image_count": 0,
+                    "delivery_mode": "auto_send",
+                    "status_summary": "图片已生成，平台发送结果待核对。不要重复生图或投递。",
+                    "retry_disposition": "stop",
+                })
         if send_result is False:
             if "send_failed" in self.state:
                 self.state["send_failed"] += 1
+            if callable(notify):
+                notify("failed")
             failed_artifacts = [aid for aid in (result.get("artifact_ids") or ()) if aid]
             if failed_artifacts:
                 self.state.setdefault("_auto_send_failed_artifacts", set()).update(failed_artifacts)
             return None
+        if callable(notify):
+            try:
+                notify("returned", result=send_result, part=outbound)
+            except TypeError:
+                notify("returned", part=outbound)
         record_qq = self.state.get("_record_qq_send")
         if callable(record_qq):
             record_qq(had_record=False)
@@ -2522,6 +2620,7 @@ class CoreReplyToolSession:
             has_text=bool(clean_caption),
             has_mention=False,
             has_media=True,
+            has_generated_image=True,
             finish_turn=False,
             confirmed=True,
         )
