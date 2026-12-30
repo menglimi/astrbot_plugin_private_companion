@@ -773,14 +773,22 @@ class HuaweiLoginSession:
     # ---------- 收尾 ----------
 
     def _finish(self, token: str):
+        if self._cancel.is_set():
+            return
         with self._lock:
+            if self._cancel.is_set():
+                return
             self._set_state("FINALIZING", refresh=True)
         try:
             result = self._auth._call(self._ws, "Network.getAllCookies")
+            if self._cancel.is_set():
+                return
             cookies = result.get("result", {}).get("cookies", [])
             cookies = [normalize_cookie(c) for c in cookies if isinstance(c, dict) and c.get("name")]
             if not cookies:
                 raise LoginFlowError("cookie")
+            if self._cancel.is_set():
+                return
             if not self._auth.save_cookies(cookies):
                 raise LoginFlowError("cookie")
             # 登录跳转后页面可能已经销毁或 CDP 断开；此时 cookie 和 token
@@ -793,14 +801,27 @@ class HuaweiLoginSession:
                 self._auth.token_expire_at = float(expire) / (1000 if float(expire) > 10**11 else 1)
             except (TypeError, ValueError):
                 self._auth.token_expire_at = time.time() + 3000
-            self.plugin.clear_health_cache()
+            if self._cancel.is_set():
+                return
             ttl = self.plugin.config.get("token_ttl", 3000)
             expire_at = compute_expire_at(self._auth.token_expire_at, ttl)
-            self.plugin.store.set("token", {
-                "token": token,
-                "expire_at": expire_at,
-                "obtained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            })
+            is_manual = bool(self.manual or self.mode == "manual" or not self._auto_attempted)
+            commit_token = getattr(self.plugin, "commit_login_token", None)
+            if callable(commit_token):
+                commit_token(token, expire_at, manual=is_manual)
+            else:
+                if is_manual:
+                    hook = getattr(self.plugin, "_on_manual_login_finished", None)
+                    if callable(hook):
+                        hook()
+                self.plugin.clear_health_cache()
+                if self._cancel.is_set():
+                    return
+                self.plugin.store.set("token", {
+                    "token": token,
+                    "expire_at": expire_at,
+                    "obtained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                })
         except LoginFlowError:
             raise
         except Exception as exc:
@@ -811,6 +832,8 @@ class HuaweiLoginSession:
                 pass
             raise LoginFlowError("cookie") from exc
         with self._lock:
+            if self._cancel.is_set():
+                return
             self._set_state("DONE", refresh=True)
         if self._auto_attempted:
             try:
