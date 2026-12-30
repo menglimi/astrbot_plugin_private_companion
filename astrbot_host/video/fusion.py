@@ -34,6 +34,10 @@ CONTAINER_VALIDATION_ERROR_CODES = frozenset({
     "host_video_format_unsupported",
     "host_video_external_reference",
     "host_video_limit",
+    "host_video_duration_limit",
+    "host_video_resolution_limit",
+    "host_video_budget_limit",
+    "host_video_size_limit",
 })
 
 
@@ -46,23 +50,26 @@ def _resolve_max_duration_seconds(settings: dict) -> float:
 
 
 def _format_container_validation_error(error: TaskError, *, max_duration_s: float) -> str:
-    if error.code == "host_video_external_reference":
+    code = getattr(error, "code", "")
+    subcode = str(getattr(error, "subcode", "") or code)
+    if code == "host_video_external_reference":
         return "视频容器包含外部引用，已拒绝处理。"
-    if error.code == "host_video_limit":
-        detail = str(error or "")
-        lowered = detail.lower()
-        if "duration" in lowered or "时长" in detail:
-            return f"视频时长超过上限（{int(max_duration_s)} 秒）。"
-        if "resolution" in lowered or "分辨率" in detail:
-            return "视频分辨率超过支持上限（4096 像素）。"
-        if any(token in lowered for token in ("frame", "pixel", "sample", "table", "decode")):
-            return "视频帧数或像素预算超出处理上限。"
-        if any(token in detail for token in ("体积", "字节", "大小")):
-            return detail
+    if code == "host_video_duration_limit" or subcode == "duration_limit":
+        return f"视频时长超过上限（{int(max_duration_s)} 秒）。"
+    if code == "host_video_resolution_limit" or subcode == "resolution_limit":
+        return "视频分辨率超过支持上限（4096 像素）。"
+    if code == "host_video_budget_limit" or subcode in ("budget_limit", "table_limit"):
+        return "视频帧数或像素预算超出处理上限。"
+    if code == "host_video_size_limit" or subcode == "size_limit":
+        raw_msg = str(error or "").strip()
+        if raw_msg and any("\u4e00" <= ch <= "\u9fff" for ch in raw_msg):
+            return raw_msg
+        return "视频体积超过处理上限。"
+    if code == "host_video_limit":
         return "视频超出处理预算限制。"
-    if error.code == "host_video_format_unsupported":
+    if code == "host_video_format_unsupported":
         return "视频容器格式不受支持。"
-    if error.code == "host_video_invalid":
+    if code == "host_video_invalid":
         return "视频容器结构异常或损坏，无法完成校验。"
     return sanitize_video_error(error)
 

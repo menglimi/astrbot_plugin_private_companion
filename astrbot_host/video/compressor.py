@@ -49,6 +49,7 @@ class CompressionDecision:
     should_transcode: bool
     truncate_to: float | None = None
     reason: str = ""
+    subcode: str = ""
 
 
 @dataclass(frozen=True)
@@ -301,6 +302,7 @@ def classify(
                 "reject",
                 False,
                 reason=f"视频时长（{duration_s:.1f} 秒）超过上限（{int(max_duration_s)} 秒），已按设置拒收。",
+                subcode="duration_limit",
             )
         if over_size:
             mb = size_bytes / (1024 * 1024)
@@ -309,6 +311,7 @@ def classify(
                 "reject",
                 False,
                 reason=f"视频体积（{mb:.1f} MB）超过上限（{limit_mb:.1f} MB），已按设置拒收。",
+                subcode="size_limit",
             )
     if over_duration and action == "truncate":
         return CompressionDecision("truncate", True, truncate_to=float(max_duration_s))
@@ -317,6 +320,7 @@ def classify(
             "reject",
             False,
             reason=f"视频时长（{duration_s:.1f} 秒）超过上限（{int(max_duration_s)} 秒）。",
+            subcode="duration_limit",
         )
     if over_size or force_transcode:
         return CompressionDecision("compress", True, truncate_to=None)
@@ -440,10 +444,12 @@ def compress_video(
     if action == "compress" and ext == ".mp4" and magic_kind == "mp4" and len(raw) <= safe_target:
         probed_duration = mp4_probe.duration_s
         if probed_duration is not None and max_duration_s > 0 and probed_duration > max_duration_s:
-            raise TaskError(
+            err = TaskError(
                 "host_video_limit",
                 f"视频时长（{probed_duration:.1f} 秒）超过上限（{int(max_duration_s)} 秒）。",
             )
+            err.subcode = "duration_limit"
+            raise err
         if mp4_structure_compatible:
             return CompressionResult(
                 content=raw,
@@ -472,7 +478,9 @@ def compress_video(
             force_transcode=not actual_is_mp4,
         )
         if plan.decision == "reject":
-            raise TaskError("host_video_limit", plan.reason)
+            err = TaskError("host_video_limit", plan.reason)
+            err.subcode = plan.subcode or "budget_limit"
+            raise err
         if not plan.should_transcode:
             return CompressionResult(
                 content=raw,

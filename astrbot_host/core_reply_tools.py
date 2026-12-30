@@ -2163,6 +2163,8 @@ class CoreReplyToolSession:
                             await prepare_image_scene_context(self)
                         append_image_scene_context(self, action, arguments)
                 if action in IMAGE_ACTIONS:
+                    if isinstance(arguments, dict):
+                        arguments.pop("explicit_scene_override", None)
                     from .core_reply_followup_guard import mark_active_turn_heavy
                     mark_active_turn_heavy(self.event, reason=action)
                     from .native_extensions.image_enrichment import image_enrichment_context

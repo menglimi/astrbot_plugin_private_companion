@@ -556,14 +556,8 @@ class LiveActivityMethods:
     def _bili_live_air_guard_threshold(self) -> float:
         return max(0.1, self._safe_parse_float(self.config.get('bili_live_auto_reply_air_guard_threshold'), 2.5))
 
-    def _bili_live_air_guard_simple_greeting(self, text: Any) -> bool:
-        compact = re.sub('\\s+', '', str(text or '')).strip().lower()
-        if not compact:
-            return False
-        patterns = ('^(hi|hello|hey|哈喽|嗨|你好|主播好|晚上好|早上好|中午好|下午好)$', '^(来了|来啦|我来了|打卡|签到|冒泡|路过)$', '^(贴贴|摸摸|抱抱|亲亲|啵啵|蹭蹭)$', '^(哈哈+|草+|笑死|乐|绷|6+|666+|？+|\\?+|啊？|啥|好家伙)$', '^(嗯+|哦+|噢+|喔+|好|ok|收到|知道了|了解|拜拜|晚安|辛苦了)$')
-        return any((re.fullmatch(pattern, compact, flags=re.IGNORECASE) for pattern in patterns))
-
     def _bili_live_air_guard_has_new_work_signal(self, text: Any) -> bool:
+        """Delegate semantic signal detection to companion Laya/JEV air-guard; structural-only fallback."""
         compact = re.sub('\\s+', '', str(text or '')).strip()
         if not compact:
             return False
@@ -574,24 +568,33 @@ class LiveActivityMethods:
                 return bool(checker(compact))
             except Exception:
                 pass
-        markers = ('吗', '？', '?', '怎么', '咋', '为什么', '如何', '能不能', '可以', '帮我', '看看', '查一下', '解释', '总结', '翻译', '写', '改', '生成', '推荐', '谁', '哪里', '什么时候', '不对', '错了', '不是', '你说', '刚才')
-        return any((marker in compact for marker in markers))
+        # Structural punctuation fallback only; semantic judgment stays in model intent.
+        return '?' in compact or '？' in compact
 
     def _bili_live_air_guard_local_decision(self, events: list[LiveDanmakuEvent]) -> dict[str, Any]:
+        """Pure structural pre-filter delegating semantic judgment to JEV/Laya or JSON {reply, skip}."""
         if not events:
             return {'reply': False, 'reason': 'empty', 'score': 0.0, 'borderline': False}
         if self._is_bili_auto_reply_rate_exempt(events):
             return {'reply': True, 'reason': 'priority_event', 'score': 99.0, 'borderline': False}
         score = 0.0
-        simple_count = 0
         new_work_count = 0
         named_viewers: set[str] = set()
         reasons: list[str] = []
+        active_events: list[LiveDanmakuEvent] = []
         for event in events:
             if event.event_type != 'danmaku':
+                active_events.append(event)
                 score += 1.2
                 reasons.append(event.event_type)
                 continue
+            structured_decision = getattr(event, 'structured_decision', None)
+            if isinstance(structured_decision, dict):
+                if structured_decision.get('skip') is True:
+                    continue
+                if structured_decision.get('reply') is True:
+                    return {'reply': True, 'reason': 'structured_intent', 'score': 10.0, 'borderline': False}
+            active_events.append(event)
             content = str(event.content or '').strip()
             compact = re.sub('\\s+', '', content)
             if event.username:
@@ -599,34 +602,31 @@ class LiveActivityMethods:
             if self._bili_live_air_guard_has_new_work_signal(content):
                 score += 2.0
                 new_work_count += 1
-                reasons.append('new_work')
+                reasons.append('question_or_new_work')
+            if '@' in content:
+                score += 0.8
+                reasons.append('mention')
             if len(compact) >= 12:
                 score += 0.8
                 reasons.append('detail')
-            if re.search('(喜欢|好看|可爱|厉害|牛|笑死|绷不住|难受|开心|破防|离谱|确实|感觉|觉得)', compact):
-                score += 0.7
-                reasons.append('emotion')
-            if re.search('(主播|bot|机器人|你|老婆|姐姐|老师|米|圈米)', compact, flags=re.IGNORECASE):
-                score += 0.5
-                reasons.append('address')
-            if self._bili_live_air_guard_simple_greeting(content):
-                simple_count += 1
-        if len(named_viewers) >= 3 and len(events) >= 3:
+        if len(named_viewers) >= 3 and len(active_events) >= 3:
             score += 0.8
             reasons.append('many_viewers')
         idle_seconds = time.time() - float(self._bili_last_auto_reply_at or 0.0)
-        if idle_seconds >= 75 and len(events) >= 3:
+        if idle_seconds >= 75 and len(active_events) >= 3:
             score += 0.8
             reasons.append('idle_batch')
         threshold = self._bili_live_air_guard_threshold()
         if new_work_count > 0:
             return {'reply': True, 'reason': 'new_work_signal', 'score': score, 'borderline': False}
-        if simple_count >= len(events) and len(events) < 3 and (idle_seconds < 75):
-            return {'reply': False, 'reason': 'simple_greeting_or_reaction', 'score': score, 'borderline': False}
         if score >= threshold:
             return {'reply': True, 'reason': ','.join(reasons[:4]) or 'score', 'score': score, 'borderline': False}
-        borderline = score >= max(0.8, threshold - 1.0)
-        return {'reply': False, 'reason': ','.join(reasons[:4]) or 'low_signal', 'score': score, 'borderline': borderline}
+        # Route ambiguous non-skipped danmaku to the structured LLM/JEV gate instead of static wordlists.
+        borderline = bool(active_events) and (
+            score >= max(0.5, threshold - 1.5)
+            or any(len(str(e.content or '').strip()) >= 4 for e in active_events)
+        )
+        return {'reply': False, 'reason': ','.join(reasons[:4]) or 'needs_semantic_gate', 'score': score, 'borderline': borderline}
 
     def _extract_json_object(self, raw: Any) -> dict[str, Any] | None:
         text = str(raw or '').strip()
