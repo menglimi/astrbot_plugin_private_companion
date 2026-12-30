@@ -2,12 +2,14 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
 import inspect
 import json
 import math
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
@@ -61,9 +63,18 @@ DISPLAY_APPEARANCE_VALUES = {
 MAX_DISPLAY_PREFERENCES_BYTES = 8192
 MAX_HINT_PREFERENCES_BYTES = 2048
 MAX_ROOM_LAYOUT_BYTES = 65536
+MAX_ANIMATION_DOCUMENT_BYTES = 96 * 1024 * 1024
+MAX_YSM_BUILD_BODY_BYTES = 44 * 1024 * 1024
+MAX_ANIMATION_EXPORT_ITEMS = 8
+MAX_ANIMATION_EXPORT_TOTAL_BYTES = 128 * 1024 * 1024
+ANIMATION_EXPORT_TTL_SECONDS = 120.0
 ROOM_STYLE_IDS = frozenset(("classic", "cabin", "coastal", "french", "loft", "washitsu"))
 ROOM_ITEM_FIELDS = frozenset(("x", "y", "z", "rotation", "style", "model", "surface", "stored"))
 ROOM_ITEM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
+
+
+def _decode_json_bytes(raw: bytes):
+    return json.loads(raw.decode("utf-8"))
 
 
 def _valid_room_layout(layout):
@@ -213,7 +224,11 @@ class PageWebAPI:
         self._display_preferences_lock = asyncio.Lock()
         self._animation_lock = asyncio.Lock()
         self._ysm_builder = asyncio.Semaphore(1)
-        self._animation_exports = {}
+        self._animation_exports = OrderedDict()
+        self._animation_export_meta = {}
+        self._max_animation_export_items = MAX_ANIMATION_EXPORT_ITEMS
+        self._max_animation_export_bytes = MAX_ANIMATION_EXPORT_TOTAL_BYTES
+        self._animation_export_ttl = ANIMATION_EXPORT_TTL_SECONDS
         self._modules = CottageModules()
 
     def routes(self):
@@ -707,19 +722,28 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             raw = await request.body()
-            if len(raw) > 96 * 1024 * 1024:
+            if len(raw) > MAX_ANIMATION_DOCUMENT_BYTES:
                 raise ValueError("animation document too large")
-            body = json.loads(raw.decode("utf-8"))
+            body = await asyncio.to_thread(_decode_json_bytes, raw)
             if type(body) is not dict or type(body.get("value")) is not dict:
                 raise ValueError("invalid animation document")
             path = self._animation_path(username, body.get("scope"), body.get("key"))
             version = uuid4().hex
+
+            def _encode_document(doc_value):
+                return json.dumps(
+                    {"version": version, "value": doc_value},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
 
             def save():
                 current = self._animation_document(path)
                 if current["version"] != body.get("version"):
                     return False
                 value = body["value"]
+                kept_legacy = False
                 if body.get("key") == "resident" and body.get("view") == "ysm":
                     value = self._ysm_resident(value)
                     if value is None:
@@ -728,9 +752,12 @@ class PageWebAPI:
                     legacy = previous.get("paper") if previous.get("ysm") else previous
                     if legacy:
                         value["paper"] = legacy
-                payload = json.dumps({"version": version, "value": value}, ensure_ascii=False,
-                                     allow_nan=False, separators=(",", ":")).encode("utf-8")
-                if len(payload) > 96 * 1024 * 1024:
+                        kept_legacy = True
+                payload = _encode_document(value)
+                if len(payload) > MAX_ANIMATION_DOCUMENT_BYTES and kept_legacy:
+                    value.pop("paper", None)
+                    payload = _encode_document(value)
+                if len(payload) > MAX_ANIMATION_DOCUMENT_BYTES:
                     raise ValueError("combined resident document too large")
                 self._write_room_layout(path, payload)
                 return True
@@ -744,10 +771,45 @@ class PageWebAPI:
         except (OSError, ValueError, OverflowError, RecursionError):
             return outcome_response(Outcome.failed("room_animation_unavailable", "保存失败，请检查模型大小和数据目录"))
 
+    def _evict_animation_export(self, key):
+        content = self._animation_exports.pop(key, None)
+        meta = self._animation_export_meta.pop(key, None)
+        if meta is not None and meta[1] is not None:
+            meta[1].cancel()
+        return content
+
+    def _prune_animation_exports(self, now=None):
+        current = time.monotonic() if now is None else now
+        expired = [key for key, (expires_at, _handle) in list(self._animation_export_meta.items())
+                   if expires_at <= current or key not in self._animation_exports]
+        for key in expired:
+            self._evict_animation_export(key)
+
     def _stage_animation_bytes(self, username, content):
+        if not isinstance(content, (bytes, bytearray)):
+            raise ValueError("invalid export bytes")
+        content = bytes(content)
+        if len(content) > self._max_animation_export_bytes:
+            raise ValueError("export is too large")
+        now = time.monotonic()
+        self._prune_animation_exports(now)
+        total_bytes = sum(len(item) for item in self._animation_exports.values())
+        while self._animation_exports and (
+            len(self._animation_exports) >= self._max_animation_export_items
+            or total_bytes + len(content) > self._max_animation_export_bytes
+        ):
+            oldest_key = next(iter(self._animation_exports))
+            removed = self._evict_animation_export(oldest_key)
+            if removed is not None:
+                total_bytes -= len(removed)
         ticket = uuid4().hex
-        self._animation_exports[(username, ticket)] = content
-        asyncio.get_running_loop().call_later(120, self._animation_exports.pop, (username, ticket), None)
+        key = (username, ticket)
+        self._animation_exports[key] = content
+        self._animation_exports.move_to_end(key)
+        handle = asyncio.get_running_loop().call_later(
+            self._animation_export_ttl, self._evict_animation_export, key
+        )
+        self._animation_export_meta[key] = (now + self._animation_export_ttl, handle)
         return {"ticket": ticket}
 
     async def build_room_ysm(self):
@@ -757,9 +819,9 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             raw = await request.body()
-            if len(raw) > 44 * 1024 * 1024:
+            if len(raw) > MAX_YSM_BUILD_BODY_BYTES:
                 raise ValueError("request too large")
-            payload = json.loads(raw.decode("utf-8"))
+            payload = await asyncio.to_thread(_decode_json_bytes, raw)
             if type(payload) is not dict:
                 raise ValueError("invalid request")
             self._room_layout_path(username, payload.pop("scope", None))
@@ -768,7 +830,7 @@ class PageWebAPI:
                 raise ValueError("image too large")
             async with self._ysm_builder:
                 from .room_ysm import SheetError, agent_handoff, build_resident
-                from .room_ysm_import import PackError, PublishedPackError, import_resident
+                from .room_ysm_import import PackError, PublishedPackError, import_resident, sanitize_pack_error_text
                 try:
                     if action == "import" and set(payload) == {"zip"}:
                         module = await asyncio.to_thread(import_resident, payload["zip"])
@@ -784,7 +846,8 @@ class PageWebAPI:
                     code = "room_ysm_sheet_invalid" if isinstance(error, SheetError) else "room_ysm_pack_invalid"
                     if isinstance(error, PublishedPackError):
                         code = "room_ysm_published"
-                    return outcome_response(Outcome.failed(code, str(error), details={"hint": str(error)}))
+                    safe_hint = sanitize_pack_error_text(str(error))
+                    return outcome_response(Outcome.failed(code, safe_hint, details={"hint": safe_hint}))
             return json_response(outcome_response(Outcome.success(result)), headers={"Cache-Control": "no-store"})
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -801,9 +864,9 @@ class PageWebAPI:
         try:
             username = self._display_preferences_identity()
             body = await request.body()
-            if len(body) > 96 * 1024 * 1024:
+            if len(body) > MAX_ANIMATION_DOCUMENT_BYTES:
                 raise ValueError("export is too large")
-            payload = json.loads(body.decode("utf-8"))
+            payload = await asyncio.to_thread(_decode_json_bytes, body)
             if type(payload) is not dict or type(payload.get("data")) is not str:
                 raise ValueError("invalid export")
             content = await asyncio.to_thread(base64.b64decode, payload["data"], validate=True)
@@ -819,7 +882,8 @@ class PageWebAPI:
 
         try:
             username = self._display_preferences_identity(query_fields=("ticket",))
-            content = self._animation_exports.pop((username, request.query.get("ticket")), None)
+            self._prune_animation_exports()
+            content = self._evict_animation_export((username, request.query.get("ticket")))
             if content is None:
                 raise TaskError("room_animation_export_expired", "下载已过期，请重新导出")
             return stream_response(iter([content]), content_type="application/octet-stream",

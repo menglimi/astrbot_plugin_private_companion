@@ -257,11 +257,13 @@ window.CompanionYsmStudio = (() => {
     const actor = room.actor?.value?.ysm ? room.actor.value : null;
     const panels = {home:"preview", sheet:"sheet-panel", generate:"generator", agent:"agent", import:"import-panel"};
     let page, preview, candidate, previewReady = false, previewEpoch = 0;
-    let catalogLoaded = false, busy = false;
+    let catalogLoaded = false, busy = false, awaitingGenerate = false, statusToken = 0;
+    const KEEP_STATUS = Symbol("keep-status");
     const status = get("status");
     const form = get("form");
 
     function say(text = "", error = false) {
+      statusToken++;
       status.textContent = text;
       status.hidden = !text;
       status.classList.toggle("is-error", error);
@@ -274,7 +276,7 @@ window.CompanionYsmStudio = (() => {
       say(progress);
       try {
         const result = await task();
-        if (current()) say(result);
+        if (current() && result !== KEEP_STATUS) say(result);
       } catch (error) {
         if (current()) say(error.details?.hint || error.message || "操作失败，请重试。", true);
       } finally {
@@ -471,10 +473,12 @@ window.CompanionYsmStudio = (() => {
     }
     async function loadCatalog() {
       say("正在读取参考图库和改图模型…");
+      const catalogToken = statusToken;
       const [refs, catalog] = await Promise.allSettled([
         api.process({action:"references"}), api.process({action:"image-models"})
       ]);
       if (!current()) return;
+      if (page !== "generate") return KEEP_STATUS;
       const gallery = get("gallery");
       const items = refs.value || [];
       gallery.replaceChildren();
@@ -492,9 +496,26 @@ window.CompanionYsmStudio = (() => {
       if (draft.request || models.some(m => m.id === draft.modelId)) select.value = draft.modelId;
       catalogLoaded = models.length > 0 && refs.status === "fulfilled";
       showSource(draft.source || "");
+      if (statusToken !== catalogToken) return KEEP_STATUS;
       if (catalog.status === "rejected") return "改图模型读取失败，仍可复制提示词到绘图工具使用。";
       if (refs.status === "rejected") return "图库暂时无法读取，可上传本地角色图。";
     }
+    function syncDraft(outcome) {
+      if (!current()) return;
+      if (outcome?.succeeded && candidate?.zip) candidate = null;
+      if (outcome?.succeeded && page === "generate") {
+        syncPending();
+        enter("sheet");
+        say("三视图已生成，请核对方向和细节。");
+        return;
+      }
+      syncPending();
+      updateSheet();
+      if (!awaitingGenerate && page === "generate" && outcome?.error) {
+        say(outcome.error, true);
+      }
+    }
+    draft.sync = syncDraft;
     button("reset", "", async () => {
       draft.request = null;
       draft.inFlight = null;
@@ -514,28 +535,90 @@ window.CompanionYsmStudio = (() => {
       }
       const request = draft.request;
       syncPending();
-      const operation = draft.inFlight || api.process({action:"image-generate", request});
-      draft.inFlight = operation;
+      if (!draft.inFlight) {
+        let activeRequest = true;
+        let clearedSelf = false;
+        const pending = (async () => {
+          try {
+            const result = await api.process({action:"image-generate", request});
+            if (request !== draft.request) {
+              activeRequest = false;
+              return {stale:true};
+            }
+            const status = result && typeof result === "object" ? result.status : "";
+            if (status === "pending" || status === "unknown") {
+              return {pending:true, message:result.error || "请稍后查询同一任务。"};
+            }
+            if (status === "succeeded") {
+              try {
+                const sheet = await imageUrl(result.data_url, 12);
+                if (request !== draft.request) {
+                  activeRequest = false;
+                  return {stale:true};
+                }
+                draft.sheet = sheet;
+                draft.direction = "left";
+                draft.head = "";
+                draft.exported = false;
+                draft.request = null;
+                clearedSelf = true;
+                return {succeeded:true};
+              } catch (error) {
+                activeRequest = request === draft.request;
+                if (activeRequest) {
+                  draft.request = null;
+                  clearedSelf = true;
+                }
+                throw error;
+              }
+            }
+            activeRequest = request === draft.request;
+            if (activeRequest) {
+              draft.request = null;
+              clearedSelf = true;
+            }
+            throw Error((result && typeof result === "object" && result.error) || "生成失败，请检查改图模型。");
+          } catch (error) {
+            if (!clearedSelf && request !== draft.request) activeRequest = false;
+            if (request === draft.request && error?.confirmed) {
+              draft.request = null;
+              clearedSelf = true;
+            }
+            throw error;
+          } finally {
+            if (draft.inFlight === pending) draft.inFlight = null;
+          }
+        })();
+        draft.inFlight = pending;
+        pending.then(
+          outcome => {
+            if (!outcome?.stale) draft.sync?.(outcome);
+          },
+          error => {
+            if (activeRequest) {
+              draft.sync?.({error:error?.details?.hint || error?.message || "生成失败，请检查改图模型。"});
+            }
+          }
+        );
+      }
+      const operation = draft.inFlight;
+      awaitingGenerate = true;
+      let outcome;
       try {
-        const result = await operation;
-        if (!current() || request !== draft.request) return;
-        if (result.status === "pending" || result.status === "unknown") {
-          draft.inFlight = null;
-          return result.error || "请稍后查询同一任务。";
-        }
-        if (result.status === "succeeded") await useSheet(result.data_url);
-        if (!current() || request !== draft.request) return;
-        draft.request = draft.inFlight = null;
+        outcome = await operation;
+      } finally {
+        awaitingGenerate = false;
+      }
+      if (!current() || outcome?.stale) return;
+      if (outcome?.pending) {
         syncPending();
-        updateSheet();
-        if (result.status !== "succeeded") throw Error(result.error || "生成失败，请检查改图模型。");
-      } catch (error) {
-        if (draft.inFlight === operation) draft.inFlight = null;
-        if (request === draft.request && error.confirmed && current()) {
-          draft.request = null;
-          syncPending();
-        }
-        throw error;
+        return outcome.message;
+      }
+      if (outcome?.succeeded) {
+        if (candidate?.zip) candidate = null;
+        if (page !== "sheet") enter("sheet");
+        else { syncPending(); updateSheet(); }
+        return "三视图已生成，请核对方向和细节。";
       }
     });
 
@@ -708,7 +791,10 @@ window.CompanionYsmStudio = (() => {
       button("retry", "正在读取小屋角色…", api.retry);
     }
     void run("", () => enter(draft.request ? "generate" : actor ? "home" : "sheet"));
-    return disposePreview;
+    return () => {
+      if (draft.sync === syncDraft) draft.sync = null;
+      disposePreview();
+    };
   }
   return {open};
 })();
