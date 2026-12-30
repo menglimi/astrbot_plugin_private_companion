@@ -207,6 +207,21 @@ CATEGORY_PROFILES = {
             "开扫风": True,
             "关扫风": False,
         },
+        "property_value_map": {
+            "mode": {
+                "制冷": "cool",
+                "制热": "heat",
+                "除湿": "dry",
+                "送风": "fan",
+                "自动": "auto",
+            },
+        },
+        "property_value_aliases": {
+            "vertical_swing": {
+                "开扫风": True,
+                "关扫风": False,
+            },
+        },
         "display_map": {
             "ac_work_mode": "空调工作模式",
             "vertical_swing": "上下扫风状态",
@@ -236,12 +251,18 @@ CATEGORY_PROFILES = {
             "屏幕": "brightness",
         },
         "value_map": {
+            "开": True,
+            "关": False,
             "自动": 0,
             "睡眠": 1,
             "最爱": 2,
             "亮": 0,
             "暗": 1,
             "熄灭": 2,
+        },
+        "property_value_map": {
+            "mode": {"自动": 0, "睡眠": 1, "最爱": 2},
+            "brightness": {"亮": 0, "暗": 1, "熄灭": 2},
         },
         "detail_writable": ["on", "mode", "fan_level", "physical_controls_locked", "alarm", "brightness"],
         "detail_readable": ["temperature", "relative_humidity", "pm2.5_density", "filter_left_time", "filter_life_level"],
@@ -361,6 +382,9 @@ CATEGORY_PROFILES = {
             "开": True,
             "关": False,
         },
+        "property_value_map": {
+            "mode": {"直吹": "straight", "自然风": "nature"},
+        },
         "detail_writable": ["on", "mode", "fan_level", "horizontal_swing", "physical_controls_locked"],
         "detail_readable": [],
         "detail_actions": [],
@@ -461,6 +485,20 @@ CATEGORY_PROFILES = {
             "2小时": 1,
             "3小时": 2,
             "4小时": 3,
+        },
+        "property_value_map": {
+            "mode": {"安静": 1, "标准": 2, "强力": 3, "超强": 4},
+            "sweep_mop_type": {"仅扫地": 1, "仅拖地": 2, "扫拖": 3, "先扫后拖": 4},
+            "sweep_type": {
+                "全屋清洁": 1,
+                "建图": 2,
+                "选区清扫": 3,
+                "沿边模式": 4,
+                "定制清扫": 5,
+                "指哪扫哪": 6,
+            },
+            "mop_water_output_level": {"0挡": 0, "1挡": 1, "2挡": 2, "3挡": 3},
+            "frequency_mop_wash": {"按房间": 0, "按面积": 1, "按时间": 2},
         },
         "display_map": {
             "status": "工作状态",
@@ -831,6 +869,10 @@ CATEGORY_PROFILES = {
         "value_map": {
             "开": 1,
         },
+        "property_value_map": {
+            "mute": {"开": 1},
+            "self_inspection": {"开": 1},
+        },
         "display_map": {
             "status": "工作状态",
             "gas_concentration": "天然气浓度(%LEL)",
@@ -984,6 +1026,27 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "嫩烤": 2,
             "脱脂": 3,
         },
+        "property_value_map": {
+            "mode": {
+                "手动": 0,
+                "薯条": 1,
+                "鸡翅": 2,
+                "牛排": 3,
+                "羊排": 4,
+                "五花肉": 5,
+                "鱼": 6,
+                "红薯": 7,
+                "蛋糕": 8,
+                "蛋挞": 9,
+                "解冻": 10,
+                "果干": 11,
+                "酸奶": 12,
+            },
+            "texture": {"脆烤": 1, "嫩烤": 2, "脱脂": 3},
+        },
+        "property_value_aliases": {
+            "mode": {"手动模式": 0},
+        },
         "display_map": {
             "status": "工作状态",
             "fault": "故障状态",
@@ -1076,6 +1139,19 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "食谱": 8,
             "预约模式": 9,
         },
+        "property_value_map": {
+            "mode": {
+                "火锅": 1,
+                "蒸煮": 2,
+                "煲汤": 3,
+                "煮粥": 4,
+                "煮面": 5,
+                "保温": 6,
+                "安全模式": 7,
+                "食谱": 8,
+                "预约模式": 9,
+            },
+        },
         "display_map": {
             "status": "工作状态",
             "mode": "工作模式",
@@ -1164,6 +1240,10 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "低": 1,
             "中": 2,
             "高": 3,
+        },
+        "property_value_map": {
+            "mode": {"自动": 0, "制冷": 1, "除湿": 2, "制热": 3, "送风": 4},
+            "fan_level": {"低": 1, "中": 2, "高": 3},
         },
         "display_map": {
             "on": "开关状态",
@@ -1480,6 +1560,13 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "暗": 1,
             "亮": 2,
         },
+        "property_value_map": {
+            "mode": {"自动": 0, "睡眠": 1, "最爱": 2},
+            "brightness": {"息屏": 0, "微亮": 1, "正常": 2},
+        },
+        "property_value_aliases": {
+            "brightness": {"熄灭": 0, "暗": 1, "亮": 2},
+        },
         "display_map": {
             "on": "开关状态",
             "mode": "运行模式",
@@ -1715,6 +1802,28 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "一次": 1,
             "两次": 2,
             "三次": 3,
+        },
+        "property_value_map": {
+            "mode": {"安静": 1, "标准": 2, "强力": 3, "超强": 4},
+            "sweep_mop_type": {"仅扫地": 1, "仅拖地": 2, "扫拖": 3, "先扫后拖": 4},
+            "sweep_type": {
+                "全屋清洁": 1,
+                "建图": 2,
+                "选区清扫": 3,
+                "沿边模式": 4,
+                "定制清扫": 5,
+                "指哪扫哪": 6,
+                "自定义清扫": 7,
+                "预约清扫": 8,
+                "联动清扫": 9,
+                "快速建图": 10,
+                "AI托管清扫": 11,
+            },
+            "mop_water_output_level": {"0挡": 0, "1挡": 1, "2挡": 2, "3挡": 3},
+            "frequency_mop_wash": {"按房间": 0, "按面积": 1, "按时间": 2},
+            "water_output_for_washing_mop": {"深度": 0, "日常": 1, "节水": 2},
+            "drying_time": {"2小时": 1, "3小时": 2, "4小时": 3},
+            "dust_arrest_frequency": {"一次": 1, "两次": 2, "三次": 3},
         },
         "display_map": {
             "status": "工作状态",
@@ -2285,6 +2394,19 @@ def get_device_property_value_map(
         return {}
     value_map = property_maps.get(str(property_key or ""), {})
     return dict(value_map) if isinstance(value_map, dict) else {}
+
+
+def get_device_property_value_aliases(
+    model: str = "",
+    category: str = "",
+    property_key: str = "",
+) -> Dict[str, Any]:
+    profile = resolve_profile(model=model, category=category)
+    alias_maps = profile.get("property_value_aliases", {})
+    if not isinstance(alias_maps, dict):
+        return {}
+    alias_map = alias_maps.get(str(property_key or ""), {})
+    return dict(alias_map) if isinstance(alias_map, dict) else {}
 
 
 def get_device_display_map(model: str = "", category: str = "") -> Dict[str, str]:
