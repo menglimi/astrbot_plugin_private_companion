@@ -50,6 +50,13 @@ class _FakeOneBotClient:
 
 
 class SelfProfilePortDomainTests(unittest.IsolatedAsyncioTestCase):
+    def test_profile_permissions_require_boolean_opt_in(self):
+        for flag in ("self_profile_allow_avatar", "self_profile_allow_signature",
+                     "self_profile_allow_nickname", "self_profile_allow_group_card",
+                     "self_profile_proactive_enabled"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                SelfProfilePolicy.from_mapping({flag: "false"})
+
     def test_pure_domain_self_profile_port_has_zero_astrbot_imports(self):
         src = (REPO_ROOT / "companion_v2" / "ports" / "self_profile.py").read_text(encoding="utf-8")
         tree = ast.parse(src)

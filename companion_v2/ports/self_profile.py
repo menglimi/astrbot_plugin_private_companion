@@ -534,11 +534,11 @@ class SelfProfilePolicy:
         else:
             source_tuple = AVATAR_SOURCE_KINDS
         return cls(
-            self_profile_allow_avatar=bool(raw.get("self_profile_allow_avatar", False)),
-            self_profile_allow_signature=bool(raw.get("self_profile_allow_signature", False)),
-            self_profile_allow_nickname=bool(raw.get("self_profile_allow_nickname", False)),
-            self_profile_allow_group_card=bool(raw.get("self_profile_allow_group_card", False)),
-            self_profile_proactive_enabled=bool(raw.get("self_profile_proactive_enabled", False)),
+            self_profile_allow_avatar=raw.get("self_profile_allow_avatar", False),
+            self_profile_allow_signature=raw.get("self_profile_allow_signature", False),
+            self_profile_allow_nickname=raw.get("self_profile_allow_nickname", False),
+            self_profile_allow_group_card=raw.get("self_profile_allow_group_card", False),
+            self_profile_proactive_enabled=raw.get("self_profile_proactive_enabled", False),
             allowed_avatar_sources=source_tuple,
             signature_cooldown_seconds=int(raw.get("signature_cooldown_seconds", DEFAULT_SIGNATURE_COOLDOWN_SECONDS)),
             avatar_cooldown_seconds=int(raw.get("avatar_cooldown_seconds", DEFAULT_AVATAR_COOLDOWN_SECONDS)),
