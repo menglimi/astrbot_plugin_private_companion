@@ -1933,8 +1933,53 @@ body.reduce-motion .model-img-route-details[open].is-just-opened>:not(summary),
 body.reduce-motion .model-img-workflow[open].is-just-opened>:not(summary),
 body.reduce-motion .model-img-advanced[open].is-just-opened>:not(summary),
 body.reduce-motion .model-imgconfig .model-imgr-ext[open].is-just-opened .model-imgr-body{animation:none!important}
-@media(prefers-reduced-motion:reduce){.model-laya-fold-chev{transition:none}.model-laya-advanced-fold[open].is-just-opened>:not(summary){animation:none}}
+[data-laya-engine-heading]:focus:not(:focus-visible){outline:none}
 .model-laya-fallback-slot{display:contents}
 .model-laya-textarea{box-sizing:border-box;width:100%;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card);color:var(--m-ink);font-family:var(--numeric-font);font-size:var(--fs-micro);resize:vertical}
-@media (max-width:760px){.model-laya-resilience-bar{grid-template-columns:minmax(0,1fr)}.model-laya-advanced-fold summary{padding:var(--sp-2) var(--sp-3)}.model-laya-advanced-grid{padding:var(--sp-2) var(--sp-3) var(--sp-3)}}
+
+/* Laya 判断（引擎机房）双区协同卡、ONNX 目录、关联判断提供商矩阵与就绪直达 CTA */
+.model-laya-handoff-card{display:grid;gap:var(--sp-3);border:1px solid color-mix(in srgb,var(--t-accent) 28%,var(--m-line));background:color-mix(in srgb,var(--t-accent-quiet) 26%,var(--m-card2))}
+.model-laya-handoff-actions{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);flex:none}
+.model-laya-handoff-pills{display:flex;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
+.model-laya-handoff-pill{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink2);font-size:var(--fs-micro);font-variant-numeric:tabular-nums}
+.model-laya-handoff-pill b{color:var(--m-ink);font-weight:650}
+.model-laya-decision-summary{display:flex;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
+.model-laya-handoff-dim{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);color:var(--m-ink3);font-size:var(--fs-micro)}
+.model-laya-handoff-dim em{font-style:normal;padding:0 var(--sp-1);border-radius:var(--r-pill);background:var(--t-surface-sunken);color:var(--t-text-soft);font-weight:650}
+.model-laya-handoff-dim.is-on{border-color:color-mix(in srgb,var(--t-ok) 30%,var(--m-line));color:var(--m-ink)}
+.model-laya-handoff-dim.is-on em{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
+
+.model-laya-engine-extras{display:grid;gap:var(--sp-4);min-width:0}
+.model-laya-onnx-box,.model-laya-related-wrap,.model-laya-eco-topology{display:grid;gap:var(--sp-2);min-width:0}
+.model-laya-onnx-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
+.model-laya-onnx-head strong,.model-laya-onnx-head .model-laya-onnx-label{color:var(--m-ink);font-size:var(--fs-tiny);font-weight:650}
+.model-laya-onnx-row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
+.model-laya-onnx-input{flex:1 1 240px;min-width:0;box-sizing:border-box;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card);color:var(--m-ink);font:inherit;font-size:var(--fs-tiny)}
+.model-laya-onnx-input:focus-visible{outline:2px solid var(--t-focus);outline-offset:1px}
+.model-laya-provider-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2);min-width:0}
+.model-laya-provider-card{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);min-width:0;padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card)}
+.model-laya-provider-copy{display:grid;gap:2px;min-width:0;flex:1 1 200px}
+.model-laya-provider-copy strong{color:var(--m-ink);font-size:var(--fs-tiny);font-weight:650}
+.model-laya-provider-copy code{color:var(--m-ink3);font-family:var(--numeric-font);font-size:var(--fs-micro);word-break:break-all}
+.model-laya-provider-copy small{color:var(--m-ink2);font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere}
+.model-laya-provider-act{flex:none}
+.model-laya-eco-list{display:grid;gap:var(--sp-2);min-width:0}
+.model-laya-eco-row{display:grid;gap:2px;min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card);font-size:var(--fs-micro)}
+.model-laya-eco-row strong{color:var(--m-ink);font-weight:650}
+.model-laya-eco-row span{color:var(--m-ink2);overflow-wrap:anywhere}
+.model-laya-eco-row code{color:var(--m-ink3);font-family:var(--numeric-font);word-break:break-all}
+.model-laya-pane .model-notice{flex-wrap:wrap;gap:var(--sp-2)}
+.model-laya-notice-cta{appearance:none;display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 40%,var(--m-line));border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:650;cursor:pointer;white-space:nowrap;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.model-laya-notice-cta:hover{border-color:var(--t-accent);background:var(--t-accent-quiet)}
+.model-laya-notice-cta:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
+@media (max-width:760px){.model-laya-resilience-bar,.model-laya-provider-grid{grid-template-columns:minmax(0,1fr)}.model-laya-advanced-fold summary{padding:var(--sp-2) var(--sp-3)}.model-laya-advanced-grid{padding:var(--sp-2) var(--sp-3) var(--sp-3)}.model-laya-handoff-actions{width:100%}.model-laya-handoff-actions .button{flex:1 1 auto;min-height:44px}.model-laya-onnx-input,.model-laya-notice-cta{min-height:44px}.model-laya-notice-cta{margin-inline-start:0;white-space:normal;max-width:100%}.model-laya-pane .laya-dual-breadcrumb-back{min-height:44px}.model-laya-pane .laya-dual-breadcrumb-dismiss{width:44px;height:44px}}
 @media (max-width:760px),(pointer:coarse){.model-rrow-follow,.model-lk,.model-pill.m,.model-rgroup-toggle{min-height:40px;padding-block:var(--sp-1)}}
+:root:is([data-motion="off"],[data-motion="low"]) .model-laya-advanced-fold,
+:root:is([data-motion="off"],[data-motion="low"]) .model-laya-advanced-fold summary,
+:root:is([data-motion="off"],[data-motion="low"]) .model-laya-fold-chev,
+:root:is([data-motion="off"],[data-motion="low"]) .model-laya-notice-cta,
+body.reduce-motion .model-laya-advanced-fold,
+body.reduce-motion .model-laya-advanced-fold summary,
+body.reduce-motion .model-laya-fold-chev,
+body.reduce-motion .model-laya-notice-cta{transition:none}
+@media (prefers-reduced-motion:reduce){.model-laya-advanced-fold,.model-laya-advanced-fold summary,.model-laya-fold-chev,.model-laya-notice-cta{transition:none}.model-laya-advanced-fold[open].is-just-opened>:not(summary){animation:none}}

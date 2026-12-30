@@ -22,7 +22,6 @@ from astrbot_host.laya_client import (
     estimate_decision_tokens,
     get_laya_adaptive_cap,
     is_retryable_payload_limit_error,
-    pack_question_chunks,
     record_laya_adaptive_cap,
     reset_laya_adaptive_caps,
     reset_laya_circuit_breakers,
@@ -409,19 +408,16 @@ class LayaChunkingUiAndSearchContractTests(unittest.TestCase):
 
         for field_name in ("max_questions_per_request", "max_batch_tokens"):
             self.assertIn(f'"{field_name}"', models_js)
-            self.assertIn(f'id: "laya.{field_name}"', laya_hub_js)
-            self.assertIn(f'resolvedAdv["laya.{field_name}"]', laya_hub_js)
+            self.assertNotIn(f'id: "laya.{field_name}"', laya_hub_js)
             self.assertIn(f'path: "laya.{field_name}"', search_js)
             self.assertIn(f'[data-laya-field="{field_name}"]', search_js)
-        self.assertIn("renderAdvancedNumericRow(maxQuestionsEntry)", laya_hub_js)
-        self.assertIn("renderAdvancedNumericRow(maxBatchTokensEntry)", laya_hub_js)
 
         self.assertIn("max: 256, step: 1", models_js)
         self.assertIn("max: 1000000, step: 1", models_js)
 
-        laya_keys = {item["key"] for item in laya_control_center_catalog()}
-        self.assertIn("max_questions_per_request", laya_keys)
-        self.assertIn("max_batch_tokens", laya_keys)
+        catalog_by_key = {item["key"]: item for item in laya_control_center_catalog()}
+        self.assertEqual(catalog_by_key["max_questions_per_request"]["group"], "models.tab")
+        self.assertEqual(catalog_by_key["max_batch_tokens"]["group"], "models.tab")
 
 
 if __name__ == "__main__":

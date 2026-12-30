@@ -254,6 +254,14 @@ function makeSandbox() {
   windowObj.window = windowObj;
   const indexHtml = readPage("index.html");
   const lazyTplMatch = indexHtml.match(/<template\s+id=["']companion-lazy-assets["'][^>]*>([\s\S]*?)<\/template>/i);
+  const routeBundleMatches = [...indexHtml.matchAll(/<template\s+data-route-bundle=["']([^"']+)["'][^>]*>([\s\S]*?)<\/template>/gi)];
+  const routeBundleLazySet = new Set();
+  for (const [, bundleName, bundleBody] of routeBundleMatches) {
+    if (bundleName === "search" || bundleName === "shared") continue;
+    for (const m of bundleBody.matchAll(/<script\b[^>]*\bsrc=["']([^"'?#]+\.js)(?:\?[^"']*)?["']/gi)) {
+      routeBundleLazySet.add(m[1]);
+    }
+  }
   const lazyScriptSet = new Set(
     [...String(lazyTplMatch ? lazyTplMatch[1] : "").matchAll(/<script\b[^>]*\bsrc=["']([^"'?#]+\.js)(?:\?[^"']*)?["']/gi)]
       .map(m => m[1])
@@ -292,7 +300,14 @@ function makeSandbox() {
   ].filter(f => fs.existsSync(path.join(pageDir, f)));
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
   const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
-  for (const file of eagerFiles) {
+  const routeBundleColdKeySet = new Set();
+  for (const file of eagerFiles.filter(f => !routeBundleLazySet.has(f))) {
+    vm.runInContext(readPage(file), ctx, { filename: file });
+  }
+  for (const e of windowObj.CompanionSearchRegistry.collectSettings()) {
+    routeBundleColdKeySet.add(`${e.group}|${e.section}|${e.field}`);
+  }
+  for (const file of eagerFiles.filter(f => routeBundleLazySet.has(f))) {
     vm.runInContext(readPage(file), ctx, { filename: file });
   }
   const coldCatalogSource = windowObj.CompanionSearchRegistry.getCatalogSource?.() || "none";
@@ -303,12 +318,31 @@ function makeSandbox() {
   }
   const warmRegistrySettings = windowObj.CompanionSearchRegistry.collectSettings();
   const coldMissingLazy = warmRegistrySettings.filter(e => !coldKeySet.has(`${e.group}|${e.section}|${e.field}`));
+  const coldMissingLayaEngine = warmRegistrySettings.filter(e =>
+    !routeBundleColdKeySet.has(`${e.group}|${e.section}|${e.field}`)
+    && e.section === "laya"
+    && (e.group === "models.surface" || e.group === "models.tab")
+  );
+  const coldMissingLayaHub = warmRegistrySettings.filter(e =>
+    !routeBundleColdKeySet.has(`${e.group}|${e.section}|${e.field}`)
+    && e.group === "decision.laya"
+  );
   windowObj.CompanionSearchRegistry.setCatalog(catalog, "live");
   const appSrc = readPage("app.js");
   const cutoff = appSrc.indexOf("document.addEventListener('click'");
   if (cutoff < 0) throw new Error("Could not locate event bootstrap cutoff in app.js");
   vm.runInContext(appSrc.slice(0, cutoff), ctx, { filename: "app.js" });
-  return { ctx, win: windowObj, coldCatalogSource, coldCount: coldRegistrySettings.length, warmCount: warmRegistrySettings.length, coldMissingLazy };
+  return {
+    ctx,
+    win: windowObj,
+    coldCatalogSource,
+    coldCount: coldRegistrySettings.length,
+    warmCount: warmRegistrySettings.length,
+    coldMissingLazy,
+    coldMissingLayaEngine,
+    coldMissingLayaHub,
+    routeBundleLazyScriptsCount: routeBundleLazySet.size,
+  };
 }
 
 function extractIds(html) {
@@ -337,7 +371,17 @@ function parseSectionMap(html, markerRegex) {
   return map;
 }
 
-const { ctx, win, coldCatalogSource, coldCount, warmCount, coldMissingLazy } = makeSandbox();
+const {
+  ctx,
+  win,
+  coldCatalogSource,
+  coldCount,
+  warmCount,
+  coldMissingLazy,
+  coldMissingLayaEngine,
+  coldMissingLayaHub,
+  routeBundleLazyScriptsCount,
+} = makeSandbox();
 
 /* Blind spot 1: Render REAL cottage templates & map per-panel visible DOM containers */
 const perceptionHtml = vm.runInContext("renderPerceptionOriginal()", ctx);
@@ -435,6 +479,18 @@ if (coldMissingLazy.length > 0) {
   errors.push(
     `Cold-start search loss: ${coldMissingLazy.length} entries only appear after lazy scripts load: `
     + coldMissingLazy.map(e => `${e.group}.${e.field}`).join(", ")
+  );
+}
+if (coldMissingLayaEngine.length > 0) {
+  errors.push(
+    `Cold-start Laya Engine Room search loss: ${coldMissingLayaEngine.length} entries missing before models route-bundle loads: `
+    + coldMissingLayaEngine.map(e => `${e.group}.${e.field}`).join(", ")
+  );
+}
+if (coldMissingLayaHub.length > 0) {
+  errors.push(
+    `Cold-start Laya Control Center search loss: ${coldMissingLayaHub.length} entries missing before decision route-bundle loads: `
+    + coldMissingLayaHub.map(e => `${e.group}.${e.field}`).join(", ")
   );
 }
 
@@ -992,7 +1048,7 @@ const probes = [
   { q: "sszl", expectPage: "事实治理" },
   { q: "日程细化", expectField: "planning_refine_minutes" },
   { q: "rcxh", expectField: "planning_refine_minutes" },
-  { q: "连续接话置信阈值", expectField: "laya_followup_threshold" },
+  { q: "连续接话置信阈值", expectField: "followup_confidence_threshold", expectRoot: "#layaControlCenter" },
   { q: "产出图库", expectPage: "产出图库" },
   { q: "主动检视", expectPage: "主动检视" },
   { q: "zdjs", expectPage: "主动检视" },
@@ -1716,6 +1772,9 @@ const summary = {
   cold_registry_count: coldCount,
   warm_registry_count: warmCount,
   cold_missing_lazy_count: coldMissingLazy.length,
+  route_bundle_lazy_scripts_count: routeBundleLazyScriptsCount,
+  cold_missing_laya_engine_count: coldMissingLayaEngine.length,
+  cold_missing_laya_hub_count: coldMissingLayaHub.length,
   total_searchable_settings: entries.length,
   total_searchable_pages: searchIndex.length,
   plugin_config_count: (catalog.plugin_config || []).length,

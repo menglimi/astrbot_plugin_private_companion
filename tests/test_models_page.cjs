@@ -1903,10 +1903,10 @@ test('Laya page exposes official local install, first-run download, and SystemOn
   assert.match(node.innerHTML, /C:\/AstrBot\/python.exe/);
   assert.match(node.innerHTML, /pip install .*laya==0\.4\.0/);
   assert.doesNotMatch(node.innerHTML, /网关地址|data-laya-preset/);
+  assert.match(node.innerHTML, /data-laya-business-handoff/);
   assert.match(node.innerHTML, /判断回复形式/);
   assert.match(node.innerHTML, /判断分段倾向/);
-  assert.match(node.innerHTML, /连续接话置信阈值/);
-  assert.match(node.innerHTML, /0 关闭；仅约束非点名续接/);
+  assert.match(node.innerHTML, /群聊续接阈值/);
   assert.match(node.innerHTML, /Laya 调用日志/);
   assert.match(node.innerHTML, /模型输入 · state 与分类问题/);
   assert.match(node.innerHTML, /模型原始响应/);
@@ -1916,19 +1916,20 @@ test('Laya page exposes official local install, first-run download, and SystemOn
   assert.match(node.innerHTML, /失败/);
   assert.match(node.innerHTML, /当时启用：判断是否说完 · 判断回复意图/);
 
-  node.change('[data-laya-decision]', {layaDecision: 'tool_need', checked: false});
-  node.change('[data-laya-field]', {layaField: 'followup_confidence_threshold', value: 55});
+  node.change('[data-laya-field]', {layaField: 'timeout_seconds', value: 30});
   node.change('[data-laya-field]', {layaField: 'local_model_path', value: 'C:/models/laya-finetuned'});
   assert.deepEqual(Array.from(page.changedFields()).sort(),
-    ['Laya · 判断能力需求', 'Laya · 连续接话置信阈值', 'Laya · 本地模型路径'].sort());
+    ['Laya · 请求超时', 'Laya · 本地模型路径'].sort());
   node.click('[data-laya-save]');
   const saveRequest = requests.find(item => item.method === 'POST' && item.route === 'model/laya/save');
-  assert.equal(saveRequest.values.changes.decision_fields.tool_need, false);
+  assert.equal(saveRequest.values.changes.timeout_seconds, 30);
   assert.equal(saveRequest.values.changes.local_model_path, 'C:/models/laya-finetuned');
-  assert.equal(saveRequest.values.changes.followup_confidence_threshold, 55);
+  assert.equal(Object.hasOwn(saveRequest.values.changes, 'decision_fields'), false);
+  assert.equal(Object.hasOwn(saveRequest.values.changes, 'followup_confidence_threshold'), false);
   saveRequest.resolve({enabled: false, mode: 'local', endpoint: '', default_model: 'multilingual',
-    local_model_path: 'C:/models/laya-finetuned', followup_confidence_threshold: 55,
-    api_key_set: false, timeout_seconds: 20, decision_fields: {...saveRequest.values.changes.decision_fields},
+    local_model_path: 'C:/models/laya-finetuned', followup_confidence_threshold: 0,
+    api_key_set: false, timeout_seconds: 30, decision_fields: {turn_state: true, action: true, reply_intent: true,
+      reply_style: true, reply_form: true, segment_mode: true, tool_need: true},
     package_installed: true, package_version: '0.4.0', model_cache_ready: false,
     model_cache_path: 'C:/cache/huggingface/hub', python_executable: 'C:/AstrBot/python.exe',
     install_command: "& 'C:/AstrBot/python.exe' -m pip install 'laya==0.4.0'", revision: 'laya-revision-2'});
