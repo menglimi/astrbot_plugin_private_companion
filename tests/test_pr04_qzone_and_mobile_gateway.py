@@ -25,7 +25,7 @@ from tests import astrbot_data_root  # noqa: F401 - isolate ASTRBOT_ROOT before 
 
 from astrbot_host.native_extensions.reality import mobile_gateway
 from astrbot_host.qzone_api import QzoneWebAPI
-from companion_v2.execution.models import TaskContext, TaskError
+from companion_v2.execution.models import TaskContext
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, AuthorizationTier, RoleBinding
@@ -43,9 +43,8 @@ from companion_v2.qzone import policy as qzone_policy
 from companion_v2.qzone import protocol as qzone_protocol
 from companion_v2.qzone.references import COMMENT, LIKE, QzonePhoto, QzonePost
 from companion_v2.qzone.service import QzoneService, owner_key
-from companion_v2.qzone.transport import TransportOutcome
 from companion_v2.storage.runtime import StorageRuntime
-from tests.test_qzone_extension import COOKIE, MSGLIST, PUBLISH, FakeSettings, FakeTransport, QzoneServiceFixture
+from tests.test_qzone_extension import COOKIE, PUBLISH, FakeSettings, FakeTransport, QzoneServiceFixture
 
 
 NOW = datetime(2026, 11, 15, 6, 0, tzinfo=timezone.utc)
@@ -787,6 +786,7 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
             ("together", "/join/%252e%252e/health", 400),
             ("together", "//evil.com/join/tok", 400),
             ("together", "/health", 403),
+            ("together", "/avatar", 403),
             ("together", "/room/tok123", 403),
             ("game", "/join/tok123", 403),
             ("game", "/avatar", 403),
@@ -864,7 +864,7 @@ class MobileGatewayProxyHardeningTests(unittest.IsolatedAsyncioTestCase):
              patch.object(mobile_gateway.web, "StreamResponse", FakeStreamResponse):
             for service, raw_path in (
                 ("together", "/join/tok1?mode=call"),
-                ("together", "/avatar"),
+                ("together", "/assets/app.js"),
                 ("game", "/api/room/tok1/state"),
             ):
                 stream = await gw._mobile_room_proxy(self._aio_req(raw_path), service)

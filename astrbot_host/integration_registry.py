@@ -5228,17 +5228,21 @@ class UnifiedCompanionExtensionAPI(CepCapabilitiesBridgeMixin):
 
     async def companion_v2_mobile_game_create(self, session_token, request_id, game_type,
                                               *, via_mobile_gateway=False,
-                                              side="", difficulty=""):
+                                              side="", difficulty="",
+                                              ai_fill=None, options=None):
         return await self._mobile_game.create(session_token, request_id, game_type,
                                              via_mobile_gateway=via_mobile_gateway,
-                                             side=side, difficulty=difficulty)
+                                             side=side, difficulty=difficulty,
+                                             ai_fill=ai_fill, options=options)
 
     async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
                                                via_mobile_gateway=False,
-                                               side="", difficulty=""):
+                                               side="", difficulty="",
+                                               ai_fill=None, options=None):
         return await self._mobile_game.rematch(session_token, room_id, force=force,
                                                via_mobile_gateway=via_mobile_gateway,
-                                               side=side, difficulty=difficulty)
+                                               side=side, difficulty=difficulty,
+                                               ai_fill=ai_fill, options=options)
 
     async def companion_v2_mobile_game_leave(self, session_token, room_id, *, reason="mobile_leave"):
         return await self._mobile_game.close_room(
