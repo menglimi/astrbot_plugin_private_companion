@@ -27,9 +27,11 @@ from companion_v2.model_gateway.models import PromptSection
 
 from .configuration import GROUP, PURPOSES
 from .afterglow import (
+    AFTERGLOW_STAGE1_INSTRUCTION,
+    AFTERGLOW_STAGE2_INSTRUCTION,
     PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
-    PROACTIVE_SHARED_TASK_PROMPT,
     UNANSWERED_AFTERGLOW_INSTRUCTION,
+    afterglow_stage_of,
     is_unanswered_afterglow,
 )
 from .cadence import CADENCE_INSTRUCTION
@@ -207,24 +209,70 @@ def _annotate_local_time(item, *, now=None, local_zone=None):
     return _enrich_msg(item)
 
 
+ARC_CONTINUATION_PURPOSE = "arc_continuation"
+ARC_CONTINUATION_WINDOW_MINUTES = 90
+
+
 def history_materials(history=(), *, dialogue=(), last_reply=None, dedup_active=False,
                       sent_cutoff=None, reply_for_dedup=False, now=None, timezone_name=None):
-    """Share the same attributed, chronological exchanges with compose and judge."""
+    """Share the same attributed, chronological exchanges with compose and judge.
+
+    Fresh own proactive messages within ``ARC_CONTINUATION_WINDOW_MINUTES`` (90m)
+    are framed as ``arc_continuation`` thread context (allowing natural follow-up,
+    mind-change, or shy add-on while forbidding verbatim repetition) rather than a
+    pure negative ``dedup_candidate`` blacklist.
+    """
     local_zone = None
     if isinstance(timezone_name, str) and timezone_name:
         try:
             local_zone = ZoneInfo(timezone_name)
         except Exception:
             local_zone = None
+    arc_cutoff = (
+        now.astimezone(timezone.utc) - timedelta(minutes=ARC_CONTINUATION_WINDOW_MINUTES)
+        if now is not None and now.tzinfo is not None
+        else None
+    )
+    dialogue_rounds = history_round_materials(dialogue)
+    latest_dialogue_user_dt = None
+    for d_item in dialogue_rounds:
+        if _DIALOGUE_ROLES.get(d_item.get("owner")) == "user":
+            d_dt = _history_datetime(d_item.get("received_at") or d_item.get("delivered_at"))
+            if d_dt is not None and (latest_dialogue_user_dt is None or d_dt > latest_dialogue_user_dt):
+                latest_dialogue_user_dt = d_dt
+        for msg in d_item.get("messages") or ():
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                m_dt = _history_datetime(msg.get("received_at") or msg.get("at") or d_item.get("received_at") or d_item.get("delivered_at"))
+                if m_dt is not None and (latest_dialogue_user_dt is None or m_dt > latest_dialogue_user_dt):
+                    latest_dialogue_user_dt = m_dt
     past = [(_history_started_at(item), PromptMaterial("conversation.private_history", "recent_private_dialogue",
                                                        json.dumps(_annotate_local_time(item, now=now, local_zone=local_zone),
                                                                   ensure_ascii=False)))
-            for item in history_round_materials(dialogue)]
+            for item in dialogue_rounds]
     for item in history_round_materials(history):
-        purpose = ("dedup_candidate" if dedup_active and item.get("owner") == GROUP and (
-            sent_cutoff is None or datetime.fromisoformat(item["delivered_at"]) >= sent_cutoff)
-            else "confirmed_background_message")
+        delivered_raw = item.get("delivered_at")
+        delivered_dt = _history_datetime(delivered_raw) if isinstance(delivered_raw, str) else None
+        in_dedup_window = bool(
+            dedup_active
+            and item.get("owner") == GROUP
+            and (sent_cutoff is None or (delivered_dt is not None and delivered_dt >= sent_cutoff))
+        )
+        in_arc_window = bool(
+            item.get("owner") == GROUP
+            and arc_cutoff is not None
+            and delivered_dt is not None
+            and delivered_dt >= arc_cutoff
+            and (latest_dialogue_user_dt is None or delivered_dt >= latest_dialogue_user_dt)
+        )
         annotated = _annotate_local_time(item, now=now, local_zone=local_zone)
+        if in_dedup_window and in_arc_window:
+            purpose = ARC_CONTINUATION_PURPOSE
+            if isinstance(annotated, dict):
+                annotated = {**annotated, "arc_role": "recent_self_thought"}
+        elif in_dedup_window:
+            purpose = "dedup_candidate"
+        else:
+            purpose = "confirmed_background_message"
         past.append((_history_started_at(item),
                      PromptMaterial("delivery.history", purpose, json.dumps(annotated, ensure_ascii=False))))
     if last_reply is not None:
@@ -314,16 +362,12 @@ def split_proactive_role_instruction(role_instruction: str) -> tuple[str, str]:
 SKIP_REASONS = frozenset({"insufficient_context", "no_natural_opening", "purpose_mismatch",
                           "repetitive", "respect_user_boundary", "other"})
 PROACTIVE_IMAGE_SUBJECT_MODES = ("character", "scene_only")
-_PROACTIVE_VISUAL_SCENE_FALLBACK_RE = re.compile(
-    r"(?:晚霞|日落|夕阳|云朵|星空|月色|下雨|初雪|窗外|街景|海边|咖啡|早餐|午餐|晚餐|甜点|穿搭|自拍|猫|狗|花)",
-    re.IGNORECASE,
-)
 
 RHYTHM_FACTS_INSTRUCTION = (
     "contact_intent.rhythm 为真实送达节奏参考，每日上限是边界非指标。"
 )
 RHYTHM_INSTRUCTION = (
-    "rhythm参考，每日上限是保护边界不是指标；联系偏密时寒暄skip，紧急信息按时机。"
+    "rhythm参考，每日上限是保护边界不是指标；联系偏密时以轻巧短句为主，紧急信息按时机。"
 )
 GREETING_INSTRUCTION = CONTACT_GREETING
 INSOMNIA_GREETING_INSTRUCTION = CONTACT_NIGHT_GREETING
@@ -397,7 +441,7 @@ SOURCE_ORIGINS = {
 }
 DEDUP_INSTRUCTION = (
     "dedup去重：别重复刚刚已经聊过或被回应过的同一件事，比较真正表达的事件、动作或请求，不要只看字面，"
-    "即使更换比喻、句式、视角或细节修饰也属重述；有真实新进展或对方重提再续，无独立新切口skip。"
+    "即使更换比喻、句式、视角或细节修饰也属重述；有真实新进展或对方重提再续，也允许沿着近期 arc_continuation 自己刚发的微碎片自然推进新进展、转念想通或找个独立新切口轻巧补刀。"
 )
 
 
@@ -809,6 +853,12 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
     stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job.role_instruction)
     compact_role_suffix = _compact_role_expression_suffix(role_expression_suffix)
     afterglow_active = not administrator_test and is_unanswered_afterglow(origin)
+    afterglow_stage = 0 if administrator_test else afterglow_stage_of(origin)
+    afterglow_instruction = (
+        AFTERGLOW_STAGE1_INSTRUCTION if afterglow_stage == 1 else
+        AFTERGLOW_STAGE2_INSTRUCTION if afterglow_stage == 2 else
+        UNANSWERED_AFTERGLOW_INSTRUCTION if afterglow_active else ""
+    )
     compose_guidance = "\n".join(filter(None, (
         overrides.get("contact_compose", CONTACT_GUIDANCE).strip(),
         CONTACT_EVIDENCE,
@@ -827,7 +877,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         compact_role_suffix,
         compose_guidance,
         purpose_instruction,
-        UNANSWERED_AFTERGLOW_INSTRUCTION if afterglow_active else "",
+        afterglow_instruction,
         "\n".join(origin_instructions) if origin_instructions else "",
         dedup_instruction,
         news_instruction,
@@ -1032,9 +1082,9 @@ def extract_proactive_media_hints(data):
 def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_worthy=None, visual_scene_worthy=None):
     """Decide whether a proactive message merits an accompanying generated image.
 
-    Structured ``visual_worthy`` (or ``visual_scene_worthy``) authored in the
-    proactive writer JSON is strictly authoritative; heuristic scene regexes
-    only run as a compact safe fallback when the structured boolean is omitted.
+    Strictly structured without keyword wordlists: authoritative
+    ``visual_worthy`` / ``visual_scene_worthy`` booleans win; otherwise a
+    non-empty explicit ``image_prompt`` qualifies.
     """
     if type(visual_worthy) is bool:
         return visual_worthy
@@ -1042,8 +1092,6 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_worthy=N
         return visual_scene_worthy
     if isinstance(image_prompt, str) and image_prompt.strip():
         return True
-    if isinstance(body, str) and body.strip():
-        return bool(_PROACTIVE_VISUAL_SCENE_FALLBACK_RE.search(body))
     return False
 
 

@@ -222,14 +222,16 @@ async def prescreen_proactive_draft(
         "timing_ok_prob": round(timing_prob, 4) if timing_prob is not None else None,
     }
 
-    # High-confidence multi-head noul short-circuits for obvious duplicate or bad timing.
+    # Soft-signal policy: Laya/GD2 multi-head prescreen NEVER performs unilateral
+    # hard drops on flagship model drafts. Suspicious duplicate/timing/drop signals
+    # escalate (resolved=False) as structured soft hints for the full judge model.
     if dup_prob is not None and dup_prob >= DEFAULT_PRESCREEN_DUPLICATE_HARD_DROP:
         drop_score = max(0, min(100, round((1.0 - dup_prob) * 100)))
         return PrescreenVerdict(
-            True,
+            False,
             "drop",
             drop_score,
-            "Laya 多头预筛拦截：草稿与近期消息重复",
+            "Laya 多头软信号提示可能重复，交由完整复核模型裁决",
             confidence=confidence if confidence is not None else dup_prob,
             engine=engine,
             **extra_fields,
@@ -237,10 +239,10 @@ async def prescreen_proactive_draft(
     if timing_prob is not None and timing_prob <= DEFAULT_PRESCREEN_TIMING_HARD_DROP:
         drop_score = max(0, min(100, round(timing_prob * 100)))
         return PrescreenVerdict(
-            True,
+            False,
             "drop",
             drop_score,
-            "Laya 多头预筛拦截：当前时段或节奏不适合发送",
+            "Laya 多头软信号提示时机存疑，交由完整复核模型裁决",
             confidence=confidence if confidence is not None else (1.0 - timing_prob),
             engine=engine,
             **extra_fields,
@@ -298,27 +300,16 @@ async def prescreen_proactive_draft(
             True, "send", score, "Laya 快速预筛通过：草稿自然合时宜",
             confidence=confidence, engine=engine, **extra_fields,
         )
-    # Unilateral drop requires higher confidence (unless corroborated by clearly low multi-head quality).
-    drop_floor = max(float(min_confidence), DEFAULT_PRESCREEN_DROP_MIN_CONFIDENCE)
-    quality_corroborated_drop = (
-        quality_score is not None
-        and quality_score <= 2.2
-        and (quality_conf is None or quality_conf >= 0.65)
-    )
-    if confidence < drop_floor and not quality_corroborated_drop:
-        return PrescreenVerdict(
-            False,
-            "drop",
-            max(0, min(100, round((1.0 - confidence) * 100))),
-            "预筛拦截置信度未达硬拦截线，交由完整复核模型确认",
-            confidence=confidence,
-            engine=engine,
-            **extra_fields,
-        )
+    # Never drop unilaterally from Laya prescreen; escalate as soft reference only.
     drop_score = max(0, min(100, round((1.0 - confidence) * 100)))
     return PrescreenVerdict(
-        True, "drop", drop_score, "Laya 快速预筛拦截：草稿不合时宜或重复打扰",
-        confidence=confidence, engine=engine, **extra_fields,
+        False,
+        "drop",
+        drop_score,
+        "Laya 预筛软信号提示谨慎，交由完整复核模型最终判定",
+        confidence=confidence,
+        engine=engine,
+        **extra_fields,
     )
 INSTRUCTION = PROACTIVE_JUDGE_GUIDANCE + "\n" + PROACTIVE_JUDGE_FORMAT + "\n"
 EXPRESSION_REVIEW_INSTRUCTION = (
@@ -459,6 +450,9 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
         draft["unanswered_afterglow"] = True
     if job.get("unanswered_streak") is not None:
         draft["unanswered_streak"] = int(job["unanswered_streak"])
+    prescreen_hint = job.get("prescreen_soft_signal")
+    if isinstance(prescreen_hint, dict) and prescreen_hint:
+        draft["prescreen_soft_signal"] = prescreen_hint
     expression_rules = tuple(str(item) for item in (job.get("expression_rules") or ())
                              if isinstance(item, str) and item)
     protected_statements = tuple(item for item in (job.get("protected_statements") or ())

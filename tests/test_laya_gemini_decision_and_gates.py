@@ -527,10 +527,10 @@ class EcosystemLayaGatesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v_send.triage, "send")
         self.assertGreaterEqual(v_send.score, 90)
 
-        # High-confidence drop resolves cleanly
+        # Drop escalates as soft signal (never unilateral hard drop)
         svc_drop = _StubLayaService({"proactive_judge_triage": {"choice": "drop", "answer_confidence": 0.89}})
         v_drop = await prescreen_proactive_draft(entry, laya_service=svc_drop, threshold=70)
-        self.assertTrue(v_drop.resolved)
+        self.assertFalse(v_drop.resolved)
         self.assertEqual(v_drop.triage, "drop")
 
         # needs_rewrite escalates to full LLM

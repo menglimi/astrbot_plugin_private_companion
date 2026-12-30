@@ -277,6 +277,7 @@ def analyze_recent_cadence(
     role_energy: int | float | None = None,
     unanswered_streak: int = 0,
     unanswered_afterglow: bool = False,
+    afterglow_stage: int = 0,
     idle_minutes: int | float | None = None,
     minutes_since_latest_dialogue: int | float | None = None,
 ) -> CadenceTelemetry:
@@ -302,6 +303,7 @@ def analyze_recent_cadence(
     has_context_signals = (
         energy_val is not None
         or unanswered_afterglow
+        or int(afterglow_stage or 0) in (1, 2)
         or idle_val is not None
         or dialogue_mins is not None
         or int(unanswered_streak or 0) > 0
@@ -429,8 +431,14 @@ def analyze_recent_cadence(
         posture_list.remove("drop_fragment")
 
     streak = max(0, int(unanswered_streak or 0))
+    stage = int(afterglow_stage or 0)
     if not official_alert and (has_context_signals or sample_count > 0):
-        if unanswered_afterglow:
+        if stage == 1:
+            posture_list.insert(0, "gentle_call")
+            directives.append(
+                "余温一阶轻唤敲门：只需极轻唤一声称呼加停顿余音或半句试探（3–12字即可），留白等对方接话；允许语音时短轻声语音最自然。"
+            )
+        elif stage == 2 or unanswered_afterglow:
             posture_list.insert(0, "afterglow_rejoin")
             directives.append(
                 "未回余温节奏：隔了一阵还没收到回音，可顺着角色真实脾气轻轻戳一下对方，"
@@ -441,7 +449,7 @@ def analyze_recent_cadence(
                 purpose in ("chat", "affection", "care", "greeting", "followup", "life", "invitation")
                 and streak <= 1
                 and (
-                    (idle_val is not None and idle_val >= 30.0)
+                    (idle_val is not None and idle_val >= 12.0)
                     or (energy_val is not None and energy_val <= 60)
                     or consecutive_short >= 2
                 )

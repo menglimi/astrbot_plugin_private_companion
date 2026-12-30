@@ -1,18 +1,22 @@
-"""Scheduled relationship contacts, with private text used only when a route asks for it."""
+"""Scheduled relationship contacts, with structured semantic anchors (zero static wordlists)."""
 
 from datetime import datetime, timedelta
-import re
+import json
 
 from companion_v2.conversation.reset import boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
+from .afterglow import AfterglowStateStore, dedupe_contexts
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 from .rhythm import sample
 
 
 RELATIONSHIP_PURPOSES = ("affection", "care", "play", "repair", "invitation")
+ANCHORED_RELATIONSHIP_SIGNALS = frozenset({"play", "repair"})
+RELATIONSHIP_SIGNAL_PREFIX = "proactive.rel_signal.v1:"
+RELATIONSHIP_SIGNAL_TTL = timedelta(hours=6)
 INVITATION_SLOT_CHANCE = 0.4
 INVITATION_SPACING = timedelta(hours=4)
 
@@ -29,18 +33,168 @@ SLOT_PURPOSE_BRIEFS = {
 SLOT_FALLBACK_BRIEF = ("关系窗口：由角色带来一个具体的小念头、观察或轻问题；不要求重大事件，"
                        "不把沉默、旧情绪或推测写成事实，没有合适内容就跳过。")
 
-# Grounded slot-anchor cues: prevent unanchored random ``play`` / ``repair`` roulette
-# when recent private text carries no playful or friction signal.
-_SLOT_ANCHOR_CUES = {
-    "play": re.compile(
-        r"开个玩笑|讲个笑话|玩游戏|一起玩|好玩的|搞笑|笑死|哈哈|整活|玩梗|joke|play a game|let's play",
-        re.IGNORECASE,
-    ),
-    "repair": re.compile(
-        r"你刚才|你之前|刚刚那句|你说错|让我不舒服|别这样|不开心|生气|误会|委屈|sorry|stop doing|that hurt",
-        re.IGNORECASE,
-    ),
-}
+
+class RelationshipSignalStore:
+    """Pure-domain structured semantic anchor store for ``play`` / ``repair`` slots.
+
+    Populated by upstream JEV / foreground LLM JSON piggyback or emotional afterglow
+    signals — strictly zero static keyword lists or regex tables.
+    """
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    @staticmethod
+    def _key(context_key: str) -> str:
+        return RELATIONSHIP_SIGNAL_PREFIX + str(context_key)
+
+    def record(
+        self,
+        context_key: str,
+        *,
+        signals,
+        event_key: str = "",
+        source: str = "structured",
+        at: datetime | None = None,
+    ) -> tuple[str, ...]:
+        cleaned = tuple(sorted({
+            str(item).strip().lower()
+            for item in (signals or ())
+            if str(item).strip().lower() in ANCHORED_RELATIONSHIP_SIGNALS
+        }))
+        if self.runtime is None:
+            return cleaned
+        key = self._key(context_key)
+        if not cleaned:
+            self.clear(context_key)
+            return ()
+        payload = json.dumps(
+            {
+                "event_key": str(event_key or ""),
+                "signals": list(cleaned),
+                "source": str(source or "structured")[:32],
+                "recorded_at": stamp(at) if at is not None else "",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, payload),
+            )
+        return cleaned
+
+    def clear(self, context_key: str) -> None:
+        if self.runtime is None:
+            return
+        with self.runtime.transaction() as connection:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (self._key(context_key),))
+
+    def latest_recorded_at(self, context_key: str) -> datetime | None:
+        """Return UTC timestamp of the currently stored signal record, if any."""
+        if self.runtime is None or not context_key:
+            return None
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._key(context_key),),
+        )
+        if row is None or not row["value"]:
+            return None
+        try:
+            doc = json.loads(row["value"])
+            raw = doc.get("recorded_at") if isinstance(doc, dict) else None
+            if isinstance(raw, str) and raw.strip():
+                return datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def active_signals(
+        self,
+        context_key: str,
+        *,
+        event_key: str = "",
+        at: datetime | None = None,
+        reset_at: datetime | str | None = None,
+        last_input_at: datetime | str | None = None,
+    ) -> frozenset[str]:
+        if self.runtime is None:
+            return frozenset()
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._key(context_key),),
+        )
+        if row is None or not row["value"]:
+            return frozenset()
+        try:
+            doc = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return frozenset()
+        if not isinstance(doc, dict):
+            return frozenset()
+        stored_event = str(doc.get("event_key") or "")
+        if stored_event and event_key and stored_event != event_key:
+            return frozenset()
+        recorded_raw = doc.get("recorded_at")
+        recorded_dt = None
+        if isinstance(recorded_raw, str) and recorded_raw.strip():
+            try:
+                recorded_dt = normalize_utc(datetime.fromisoformat(recorded_raw), field="relationship signal time")
+            except ValueError:
+                recorded_dt = None
+        if at is not None:
+            if recorded_dt is None:
+                return frozenset()
+            at_utc = normalize_utc(at, field="relationship signal clock")
+            if at_utc < recorded_dt or (at_utc - recorded_dt) > RELATIONSHIP_SIGNAL_TTL:
+                return frozenset()
+        if reset_at is not None and recorded_dt is not None:
+            try:
+                reset_dt = normalize_utc(
+                    reset_at if isinstance(reset_at, datetime)
+                    else datetime.fromisoformat(str(reset_at)),
+                    field="relationship reset boundary",
+                )
+                if recorded_dt <= reset_dt:
+                    return frozenset()
+            except (TypeError, ValueError):
+                pass
+        if last_input_at is not None and recorded_dt is not None:
+            try:
+                input_dt = normalize_utc(
+                    last_input_at if isinstance(last_input_at, datetime)
+                    else datetime.fromisoformat(str(last_input_at)),
+                    field="relationship input time",
+                )
+                if input_dt > recorded_dt:
+                    return frozenset()
+            except (TypeError, ValueError):
+                pass
+        raw = doc.get("signals")
+        if not isinstance(raw, list):
+            return frozenset()
+        return frozenset(
+            str(item).strip().lower()
+            for item in raw
+            if str(item).strip().lower() in ANCHORED_RELATIONSHIP_SIGNALS
+        )
+
+
+def record_relationship_signal(
+    runtime,
+    context_key: str,
+    *,
+    signals,
+    event_key: str = "",
+    source: str = "structured",
+    at: datetime | None = None,
+) -> tuple[str, ...]:
+    """Persist structured semantic anchors (``play`` / ``repair``) for one window."""
+    return RelationshipSignalStore(runtime).record(
+        context_key, signals=signals, event_key=event_key, source=source, at=at,
+    )
 
 
 class RelationshipContactEvents:
@@ -80,30 +234,56 @@ class RelationshipContactEvents:
             (context.key, since, stamp(at), reset["background_sequence"] if reset else 0))
         return row["delivered_at"] if row is not None else None
 
+    def _structured_anchor_signals(self, context, event, at, *, last_input_at=None, group_contexts=None) -> frozenset[str]:
+        """Collect active, unexpired structured semantic ``play`` / ``repair`` anchors across linked peers."""
+        member_contexts = dedupe_contexts(group_contexts, context)
+        signals: set[str] = set()
+        rel_store = RelationshipSignalStore(self.runtime)
+        afterglow_store = AfterglowStateStore(self.runtime)
+        for ctx in member_contexts:
+            reset = boundary(self.runtime, ctx.scope)
+            reset_at = reset.get("reset_at") if isinstance(reset, dict) else None
+            ev_key = getattr(event, "scoped_key", "") if ctx.key == context.key else ""
+            signals.update(rel_store.active_signals(
+                ctx.key,
+                event_key=ev_key,
+                at=at,
+                reset_at=reset_at,
+                last_input_at=last_input_at,
+            ))
+            afterglow = afterglow_store.live(
+                ctx, at=at, last_input_at=last_input_at, clear_dead=False,
+            )
+            if afterglow is not None and afterglow.signal == "playful_tension":
+                signals.add("play")
+        return frozenset(signals)
+
     def prompt_candidates(self, context, preferences, event, at, *, opportunity=None,
-                          last_input_at=None, chat_available=False, unanswered=0):
+                          last_input_at=None, chat_available=False, unanswered=0,
+                          group_contexts=None):
         """Use the slot as the cause; one slot rotates through one grounded enabled purpose.
 
         Retires unanchored random ``play`` cold-joke roulette and zero-friction
-        ``repair`` roulette:
+        ``repair`` roulette using structured semantic signals without static wordlists:
         - Whenever ``unanswered >= 1``, random ``play`` is hard-blocked.
-        - In multi-purpose slots, ``repair`` only enters on verified friction cues
-          and ``play`` only enters when recent private text carries an explicit
-          playful cue (explicit single-purpose configs still work for targeted tests).
+        - In multi-purpose slots, ``repair`` / ``play`` enter only when backed by a
+          structured JEV / piggyback / afterglow semantic signal (explicit single-purpose
+          configs still work at ``unanswered == 0`` for targeted tests).
         """
         if opportunity is None:
             return None
         purposes = [purpose for purpose in RELATIONSHIP_PURPOSES if not preferences.reason(purpose)]
         if unanswered >= 1 and "play" in purposes:
             purposes.remove("play")
-        recent_text = ""
-        if "repair" in purposes or "play" in purposes:
-            try:
-                recent_text = self._text(context, event, at)
-            except TaskError:
-                recent_text = ""
-        has_friction = bool(recent_text and _SLOT_ANCHOR_CUES["repair"].search(recent_text))
-        has_play_cue = bool(recent_text and _SLOT_ANCHOR_CUES["play"].search(recent_text))
+        structured_signals = (
+            self._structured_anchor_signals(
+                context, event, at, last_input_at=last_input_at, group_contexts=group_contexts,
+            )
+            if ("repair" in purposes or "play" in purposes)
+            else frozenset()
+        )
+        has_friction = "repair" in structured_signals
+        has_play_cue = "play" in structured_signals
         sole_purpose = len(purposes) == 1 and not chat_available
         if "repair" in purposes and not has_friction and not (sole_purpose and unanswered == 0):
             purposes.remove("repair")
