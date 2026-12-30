@@ -2186,9 +2186,9 @@ class UIExtensionCardRegistry:
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, UIExtensionCardEntry] = {}
-        self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = {}
-        self._telemetry_lkg: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
-        self._telemetry_timeout_state: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._telemetry_cache: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any] | None]] = {}
+        self._telemetry_lkg: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._telemetry_timeout_state: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
         self._closed = False
 
     def register(self, card_spec: Mapping[str, Any]) -> str:
@@ -2350,6 +2350,9 @@ class UIExtensionCardRegistry:
         *,
         scope: str = "private",
         role_id: str = "",
+        window_id: str = "",
+        user_id: str = "",
+        account_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
         lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
@@ -2387,7 +2390,10 @@ class UIExtensionCardRegistry:
             }
         normalized_scope = "group" if str(scope or "private").strip().casefold() != "private" else "private"
         clean_role = _clean_text(role_id, 160)
-        cache_key = (entry.token, normalized_scope, clean_role)
+        clean_window = _clean_text(window_id, 256) if normalized_scope == "private" else ""
+        clean_user = _clean_text(user_id, 160) if normalized_scope == "private" else ""
+        clean_account = _clean_text(account_id, 160) if normalized_scope == "private" else ""
+        cache_key = (entry.token, normalized_scope, clean_role, clean_window, clean_user, clean_account)
         now_mono = time.monotonic()
         with self._lock:
             cached = self._telemetry_cache.get(cache_key)
@@ -2401,7 +2407,13 @@ class UIExtensionCardRegistry:
 
         timeout = _validate_timeout(timeout_seconds)
         lkg_ttl = max(0.0, float(lkg_ttl_seconds))
-        req_ctx = {"scope": normalized_scope, "role_id": clean_role}
+        req_ctx: dict[str, Any] = {"scope": normalized_scope, "role_id": clean_role}
+        if clean_window:
+            req_ctx["window_id"] = clean_window
+        if clean_user:
+            req_ctx["user_id"] = clean_user
+        if clean_account:
+            req_ctx["account_id"] = clean_account
         raw_result: Any = None
         try:
             cb = entry.get_telemetry
@@ -2410,6 +2422,12 @@ class UIExtensionCardRegistry:
                 scope_kwargs["scope"] = normalized_scope
             if _accepts_kwarg(cb, "role_id"):
                 scope_kwargs["role_id"] = clean_role
+            if clean_window and _accepts_kwarg(cb, "window_id"):
+                scope_kwargs["window_id"] = clean_window
+            if clean_user and _accepts_kwarg(cb, "user_id"):
+                scope_kwargs["user_id"] = clean_user
+            if clean_account and _accepts_kwarg(cb, "account_id"):
+                scope_kwargs["account_id"] = clean_account
             arity = _positional_arity(cb)
             if arity == 0:
                 raw_result = await _invoke_with_timeout(cb, timeout_seconds=timeout, **scope_kwargs)
@@ -7007,6 +7025,9 @@ class CompanionExtensionBus:
         *,
         scope: str = "private",
         role_id: str = "",
+        window_id: str = "",
+        user_id: str = "",
+        account_id: str = "",
         timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
         cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
         lkg_ttl_seconds: float = WORLD_GLOBE_LKG_TTL_SECONDS,
@@ -7014,6 +7035,9 @@ class CompanionExtensionBus:
         return await self.ui_cards.collect_world_globe(
             scope=scope,
             role_id=role_id,
+            window_id=window_id,
+            user_id=user_id,
+            account_id=account_id,
             timeout_seconds=timeout_seconds,
             cache_ttl_seconds=cache_ttl_seconds,
             lkg_ttl_seconds=lkg_ttl_seconds,

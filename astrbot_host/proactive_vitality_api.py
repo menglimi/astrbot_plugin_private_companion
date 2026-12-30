@@ -1,53 +1,15 @@
-"""Standalone read-only Dashboard API for the Proactive Vitality Dashboard.
-
-Mounted with a minimal hook in ``astrbot_host/page_api.py`` so all vitality
-routing, context resolution, and read-only SQLite offload stays isolated from
-sibling page API modules.
-"""
+"""Resolve the private window used by the read-only vitality dashboard."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
-from astrbot.api.web import json_response, request
-from companion_v2.execution.models import TaskError, digest, require
-from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind, ScopeRef
-from companion_v2.identity_policy.object_access import ObjectAccessPolicy
-from companion_v2.proactive.vitality import (
-    PROACTIVE_VITALITY_SCHEMA,
-    RECENT_EVENTS_LIMIT,
-    build_proactive_vitality_snapshot,
-)
+from companion_v2.execution.models import TaskError, digest
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.storage.runtime import StorageOpenError
 
-from .management_identity import current_request_username, dashboard_operator
 
-
-_ALLOWED_QUERY_KEYS = frozenset({"role_id", "target_id", "limit"})
-_PLUGIN_NAME = "astrbot_plugin_private_companion"
 logger = logging.getLogger(__name__)
-
-
-def _clean_query_token(raw, *, name: str, max_len: int = 160) -> str:
-    value = str(raw or "").strip()
-    if len(value) > max_len or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise TaskError("page_request_invalid", f"invalid {name} parameter")
-    return value
-
-
-def _empty_vitality(reason: str) -> dict:
-    return {
-        "schema": PROACTIVE_VITALITY_SCHEMA,
-        "connected": False,
-        "reason": reason,
-        "budget_reservoir": None,
-        "cooldown": None,
-        "afterglow": None,
-        "health_metrics": None,
-        "recent_events": [],
-    }
 
 
 def _safe_context_role_id(ctx, settings=None) -> str:
@@ -229,7 +191,7 @@ def _resolve_vitality_context(
             continue
         matched.append((ctx, str(binding[1] or "")))
     if matched:
-        return matched[0]
+        return matched[0] if len(matched) == 1 else (None, "")
 
     from .setup_api import resolve_readonly_health_context
 
@@ -248,148 +210,3 @@ def _resolve_vitality_context(
     bound = bindings_snapshot.get(ctx.key)
     instruction = str(bound[1] or "") if bound and len(bound) > 1 else ""
     return ctx, instruction
-
-
-class ProactiveVitalityAPI:
-    """Read-only handler for ``GET /astrbot_plugin_private_companion/page/proactive-vitality``."""
-
-    def __init__(self, controller):
-        self.controller = controller
-
-    async def proactive_vitality(self):
-        from .web_api import outcome_response
-
-        try:
-            username = current_request_username(request)
-            if (
-                type(username) is not str
-                or not username.strip()
-                or username.startswith("api_key:")
-            ):
-                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-            req_plugin = getattr(request, "plugin_name", None)
-            if req_plugin is not None and req_plugin != _PLUGIN_NAME:
-                raise TaskError("page_request_invalid", "proactive vitality is only available to this plugin")
-
-            query = dict(request.query or {})
-            if set(query) - _ALLOWED_QUERY_KEYS:
-                raise TaskError(
-                    "page_request_invalid",
-                    "proactive vitality endpoint received unsupported query parameters",
-                )
-            role_id = _clean_query_token(query.get("role_id"), name="role_id")
-            target_id = _clean_query_token(query.get("target_id"), name="target_id")
-            recent_limit = RECENT_EVENTS_LIMIT
-            if "limit" in query and str(query["limit"]).strip():
-                raw_limit = str(query["limit"]).strip()
-                try:
-                    parsed_limit = int(raw_limit)
-                except ValueError as err:
-                    raise TaskError("page_request_invalid", "limit must be an integer between 1 and 30") from err
-                if not (1 <= parsed_limit <= 30):
-                    raise TaskError("page_request_invalid", "limit must be an integer between 1 and 30")
-                recent_limit = parsed_limit
-
-            controller = self.controller
-            control_lock = getattr(controller, "_control_lock", None)
-
-            def _capture_host_state():
-                if getattr(controller, "_terminated", False):
-                    raise TaskError("staging_host_terminated", "plugin is stopped")
-                sess = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-                rt = getattr(controller, "runtime", None)
-                obs_at = controller.now()
-                multi_flag = bool(getattr(controller, "_multi_host", False))
-                settings_snap = getattr(controller, "settings", None)
-                if settings_snap is None and callable(getattr(controller, "resolved_settings", None)):
-                    try:
-                        settings_snap = controller.resolved_settings()
-                    except StorageOpenError:
-                        raise
-                    except (TaskError, AttributeError, TypeError, ValueError, LookupError) as err:
-                        logger.warning("Vitality resolved_settings lookup failed: %s", type(err).__name__)
-                        settings_snap = None
-                auth_snap = getattr(controller, "authority", None)
-                app_obj = getattr(sess, "application", None) if sess is not None else None
-                sched = getattr(app_obj, "contact_schedule", None) if app_obj is not None else None
-                snap_bindings = {}
-                if sched is not None and callable(getattr(sched, "role_bindings", None)):
-                    try:
-                        snap_bindings = dict(sched.role_bindings().copy())
-                    except StorageOpenError:
-                        raise
-                    except (TaskError, AttributeError, TypeError, ValueError, LookupError) as err:
-                        logger.warning("Vitality role_bindings snapshot failed: %s", type(err).__name__)
-                        snap_bindings = {}
-                return sess, rt, obs_at, snap_bindings, settings_snap, auth_snap, multi_flag
-
-            if control_lock is not None:
-                async with control_lock:
-                    (session, runtime, observed_at, bindings_snapshot,
-                     settings_snapshot, authority_snapshot, multi_host) = _capture_host_state()
-            else:
-                (session, runtime, observed_at, bindings_snapshot,
-                 settings_snapshot, authority_snapshot, multi_host) = _capture_host_state()
-
-            if session is None or runtime is None:
-                return json_response(
-                    outcome_response(Outcome.success(_empty_vitality("staging_not_initialized"))),
-                    headers={"Cache-Control": "no-store"},
-                )
-
-            def _read_snapshot_sync():
-                operator = dashboard_operator(runtime, username, at=observed_at)
-                require(ObjectAccessPolicy(runtime).feature_access(
-                    operator,
-                    scope=ScopeRef(runtime.installation_id, "companion", ScopeKind.SYSTEM, "page.management"),
-                    action="memory.manage",
-                    observed_at=observed_at,
-                ))
-                context, role_instruction = _resolve_vitality_context(
-                    controller,
-                    session,
-                    bindings_snapshot,
-                    role_id=role_id,
-                    target_id=target_id,
-                    settings=settings_snapshot,
-                    authority=authority_snapshot,
-                    multi_host=multi_host,
-                )
-                if context is None:
-                    reason = "target_not_found" if (role_id or target_id) else "no_active_private_context"
-                    return _empty_vitality(reason)
-                app = getattr(session, "application", None)
-                proactive = getattr(app, "proactive", None)
-                schedule = getattr(app, "contact_schedule", None)
-                if proactive is None:
-                    return _empty_vitality("proactive_service_unavailable")
-                with runtime.read_snapshot():
-                    pref_outcome = proactive.preferences.read(context, observed_at=observed_at)
-                    if pref_outcome.failure is not None:
-                        return _empty_vitality(pref_outcome.failure.code)
-                    preferences = pref_outcome.value
-                    return build_proactive_vitality_snapshot(
-                        runtime,
-                        context,
-                        preferences,
-                        at=observed_at,
-                        budget=proactive.budget,
-                        rhythm=getattr(schedule, "rhythm", None),
-                        history=getattr(proactive, "history", None) or getattr(app, "background_history", None),
-                        schedule=schedule,
-                        role_instruction=role_instruction,
-                        recent_limit=recent_limit,
-                    )
-
-            payload = await asyncio.to_thread(_read_snapshot_sync)
-            return json_response(
-                outcome_response(Outcome.success(payload)),
-                headers={"Cache-Control": "no-store"},
-            )
-        except TaskError as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
-        except StorageOpenError:
-            return outcome_response(Outcome.failed(
-                "vitality_storage_unavailable",
-                "the proactive vitality store is not available",
-            ))

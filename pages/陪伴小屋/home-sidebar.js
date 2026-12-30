@@ -822,5 +822,197 @@ window.CompanionHomeSidebar = (() => {
       ${retryBar}
       <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}${((state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule)?.timezone_mode || life?.config?.timezone_mode) === "follow_user" ? `同频陪伴（${e(zone)}）` : `时间按 ${e(zone)} 显示`}</p>`;
   }
-  return {renderState, renderSchedule, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow, humanizeSleepTitle};
+  function renderVitality(input = {}) {
+    const raw = input?.vitality || input?.state?.proactive_vitality || null;
+    const loading = Boolean(input?.loading);
+    const refreshing = Boolean(input?.refreshing);
+    const num = (...vals) => {
+      for (const v of vals) {
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+      }
+      return null;
+    };
+    // Strict unambiguous [0.0, 1.0] ratio contract (never guess >1 percentages).
+    const normRatio = value => {
+      if (value == null) return null;
+      return Math.max(0, Math.min(1, value));
+    };
+    const pct = value => {
+      const r = normRatio(value);
+      if (r == null) return "—";
+      return `${Math.round(r * 100)}%`;
+    };
+    const barPct = value => {
+      const r = normRatio(value);
+      return r == null ? 0 : r * 100;
+    };
+    const fmtCooldown = secs => {
+      if (typeof secs !== "number" || !Number.isFinite(secs) || secs <= 0) return "就绪";
+      if (secs < 60) return `${Math.ceil(secs)}秒`;
+      const mins = Math.round(secs / 60);
+      if (mins < 60) return `${mins}分钟`;
+      const h = Math.floor(mins / 60), m = mins % 60;
+      return m ? `${h}小时${m}分` : `${h}小时`;
+    };
+    const m = (raw && typeof raw.metrics === "object" && raw.metrics) ? raw.metrics : (raw || {});
+    const deliveryRate = num(m.delivery_rate, m.sent_rate, m.proactive_delivery_rate);
+    const selfAbandonRate = num(m.self_abandon_rate, m.model_skip_rate, m.abandon_rate);
+    const judgeBlockRate = num(m.judge_block_rate, m.arbiter_block_rate, m.veto_rate);
+    const shortRatio = num(m.short_message_ratio, m.short_reply_rate, m.short_sentence_ratio);
+    const anchorRepeat = num(m.schedule_anchor_repeat_rate, m.anchor_repeat_rate, m.anchor_repetition_rate);
+    const afterglowCount = num(m.afterglow_active_count, m.afterglow_activations, raw?.afterglow?.active_count);
+    const voiceAttachRate = num(m.voice_attach_rate, m.voice_mount_rate);
+    const sampleCount = num(raw?.sample_count, raw?.total_attempts, raw?.attempts) || 0;
+    const windowDays = num(raw?.window_days) || 7;
+    const reservoirs = Array.isArray(raw?.period_reservoirs) ? raw.period_reservoirs
+      : Array.isArray(raw?.reservoirs) ? raw.reservoirs : [];
+    const recent = Array.isArray(raw?.recent_events) ? raw.recent_events.slice(0, 10)
+      : Array.isArray(raw?.recent) ? raw.recent.slice(0, 10) : [];
+    const cooldownSecs = num(raw?.cooldown?.remaining_seconds, raw?.cooldown_remaining_seconds);
+    const afterglowStage = text(raw?.afterglow?.stage || raw?.afterglow?.label || raw?.afterglow_stage);
+    const hasMetrics = Boolean(
+      raw && raw.has_samples !== false && (
+        sampleCount > 0 || deliveryRate != null || selfAbandonRate != null
+        || shortRatio != null || anchorRepeat != null || reservoirs.length > 0 || recent.length > 0
+      )
+    );
+
+    const deliveryNorm = normRatio(deliveryRate);
+    const anchorNorm = normRatio(anchorRepeat);
+    let badgeTone = "muted", badgeLabel = loading ? "正在采集" : "等待采集";
+    if (hasMetrics) {
+      if ((anchorNorm != null && anchorNorm > 0.2) || (deliveryNorm != null && deliveryNorm < 0.5)) {
+        badgeTone = "warn";
+        badgeLabel = "节律偏机械";
+      } else if (deliveryNorm != null && deliveryNorm >= 0.7) {
+        badgeTone = "good";
+        badgeLabel = "生命力自然";
+      } else {
+        badgeTone = "neutral";
+        badgeLabel = "平稳运行";
+      }
+    }
+
+    const headStrip = `<div class="home-vitality-head">
+      <div class="home-vitality-status">
+        <span class="home-vitality-badge" data-tone="${badgeTone}">${e(badgeLabel)}</span>
+        <span class="home-vitality-meta">${hasMetrics ? `近 ${windowDays} 天${sampleCount ? ` · ${sampleCount} 次评估` : ""}` : "免配置实时观测"}</span>
+      </div>
+      <button type="button" class="home-vitality-refresh" data-vitality-refresh aria-label="刷新主动生命力" title="刷新主动生命力"${refreshing ? ' disabled aria-busy="true"' : ""}>
+        <i data-lucide="refresh-cw" aria-hidden="true"></i>
+      </button>
+    </div>`;
+
+    if (!hasMetrics) {
+      const note = loading
+        ? "正在读取近期主动触达与余温指标…"
+        : raw && raw.available === false
+          ? "当前后端尚未挂载主动生命力接口，升级调度引擎后将自动呈现。"
+          : "近期尚无主动触达记录；触发主动消息、余温追问或时段水库流转后将自动展示健康度。";
+      return `<div class="home-vitality-card is-empty" data-vitality-state="empty">
+        ${headStrip}
+        <p class="home-vitality-empty">${e(note)}</p>
+      </div>`;
+    }
+
+    const deliveryTone = deliveryNorm == null ? "neutral" : deliveryNorm >= 0.75 ? "good" : deliveryNorm < 0.55 ? "warn" : "neutral";
+    const anchorTone = anchorNorm == null ? "neutral" : anchorNorm > 0.2 ? "warn" : "good";
+    const abandonText = [
+      selfAbandonRate != null ? `自弃 ${pct(selfAbandonRate)}` : "",
+      judgeBlockRate != null ? `拦截 ${pct(judgeBlockRate)}` : "",
+    ].filter(Boolean).join(" · ") || "—";
+    const afterglowText = `${afterglowCount != null ? `${Math.max(0, Math.round(afterglowCount))} 组` : "0 组"}${voiceAttachRate != null ? ` · 语音 ${pct(voiceAttachRate)}` : ""}`;
+
+    const metricsHtml = `<div class="home-vitality-grid" role="list" aria-label="主动生命力核心指标">
+      <div class="home-vitality-kpi" data-tone="${deliveryTone}" role="listitem">
+        <span class="home-vitality-kpi-label">主动实发率</span>
+        <strong class="home-vitality-kpi-value">${e(pct(deliveryRate))}</strong>
+        <span class="home-vitality-bar" aria-hidden="true"><span style="width:${barPct(deliveryRate).toFixed(1)}%"></span></span>
+        <small>目标 &gt;75%</small>
+      </div>
+      <div class="home-vitality-kpi" data-tone="${anchorTone}" role="listitem">
+        <span class="home-vitality-kpi-label">日程锚点复读</span>
+        <strong class="home-vitality-kpi-value">${e(pct(anchorRepeat))}</strong>
+        <span class="home-vitality-bar" aria-hidden="true"><span style="width:${barPct(anchorRepeat).toFixed(1)}%"></span></span>
+        <small>警戒线 &gt;20%</small>
+      </div>
+      <div class="home-vitality-kpi" data-tone="neutral" role="listitem">
+        <span class="home-vitality-kpi-label">极短句占比</span>
+        <strong class="home-vitality-kpi-value">${e(pct(shortRatio))}</strong>
+        <small>≤15 字自然短句</small>
+      </div>
+      <div class="home-vitality-kpi" data-tone="neutral" role="listitem">
+        <span class="home-vitality-kpi-label">自弃与裁判拦截</span>
+        <strong class="home-vitality-kpi-value is-compact">${e(abandonText)}</strong>
+        <small>模型主动让位与门控</small>
+      </div>
+      <div class="home-vitality-kpi is-wide" data-tone="neutral" role="listitem">
+        <span class="home-vitality-kpi-label">余温追问与语音挂载</span>
+        <strong class="home-vitality-kpi-value is-compact">${e(afterglowText)}</strong>
+        <small>${afterglowStage ? `当前余温：${e(afterglowStage)}` : "情绪余温与轻语音伴随"}</small>
+      </div>
+    </div>`;
+
+    const periodPills = reservoirs.length ? `<div class="home-vitality-reservoirs" aria-label="今日时段预算水库">
+      ${reservoirs.slice(0, 4).map(slot => {
+        const label = text(slot.label || slot.period || slot.name || "时段");
+        const remaining = num(slot.remaining, slot.left);
+        const total = num(slot.capacity, slot.budget, slot.total, slot.limit);
+        const used = num(slot.used, slot.spent);
+        const valueStr = remaining != null && total != null ? `${remaining}/${total}`
+          : used != null && total != null ? `${Math.max(0, total - used)}/${total}`
+          : total != null ? `${total}` : "—";
+        const active = slot.active === true || slot.current === true;
+        return `<span class="home-vitality-slot${active ? " is-active" : ""}"><span>${e(label)}</span><b>${e(valueStr)}</b></span>`;
+      }).join("")}
+    </div>` : "";
+
+    const runtimeStrip = (cooldownSecs != null || afterglowStage) ? `<div class="home-vitality-chips">
+      ${cooldownSecs != null ? `<span class="home-vitality-chip"><i data-lucide="hourglass" aria-hidden="true"></i><span>冷却：${e(fmtCooldown(cooldownSecs))}</span></span>` : ""}
+      ${afterglowStage ? `<span class="home-vitality-chip is-accent"><i data-lucide="sparkles" aria-hidden="true"></i><span>余温：${e(afterglowStage)}</span></span>` : ""}
+    </div>` : "";
+
+    const outcomeLabel = status => ({
+      send: ["已发送", "good"],
+      skip: ["跳过", "muted"],
+      sent: ["已发送", "good"],
+      delivered: ["已发送", "good"],
+      self_abandoned: ["自弃", "muted"],
+      abandoned: ["自弃", "muted"],
+      model_skip: ["自弃", "muted"],
+      blocked: ["拦截", "warn"],
+      judge_blocked: ["拦截", "warn"],
+      cooldown: ["冷却", "muted"],
+      deferred: ["延后", "muted"],
+    })[String(status || "").trim().toLowerCase()] || [text(status) || "记录", "muted"];
+
+    const recentHtml = recent.length ? `<details class="home-vitality-log">
+      <summary class="home-vitality-log-head">
+        <span>最近 ${recent.length} 条触发与跳过轨迹</span>
+        <span class="home-vitality-log-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span>
+      </summary>
+      <ol class="home-vitality-events">
+        ${recent.map(ev => {
+          const [oLabel, oTone] = outcomeLabel(ev.outcome || ev.status || ev.decision || ev.kind);
+          const atText = text(ev.at_label || ev.local_time) || (stamp(ev.at || ev.timestamp) != null ? clock(stamp(ev.at || ev.timestamp), zoneOf(input)) : "");
+          const reasonText = text(ev.reason || ev.detail || ev.summary || ev.skip_reason || ev.model_skip_reason || ev.purpose || ev.kind || "常规节律评估");
+          return `<li class="home-vitality-event">
+            <span class="home-vitality-event-tag" data-tone="${oTone}">${e(oLabel)}</span>
+            <span class="home-vitality-event-reason">${e(reasonText)}</span>
+            ${atText ? `<time class="home-vitality-event-time">${e(atText)}</time>` : ""}
+          </li>`;
+        }).join("")}
+      </ol>
+    </details>` : "";
+
+    return `<div class="home-vitality-card" data-vitality-state="ready">
+      ${headStrip}
+      ${metricsHtml}
+      ${periodPills}
+      ${runtimeStrip}
+      ${recentHtml}
+    </div>`;
+  }
+
+  return {renderState, renderSchedule, renderVitality, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow, humanizeSleepTitle};
 })();

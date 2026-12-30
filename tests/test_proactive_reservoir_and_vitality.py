@@ -346,6 +346,14 @@ class ReservoirAndVitalityE2ETests(ContactScheduleFixture, unittest.IsolatedAsyn
         self.assertEqual(ok_resp["data"]["schema"], PROACTIVE_VITALITY_SCHEMA)
         self.assertTrue(ok_resp["data"]["connected"])
         self.assertEqual(ok_resp["data"]["budget_reservoir"]["daily_limit"], 9)
+        data = ok_resp["data"]
+        self.assertEqual(data["window_days"] * 24, data["health_metrics"]["window_hours"])
+        self.assertEqual(len(data["period_reservoirs"]), 3)
+        for slot, window in zip(data["period_reservoirs"], data["budget_reservoir"]["windows"]):
+            self.assertEqual(slot["remaining"], window["remaining"])
+            self.assertEqual(slot["capacity"], window["effective_cap"])
+        wrong_bot = _decode(await _call(query="bot_id=unrelated-bot"))
+        self.assertEqual(wrong_bot["data"]["reason"], "target_not_found")
 
         # Uninitialized host degrades gracefully instead of raising!
         uninit_api = PageWebAPI(NS(_terminated=False, runtime=None, session=None, last_session=None, now=self.clock.now))

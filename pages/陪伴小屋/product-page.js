@@ -518,6 +518,10 @@ window.CompanionProduct = (() => {
   let growthPage = null, growthCursor = null, growthBusy = false;
   let extensionCards = [];
   let worldGlobe = null;
+  let worldGlobeTicket = 0;
+  let proactiveVitality = null;
+  let proactiveVitalityLoading = false;
+  let vitalityTicket = 0;
   const pendingGrowth = new Map();
   function readWebStorage(kind, key) {
     try {
@@ -1382,6 +1386,7 @@ window.CompanionProduct = (() => {
     const ticket=generation;
     const refreshed=await loadSummary(ticket,{force:true});
     if(!refreshed||ticket!==generation)return false;
+    void refreshProactiveVitality({quiet:false});
     changed({kind:"state-refresh"});
     return true;
   }
@@ -1483,6 +1488,7 @@ window.CompanionProduct = (() => {
       if (extensionCards.length) changed({kind:"extension-cards-refresh"});
       if (primaryWorldProvider()) void refreshWorldGlobe();
       if (summaryTask) await summaryTask;
+      if (ticket === generation) void refreshProactiveVitality({quiet:false});
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
     finally {if(ticket === generation) {loading = false; changed();}}
@@ -1509,6 +1515,7 @@ window.CompanionProduct = (() => {
     loading = false; changed();
     await loadSummary(ticket);
     if (ticket !== generation) return;
+    void refreshProactiveVitality({quiet:false});
     loading = false;
     notice = results[1].status === "fulfilled" ? "" : "角色映射已更新，能力目录暂未读到。";
     renderScope();
@@ -1573,18 +1580,65 @@ window.CompanionProduct = (() => {
   }
   async function refreshWorldGlobe({quiet = false} = {}) {
     if (!bridgeReady || !bridge) return worldGlobe;
+    const gen = generation;
+    const req = ++worldGlobeTicket;
     const roleId = selected?.role_id || role()?.role_id || "";
+    const targetId = selected?.target_id || target()?.target_id || "";
+    const botId = selected?.bot_id || target()?.bot_id || "";
     const scopeKind = target()?.scope_kind === "group" ? "group" : "private";
     const params = {scope: scopeKind};
     if (typeof roleId === "string" && roleId.trim()) params.role_id = roleId.trim().slice(0, 160);
+    if (scopeKind === "private") {
+      if (typeof targetId === "string" && targetId.trim()) params.target_id = targetId.trim().slice(0, 160);
+      if (typeof botId === "string" && botId.trim()) params.bot_id = botId.trim().slice(0, 160);
+    }
     try {
       const result = await api("GET", "page/world-globe", params);
+      if (gen !== generation || req !== worldGlobeTicket) return worldGlobe;
       worldGlobe = result && typeof result === "object" ? result : null;
     } catch (_) {
+      if (gen !== generation || req !== worldGlobeTicket) return worldGlobe;
       worldGlobe = null;
     }
     if (!quiet) changed({kind:"world-globe-refresh"});
     return worldGlobe;
+  }
+  async function refreshProactiveVitality({quiet = false, force = false} = {}) {
+    if (!bridgeReady || !bridge) return proactiveVitality;
+    if (data.state?.proactive_vitality && typeof data.state.proactive_vitality === "object" && !force) {
+      proactiveVitality = data.state.proactive_vitality;
+      if (!quiet) changed({kind:"vitality-refresh"});
+      return proactiveVitality;
+    }
+    const gen = generation;
+    const req = ++vitalityTicket;
+    const roleId = selected?.role_id || role()?.role_id || "";
+    const targetId = selected?.target_id || target()?.target_id || "";
+    const botId = selected?.bot_id || target()?.bot_id || "";
+    const scopeKind = target()?.scope_kind === "group" ? "group" : "private";
+    const params = {scope: scopeKind};
+    if (typeof roleId === "string" && roleId.trim()) params.role_id = roleId.trim().slice(0, 160);
+    if (scopeKind === "private") {
+      if (typeof targetId === "string" && targetId.trim()) params.target_id = targetId.trim().slice(0, 160);
+      if (typeof botId === "string" && botId.trim()) params.bot_id = botId.trim().slice(0, 160);
+    }
+    proactiveVitalityLoading = true;
+    if (!quiet) changed({kind:"vitality-refresh"});
+    let settled = false;
+    try {
+      const result = await api("GET", "page/proactive-vitality", params, {bypassCache: Boolean(force)});
+      if (gen !== generation || req !== vitalityTicket) return proactiveVitality;
+      proactiveVitality = result && typeof result === "object" ? result : null;
+      settled = true;
+    } catch (_) {
+      if (gen !== generation || req !== vitalityTicket) return proactiveVitality;
+      proactiveVitality = {available: false, has_samples: false};
+      settled = true;
+    } finally {
+      if (gen === generation && req === vitalityTicket) proactiveVitalityLoading = false;
+    }
+    if (settled && !quiet) changed({kind:"vitality-refresh"});
+    return proactiveVitality;
   }
   async function refreshIntegrations() {
     manifest = await api("GET", "integration/manifest", undefined, {bypassCache:true});
@@ -1609,6 +1663,10 @@ window.CompanionProduct = (() => {
     invalidateGetCache();
     const preferencesSave = persistSelection();
     data = {}; failures = {}; failureCodes = {}; growthPage = null; growthCursor = null;
+    worldGlobeTicket += 1;
+    vitalityTicket += 1;
+    proactiveVitality = null;
+    proactiveVitalityLoading = false;
     rebindWorkspaceContexts();
     summaryLoading = true;
     loading = false;
@@ -1616,6 +1674,7 @@ window.CompanionProduct = (() => {
     if (!quiet) changed();
     await Promise.all([loadSummary(ticket), preferencesSave]);
     if (ticket === generation && primaryWorldProvider()) void refreshWorldGlobe();
+    if (ticket === generation) void refreshProactiveVitality({quiet:false});
     if(ticket === generation) {if(!quiet) changed(); else renderScope();}
     return ticket === generation;
   }
@@ -1953,6 +2012,16 @@ window.CompanionProduct = (() => {
       if (schedulePlanScope === scope) schedulePlanPending = false;
       if (ticket === generation) changed({kind:"state-refresh"});
     }
+  }
+  function vitalityCard() {
+    if (typeof window.CompanionHomeSidebar?.renderVitality !== "function") return "";
+    return window.CompanionHomeSidebar.renderVitality({
+      state: data.state,
+      life: data.life,
+      vitality: proactiveVitality,
+      loading: loading || summaryLoading,
+      refreshing: proactiveVitalityLoading,
+    });
   }
   function scheduleCard() {
     const planState = schedulePlanStatus();
@@ -3105,7 +3174,7 @@ window.CompanionProduct = (() => {
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
-  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,refreshWorldGlobe,extensionCards:()=>extensionCards.map(item=>({...item})),worldProviders,primaryWorldProvider,worldGlobe:()=>worldGlobe,appendExtensionQueryParams,buildExtensionQuery,decorateExtensionRoute,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
+  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,refreshWorldGlobe,refreshProactiveVitality,extensionCards:()=>extensionCards.map(item=>({...item})),worldProviders,primaryWorldProvider,worldGlobe:()=>worldGlobe,proactiveVitality:()=>proactiveVitality,appendExtensionQueryParams,buildExtensionQuery,decorateExtensionRoute,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
@@ -3123,7 +3192,7 @@ window.CompanionProduct = (() => {
        展示多 Bot / 多角色拓扑，再用 targets 给可接收迁移的角色补上真实路由。 */
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
-    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
+    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,vitalityCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
     workspace,focusWorkspace,handoffToPersonaWorkshop,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),

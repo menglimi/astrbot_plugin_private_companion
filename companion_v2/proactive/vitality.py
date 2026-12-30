@@ -584,11 +584,12 @@ def _read_health_and_recent_events(
     at: datetime,
     timezone_name: str,
     recent_limit: int = RECENT_EVENTS_LIMIT,
+    lookback_hours: int = HEALTH_LOOKBACK_HOURS,
     origin_keys: tuple[str, ...] | None = None,
     member_contexts: tuple[Any, ...] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     zone = _safe_zoneinfo(timezone_name)
-    cutoff_24h = stamp(at - timedelta(hours=HEALTH_LOOKBACK_HOURS))
+    cutoff = stamp(at - timedelta(hours=lookback_hours))
     limit_n = max(1, int(recent_limit))
 
     reset_by_key: dict[str, str] = {}
@@ -613,13 +614,13 @@ def _read_health_and_recent_events(
     keys = tuple(sorted(reset_by_key))
 
     now_iso = stamp(at)
-    rows_24h: list[Any] = []
+    window_rows: list[Any] = []
     recent_candidates: list[Any] = []
     for okey in keys:
         reset_at = reset_by_key[okey]
-        if reset_at and reset_at >= cutoff_24h:
-            member_24h = runtime.read_all(
-                """SELECT contact_id, created_at, body, record_json
+        if reset_at and reset_at >= cutoff:
+            member_rows = runtime.read_all(
+                """SELECT contact_id, origin_key, created_at, body, record_json
                    FROM proactive_contacts
                    WHERE origin_key = ?
                      AND created_at > ?
@@ -629,22 +630,22 @@ def _read_health_and_recent_events(
                 (okey, reset_at, now_iso),
             )
         else:
-            member_24h = runtime.read_all(
-                """SELECT contact_id, created_at, body, record_json
+            member_rows = runtime.read_all(
+                """SELECT contact_id, origin_key, created_at, body, record_json
                    FROM proactive_contacts
                    WHERE origin_key = ?
                      AND created_at >= ?
                      AND created_at <= ?
                      AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
                    ORDER BY created_at DESC, contact_id DESC""",
-                (okey, cutoff_24h, now_iso),
+                (okey, cutoff, now_iso),
             )
-        rows_24h.extend(member_24h)
+        window_rows.extend(member_rows)
 
         # Per-origin_key LIMIT uses proactive_contacts_origin_recent_idx directly
         # without temp B-tree sorting across IN (...) keys.
         member_recent = runtime.read_all(
-            """SELECT contact_id, created_at, body, record_json
+            """SELECT contact_id, origin_key, created_at, body, record_json
                FROM proactive_contacts
                WHERE origin_key = ?
                  AND created_at > ?
@@ -657,7 +658,7 @@ def _read_health_and_recent_events(
 
     recent_candidates.sort(key=lambda r: (str(r["created_at"] or ""), str(r["contact_id"] or "")), reverse=True)
     recent_rows = recent_candidates[:limit_n]
-    all_cids = [r["contact_id"] for r in rows_24h] + [r["contact_id"] for r in recent_rows]
+    all_cids = [r["contact_id"] for r in window_rows] + [r["contact_id"] for r in recent_rows]
     delivery_states = _batch_delivery_states(runtime, keys, all_cids)
 
     total_attempts = 0
@@ -674,7 +675,10 @@ def _read_health_and_recent_events(
     micro_continuation_count = 0
     role_plan_count = 0
 
-    for row in rows_24h:
+    schedule_attempts = schedule_repeats = 0
+    schedule_purposes = {"morning", "meal", "goodnight", "calendar", "schedule", "routine"}
+    previous_purpose = {}
+    for row in window_rows:
         try:
             doc = json.loads(row["record_json"])
         except (TypeError, ValueError):
@@ -696,6 +700,16 @@ def _read_health_and_recent_events(
         if judge.get("decision") == "drop":
             judge_drop_count += 1
 
+        purpose = doc.get("purpose")
+        origin_key = row["origin_key"]
+        if decision == "send" and judge.get("decision") != "drop" and str(purpose) in schedule_purposes:
+            schedule_attempts += 1
+            if previous_purpose.get(origin_key) == purpose:
+                schedule_repeats += 1
+            previous_purpose[origin_key] = purpose
+        else:
+            previous_purpose.pop(origin_key, None)
+
         if decision == "send":
             sent_count += 1
             if delivery_states.get(row["contact_id"]) == "delivered":
@@ -715,7 +729,7 @@ def _read_health_and_recent_events(
                 model_skip_count += 1
 
     health_metrics = {
-        "window_hours": HEALTH_LOOKBACK_HOURS,
+        "window_hours": lookback_hours,
         "total_attempts": total_attempts,
         "sent_count": sent_count,
         "delivered_count": delivered_count,
@@ -724,6 +738,7 @@ def _read_health_and_recent_events(
         "transient_model_skip_count": transient_model_skip_count,
         "judge_drop_count": judge_drop_count,
         "send_rate": _rate(sent_count, total_attempts),
+        "schedule_anchor_repeat_rate": _rate(schedule_repeats, schedule_attempts) if schedule_attempts else None,
         "model_skip_rate": _rate(model_skip_count, total_attempts),
         "judge_drop_rate": _rate(judge_drop_count, total_attempts),
         "short_fragment_ratio": _rate(short_fragment_count, sent_count),
@@ -783,6 +798,7 @@ def build_proactive_vitality_snapshot(
     role_instruction: str = "",
     soul_card: Any = None,
     recent_limit: int = RECENT_EVENTS_LIMIT,
+    lookback_hours: int = HEALTH_LOOKBACK_HOURS,
 ) -> dict[str, Any]:
     """Assemble the complete read-only proactive vitality snapshot for one private window."""
     now_utc = normalize_utc(at, field="vitality observation time")
@@ -839,6 +855,7 @@ def build_proactive_vitality_snapshot(
         at=now_utc,
         timezone_name=tz_name,
         recent_limit=recent_limit,
+        lookback_hours=lookback_hours,
         origin_keys=scope_origin_keys,
         member_contexts=group_contexts,
     )
