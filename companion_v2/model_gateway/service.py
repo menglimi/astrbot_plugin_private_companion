@@ -98,6 +98,32 @@ ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
 TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
 BACKGROUND_FALLBACK_MIN_SECONDS = 5
 BACKGROUND_FALLBACK_RESERVE_SECONDS = 30
+BACKGROUND_PRIMARY_FLOOR_SECONDS = 35
+BACKGROUND_PRIMARY_SHARE = 0.6
+
+
+def _background_attempt_timeout(
+    configured_timeout: float,
+    remaining: float,
+    *,
+    reserve_for_fallback: bool,
+) -> float:
+    """Compute per-attempt timeout for background calls without starving primary under tight deadlines.
+
+    With comfortable remaining budget (``>= 75s``), preserves the full
+    ``BACKGROUND_FALLBACK_RESERVE_SECONDS`` (30s) for fallback attempts. Under tighter
+    windows, allocates at least ``min(configured_timeout, remaining, max(35s, remaining * 0.6))``
+    to the primary attempt so large-context reasoning models are never truncated to ~15s.
+    """
+    capped = min(float(configured_timeout), float(remaining))
+    if not reserve_for_fallback:
+        return capped
+    primary_floor = min(
+        capped,
+        max(float(BACKGROUND_PRIMARY_FLOOR_SECONDS), float(remaining) * BACKGROUND_PRIMARY_SHARE),
+    )
+    reserve_split = float(remaining) - float(BACKGROUND_FALLBACK_RESERVE_SECONDS)
+    return min(capped, max(reserve_split, primary_floor))
 BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "ReadTimeout", "WriteTimeout", "APITimeoutError",
     "APIConnectionError", "RemoteProtocolError",
@@ -900,12 +926,11 @@ class LocalModelGateway:
                     remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
                     if remaining <= 0 or (attempt_idx > 0 and remaining < BACKGROUND_FALLBACK_MIN_SECONDS):
                         raise TaskError("model_timeout", "the task has no time remaining for another provider attempt")
-                    provider_timeout = min(configured_timeout, remaining)
-                    if background_timeout_fallback and has_next_fallback:
-                        if remaining > BACKGROUND_FALLBACK_RESERVE_SECONDS + BACKGROUND_FALLBACK_MIN_SECONDS:
-                            provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_RESERVE_SECONDS)
-                        elif remaining > 2 * BACKGROUND_FALLBACK_MIN_SECONDS:
-                            provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_MIN_SECONDS - 1)
+                    provider_timeout = _background_attempt_timeout(
+                        configured_timeout,
+                        remaining,
+                        reserve_for_fallback=(background_timeout_fallback and has_next_fallback),
+                    )
                 if is_background and effective_streaming_policy == "off":
                     resolved_keepalive = False
                 elif is_background and effective_streaming_policy == "on":
