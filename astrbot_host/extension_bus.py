@@ -953,7 +953,7 @@ class ContextProviderRegistry:
         self._cache: dict[tuple, tuple[float, str]] = {}
         self._contract_warn_interval = max(0.0, float(contract_warn_interval_seconds))
         self._clock = monotonic_clock
-        self._contract_warns: dict[tuple[str, str], tuple[float, int]] = {}
+        self._contract_warns: dict[tuple[str, str, str], tuple[float, int]] = {}
         self._closed = False
 
     def register(
@@ -1021,7 +1021,7 @@ class ContextProviderRegistry:
         exc_type = type(exc).__name__
         if isinstance(exc, _CONTRACT_EXCEPTION_TYPES):
             detail = _clean_text(str(exc), _CONTRACT_WARN_DETAIL_LIMIT)
-            key = (provider_id, exc_type)
+            key = (provider_id, hook, exc_type)
             now = self._clock()
             emit_warn = False
             suppressed = 0

@@ -378,6 +378,7 @@ class BackgroundTimeoutFailoverAndCircuitTests(ModelFixture, unittest.IsolatedAs
 
         async def slow_primary(envelope):
             observed.append(("primary", envelope.provider_timeout_seconds))
+            self.clock.advance(timedelta(seconds=envelope.provider_timeout_seconds))
             raise TimeoutError("simulated primary timeout")
 
         async def ok_fallback(envelope):
@@ -399,6 +400,9 @@ class BackgroundTimeoutFailoverAndCircuitTests(ModelFixture, unittest.IsolatedAs
             max(float(BACKGROUND_PRIMARY_FLOOR_SECONDS), 45.0 * BACKGROUND_PRIMARY_SHARE),
             places=2,
         )
+        # After primary consumes its 35s window, fallback receives the remaining ~10s budget.
+        self.assertAlmostEqual(observed[1][1], 45.0 - observed[0][1], places=2)
+        self.assertGreaterEqual(observed[1][1], 9.0)
 
     async def test_background_transport_timeout_and_socket_drop_failover_releases_hold(self):
         self._setup_named_background_tasks(budget_tokens=50)

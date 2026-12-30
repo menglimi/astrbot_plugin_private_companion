@@ -2782,8 +2782,7 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
             clock[0] += 10.0
             await registry.collect_context({"role_id": "r1"}, scope="group")
 
-        # 3) Different contract exc_type (AttributeError on visual_brief, NameError on poll_proactive)
-        #    has its own (provider_id, exc_type) bucket and warns immediately.
+        # 3) Different hook or exc_type has its own (provider_id, hook, exc_type) bucket and warns immediately.
         with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as hook_logs:
             vis = await registry.collect_visual_brief({"role_id": "r1"}, scope="group")
             polled = await registry.poll_proactive({"role_id": "r1"}, scope="group")
@@ -2793,12 +2792,32 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("AttributeError" in line and "get_visual_brief" in line for line in hook_logs.output))
         self.assertTrue(any("NameError" in line and "poll_proactive" in line for line in hook_logs.output))
 
-        # 4) Once cooldown elapses, next TypeError emits WARNING carrying suppressed=2 summary.
+        # 3b) Same provider raising the same exc_type across distinct hooks warns independently per hook.
+        def _bad_proactive_type(_req):
+            raise TypeError("poll_proactive missing scope kwarg")
+
+        registry.register(
+            "demo_ext_multi_hook",
+            get_context=_bad_signature,
+            poll_proactive=_bad_proactive_type,
+        )
+        with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as same_exc_hooks:
+            await registry.collect_context({"role_id": "r1"}, scope="group")
+            await registry.poll_proactive({"role_id": "r1"}, scope="group")
+        self.assertEqual(
+            len([line for line in same_exc_hooks.output if "demo_ext_multi_hook" in line]),
+            2,
+        )
+        self.assertTrue(any("demo_ext_multi_hook" in line and "get_context" in line for line in same_exc_hooks.output))
+        self.assertTrue(any("demo_ext_multi_hook" in line and "poll_proactive" in line for line in same_exc_hooks.output))
+        self.assertTrue(registry.unregister("demo_ext_multi_hook"))
+
+        # 4) Once cooldown elapses, next TypeError emits WARNING carrying suppressed=3 summary.
         clock[0] += 50.0
         with self.assertLogs("astrbot_host.extension_bus", level="WARNING") as after_cd_logs:
             await registry.collect_context({"role_id": "r1"}, scope="group")
         self.assertEqual(len(after_cd_logs.output), 1)
-        self.assertIn("suppressed=2", after_cd_logs.output[0])
+        self.assertIn("suppressed=3", after_cd_logs.output[0])
 
         # 5) Unregistering clears cached rate-limit state cleanly.
         self.assertTrue(registry.unregister("demo_ext"))

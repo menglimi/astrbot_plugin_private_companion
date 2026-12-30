@@ -1977,7 +1977,6 @@ class AstrBotTextProvider:
         try:
             reasoning_downgraded = False
             format_downgraded_retry = False
-            prompt_cache_key_downgraded = False
             prefix_tools_downgraded = False
             empty_stream_nonstream_retried = False
             while True:
