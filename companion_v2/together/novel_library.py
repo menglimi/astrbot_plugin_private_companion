@@ -457,9 +457,11 @@ class NovelLibrary:
                     spine.append(element.attrib["idref"])
             base = Path(rootfile).parent
             chapters: list[tuple[str, str]] = []
+            chapter_failures: list[str] = []
             for identifier in spine:
                 href = manifest.get(identifier)
                 if not href:
+                    chapter_failures.append(f"{identifier}（书籍清单中缺少对应章节）")
                     continue
                 raw_href = href.split("#", 1)[0]
                 decoded_href = unquote(raw_href)
@@ -471,6 +473,9 @@ class NovelLibrary:
                     member = (base / candidate_path).as_posix()
                     if member not in candidates:
                         candidates.append(member)
+                if not candidates:
+                    chapter_failures.append(f"{href}（章节路径无效）")
+                    continue
                 raw_chapter = None
                 for member in candidates:
                     try:
@@ -479,10 +484,12 @@ class NovelLibrary:
                     except KeyError:
                         continue
                 if raw_chapter is None:
+                    chapter_failures.append(f"{candidates[-1]}（章节文件缺失）")
                     continue
                 try:
                     document = _decode_text(raw_chapter)
-                except ValueError:
+                except ValueError as exc:
+                    chapter_failures.append(f"{member}（{exc}）")
                     continue
                 chapter_text = _html_to_text(document)
                 if not chapter_text:
@@ -498,6 +505,11 @@ class NovelLibrary:
                 except ElementTree.ParseError:
                     pass
                 chapters.append((heading[:160] or f"第 {len(chapters) + 1} 章", chapter_text))
+            if chapter_failures:
+                listed = "；".join(chapter_failures[:5])
+                if len(chapter_failures) > 5:
+                    listed += f"；另有 {len(chapter_failures) - 5} 个章节"
+                raise ValueError(f"EPUB 中有章节无法读取，已停止导入：{listed}")
             if not chapters:
                 raise ValueError("EPUB 中没有识别到可阅读的章节")
             return title[:160] or fallback_title, author[:120], chapters
