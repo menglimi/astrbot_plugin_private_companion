@@ -135,16 +135,12 @@ def event_identity(event: object) -> dict[str, str] | None:
         if not supported_platform_name(raw_platform_name):
             return None
     platform_name = str(raw_platform_name or "").strip().casefold()
-    if platform_name == "discord":
-        from companion_v2.adapters.astrbot.discord_private import event_session
-        try:
-            event_session(event)
-        except (AttributeError, TypeError, ValueError):
+    if platform_name in {"discord", "webchat", "vocechat"}:
+        from companion_v2.adapters.astrbot.native import event_session_id
+        if platform_name == "vocechat" and getattr(message, "group_id", None):
             return None
-    if platform_name == "webchat":
-        from companion_v2.adapters.astrbot.webchat import event_session
         try:
-            event_session(event)
+            event_session_id(event)
         except (AttributeError, TypeError, ValueError):
             return None
     account_id = _native_id(getattr(message, "self_id", None))
@@ -163,7 +159,8 @@ def event_identity(event: object) -> dict[str, str] | None:
     participant_id = _native_id(getattr(sender, "user_id", None))
     if not platform_id or not account_id or not participant_id:
         return None
-    if account_id == participant_id:
+    # VoceChat instance IDs can be numeric. Its webhook already checks the bot UID.
+    if account_id == participant_id and platform_name != "vocechat":
         return None  # The bot talking to itself is never a binding.
     return {"platform_id": str(platform_id), "account_id": account_id,
             "participant_id": participant_id}

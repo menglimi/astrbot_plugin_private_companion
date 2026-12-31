@@ -39,7 +39,7 @@ VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29", "4.30"))
 # configured platform instance ID as the stable account key.
 SUPPORTED_PLATFORM_NAMES = frozenset((
     "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc",
-    "wechat_native", "webridge", "telegram", "douyin", "discord", "webchat",
+    "wechat_native", "webridge", "telegram", "douyin", "discord", "vocechat", "webchat",
 ))
 # Dedicated platforms that strictly validate their native client/transport
 # handles (returning None from get_client() means the adapter is offline).
@@ -337,6 +337,9 @@ def event_session_id(event):
     if name == "discord":
         from .discord_private import event_session
         return event_session(event)
+    if name == "vocechat":
+        from .vocechat import event_session
+        return event_session(event)
     if name == "webchat":
         from .webchat import event_session
         return event_session(event)
@@ -350,6 +353,8 @@ def event_native_client(platform, event):
     name = _normalize_platform_name(raw_name)
     if raw_name in {"telegram", "discord"}:
         return getattr(event, "client", None)
+    if raw_name == "vocechat":
+        return platform if getattr(event, "adapter", None) is platform else None
     if raw_name == "webchat":
         if platform is None:
             return None
@@ -470,7 +475,7 @@ def safe_platform_client(platform):
         meta_name = _normalize_platform_name(raw_meta_name)
         if raw_meta_name == "discord":
             return getattr(platform, "client", None), True
-        if raw_meta_name == "webchat":
+        if raw_meta_name in {"webchat", "vocechat"}:
             return platform, True
     except (AttributeError, NotImplementedError, TypeError, ValueError, RuntimeError):
         # Other adapters can expose a working getter before metadata is ready.
@@ -536,6 +541,9 @@ def native_client_connected(platform, account_id, client=None):
     if meta_name == "webchat":
         from .webchat import webchat_adapter_alive
         return meta.id == account_id and client is platform and webchat_adapter_alive(platform)
+    if meta_name == "vocechat":
+        from .vocechat import adapter_ready
+        return meta.id == account_id and client is platform and adapter_ready(platform)
     if client is platform and meta_name not in _STRICT_CLIENT_PLATFORMS:
         return getattr(meta, "id", None) == account_id and _platform_alive_without_client(platform)
     if meta_name == "discord":
@@ -853,6 +861,12 @@ class NativePrivateBridge:
         account = self.account(scope)
         platform = self.connections.acquire(account, connected=False).platform
         meta = platform.meta()
+        if meta.name == "vocechat":
+            try:
+                if account_number(scope.native_scope_id) != scope.session_id:
+                    raise ValueError("scope differs from session")
+            except ValueError as error:
+                raise TaskError("host_route_mismatch", "invalid VoceChat user or channel") from error
         if meta.name == "telegram":
             if scope.kind is not ScopeKind.PRIVATE:
                 raise TaskError("host_route_mismatch", "the native group platform is unsupported")
