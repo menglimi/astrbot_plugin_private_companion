@@ -1732,6 +1732,7 @@ window.CompanionProduct = (() => {
     telegram: "Telegram",
     douyin: "抖音",
     discord: "Discord",
+    vocechat: "VoceChat",
     slack: "Slack",
     kook: "KOOK",
     dingtalk: "钉钉",

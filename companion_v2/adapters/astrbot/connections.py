@@ -43,6 +43,9 @@ def _identity(platform, account, name, client):
         return norm_name, account.self_id
     if norm_name == "webchat":
         return norm_name, account.self_id
+    if norm_name == "vocechat":
+        from .vocechat import account_identity
+        return account_identity(platform)
     if norm_name == "wechat_native":
         value = getattr(getattr(platform, "native_config", None), "account_id", None)
     elif norm_name == "discord":

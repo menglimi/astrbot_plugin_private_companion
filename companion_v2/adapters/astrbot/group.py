@@ -274,7 +274,7 @@ def group_event_route(event):
                 or sender == login):
             raise TaskError("host_group_identity_mismatch", "group sender and route must match the original OneBot message")
         valid_sessions = (group, sender + "_" + group)
-    elif meta_name == "wechat_native":
+    elif meta_name in {"wechat_native", "vocechat"}:
         valid_sessions = (event_session_id(event),)
     else:
         # QQ Official group openids are not OneBot envelopes.  AstrBot's

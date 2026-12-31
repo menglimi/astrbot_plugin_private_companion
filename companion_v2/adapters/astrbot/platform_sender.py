@@ -288,6 +288,11 @@ class AstrBotPlatformSender:
             except Exception as error:
                 if discord and not dispatched:
                     return not_sent(error.code if isinstance(error, TaskError) else "discord_preparation_failed")
+                if norm_platform_name == "vocechat" and len(chain.chain) == 1:
+                    from aiohttp import ClientResponseError
+                    # A previous component may already have been delivered in a longer chain.
+                    if isinstance(error, ClientResponseError) and error.status in (400, 401, 403, 404, 413, 429):
+                        return not_sent("vocechat_rejected")
                 try:
                     reason = _telegram_refusal(error, chain) if norm_platform_name == "telegram" else None
                 except Exception:  # noqa: BLE001 - dispatch already started
