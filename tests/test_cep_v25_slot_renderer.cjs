@@ -2209,12 +2209,14 @@ test("Real Chromium Playwright: installed=false 零幽灵控件、installed=true
     const deferConnected = focusedInput.isConnected === true;
     const deferSiblingUntouched = siblingDialogWrap.querySelector('[data-cep-input="draft_note"]') === siblingDialogInput;
 
-    // Blur focused input -> deferred host MUST cleanly resume and replace host (not stuck in deferredHosts!)
+    // Blur focused input -> deferred host MUST cleanly resume (in-place hero patch or replacement, never stuck in deferredHosts!)
     // Also sibling dialog slot outside syncWrap must STILL not be remounted!
+    const syncSeqBeforeBlur = Number(heroHostBefore?.dataset?.expSyncSeq || 0);
     focusedInput.blur();
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 60))));
     const heroHostAfterBlur = syncWrap.querySelector("[data-experience-presets-host]");
-    const deferResumedAndReplaced = heroHostAfterBlur !== null && heroHostAfterBlur !== heroHostBefore;
+    const deferResumedAndReplaced = heroHostAfterBlur !== null
+      && (heroHostAfterBlur !== heroHostBefore || Number(heroHostAfterBlur.dataset?.expSyncSeq || 0) > syncSeqBeforeBlur);
     const deferRehydratedInput = Boolean(syncWrap.querySelector('[data-cep-input="draft_note"]'));
     const deferSiblingStillUntouched = siblingDialogWrap.querySelector('[data-cep-input="draft_note"]') === siblingDialogInput;
 
@@ -2376,9 +2378,11 @@ test("Real Chromium Playwright: installed=false 零幽灵控件、installed=true
       const busyMidPatch = window.CompanionCepSlotRenderer.isSlotBusy(wrap);
 
       // Wait for 80ms PATCH to finish + rAF resume
+      const syncSeqBeforeSettle = Number(hostBefore?.dataset?.expSyncSeq || 0);
       await new Promise(r => setTimeout(r, 120));
       const hostAfterSettle = wrap.querySelector("[data-experience-presets-host]");
-      const replacedAfterSettle = hostAfterSettle !== null && hostAfterSettle !== hostBefore;
+      const replacedAfterSettle = hostAfterSettle !== null
+        && (hostAfterSettle !== hostBefore || Number(hostAfterSettle.dataset?.expSyncSeq || 0) > syncSeqBeforeSettle);
       const inputBAfterSettle = wrap.querySelector('[data-cep-input="draft_b"]')?.value || "";
 
       // 2. Maintenance slot busy guard + whenSlotIdle
@@ -2566,9 +2570,11 @@ test("Real Chromium Playwright: installed=false 零幽灵控件、installed=true
       const numDeferredReturn = window.CompanionExperiencePresets.syncHost(numDeadlockWrap);
       numInput.blur();
       // Wait past 360ms debounce + rAF resume
+      const numSyncSeqBefore = Number(numHostBefore?.dataset?.expSyncSeq || 0);
       await new Promise(r => setTimeout(r, 460));
       const numHostAfter = numDeadlockWrap.querySelector("[data-experience-presets-host]");
-      const numDeadlockResolved = numHostAfter !== null && numHostAfter !== numHostBefore;
+      const numDeadlockResolved = numHostAfter !== null
+        && (numHostAfter !== numHostBefore || Number(numHostAfter.dataset?.expSyncSeq || 0) > numSyncSeqBefore);
       const numSubsequentSyncReturned = window.CompanionExperiencePresets.syncHost(numDeadlockWrap);
       for (const h of numDeadlockWrap.querySelectorAll("[data-cep-contrib-slot]")) {
         window.CompanionCepSlotRenderer.unmountSlot(h);

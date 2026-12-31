@@ -304,7 +304,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-dirty-actions{display:flex;align-items:center;gap:var(--sp-2)}
 
 /* 轻量预设确认弹窗 */
-.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);animation:laya-fade-in var(--dur-fast) ease both}
+.laya-hub-modal-backdrop{position:fixed;inset:0;z-index:var(--z-modal,50);display:grid;place-items:center;padding:var(--sp-4);background:var(--scrim);touch-action:none;overscroll-behavior:none;animation:laya-fade-in var(--dur-fast) ease both}
 .laya-hub-modal-card{display:flex;flex-direction:column;gap:var(--sp-3);width:min(540px,100%);max-height:min(84dvh,640px);overflow:hidden;padding:var(--sp-4) var(--sp-5);border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
 .laya-hub-modal-head,.laya-hub-modal-summary,.laya-hub-modal-card>.laya-hub-shadow-banner,.laya-hub-modal-actions{flex:0 0 auto}
 .laya-hub-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-3)}
@@ -323,7 +323,7 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
 .laya-hub-icon-close svg{width:15px;height:15px}
 
 /* 试测一句话侧滑沙盒抽屉 */
-.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim)}
+.laya-hub-drawer-backdrop{position:fixed;inset:0;z-index:var(--z-drawer,40);display:flex;justify-content:flex-end;background:var(--scrim);touch-action:none;overscroll-behavior:none}
 .laya-hub-drawer-backdrop.is-entering{animation:laya-fade-in var(--dur-fast) ease both}
 .laya-hub-drawer{display:flex;flex-direction:column;width:min(520px,100%);height:100%;max-height:100dvh;border-left:1px solid var(--t-line-firm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift)}
 .laya-hub-drawer.is-entering{animation:laya-slide-in var(--dur) cubic-bezier(.22,1,.36,1) both}
@@ -419,13 +419,14 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-hub-presets{grid-template-columns:minmax(0,1fr)}
   .laya-hub-auto-grid,.laya-hub-bundle-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
-@media (max-width:760px){
+@media (max-width:768px){
   .laya-hub-hero-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;align-items:stretch}
   .laya-hub-hero-actions .button{min-height:44px;justify-content:center;text-align:center}
   .laya-hub-hero-actions .laya-hub-master{justify-content:space-between}
   .laya-hub-master,.laya-hub-adv-switch,.laya-sandbox-compare-check{min-height:44px}
-  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:var(--sp-1) var(--sp-3)}
-  .laya-hub-adv-num,.laya-hub-talk-num{min-height:40px}
+  .laya-hub-adv-num-box,.laya-hub-talk-num-box{min-height:44px;padding:0 var(--sp-3)}
+  .laya-hub-adv-num,.laya-hub-talk-num{min-height:44px;height:44px}
+  .laya-hub-adv-range{min-height:44px;height:44px}
   .laya-hub-adv-text{min-height:44px}
   .laya-hub-seg-btn{min-height:44px}
   .laya-hub-origin-link{min-height:44px;padding:var(--sp-1) var(--sp-2)}
@@ -446,6 +447,10 @@ details[open]>.laya-hub-advanced-summary .laya-hub-chevron{transform:rotate(180d
   .laya-sandbox-chip{min-height:44px}
   .laya-hub-icon-close{width:44px;height:44px}
   #homeShell[data-away="true"] .laya-hub-dirty-bar{bottom:calc(var(--shell-pip-avoid-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--sp-2))}
+}
+@media (max-width:860px),(pointer:coarse){
+  .laya-hub-modal-card{max-height:calc(92dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .laya-hub-icon-close{width:44px;height:44px;min-width:44px;min-height:44px}
 }
 @media (pointer:coarse){
   .laya-hub-breaker-reset-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}

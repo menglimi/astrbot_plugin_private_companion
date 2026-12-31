@@ -1397,7 +1397,8 @@ window.CompanionExperiencePresets = (() => {
   const UNDO_STORAGE_PREFIX = `companion.experience.undo.v${EXPERIENCE_VERSION}:`;
   const UNDO_TTL_MS = 24 * 60 * 60 * 1000;
   const undoByScope = new Map();
-  let cachedLive = { scopeKey: "", status: null, updatedAt: 0, promise: null };
+  let cachedLive = { scopeKey: "", status: null, updatedAt: 0, promise: null, consecutiveUncertain: 0 };
+  let lastBroadcastSig = "";
   const listeners = new Set();
 
   function undoStorageKey(scopeKey) {
@@ -1448,10 +1449,32 @@ window.CompanionExperiencePresets = (() => {
     undoByScope.set(scopeKey, record);
     return record;
   }
-  function notifyListeners() {
-    for (const listener of listeners) {
-      try { listener({ status: cachedLive.status, undo: getLastExperienceUndo() }); } catch (_) {}
+  function liveStatusSignature(scopeKey, status, undo) {
+    const s = status || {};
+    return JSON.stringify([
+      scopeKey || "",
+      s.id || "",
+      s.label || "",
+      s.detail || "",
+      Boolean(s.uncertain),
+      Number(s.observed || 0),
+      Number(s.matchedNatural || 0),
+      Number(s.matchedClassic || 0),
+      Number(s.higherCount || 0),
+      undo?.batchId || "",
+      Array.isArray(undo?.entries) ? undo.entries.length : 0,
+    ]);
+  }
+
+  function notifyListeners({ force = false } = {}) {
+    const undo = getLastExperienceUndo();
+    const sig = liveStatusSignature(activeScope(), cachedLive.status, undo);
+    if (!force && sig === lastBroadcastSig) return false;
+    lastBroadcastSig = sig;
+    for (const listener of Array.from(listeners)) {
+      try { listener({ status: cachedLive.status, undo }); } catch (_) {}
     }
+    return true;
   }
 
   function subscribe(listener) {
@@ -1891,20 +1914,64 @@ window.CompanionExperiencePresets = (() => {
 
   async function refreshLiveStatus({ force = false } = {}) {
     const scopeKey = activeScope();
+    const routes = roleRoutesForExperience();
+    // Deterministic local short-circuit when no concrete chat window is selected:
+    // never issue futile host-options / proactive.contact HTTP GETs for an unknown state.
+    if (!routes.concreteWindow) {
+      const localStatus = {
+        id: "unknown",
+        label: "等待选择会话",
+        detail: "先在顶部选择一个具体私聊或群聊，再检测和切换当前体验模式",
+        observed: 0,
+      };
+      cachedLive = { scopeKey, status: localStatus, updatedAt: Date.now(), promise: null, consecutiveUncertain: 0 };
+      notifyListeners();
+      return localStatus;
+    }
+    const now = Date.now();
     const cacheable = cachedLive.status && !cachedLive.status.uncertain && cachedLive.status.id !== "unknown";
-    const fresh = cacheable && cachedLive.scopeKey === scopeKey && (Date.now() - cachedLive.updatedAt) < 15000;
+    const fresh = cacheable && cachedLive.scopeKey === scopeKey && (now - cachedLive.updatedAt) < 15000;
     if (!force && fresh) return cachedLive.status;
+    // Allow one immediate recovery retry after a single transient uncertain read,
+    // then enforce a 10s cooldown TTL on repeated consecutive uncertain/error results.
+    const uncertainCooling = Boolean(
+      !force
+      && cachedLive.scopeKey === scopeKey
+      && cachedLive.status?.uncertain
+      && (cachedLive.consecutiveUncertain || 0) >= 2
+      && (now - cachedLive.updatedAt) < 10000,
+    );
+    if (uncertainCooling) return cachedLive.status;
     if (!force && cachedLive.promise && cachedLive.scopeKey === scopeKey) return cachedLive.promise;
+    const prevConsecutive = cachedLive.scopeKey === scopeKey ? (cachedLive.consecutiveUncertain || 0) : 0;
     const pending = readExperienceLiveState({ preview: false }).then(snapshot => {
       if (!sameScope(snapshot) || cachedLive.promise !== pending) return null;
-      cachedLive = { scopeKey, status: detectActiveExperiencePreset(snapshot), updatedAt: Date.now(), promise: null };
+      const nextStatus = detectActiveExperiencePreset(snapshot);
+      const nextConsecutive = nextStatus?.uncertain ? prevConsecutive + 1 : 0;
+      cachedLive = {
+        scopeKey,
+        status: nextStatus,
+        updatedAt: Date.now(),
+        promise: null,
+        consecutiveUncertain: nextConsecutive,
+      };
       notifyListeners();
       return cachedLive.status;
     }, () => {
-      if (cachedLive.promise === pending) cachedLive.promise = null;
+      if (cachedLive.promise === pending) {
+        cachedLive.promise = null;
+        cachedLive.updatedAt = Date.now();
+        cachedLive.consecutiveUncertain = prevConsecutive + 1;
+      }
       return null;
     });
-    cachedLive = { scopeKey, status: getCachedStatus(), updatedAt: cachedLive.updatedAt, promise: pending };
+    cachedLive = {
+      scopeKey,
+      status: getCachedStatus(),
+      updatedAt: cachedLive.updatedAt,
+      promise: pending,
+      consecutiveUncertain: prevConsecutive,
+    };
     return pending;
   }
 
@@ -2332,8 +2399,8 @@ window.CompanionExperiencePresets = (() => {
       } finally {
         if (sameScope(snapshot)) {
           cachedLive.updatedAt = 0;
+          cachedLive.consecutiveUncertain = 0;
           void refreshLiveStatus({ force: true });
-          notifyListeners();
         }
       }
       return { ok: true, presetId, appliedCount, clearedWindowCount, savedGroups, message: summary() };
@@ -2382,7 +2449,7 @@ window.CompanionExperiencePresets = (() => {
       };
       if (sameScope(identity)) {
         cachedLive.updatedAt = 0;
-        notifyListeners();
+        cachedLive.consecutiveUncertain = 0;
         void refreshLiveStatus({ force: true });
         if (result.ok) refreshSurfacesAfterMutation({ action: "undo", ...result });
       }
@@ -2618,7 +2685,7 @@ window.CompanionExperiencePresets = (() => {
         ${ecosystem}
         ${diff.includesTrueSleep ? `<div class="qs-exp-sleep-note" data-exp-sleep>${ICON_MOON}<span>选择「真睡到醒再补看」后，角色会在醒来时再处理睡眠期间的私聊。</span></div>` : ""}
         ${diff.hints.length ? `<details class="qs-exp-fold" data-exp-fold="hints"><summary>生效条件<span>${diff.hints.length} 条</span></summary>
-          ${diff.hints.map(hint => `<p class="exp-dialog-hint">${esc(hint)}</p>`).join("")}</details>` : ""}
+          <div class="exp-dialog-hints">${diff.hints.map(hint => `<p class="exp-dialog-hint">${esc(hint)}</p>`).join("")}</div></details>` : ""}
       </div>
       <footer class="qs-exp-dialog-actions">
         <div class="qs-exp-feedback">
@@ -3258,7 +3325,7 @@ window.CompanionExperiencePresets = (() => {
         </button>`;
       }).join("");
       const undoBar = undoSnap
-        ? `<div class="exp-undo-bar" role="status" data-exp-undo-bar>
+        ? `<div class="exp-undo-bar" role="status" data-exp-undo-bar data-exp-undo-batch="${esc(undoSnap.batchId || "")}">
             <span>已应用「<strong>${esc(undoSnap.presetLabel)}</strong>」中选定的设置。24 小时内可撤销，之后改过的设置会保留。</span>
             <button type="button" class="button small" data-experience-undo ${busy ? "disabled" : ""}>一键撤销还原</button>
           </div>`
@@ -3390,6 +3457,67 @@ window.CompanionExperiencePresets = (() => {
         requestAnimationFrame(resume);
       }
       return false;
+    }
+    // Patch hero hosts in-place so the nested [data-cep-contrib-slot="smart_upgrade"]
+    // extension card DOM is NEVER unmounted, torn down, or re-animated on status updates.
+    if (variant === "hero" && typeof host.querySelector === "function") {
+      const badgeEl = host.querySelector("[data-exp-live-badge]");
+      const gridEl = host.querySelector(".exp-hero-grid");
+      if (badgeEl && gridEl) {
+        const activeStatus = getCachedStatus() || { id: "unknown", label: "点选预览纯中文差异" };
+        const undoSnap = getLastExperienceUndo();
+        const activeId = activeStatus.id || "unknown";
+        const nextBadgeClass = `exp-live-badge${statusToneClass(activeId)}`;
+        const nextBadgeText = activeStatus.label || "点击预览差异";
+        if (badgeEl.className !== nextBadgeClass) badgeEl.className = nextBadgeClass;
+        if (badgeEl.textContent !== nextBadgeText) badgeEl.textContent = nextBadgeText;
+        if (activeStatus.detail) {
+          if (badgeEl.getAttribute?.("title") !== activeStatus.detail) badgeEl.setAttribute?.("title", activeStatus.detail);
+        } else {
+          badgeEl.removeAttribute?.("title");
+        }
+        for (const exp of EXPERIENCE_PRESETS) {
+          const cardEl = host.querySelector(`[data-exp-preset-card="${exp.id}"]`);
+          if (!cardEl) continue;
+          const isCurrent = activeId === exp.id;
+          const isFeatured = exp.id === "natural_upgraded";
+          cardEl.classList?.toggle?.("is-active", isCurrent);
+          const cardBadge = cardEl.querySelector?.(".exp-hero-badge");
+          if (cardBadge) {
+            const nextCardBadgeClass = `exp-hero-badge${isCurrent ? " is-current" : (isFeatured ? " is-recommended" : "")}`;
+            const nextCardBadgeText = isCurrent ? "当前生效" : exp.badge;
+            if (cardBadge.className !== nextCardBadgeClass) cardBadge.className = nextCardBadgeClass;
+            if (cardBadge.textContent !== nextCardBadgeText) cardBadge.textContent = nextCardBadgeText;
+          }
+          const ctaEl = cardEl.querySelector?.(".exp-hero-cta");
+          if (ctaEl) {
+            const nextCta = isCurrent ? "已是当前模式 · 查看明细" : (isFeatured ? "预览升级差异 →" : "对比并切回经典 →");
+            if (ctaEl.textContent !== nextCta) ctaEl.textContent = nextCta;
+          }
+        }
+        const existingUndo = host.querySelector("[data-exp-undo-bar]");
+        if (undoSnap) {
+          const undoHtml = `<div class="exp-undo-bar" role="status" data-exp-undo-bar><span>已应用「<strong>${esc(undoSnap.presetLabel)}</strong>」中选定的设置。24 小时内可撤销，之后改过的设置会保留。</span><button type="button" class="button small" data-experience-undo>一键撤销还原</button></div>`;
+          if (!existingUndo || existingUndo.dataset?.expUndoBatch !== String(undoSnap.batchId || "")) {
+            if (existingUndo) existingUndo.remove?.();
+            if (typeof document !== "undefined" && typeof document.createElement === "function") {
+              const tpl = document.createElement("template");
+              tpl.innerHTML = undoHtml;
+              const node = tpl.content?.firstElementChild;
+              if (node) {
+                node.dataset.expUndoBatch = String(undoSnap.batchId || "");
+                const cepSlot = host.querySelector('[data-cep-contrib-slot="smart_upgrade"]');
+                if (cepSlot && typeof host.insertBefore === "function") host.insertBefore(node, cepSlot);
+                else if (typeof host.appendChild === "function") host.appendChild(node);
+              }
+            }
+          }
+        } else if (existingUndo) {
+          existingUndo.remove?.();
+        }
+        if (host.dataset) host.dataset.expSyncSeq = String((Number(host.dataset.expSyncSeq || 0)) + 1);
+        return true;
+      }
     }
     if (typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.unmountSlot === "function") {
       for (const oldSlot of host.querySelectorAll?.('[data-cep-contrib-slot="smart_upgrade"]') || []) {

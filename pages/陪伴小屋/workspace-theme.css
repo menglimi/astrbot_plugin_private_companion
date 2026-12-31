@@ -78,8 +78,11 @@ dialog[open]::backdrop{animation:none;opacity:1;transition:opacity var(--motion-
 :root.is-theme-switching *,:root.is-theme-switching *::before,:root.is-theme-switching *::after{transition:none!important}
 :root[data-theme],:root[data-theme] body{overflow-x:clip}
 :root[data-theme]:has(dialog[open]){overflow:hidden;overscroll-behavior:none}
-@media (max-width:760px){
-  :root[data-theme] dialog{max-height:min(90dvh,calc(var(--host-vh, 100dvh) - var(--sp-4) * 2));padding-bottom:calc(var(--sp-4) + env(safe-area-inset-bottom, 0px))}
+:root[data-theme]:has(dialog[open]) body{overscroll-behavior:none;touch-action:none}
+:root[data-theme] dialog[open]{overscroll-behavior:contain;touch-action:auto}
+:root[data-theme] dialog::backdrop{touch-action:none;overscroll-behavior:none}
+@media (max-width:860px),(pointer:coarse){
+  :root[data-theme] dialog{max-height:min(92dvh,calc(var(--host-vh, 100dvh) - var(--sp-4) * 2));padding-bottom:calc(var(--sp-4) + env(safe-area-inset-bottom, 0px))}
 }
 @media (hover:none) and (pointer:coarse),(max-width:650px){
   :root[data-theme] :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),select,textarea){font-size:max(16px,var(--fs-body))}

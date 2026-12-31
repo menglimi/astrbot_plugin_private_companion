@@ -96,9 +96,13 @@ window.CompanionNativeExtensionManagement = (() => {
         const heading = "连接与设备管理";
         this.root.innerHTML = `<section class="native-management"><h4>${heading}</h4><p>管理状态尚未读取。</p><button class="button small" type="button" data-native-management-refresh>重新读取管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></section>`;
       } else this.root.innerHTML = this.name === "reality" ? this.reality() : this.live();
-      const icons = this.root.querySelectorAll?.("[data-lucide]");
-      if (icons?.length && window.lucide?.createIcons) {
-        window.lucide.createIcons({ nodes: [...icons], attrs: { "aria-hidden": "true" } });
+      const icons = [...(this.root.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+      if (icons.length && window.lucide?.createIcons) {
+        window.lucide.createIcons({
+          nodes: icons,
+          root: { querySelectorAll: sel => (sel === "[data-lucide]" ? icons : []) },
+          attrs: { "aria-hidden": "true" },
+        });
       }
       this.updateButtons(); this.notice(this.message || "", this.failed);
       this.filterMihome();

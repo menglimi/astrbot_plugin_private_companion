@@ -122,8 +122,11 @@
     novelImporting: false,
   };
 
-  function icons() {
-    if (window.lucide?.createIcons) window.lucide.createIcons();
+  function icons(scope = document) {
+    if (!window.lucide?.createIcons || !scope?.querySelectorAll) return;
+    const pending = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!pending.length) return;
+    window.lucide.createIcons({ nodes: pending, root: { querySelectorAll: s => (s === "[data-lucide]" ? pending : []) }, attrs: { "aria-hidden": "true" } });
   }
 
   function showToast(message, duration = 2800) {

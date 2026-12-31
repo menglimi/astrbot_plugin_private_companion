@@ -539,9 +539,9 @@
 
   .stage-overlay-button {
     position: relative;
-    min-height: 40px;
-    min-width: 40px;
-    height: 40px;
+    min-height: 44px;
+    min-width: 44px;
+    height: 44px;
     padding: 0 var(--sp-2);
   }
   .stage-overlay-button::after {
@@ -1037,6 +1037,12 @@
   border-color: var(--t-accent-solid);
   color: var(--t-on-solid, #fff);
 }
+@media (max-width: 768px) {
+  .furniture-brief-actions button,
+  .furniture-brief-actions a {
+    min-height: 44px;
+  }
+}
 
 /* 瀹跺叿閫熻锛氫竷浠舵湁鏈轰綅鐨勫鍏凤紝鐐逛竴涓嬪氨閫変腑銆?*/
 .stage-furniture-strip {
@@ -1057,6 +1063,12 @@
   font-size: var(--fs-tiny);
   cursor: pointer;
   transition: border-color var(--dur-fast, .16s ease), color var(--dur-fast, .16s ease), background var(--dur-fast, .16s ease);
+}
+.stage-furniture-strip button svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: currentColor;
 }
 .stage-furniture-strip button:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .stage-furniture-strip button[aria-pressed="true"] {

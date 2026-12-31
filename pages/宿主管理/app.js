@@ -864,8 +864,40 @@
     renderTopologySessions(topologySnapshot, {resetScroll: true});
     scheduleTopologyLinks();
     paintTopologySelection();
+    if (canvas && !canvas.classList.contains("is-topology-settled")) {
+      requestAnimationFrame(() => canvas.classList.add("is-topology-settled"));
+    }
   }
 
+  async function confirmWindow(request) {
+    const answer = await bridge?.confirm?.(request);
+    if (typeof answer === "boolean") return answer;
+    const panel = $("session-manager");
+    return new Promise(resolve => {
+      const box = document.createElement("div");
+      box.className = "session-persona-confirm";
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-label", request.title);
+      const body = document.createElement("p");
+      const lines = (request.details || []).flatMap(group => group.fields || []);
+      body.textContent = [request.title, request.message, ...lines].join("\n");
+      box.append(body);
+      for (const enabled of [false,true]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "button " + (enabled ? "button-primary" : "button-quiet");
+        btn.textContent = enabled ? request.confirmText : "取消";
+        btn.addEventListener("click", () => {box.remove();resolve(enabled);}, {once:true});
+        box.append(btn);
+      }
+      panel.append(box);
+      box.querySelector("button").focus();
+    });
+  }
+
+  let sessionRead = 0;
+  let lastBindingPayloadSig = "";
+  let sessionDraftState = {dirty: false, title: "窗口人格", fields: []};
   function reportHostDraft() {
     const fields = [];
     if (bindingsDirty) fields.push("账号下的角色与人格映射");
@@ -2253,12 +2285,23 @@
     $("save-bindings").disabled = !valid || busy;
     reportHostDraft();
   }
-  async function readBindingConfig() {
+  async function readBindingConfig({background = false} = {}) {
+    const ticket = ++sessionRead;
     try {
       directoryRead ||= api("GET", accountApi).finally(() => { directoryRead = null; });
-      renderBindingEditor(await directoryRead);
+      const response = await directoryRead;
+      if (ticket !== sessionRead) return;
+      let nextSig = "";
+      try { nextSig = JSON.stringify(response); } catch (_) { nextSig = ""; }
+      if (background && nextSig && nextSig === lastBindingPayloadSig) return;
+      lastBindingPayloadSig = nextSig;
+      renderBindingEditor(response);
     }
-    catch (error) { $("directory-state").textContent = publicError(error); renderTopology(); }
+    catch (error) {
+      if (background && bindingConfig) return;
+      $("directory-state").textContent = publicError(error);
+      renderTopology();
+    }
   }
   function markBindingsDirty(source) {
     bindingsDirty = true;
@@ -2634,7 +2677,7 @@
      connection recovery remains visible while a mapping draft is being edited. */
   let bindingPollTimer = setInterval(() => {
     if (host && !busy && !bindingsDirty && !groupTargetsDirty
-        && document.visibilityState !== "hidden" && !topologySelection) void readBindingConfig();
+        && document.visibilityState !== "hidden" && !topologySelection) void readBindingConfig({background: true});
   }, 30000);
   window.addEventListener("pagehide", () => {
     if (runtimePollTimer !== null) { clearInterval(runtimePollTimer); runtimePollTimer = null; }

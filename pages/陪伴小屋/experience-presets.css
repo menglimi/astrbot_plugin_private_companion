@@ -551,7 +551,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
 .qs-exp-dialog-head{
   flex:none;
   display:grid;
-  grid-template-columns:44px minmax(0,1fr) 34px;
+  grid-template-columns:44px minmax(0,1fr) auto;
   align-items:start;
   gap:var(--sp-3);
   padding:var(--sp-5) var(--sp-5) var(--sp-4);
@@ -762,6 +762,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   display:grid;
   gap:var(--sp-2);
   min-width:0;
+  padding-top:var(--sp-2);
 }
 .exp-dialog-hints-title{
   margin:0;
@@ -772,11 +773,9 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
 }
 .exp-dialog-hint{
   margin:0;
-  display:grid;
-  grid-template-columns:18px minmax(0,1fr);
-  align-items:start;
-  gap:var(--sp-2);
-  padding:var(--sp-3);
+  display:block;
+  min-width:0;
+  padding:var(--sp-2) var(--sp-3);
   border:1px solid color-mix(in srgb,var(--t-accent) 20%,var(--t-line));
   border-radius:var(--r-sm);
   background:color-mix(in srgb,var(--t-surface-soft) 84%,var(--t-accent-quiet));
@@ -784,6 +783,14 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   font-size:var(--fs-tiny);
   line-height:1.6;
   overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.exp-dialog-hint:has(> svg),
+.exp-dialog-hint--with-icon{
+  display:grid;
+  grid-template-columns:18px minmax(0,1fr);
+  align-items:start;
+  gap:var(--sp-2);
 }
 .exp-dialog-hint svg{
   width:16px;
@@ -1127,6 +1134,13 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   min-width:0;
 }
 .qs-exp-pick-buttons{justify-content:space-between}
+.qs-exp-pick-buttons .qs-exp-link,
+.exp-compact-actions .button,
+.text-exp-actions .button,
+.qs-exp-dialog-btns .button{
+  white-space:nowrap;
+  flex-shrink:0;
+}
 .qs-exp-link{
   padding:var(--sp-1);
   border:none;
@@ -1504,7 +1518,7 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   }
   .qs-exp-dialog-form{max-height:90%}
   .qs-exp-dialog-head{
-    grid-template-columns:38px minmax(0,1fr) 44px;
+    grid-template-columns:38px minmax(0,1fr) auto;
     padding:var(--sp-4);
   }
   .qs-exp-dialog-mark{
@@ -1537,8 +1551,13 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
     align-items:flex-start;
   }
   .qs-exp-dialog .qs-exp-dialog-head{
-    grid-template-columns:32px minmax(0,1fr) 44px;
+    grid-template-columns:32px minmax(0,1fr) auto;
     align-items:center;
+  }
+  .qs-exp-dialog .exp-restore-btn{
+    padding:var(--sp-1) var(--sp-2);
+    white-space:nowrap;
+    flex-shrink:0;
   }
   .qs-exp-dialog .qs-exp-dialog-head h3{margin:0}
   .qs-exp-dialog .qs-exp-dialog-mark{width:32px;height:32px;border-radius:var(--r-sm)}
@@ -1586,8 +1605,8 @@ body.reduce-motion .qs-exp-dialog[open]::backdrop{
   .qs-exp-dialog .qs-exp-link,.qs-exp-dialog .qs-exp-group-toggle{min-height:38px}
   .qs-exp-dialog .qs-exp-eco-item{flex-direction:column;align-items:stretch}
   .qs-exp-dialog .qs-exp-eco-jump{align-self:stretch;min-height:44px;padding:0 var(--sp-3)}
-  .qs-exp-dialog .qs-exp-row-check-label{min-height:42px}
-  .qs-exp-dialog .qs-exp-dialog-btns .button{min-height:44px;white-space:normal;min-width:0}
+  .qs-exp-dialog .qs-exp-row-check-label{min-height:44px}
+  .qs-exp-dialog .qs-exp-dialog-btns .button{min-height:44px;white-space:nowrap;flex-shrink:0;min-width:0}
   .qs-exp-dialog .qs-exp-dialog-btns .button:first-child{min-width:0}
   .qs-exp-dialog .qs-exp-dialog-actions{gap:var(--sp-1)}
   .qs-exp-dialog .qs-exp-dialog-head{padding:var(--sp-2) var(--sp-3)}

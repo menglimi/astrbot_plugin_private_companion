@@ -248,6 +248,7 @@
       diagInFlight: new Map(), // key -> Promise
       diagReqSeq: 0,
       diagLatestReq: new Map(), // key -> number
+      hydratedSlots: new Set(), // slots already painted once in this session (suppress re-mount flash)
       diagUnsupported: false,
     };
   }
@@ -1308,8 +1309,13 @@
     }
     state.renderAbort = new AbortController();
 
+    const store = resolveCacheStore(state.options);
+    const wasHydrated = store.hydratedSlots?.has(state.slot);
+    if (wasHydrated) host.classList?.add?.("is-cep-warm");
+    else host.classList?.remove?.("is-cep-warm");
     host.hidden = false;
     host.setAttribute("data-cep-rendered", "true");
+    store.hydratedSlots?.add?.(state.slot);
     if (typeof host.replaceChildren === "function") host.replaceChildren();
     else host.innerHTML = "";
 
@@ -2537,8 +2543,13 @@
     state.renderAbort = new AbortController();
     const listenerSignal = state.renderAbort.signal;
 
+    const store = resolveCacheStore(state.options);
+    const wasHydrated = store.hydratedSlots?.has(state.slot);
+    if (wasHydrated) host.classList?.add?.("is-cep-warm");
+    else host.classList?.remove?.("is-cep-warm");
     host.hidden = false;
     host.setAttribute("data-cep-rendered", "true");
+    store.hydratedSlots?.add?.(state.slot);
     if (typeof host.replaceChildren === "function") host.replaceChildren();
     else host.innerHTML = "";
 

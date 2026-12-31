@@ -1422,6 +1422,12 @@ body.reduce-motion .native-secret-eye { transition: none !important; }
   .mihome-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .mihome-filters button { flex-direction: row; gap: var(--sp-1); }
 }
+@media (max-width: 768px) {
+  .is-mihome .mihome-settings summary,
+  .native-management .mihome-account-bar summary {
+    min-height: 44px;
+  }
+}
 @media (max-width: 560px) {
   .native-management-actions.mihome-account { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

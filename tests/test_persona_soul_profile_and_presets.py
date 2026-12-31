@@ -983,7 +983,18 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
             self.assertIsNone(app.soul_profiles.get(task_scoped_owner))
 
         with patch.object(
-            app.runtime, "_current_snapshot_diagnostic", lambda: {"writer_owned": False}, create=True,
+            app.runtime,
+            "_current_snapshot_diagnostic",
+            lambda: {
+                "writer_owned": False,
+                "read_count": 0,
+                "read_seconds": 0.0,
+                "read_wait_seconds": 0.0,
+                "max_read_seconds": 0.0,
+                "max_read_statement": "",
+                "slow_child": False,
+            },
+            create=True,
         ):
             self.assertTrue(app.soul_profiles._in_read_snapshot())
             derived_diag = app.soul_profiles.resolve(
@@ -1449,6 +1460,114 @@ class SoulPresetsAndHardenedWebAPITests(ContactFixture, unittest.IsolatedAsyncio
         )
         self.assertGreaterEqual(migrated["fields_copied"], 1)
         self.assertTrue(read_soul_profile_enabled(app.configuration, other_ctx))
+
+    async def test_drifted_persona_preview_never_deadlocks_save_or_refresh(self):
+        """GET /soul/profile with needs_refresh=True must bind
+        edit_token to persisted disk store_token (not the in-memory preview object), so
+        both POST save and POST refresh succeed without permanent 409 deadlock."""
+        from dataclasses import replace
+        from companion_v2.role_work.soul_profile import extract_soul_profile_heuristic
+
+        app = await self.enabled()
+        ctx = self.contact_context()
+        owner = soul_owner_key(context=ctx)
+        role_id = ctx.role_binding.role.subject_id
+        store = PersonaSoulProfileStore(app.runtime)
+
+        # Persist an initial heuristic profile for Persona v1 (revision=1)
+        persona_v1 = "她是一个安静温和的钢琴手，平时说话克制内敛。"
+        p1 = extract_soul_profile_heuristic(persona_v1, role_id=role_id, observed_at=self.clock.now())
+        store.save_checked(owner, replace(p1, manual_override_lock=False))
+
+        # Now host persona changes to Persona v2 (drifted persona_hash -> preview != stored, needs_refresh=True)
+        session = SimpleNamespace(
+            application=app,
+            context=ctx,
+            management_context=lambda: ctx,
+            role_instruction="她是一个嘴硬心软又傲娇的猫系夜猫子，超爱斗嘴和深夜发语音，还会戳一戳！",
+        )
+        priv = SimpleNamespace(target_id="t-priv-drift", bot_id=ctx.scope.bot_id, platform="aiocqhttp", participant_id="u-1")
+        multi_settings = SimpleNamespace(
+            all_targets=(priv,),
+            personas=(SimpleNamespace(bot_id=ctx.scope.bot_id, persona_id="p-drift", role_id=role_id),),
+            canonical_role_id=lambda r: r,
+            window_link_for_target=lambda _t: None,
+        )
+        root_ctrl = SimpleNamespace(
+            session=session,
+            last_session=session,
+            runtime=app.runtime,
+            authority=SimpleNamespace(context=lambda _t, _r: ctx),
+            settings=multi_settings,
+            persona_text_for=lambda _c: session.role_instruction,
+            now=self.clock.now,
+            _terminated=False,
+        )
+        api = SoulWebAPI(TargetControllerView(root_ctrl, "t-priv-drift", role_id))
+        operator = dashboard_operator(app.runtime, "admin", at=self.clock.now())
+
+        class _FakeReq:
+            def __init__(self, body=None):
+                self._raw = json.dumps(body).encode("utf-8") if body is not None else b""
+                self.username = "admin"
+                self.query = {}
+                self.args = {}
+            async def body(self):
+                return self._raw
+
+        with patch("astrbot_host.soul_api.require_controller_management_operator", return_value=operator):
+            # 1. GET returns drifted preview (needs_refresh=True) with disk-bound edit_token
+            with patch("astrbot_host.soul_api.request", _FakeReq()):
+                got = await api.get_profile()
+            self.assertEqual(got["status"], "ok", got)
+            self.assertTrue(got["data"]["needs_refresh"])
+            tok_drifted = got["data"]["edit_token"]
+
+            # 2. Pure toggle-only save succeeds and rotates edit_token without deadlocking next save
+            with patch("astrbot_host.soul_api.request", _FakeReq({
+                "profile_enabled": True,
+                "edit_token": tok_drifted,
+            })):
+                toggled = await api.update_profile()
+            self.assertEqual(toggled["status"], "ok", toggled)
+            tok_after_toggle = toggled["data"]["edit_token"]
+            self.assertNotEqual(tok_after_toggle, tok_drifted)
+
+            # 3. POST /soul/profile/refresh succeeds using tok_after_toggle (no 409!)
+            with patch("astrbot_host.soul_api.request", _FakeReq({
+                "edit_token": tok_after_toggle,
+                "force": False,
+                "use_llm": False,
+            })):
+                refreshed = await api.refresh_profile()
+            self.assertEqual(refreshed["status"], "ok", refreshed)
+            self.assertTrue(refreshed["data"]["refreshed"])
+            self.assertFalse(refreshed["data"]["needs_refresh"])
+
+            # 4. Drift persona again (v3) -> GET -> manual POST save succeeds (no 409!)
+            session.role_instruction = "她是一位古风江湖侠女，豪爽直接，最爱早起练剑。"
+            with patch("astrbot_host.soul_api.request", _FakeReq()):
+                got_v3 = await api.get_profile()
+            self.assertEqual(got_v3["status"], "ok", got_v3)
+            self.assertTrue(got_v3["data"]["needs_refresh"])
+            tok_v3 = got_v3["data"]["edit_token"]
+
+            with patch("astrbot_host.soul_api.request", _FakeReq({
+                "clinginess": 0.62,
+                "edit_token": tok_v3,
+            })):
+                saved_v3 = await api.update_profile()
+            self.assertEqual(saved_v3["status"], "ok", saved_v3)
+            self.assertAlmostEqual(saved_v3["data"]["profile"]["clinginess"], 0.62)
+
+            # 5. Reusing stale tok_v3 STILL properly rejects with 409 configuration_revision_conflict
+            with patch("astrbot_host.soul_api.request", _FakeReq({
+                "clinginess": 0.88,
+                "edit_token": tok_v3,
+            })):
+                stale = await api.update_profile()
+            self.assertEqual(stale["status"], "error")
+            self.assertEqual(stale["message"], "configuration_revision_conflict")
 
     async def test_route_registration_and_domain_purity(self):
         with TemporaryDirectory() as tmpdir:

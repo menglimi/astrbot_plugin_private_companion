@@ -18,7 +18,7 @@ window.CompanionHostOptionsPage = (() => {
   const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
     groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256}, groupBanterFastPath: null,
     kvCompaction: null, modelRuntime: null, layaRuntime: null,
-    editTokens: {}, applyModes: {}, loading: false,
+    editTokens: {}, draftTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], extraRoots: [], generation: 0, saving: ""};
   let listeners = [];
   let onStatus = null;
@@ -766,8 +766,8 @@ window.CompanionHostOptionsPage = (() => {
       <form data-host-form="model_runtime" data-host-subcard="async_subagent" novalidate>
         ${ASYNC_SUBAGENT_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("model_runtime:async_subagent")}
-          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
-            ${state.saving === "model_runtime" ? "正在保存…" : "保存打断与协查设置"}</button>
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime:async_subagent" ? "disabled" : ""}>
+            ${state.saving === "model_runtime:async_subagent" ? "正在保存…" : "保存打断与协查设置"}</button>
         </footer>
       </form>
     </section>`;
@@ -788,8 +788,8 @@ window.CompanionHostOptionsPage = (() => {
       <form data-host-form="laya_runtime" data-host-subcard="semantic_debounce" novalidate>
         ${SEMANTIC_DEBOUNCE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("laya_runtime:semantic_debounce")}
-          <button type="submit" class="button small primary" ${state.saving === "laya_runtime" ? "disabled" : ""}>
-            ${state.saving === "laya_runtime" ? "正在保存…" : "保存语义防抖参数"}</button>
+          <button type="submit" class="button small primary" ${state.saving === "laya_runtime:semantic_debounce" ? "disabled" : ""}>
+            ${state.saving === "laya_runtime:semantic_debounce" ? "正在保存…" : "保存语义防抖参数"}</button>
         </footer>
       </form>
     </section>`;
@@ -810,8 +810,8 @@ window.CompanionHostOptionsPage = (() => {
       <form data-host-form="model_runtime" data-host-subcard="reasoning_trim" novalidate>
         ${REASONING_TRIM_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("model_runtime:reasoning_trim")}
-          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
-            ${state.saving === "model_runtime" ? "正在保存…" : "保存思考裁剪设置"}</button>
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime:reasoning_trim" ? "disabled" : ""}>
+            ${state.saving === "model_runtime:reasoning_trim" ? "正在保存…" : "保存思考裁剪设置"}</button>
         </footer>
       </form>
     </section>`;
@@ -833,8 +833,8 @@ window.CompanionHostOptionsPage = (() => {
       <form data-host-form="model_runtime" data-host-subcard="layered_image" novalidate>
         ${LAYERED_IMAGE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("model_runtime:layered_image")}
-          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
-            ${state.saving === "model_runtime" ? "正在保存…" : "保存图片分层设置"}</button>
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime:layered_image" ? "disabled" : ""}>
+            ${state.saving === "model_runtime:layered_image" ? "正在保存…" : "保存图片分层设置"}</button>
         </footer>
       </form>
     </section>`;
@@ -856,8 +856,8 @@ window.CompanionHostOptionsPage = (() => {
       <form data-host-form="model_runtime" data-host-subcard="model_resilience" novalidate>
         ${MODEL_RESILIENCE_FIELDS.map(spec => runtimeSpecFieldMarkup(spec, value)).join("")}
         <footer class="host-options-footer">${messageMarkup("model_runtime:model_resilience")}
-          <button type="submit" class="button small primary" ${state.saving === "model_runtime" ? "disabled" : ""}>
-            ${state.saving === "model_runtime" ? "正在保存…" : "保存回复容错设置"}</button>
+          <button type="submit" class="button small primary" ${state.saving === "model_runtime:model_resilience" ? "disabled" : ""}>
+            ${state.saving === "model_runtime:model_resilience" ? "正在保存…" : "保存回复容错设置"}</button>
         </footer>
       </form>
     </section>`;
@@ -892,6 +892,7 @@ window.CompanionHostOptionsPage = (() => {
 
   function showDraft(form) {
     const group = form.dataset.hostForm;
+    const nKey = formNoticeKey(form);
     if (group === "poke") {
       const hint = form.querySelector("[data-poke-hint]");
       const raw = Object.fromEntries(fieldValues(form));
@@ -899,11 +900,11 @@ window.CompanionHostOptionsPage = (() => {
       if (hint) hint.textContent = pokeHint({...state.poke, ...raw,
         trigger_probability: Number(raw.trigger_probability), back_probability: Number(raw.back_probability)});
     }
-    if (state.saving === group) return;
+    if (state.saving === nKey || state.saving === group) return;
     const message = form.querySelector("[data-host-options-message]");
-    const nKey = formNoticeKey(form);
     if (message) {
-      message.textContent = editedFields(form).size ? "待保存" : state.notices[nKey] || state.notices[group] || "";
+      const persistedNotice = state.notices[nKey] || (nKey === group ? state.notices[group] : "") || "";
+      message.textContent = editedFields(form).size ? "待保存" : persistedNotice;
       message.hidden = !message.textContent;
     }
   }
@@ -937,13 +938,45 @@ window.CompanionHostOptionsPage = (() => {
       }
       showDraft(form);
     }
+    ensureDraftTokensForRoot(root);
+  }
+
+  function ensureDraftTokensForRoot(root) {
+    if (!root?.querySelectorAll) return;
+    for (const form of root.querySelectorAll("form[data-host-form]") || []) {
+      const group = form.dataset?.hostForm;
+      const key = formNoticeKey(form);
+      if (key && !state.draftTokens[key] && group && state.editTokens[group]) {
+        state.draftTokens[key] = state.editTokens[group];
+      }
+    }
   }
 
   function paint(savedForm) {
     for (const root of allActiveRoots()) paintRoot(root, savedForm);
   }
 
-  function adopt(value) {
+  function syncDraftTokens(incomingTokens, {preserveKeys = new Set()} = {}) {
+    const tokens = incomingTokens || {};
+    const next = {};
+    for (const root of allActiveRoots()) {
+      for (const form of root.querySelectorAll?.("form[data-host-form]") || []) {
+        const group = form.dataset.hostForm;
+        const key = formNoticeKey(form);
+        if (preserveKeys.has(key) && state.draftTokens[key]) {
+          next[key] = state.draftTokens[key];
+        } else if (tokens[group]) {
+          next[key] = tokens[group];
+        }
+      }
+    }
+    for (const [key, tok] of Object.entries(state.draftTokens)) {
+      if (preserveKeys.has(key) && tok && !next[key]) next[key] = tok;
+    }
+    state.draftTokens = next;
+  }
+
+  function adopt(value, {preserveKeys = new Set()} = {}) {
     state.voice = value.voice_reply || null;
     state.poke = value.poke || null;
     state.qqPreReplyReaction = value.qq_pre_reply_reaction || null;
@@ -957,6 +990,7 @@ window.CompanionHostOptionsPage = (() => {
     state.modelRuntime = value.model_runtime || null;
     state.layaRuntime = value.laya_runtime || null;
     state.editTokens = value.edit_tokens || {};
+    syncDraftTokens(state.editTokens, {preserveKeys});
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
   }
@@ -973,8 +1007,10 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;state.groupBanterFastPath = null;
-      state.kvCompaction = null;
+      for (const root of allActiveRoots()) {
+        for (const form of root.querySelectorAll?.("form[data-host-form]") || [])
+          state.notices[formNoticeKey(form)] = state.error;
+      }
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -992,7 +1028,9 @@ window.CompanionHostOptionsPage = (() => {
   }
 
   async function save(group, form) {
-    if (!state.editTokens[group] || state.saving) return;
+    const noticeKey = formNoticeKey(form);
+    const activeToken = state.draftTokens[noticeKey] || state.editTokens[group];
+    if (!activeToken || state.saving) return;
     let changes;
     try {
       if (group === "voice") {
@@ -1199,16 +1237,41 @@ window.CompanionHostOptionsPage = (() => {
       return;
     }
 
-    state.saving = group;
+    const submitted = fieldValues(form);
+    if (submitted.size) {
+      const changed = editedFields(form);
+      for (const name of Object.keys(changes)) {
+        if (!changed.has(name) && !changed.has(name + "_inherit")) delete changes[name];
+      }
+      if (!Object.keys(changes).length) {showDraft(form);return;}
+    }
+    const ticket = ++state.generation;
+    state.loading = false;
+    state.saving = noticeKey;
     const button = form.querySelector('button[type="submit"]');
     const message = form.querySelector("[data-host-options-message]");
     if (button) {button.disabled = true;button.textContent = "正在保存…";}
     if (message) {message.textContent = "";message.hidden = true;}
     let saved = false;
     try {
-      const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
-      adopt(value);
-      const noticeKey = formNoticeKey(form);
+      const value = await api("POST", `host-options/${group}`, {edit_token: activeToken, changes});
+      if (ticket !== state.generation) return;
+      // Preserve the original revision token for edited forms belonging to OTHER groups
+      // while allowing sibling disjoint subcards within the same group (e.g. model_runtime's
+      // 4 independent subcards) to advance cleanly onto our own newly returned group token.
+      const preserveKeys = new Set();
+      for (const root of allActiveRoots()) {
+        for (const other of root.querySelectorAll?.("form[data-host-form]") || []) {
+          const otherGroup = other.dataset.hostForm;
+          const otherKey = formNoticeKey(other);
+          if (otherKey === noticeKey) continue;
+          if (!editedFields(other).size) continue;
+          if (otherGroup !== group) {
+            preserveKeys.add(otherKey);
+          }
+        }
+      }
+      adopt(value, {preserveKeys});
       const savedText = group === "voice" ? "已保存。插件重启后应用到新回复。"
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
@@ -1219,7 +1282,6 @@ window.CompanionHostOptionsPage = (() => {
                     : group === "model_runtime" ? "已保存，全局运行设置将于下一轮生效。"
                       : group === "laya_runtime" ? "已保存，语义防抖参数已实时同步生效。" : "已保存";
       state.notices[noticeKey] = savedText;
-      if (noticeKey !== group) state.notices[group] = savedText;
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -1329,7 +1391,7 @@ window.CompanionHostOptionsPage = (() => {
     state.voice = state.poke = state.qqPreReplyReaction = state.qqEmojiReact = null;
     state.forwardIntake = state.groupToolBudget = state.groupBanterFastPath = state.kvCompaction = null;
     state.modelRuntime = state.layaRuntime = null;
-    state.notices = {};state.editTokens = {};
+    state.notices = {};state.editTokens = {};state.draftTokens = {};
     for (const root of state.roots) bindRootListeners(root);
     void read();
   }

@@ -774,6 +774,12 @@
       schedulePolling();
     } catch (error) {
       if (seq !== loadSeq) return;
+      if (background && state) {
+        // Keep all rendered lists intact on transient background poll failure; only surface a quiet notice.
+        notice(`后台同步暂时失败，已保留当前记录：${error.message}`, true);
+        schedulePolling();
+        return;
+      }
       state = selected = null;
       resetRenderKeys();
       clearTimeout(polling); polling = null;

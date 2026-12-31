@@ -1451,3 +1451,12 @@ test("✨ 灵动升级安全登记跨平台防打扰与主动消息起草协议�
   assert.equal(contactState.settings.cross_platform_quiet_scope, "linked_only");
   assert.equal(contactState.settings.compose_protocol, "legacy_json");
 });
+
+test("Smart Upgrade activation hints default to full-width block layout and wrap in .exp-dialog-hints", () => {
+  const css = fs.readFileSync(path.join(PAGE_DIR, "experience-presets.css"), "utf8");
+  const hintBlock = css.match(/\.exp-dialog-hint\s*\{([\s\S]*?)\}/)?.[1] || "";
+  assert.match(hintBlock, /display\s*:\s*block/);
+  assert.doesNotMatch(hintBlock, /grid-template-columns\s*:\s*18px/);
+  assert.match(css, /\.exp-dialog-hint:has\(>\s*svg\)/);
+  assert.match(source, /<div class="exp-dialog-hints">\$\{diff\.hints\.map/);
+});
