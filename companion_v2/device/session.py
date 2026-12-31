@@ -262,9 +262,13 @@ class PhoneSession:
             return f"滑动 ({action.x},{action.y}) → ({action.to_x},{action.to_y})"
         if action.kind == "type":
             if all(32 <= ord(char) <= 126 for char in action.text):
-                self.client.text(action.text)
-                return f"输入 {len(action.text)} 个字符"
-            if self.ime != "adbkeyboard":
+                try:
+                    self.client.text(action.text)
+                    return f"输入 {len(action.text)} 个字符"
+                except AdbError as error:
+                    if error.code != "adb_text_unsupported" or self.ime != "adbkeyboard":
+                        raise
+            elif self.ime != "adbkeyboard":
                 raise AdbError("adb_text_unsupported",
                                "non-ASCII text needs unicode_input=adbkeyboard in phone.json")
             return ImeTextInput(self.client, restore_seconds=self.ime_restore_seconds).type(action.text)

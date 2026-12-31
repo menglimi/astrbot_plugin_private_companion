@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import subprocess
 import unittest
 from pathlib import Path
@@ -218,6 +219,47 @@ class AdbClientTests(unittest.TestCase):
         with self.assertRaises(AdbError) as caught:
             self.client().text("你好")
         self.assertEqual(caught.exception.code, "adb_text_unsupported")
+
+    def test_type_keeps_safe_punctuation_and_rejects_shell_metacharacters(self):
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "input", "text", "Hello,%sworld!%s100")] = ""
+        client = self.client(fake)
+        client.text("Hello, world! 100%")
+        self.assertIn(("-s", "SER123", "shell", "input", "text", "Hello,%sworld!%s100"),
+                      [call[1:] for call in fake.calls])
+
+        fake.calls.clear()
+        for value in ("hello; id", "hello | id", "hello & id", "hello $HOME", "hello `id`",
+                      "hello ${IFS}id", "hello $(id)", "hello > /data/local/tmp/x",
+                      "hello < /data/local/tmp/x", "hello (id)", "hello 'quoted'", 'hello "quoted"'):
+            with self.subTest(value=value):
+                with self.assertRaises(AdbError) as caught:
+                    client.text(value)
+                self.assertEqual(caught.exception.code, "adb_text_unsupported")
+        self.assertEqual(fake.calls, [])
+
+    def test_type_rejects_backslash_and_control_characters(self):
+        for value in (r"C:\Users\me", "hello\nworld", "hello\tworld", "\x00", "\x1f", "\x7f"):
+            with self.subTest(value=value):
+                with self.assertRaises(AdbError) as caught:
+                    self.client().text(value)
+                self.assertEqual(caught.exception.code, "adb_text_unsupported")
+
+    def test_type_enforces_the_length_boundary(self):
+        fake = FakeAdb()
+        value = "a" * 500
+        fake.responses[("-s", "SER123", "shell", "input", "text", value)] = ""
+        self.client(fake).text(value)
+        self.assertIn(("-s", "SER123", "shell", "input", "text", value),
+                      [call[1:] for call in fake.calls])
+
+        with self.assertRaises(AdbError) as caught:
+            self.client().text("a" * 501)
+        self.assertEqual(caught.exception.code, "adb_text_too_long")
+
+        with self.assertRaises(AdbError) as caught:
+            self.client().text("")
+        self.assertEqual(caught.exception.code, "adb_text_empty")
 
     def test_key_and_package_are_allowlisted(self):
         with self.assertRaises(AdbError):
@@ -496,6 +538,28 @@ class UnicodeTypingTests(unittest.TestCase):
         with self.assertRaises(AdbError) as caught:
             session.execute(PhoneAction("type", text="你好"))
         self.assertEqual(caught.exception.code, "adb_text_unsupported")
+
+    def test_session_falls_back_to_the_keyboard_for_ascii_refused_by_input_text(self):
+        fake = FakeAdb()
+        client = AdbClient("adb.exe", serial="SER123", runner=fake)
+        session = PhoneSession(client, goal="输入", ime="adbkeyboard",
+                               allowed=("type", "done", "fail"))
+        detail = session.execute(PhoneAction("type", text=r"C:\Users\me"))
+        self.assertIn("ADBKeyboard", detail)
+        calls = [call[1:] for call in fake.calls]
+        self.assertFalse(any("input" in call for call in calls))
+        self.assertIn(("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64",
+                       "-p", "com.android.adbkeyboard", "--es", "msg",
+                       base64.b64encode(r"C:\Users\me".encode("utf-8")).decode("ascii")), calls)
+
+    def test_refused_ascii_without_the_backend_is_not_swallowed(self):
+        fake = FakeAdb()
+        client = AdbClient("adb.exe", serial="SER123", runner=fake)
+        session = PhoneSession(client, goal="输入", allowed=("type", "done", "fail"))
+        with self.assertRaises(AdbError) as caught:
+            session.execute(PhoneAction("type", text="hello; id"))
+        self.assertEqual(caught.exception.code, "adb_text_unsupported")
+        self.assertFalse(any("input" in call for call in fake.calls))
 
 
 if __name__ == "__main__":

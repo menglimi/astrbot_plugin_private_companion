@@ -33,6 +33,7 @@ _UI_DUMP_FALLBACK_PATH = "/data/local/tmp/companion-window.xml"
 ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
 _IME_ID = re.compile(r"^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$")
+_SAFE_TEXT = re.compile(r"[A-Za-z0-9 .,!:_+/@=%-]+")
 KEY_EVENTS = frozenset({
     "HOME", "BACK", "RECENTS", "APP_SWITCH", "MENU", "ENTER", "DEL", "SPACE",
     "TAB", "WAKEUP", "VOLUME_UP", "VOLUME_DOWN", "MUTE",
@@ -593,13 +594,15 @@ class AdbClient:
         self.shell("input", "swipe", str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)), str(int(duration_ms)))
 
     def text(self, value: str) -> None:
-        """Type printable ASCII; non-ASCII needs an input-method helper we do not install."""
+        """Type safe printable ASCII; reserved punctuation and non-ASCII are refused."""
         if not value:
             raise AdbError("adb_text_empty", "typed text cannot be empty")
         if len(value) > 500:
             raise AdbError("adb_text_too_long", "typed text exceeds the bounded length")
         if any(ord(char) < 32 or ord(char) > 126 for char in value):
             raise AdbError("adb_text_unsupported", "ADB text input supports printable ASCII only")
+        if not _SAFE_TEXT.fullmatch(value):
+            raise AdbError("adb_text_unsupported", "ADB text input rejects characters interpreted by the device shell")
         encoded = value.replace("%", "").replace(" ", "%s")
         self.shell("input", "text", encoded)
 
