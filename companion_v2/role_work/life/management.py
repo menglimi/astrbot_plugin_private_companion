@@ -302,6 +302,45 @@ class RoleLifeManagement:
             )
         )
 
+    def _dream_states(self, sleeps, days, receipts, *, enabled):
+        """A trigger or wake source alone never establishes that a dream was written."""
+        completed = [a for a in sleeps if a.state is State.COMPLETED and a.work.context_key == self.context.key]
+        if not completed:
+            return {}
+        dates = tuple({days[a.activity_id] for a in completed})
+        marks = ",".join("?" for _ in dates)
+        rows = self.runtime.read_all(
+            f"""SELECT local_date, state, context_json FROM role_journals
+                WHERE owner_key = ? AND kind = 'dream' AND local_date IN ({marks})""",
+            (digest(self.owner), *dates))
+        states = {row["local_date"]: row["state"] for row in rows
+                  if codec.context(json.loads(row["context_json"])).scope == self.context.scope}
+        for receipt in receipts:
+            if receipt.get("kind") != "dream" or not receipt.get("local_date") or receipt["local_date"] in states:
+                continue
+            if receipt.get("retryable"):
+                status = "retryable"
+            elif receipt["state"] in ("accepted", "unknown", "uncertain"):
+                status = "unresolved"
+            else:
+                status = "attempted"
+            states[receipt["local_date"]] = status
+        wake_ids = {a.activity_id: "life-source-" + digest(
+            [self.context.key, "sleep-completed-" + a.activity_id, a.updated_at]) for a in completed}
+        marks = ",".join("?" for _ in wake_ids)
+        sources = {r["source_id"] for r in self.runtime.read_all(
+            f"SELECT source_id FROM sources WHERE source_id IN ({marks})", tuple(wake_ids.values()))}
+        result = {}
+        for activity in completed:
+            identifier = activity.activity_id
+            status = states.get(days[identifier])
+            if status != "active" and not enabled:
+                status = "disabled"
+            if status is None:
+                status = "attempted" if wake_ids[identifier] in sources else "absent"
+            result[identifier] = status
+        return result
+
     def _status_in_snapshot(self, operator, access, now, *, before=None, after_activity=None,
                             after_reading=None, after_sleep=None, reading_page=None):
         config = require(self.app.configuration.read(operator, target=target_for(self.context), group_id=GROUP,
@@ -512,6 +551,7 @@ class RoleLifeManagement:
                 "code": receipt.failure_code, "operation_id": row["operation_id"],
                 "created_at": stamp(operation.created_at),
                 "retryable": retryable, "abandonable": abandonable})
+        dream_states = self._dream_states(sleep_activities, sleep_days, receipts, enabled=settings["dream_enabled"])
         today_date = now.astimezone(zone).date()
         today_local_date = today_date.isoformat()
         missing_start = (today_date - timedelta(days=MISSING_DIARY_LOOKBACK_DAYS)).isoformat()
@@ -607,7 +647,8 @@ class RoleLifeManagement:
             "next_reading_activity": next_reading_activity,
             **({"reading_shelf": shelf} if shelf is not None else {}),
             "sleep_activities": [{**self._project_activity(a, operator, access, now=now),
-                                  "dream_date": sleep_days[a.activity_id]} for a in sleep_activities],
+                                  "dream_date": sleep_days[a.activity_id],
+                                  "dream_state": dream_states.get(a.activity_id)} for a in sleep_activities],
             "next_sleep_activity": next_sleep_activity,
             "journals": journals,
             "today_local_date": today_local_date,

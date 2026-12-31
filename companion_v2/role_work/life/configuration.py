@@ -21,7 +21,7 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "sleep_enabled": False, "sleep_time": "00:30", "sleep_timezone": "Asia/Shanghai",
             "sleep_variation_minutes": 20, "sleep_window_minutes": 120, "sleep_minutes": 480,
             "sleepy_minutes": 60, "wind_down_minutes": 20, "wake_recovery_minutes": 30,
-            "reading_enabled": False, "reading_share_in_group": False, "derive_enabled": True,
+            "reading_enabled": False, "reading_previous_chars": 0, "reading_share_in_group": False, "derive_enabled": True,
             "diary_style_prompt": "",
             "dream_enabled": True, "dream_theme_candidates": "", "dream_mixed_themes_enabled": False,
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
@@ -58,6 +58,7 @@ def configuration_fields():
     for name, value in DEFAULTS.items():
         kind = ValueKind.BOOLEAN if type(value) is bool else ValueKind.INTEGER if type(value) is int else ValueKind.TEXT
         bounds = ({"minimum": 0, "maximum": 120} if name == "sleep_variation_minutes" else
+                  {"minimum": 0, "maximum": 2000} if name == "reading_previous_chars" else
                   {"minimum": 0, "maximum": 360} if name == "sleep_window_minutes" else
                   {"minimum": SLEEP_RHYTHM_LIMITS[name][0], "maximum": SLEEP_RHYTHM_LIMITS[name][1]}
                   if name in SLEEP_RHYTHM_LIMITS else

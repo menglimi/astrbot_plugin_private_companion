@@ -1290,6 +1290,7 @@ window.CompanionConfigEditors = (() => {
         wind_down_minutes: "睡前放松过渡时长（分钟）",
         wake_recovery_minutes: "醒后缓神过渡时长（分钟）",
         reading_enabled: "启用阅读角",
+        reading_previous_chars: "同书已读前文字符数",
         reading_share_in_group: "群聊及其他窗口可提及书目摘要",
         derive_enabled: "从日记提取衍生材料",
         diary_style_prompt: "日记风格补充",
@@ -1327,6 +1328,7 @@ window.CompanionConfigEditors = (() => {
         wind_down_minutes: "距离预计入睡还剩这么久时，角色进入「准备睡了」的放松过渡阶段。默认 20 分钟，允许 5–120。",
         wake_recovery_minutes: "刚睡醒后保持「刚醒缓神」过渡状态的时长，结束后切回完全清醒。默认 30 分钟，允许 5–180。",
         reading_enabled: "只登记阅读角是否可用；读了什么、读到哪由角色记录。",
+        reading_previous_chars: "默认 0 关闭。每次阅读可从同次导入、同一窗口已读的前 3 个片段末尾合计取最多 2000 字符。增加输入长度，每个片段仍只生成一次读后感。",
         reading_share_in_group: "默认关闭。开启后，角色可在群聊或同一角色的其他私聊窗口自然提及已读书目名与阅读进度；不会透出书中原文、读后感、私聊内容、聊天对象或日记梦境。",
         derive_enabled: "从日记正文提取摘要、梦境一类衍生材料；关闭时只保存原正文。",
         diary_style_prompt: "补充日记的写法偏好；留空使用默认风格。",
@@ -1423,7 +1425,7 @@ window.CompanionConfigEditors = (() => {
       order: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time",
               "sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
               "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone",
-              "reading_enabled", "reading_share_in_group", "derive_enabled",
+              "reading_enabled", "reading_previous_chars", "reading_share_in_group", "derive_enabled",
               "diary_style_prompt", "dream_enabled", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
               "enable_rest_reply_simulation", "rest_sleep_action", "rest_reply_mode", "rest_reply_probability",
@@ -1436,7 +1438,7 @@ window.CompanionConfigEditors = (() => {
          总闸关着时例程不登记；写作偏好只影响文本；休息判定只管回复时机。 */
       sections: [
         {id: "routine", title: "生活例程与时区", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记。",
-         fields: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
+         fields: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time", "reading_enabled", "reading_previous_chars", "reading_share_in_group", "derive_enabled"]},
         {id: "sleep", title: "睡眠作息", help: "自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
          fields: ["sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
                   "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone"]},
