@@ -1177,7 +1177,8 @@ class RoleLifeRuntime:
         try:
             await self.preflight()
             result = await self.app.role_reader.consume(self.context, activity,
-                role_instruction=self.instruction, window=window)
+                role_instruction=self.instruction, window=window,
+                previous_chars=(self.settings or {}).get("reading_previous_chars", 0))
             return result
         finally:
             current = self.activity(activity.activity_id)

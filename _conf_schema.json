@@ -158,6 +158,14 @@
     "min": 0,
     "max": 20
   },
+  "reference_asset_limit": {
+    "description": "每个角色的参考图与衣柜容量",
+    "hint": "参考图、衣柜单品、命名整套分别计数，每类默认 24，最多 96。降低上限后可继续查看和编辑已有素材。提示词用量和图片总字节预算独立控制。",
+    "type": "int",
+    "default": 24,
+    "min": 24,
+    "max": 96
+  },
   "host_fault_notice_enabled": {
     "description": "宿主故障时通知核心管理员",
     "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
@@ -280,6 +288,18 @@
         "description": "备份保留天数",
         "type": "int",
         "default": 90
+      },
+      "sqlite_low_io": {
+        "description": "低 IO 模式（4C4G VPS 显式关闭 SQLite mmap）",
+        "hint": "默认关闭（小内存主机低于 6 GiB 已自动关闭 mmap）；如在低配机械盘或共享 IO 节点上仍遇到磁盘抖动，可手动开启此项强制关闭 SQLite mmap。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "低IO",
+          "4C4G",
+          "关闭mmap",
+          "sqlite_low_io"
+        ]
       }
     }
   },
@@ -1596,9 +1616,9 @@
       },
       "group_laya_peer_framing_enabled": {
         "description": "群聊 Laya 熟人同伴视角判断",
-        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
+        "hint": "默认开启（可在「灵动升级」一键切回经典）。开启后，让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
         "type": "bool",
-        "default": false,
+        "default": true,
         "config_view": "陪伴小屋",
         "invisible": true
       },
@@ -1612,9 +1632,9 @@
       },
       "group_post_gen_freshness_gate_enabled": {
         "description": "群聊发前时效复检",
-        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
+        "hint": "默认开启（可在「灵动升级」一键切回经典）。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
         "type": "bool",
-        "default": false,
+        "default": true,
         "config_view": "陪伴小屋",
         "invisible": true
       },
@@ -1872,6 +1892,19 @@
           "单发表情包",
           "表情自然混排",
           "文前表情"
+        ]
+      },
+      "post_reply_sticker_inline_after_text": {
+        "description": "回复后表情与文字同气泡发送（关闭则默认独立延迟纯图）",
+        "hint": "默认关闭：自有表情包会在文字发出后延迟 2.0–5.5 秒作为独立纯图气泡补发，更像真人聊天；开启则回退为直接附在文字气泡末尾一起发送。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "独立延迟表情包",
+          "纯图气泡",
+          "表情延迟发",
+          "同气泡发表情",
+          "post_reply_sticker_inline_after_text"
         ]
       },
       "post_reply_sticker_context_borrow_enabled": {
@@ -2424,6 +2457,73 @@
             }
           }
         }
+      }
+    }
+  },
+  "self_profile": {
+    "description": "QQ 自主更换资料边界（需手动开启）",
+    "hint": "涉及账号外显身份改动的高敏感能力：以下全部开关严格默认关闭，任何一键预设都不会自动勾选，仅在你亲自确认开启后才会生效。",
+    "type": "object",
+    "items": {
+      "proactive_enabled": {
+        "description": "允许日常心流主动更新 QQ 资料（总开关）",
+        "hint": "默认关闭（需手动确认）。仅在开启此项且勾选对应子项后，角色才会在日常状态变化时自主调整 QQ 头像、签名或昵称。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "主动换资料",
+          "主动改资料",
+          "自主更新QQ资料",
+          "self_profile_proactive_enabled"
+        ]
+      },
+      "allow_avatar": {
+        "description": "允许 Bot 主动更换 QQ 头像",
+        "hint": "默认关闭（需手动确认）。开启后允许角色在受控白名单来源内自主更换 QQ 头像。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "主动换头像",
+          "QQ头像",
+          "更换QQ头像",
+          "self_profile_allow_avatar"
+        ]
+      },
+      "allow_signature": {
+        "description": "允许 Bot 主动修改 QQ 个性签名",
+        "hint": "默认关闭（需手动确认）。开启后允许角色根据当下心情与日程自主更新 QQ 个性签名。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "改个性签名",
+          "修改QQ签名",
+          "主动改签名",
+          "self_profile_allow_signature"
+        ]
+      },
+      "allow_nickname": {
+        "description": "允许 Bot 微调 QQ 昵称",
+        "hint": "默认关闭（需手动确认）。开启后允许角色在受控冷却期内微调 QQ 昵称。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "改QQ昵称",
+          "修改昵称",
+          "主动改昵称",
+          "self_profile_allow_nickname"
+        ]
+      },
+      "allow_group_card": {
+        "description": "允许 Bot 修改特定群名片",
+        "hint": "默认关闭（需手动确认）。开启后允许角色在已授权群聊中自主修改群名片。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "改群名片",
+          "修改群名片",
+          "主动改群名片",
+          "self_profile_allow_group_card"
+        ]
       }
     }
   },

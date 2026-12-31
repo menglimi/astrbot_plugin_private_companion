@@ -160,11 +160,13 @@ class ProactiveImages:
                 if include_character and not diagnostic
                 else None
             )
+            message_body = body_text.strip()[:1500] if isinstance(body_text, str) and not diagnostic else ""
             authored = await author_scene_image_prompt(
                 app=app,
                 port=self.port,
                 context=context,
                 scene_prompt=prompt,
+                message_body=message_body,
                 include_character=include_character,
                 role_profile=role_profile,
                 persona=persona,
@@ -183,6 +185,8 @@ class ProactiveImages:
             }
             if subject_mode is not None and self._accepts_kwarg(self.port.generate_role_image, "subject_mode"):
                 gen_kwargs["subject_mode"] = subject_mode
+            if message_body and self._accepts_kwarg(self.port.generate_role_image, "message_body"):
+                gen_kwargs["message_body"] = message_body
             result = await self.port.generate_role_image(run, effective_prompt, identity_ref, **gen_kwargs)
             captured = result.images[0] if result.state == "succeeded" and result.images else None
             if (result.state == "succeeded" and result.effect == "committed" and not result.images

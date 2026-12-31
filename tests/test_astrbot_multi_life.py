@@ -1,6 +1,7 @@
 """Private life management, provenance and concurrent persona routing."""
 
 import asyncio
+import json
 from datetime import timedelta
 from threading import Event
 import unittest
@@ -20,6 +21,36 @@ from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 
 class MultiLifeTests(NativeOwnerCalls, MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_reading_uses_bounded_completed_earlier_spans_of_one_book(self):
+        await self.initialize()
+        await self.enable(reading_previous_chars=20)
+        text = "".join(part.rjust(6000, "。") for part in ("红线在门后", "他以为是绳", "回想那根线", "秘密在明天"))
+        await self.command("add_text", title="小院", text=text)
+        parts = sorted((await self.status())["reading_activities"], key=lambda item: item["start_offset"])
+        await self.start()
+        prompts = []
+
+        async def capture(payload, tools):
+            for message in payload["messages"]:
+                if message["role"] == "user":
+                    for material in json.loads(message["content"]).get("materials", []):
+                        if material["purpose"] == "original_reading_span":
+                            prompts.append(json.loads(material["text"]))
+            return await self.model(payload, tools)
+
+        self.native.provider.client.state.behavior = capture
+        for index in (0, 1, 3, 2):
+            await self.command("read", key=f"span-{index}", item=parts[index])
+            await self.settled()
+        self.assertEqual(len(prompts), 4)
+        self.assertNotIn("previous_read_excerpts", prompts[0])
+        excerpts = prompts[-1]["previous_read_excerpts"]
+        self.assertEqual([item["end"] for item in excerpts], [6000, 12000])
+        self.assertEqual(sum(len(item["text"]) for item in excerpts), 20)
+        self.assertTrue(excerpts[0]["text"].endswith("红线在门后"))
+        self.assertNotIn("秘密在明天", str(prompts[-1]))
+        self.assertEqual(sum(bool(item["reflection"]) for item in (await self.status())["reading_activities"]), 4)
+
     async def test_native_bookshelf_reads_and_starts_only_the_current_role_next_part(self):
         self.app = await self.initialize()
         await self.enable(reading_enabled=True)
@@ -227,11 +258,16 @@ class MultiLifeTests(NativeOwnerCalls, MultiLifeFixture, unittest.IsolatedAsynci
         self.clock.advance(timedelta(seconds=60))
         app.notify()
         await self.until(lambda: any(a.work.kind == "sleep" and a.state.value == "completed" for a in self.routine("second", "role-b").activities()))
+        for target, role, _ in pairs:
+            routine = self.routine(target, role)
+            sleep = next(a for a in routine.activities() if a.work.kind == "sleep")
+            await self.until(lambda: sleep.activity_id in routine.results)
         await self.settled()
         for target, role, persona in pairs:
             status = await self.status(target, role)
             dreams = [j for j in status["journals"] if j["kind"] == "dream"]
             self.assertEqual(len(dreams), 1, status)
+            self.assertEqual(status["sleep_activities"][0]["dream_state"], "active")
             self.assertIn(persona, dreams[0]["body"])
             self.assertIsNone((await self.status(target, role))["failure_code"])
         generations = app.configuration.store.read_all(

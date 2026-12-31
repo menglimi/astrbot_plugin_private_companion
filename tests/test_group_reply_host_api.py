@@ -330,6 +330,38 @@ class GroupReplyHostAPITests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reset["data"]["status"]["settings"]["enable_group_interjection"])
         self.assertFalse(reset["data"]["status"]["provenance"]["enable_group_interjection"]["explicit"])
 
+    async def test_group_uses_only_the_matching_members_confirmed_public_fields(self):
+        from companion_v2.memory.person.configuration import learning_configuration_fields, relationship_target_for
+
+        app = await self.start_host()
+        await self.controller.receive_claimed(self.event("first", "speaker-private"))
+        private = self.controller.authority.context("first", "role-a")
+        settings = app.messages.acquaintance.settings
+        target = relationship_target_for(private)
+        fields = learning_configuration_fields()
+        settings.owner.write(target, fields, changes={
+            "person.learning.group_public_profile": "老搭档",
+            "person.learning.group_recall_notes": "旅行计划：周六出发\n其他：旅店房号",
+        }, reset=(), expected_revision=settings.owner.read(target, fields).revision, observed_at=self.clock.now())
+        updated = await self.save({"group_relationship_mode": "public", "group_private_recall_enabled": True})
+        self.assertEqual(updated["status"], "ok", updated)
+        saved = updated["data"]["status"]["settings"]
+        self.assertTrue(saved["enable_group_privacy_guard"] and saved["enable_group_injection_guard"])
+        session = self.controller.session
+        selected = self.controller.settings.target("group-a")
+        bridge = session.bridge.groups
+        account = bridge.accounts[(selected.platform_id, selected.account_id)]
+        cid, role, _ = await bridge._role(account, selected.group_id)
+        scope = ScopeRef(app.runtime.installation_id, selected.platform_id, ScopeKind.GROUP, selected.group_id,
+                         selected.bot_id, selected.account_id, cid, selected.group_id)
+        group = SimpleNamespace(scope=scope, role_binding=replace(private.role_binding, scope=scope), actor=private.actor)
+        received = SimpleNamespace(principal=private.actor.principal, role=role, route=SimpleNamespace(scope=scope),
+                                   text="还记得我私聊里说的旅行计划吗？", group_message_text=None,
+                                   quotes=(), forwards=(), merged_event_ids=())
+        result = await session._private_group_context(group, received)
+        self.assertEqual((result.profile, result.answer), ("老搭档", "周六出发"))
+        self.assertNotIn("旅店房号", result.instruction())
+
     async def test_group_override_can_be_reset_to_role_inheritance(self):
         await self.start_host()
         override = await self.save({"style_prompt": "本群临时采用更短的回应"}, key="group-style-override")

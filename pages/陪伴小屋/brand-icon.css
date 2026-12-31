@@ -189,6 +189,8 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 }
 .brand-icon-dialog::backdrop {
   background: var(--scrim);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .brand-icon-shell {
   display: grid;
@@ -538,9 +540,37 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   border-color: var(--t-risk);
 }
 
+@media (max-width: 860px), (pointer: coarse) {
+  .brand-icon-dialog {
+    width: min(680px, calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2))));
+    max-width: calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2)));
+    max-height: calc(92dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .brand-icon-shell {
+    max-height: calc(92dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .brand-icon-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .brand-icon-body {
+    overscroll-behavior: contain;
+  }
+  .brand-icon-mini-btn,
+  .brand-icon-foot .button,
+  .ap-brand-actions .button {
+    min-height: 44px;
+  }
+  .brand-icon-foot {
+    padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
 @media (max-width: 640px) {
   .brand-icon-dialog {
-    width: 94vw;
+    width: calc(100vw - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2)));
     border-radius: var(--r-md);
   }
   .brand-icon-head,
@@ -558,7 +588,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   .brand-icon-mini-btn,
   .brand-icon-foot .button,
   .ap-brand-actions .button {
-    min-height: 38px;
+    min-height: 44px;
   }
   .ap-brand-row {
     padding: var(--sp-3);

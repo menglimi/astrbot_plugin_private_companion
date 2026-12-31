@@ -233,6 +233,35 @@ class PersistentRoleLifeLedger:
             (self._owner_key(owner), encode(scope), stamp(observed_at), limit))
         return tuple(activity_from_json(row["record_json"]) for row in rows)
 
+    def earlier_reading_parts(self, activity, *, observed_at):
+        """Return only completed, verified earlier spans from the same imported text."""
+        work = activity.work
+        rows = self.runtime.read_all(
+            """SELECT record_json FROM role_activities
+               WHERE owner_key = ? AND state = 'completed' AND updated_at <= ?
+                 AND json_extract(record_json, '$.scope') = json(?)
+                 AND json_extract(record_json, '$.work.kind') = 'reading'
+                 AND json_extract(record_json, '$.work.context_key') = ?
+                 AND json_extract(record_json, '$.work.source.source_id') = ?
+                 AND json_extract(record_json, '$.work.end_offset') <= ?
+               ORDER BY json_extract(record_json, '$.work.end_offset') DESC, activity_id LIMIT 3""",
+            (self._owner_key(activity.owner), stamp(observed_at), encode(activity.scope),
+             work.context_key, work.source.source_id, work.start_offset))
+        parts = []
+        for row in reversed(rows):
+            part = activity_from_json(row["record_json"])
+            receipt = part.reading
+            if (part.state is RoleActivityState.COMPLETED and receipt is not None
+                    and part.owner == activity.owner and part.scope == activity.scope
+                    and part.work.context_key == work.context_key
+                    and receipt.source == part.work.source == work.source
+                    and receipt.content_hash == part.work.content_hash == work.content_hash
+                    and receipt.start_offset == part.work.start_offset
+                    and receipt.end_offset == part.work.end_offset <= work.start_offset
+                    and receipt.completed_at <= observed_at):
+                parts.append(part)
+        return tuple(parts)
+
     def book_progress_for_sources(self, owner, scope, source_ids, *, observed_at=None):
         """Aggregate chunk completion per reading source inside one scope."""
         cleaned = tuple(dict.fromkeys(str(item) for item in (source_ids or ()) if isinstance(item, str) and item))

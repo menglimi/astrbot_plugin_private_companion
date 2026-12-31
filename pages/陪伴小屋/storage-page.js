@@ -53,6 +53,7 @@ window.CompanionStoragePage = (() => {
         retention_days: 90,
         auto_backup_enabled: false,
         auto_backup_interval_minutes: 1440,
+        sqlite_low_io: false,
       },
     };
   }
@@ -298,6 +299,11 @@ window.CompanionStoragePage = (() => {
           <label class="storage-path-field"><span class="storage-field-label">运行资料位置 <em>重启生效</em></span><input name="path" type="text" autocomplete="off" spellcheck="false" placeholder="留空使用 AstrBot 默认目录" value="${text(state.form.path)}"><small>填写其他磁盘上的绝对目录。</small>${locationState}</label>
           <label class="storage-path-field"><span class="storage-field-label">备份快照位置 <em>${state.form.backup_path ? "独立目录" : "跟随资料"}</em></span><input name="backup_path" type="text" autocomplete="off" spellcheck="false" placeholder="留空跟随运行资料位置" value="${text(state.form.backup_path)}"><small>切换目录时迁移已有快照。</small>${backupLocation}</label>
         </div></section>
+        <section class="storage-panel"><h4>SQLite 磁盘与内存优化</h4>
+          <div class="option-row"><div>低 IO 保守模式（禁用 mmap 内存映射）<small>默认关闭；仅建议在网络磁盘（NAS/SMB）、低配 HDD 或高 IO 敏感宿主机上手动开启，开启后将即时关闭 mmap 并收紧 SQLite 缓存以降低磁盘压力。</small></div>
+            <button class="switch" type="button" role="switch" aria-checked="${state.form.sqlite_low_io}"
+              aria-label="SQLite 低 IO 模式" data-search-key="storage.sqlite_low_io" data-storage-low-io-toggle${state.busy ? " disabled" : ""}></button></div>
+        </section>
         <section class="storage-panel"><h4>自动滚动备份</h4>
           <div class="option-row"><div>启用自动备份<small>最近完整快照到期或不存在时自动新建，目录和保留策略与手动备份共用。</small></div>
             <button class="switch" type="button" role="switch" aria-checked="${state.form.auto_backup_enabled}"
@@ -433,6 +439,7 @@ window.CompanionStoragePage = (() => {
         retention_days: result.policy?.retention_days ?? 90,
         auto_backup_enabled: result.auto_backup?.auto_backup_enabled ?? false,
         auto_backup_interval_minutes: result.auto_backup?.auto_backup_interval_minutes ?? 1440,
+        sqlite_low_io: Boolean(result.sqlite_low_io),
       };
       state.loading = false;
       state.healthLoading = true;
@@ -549,6 +556,7 @@ window.CompanionStoragePage = (() => {
           retention_days: result.policy?.retention_days ?? state.form.retention_days,
           auto_backup_enabled: result.auto_backup?.auto_backup_enabled ?? state.form.auto_backup_enabled,
           auto_backup_interval_minutes: result.auto_backup?.auto_backup_interval_minutes ?? state.form.auto_backup_interval_minutes,
+          sqlite_low_io: result.sqlite_low_io !== undefined ? Boolean(result.sqlite_low_io) : state.form.sqlite_low_io,
         };
       }
       const cache = result.cache_result || {};
@@ -615,6 +623,7 @@ window.CompanionStoragePage = (() => {
         retention_days: Number(state.form.retention_days),
         auto_backup_enabled: state.form.auto_backup_enabled,
         auto_backup_interval_minutes: Number(state.form.auto_backup_interval_minutes),
+        sqlite_low_io: Boolean(state.form.sqlite_low_io),
       }, ticket);
     });
     listen("click", event => {
@@ -624,6 +633,10 @@ window.CompanionStoragePage = (() => {
       if (button.hasAttribute("data-storage-auto-toggle")) {
         state.form.auto_backup_enabled = !state.form.auto_backup_enabled;
         button.setAttribute("aria-checked", String(state.form.auto_backup_enabled));
+      }
+      else if (button.hasAttribute("data-storage-low-io-toggle")) {
+        state.form.sqlite_low_io = !state.form.sqlite_low_io;
+        button.setAttribute("aria-checked", String(state.form.sqlite_low_io));
       }
       else if (button.hasAttribute("data-storage-refresh")) load(ticket);
       else if (button.hasAttribute("data-storage-cache-clear")) update({action: "cache"}, ticket);

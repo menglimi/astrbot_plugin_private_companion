@@ -372,8 +372,6 @@ def starter_wardrobe_presets(*, season: str | None = None) -> tuple[tuple[Wardro
 
 def seed_starter_wardrobe(repository, owner: str, *, created_at, season: str | None = None) -> dict[str, int]:
     """Idempotently install curated starter wardrobe presets without leaving dangling outfits."""
-    from companion_v2.storage.reference_asset_schema import reference_limit, wardrobe_outfit_limit
-
     items, outfits = starter_wardrobe_presets(season=season)
     existing_items = {item.item_id for item in repository.list_items(owner, state=None)}
     active_item_ids = {item.item_id for item in repository.list_items(owner, state=ReferenceState.ACTIVE)}
@@ -382,7 +380,7 @@ def seed_starter_wardrobe(repository, owner: str, *, created_at, season: str | N
     for preset in items:
         if preset.item_id in existing_items:
             continue
-        if active_item_count >= reference_limit():
+        if active_item_count >= repository.capacity:
             break
         repository.put_item(
             owner,
@@ -413,7 +411,7 @@ def seed_starter_wardrobe(repository, owner: str, *, created_at, season: str | N
     for preset in outfits:
         if preset.outfit_id in existing_outfits:
             continue
-        if active_outfit_count >= wardrobe_outfit_limit():
+        if active_outfit_count >= repository.outfit_capacity:
             skipped_outfits += 1
             continue
         if not all(ref_id in active_item_ids for _, ref_id in preset.slot_items):

@@ -96,6 +96,7 @@
       activity_id: item.activity_id, revision: item.revision, kind: item.kind, state: item.state,
       title: item.title, started_at: item.started_at, updated_at: item.updated_at || null, due_at: item.due_at,
       checkpoint: item.checkpoint || null, sleep: item.sleep || null,
+      dream_state: item.dream_state || null,
       book_progress: item.book_progress || null, unavailable_reason: item.unavailable_reason || null,
       reflection: item.reflection || null, task_state: item.task?.state || null,
       view_token: item.view_token || null,
@@ -364,7 +365,7 @@
       if (action === "configure") dirty = false;
       if (action === "add_text") readingPage = 1;
       $("editor").close();
-      const retryOf = ["diary", "backfill", "retry"].includes(action) ? String(args.retry_of || "") : "";
+      const retryOf = ["diary", "backfill", "retry", "dream"].includes(action) ? String(args.retry_of || "") : "";
       if (retryOf) blockedRetries.add(retryOf);
       if (["diary", "backfill", "retry", "dream"].includes(action)) {
         const message = {
@@ -387,7 +388,7 @@
       }
       await load(true);
     } catch (error) {
-      const retryOf = action === "diary" ? String(args.retry_of || "") : "";
+      const retryOf = ["diary", "dream"].includes(action) ? String(args.retry_of || "") : "";
       if (retryOf && error.code === "journal_trigger_unresolved") {
         blockedRetries.add(retryOf);
         renderReceipts();
@@ -563,7 +564,22 @@
         const actions = node("div", undefined, "actions");
         if (type === "reading" && ["planned", "paused"].includes(item.state) && !item.unavailable_reason && item.task?.state !== "unknown") actions.append(actionButton(item.state === "paused" ? "重新阅读" : "现在阅读", "read", item, true));
         if (type === "sleep" && item.state === "active") actions.append(actionButton("现在醒来", "wake", item));
-        if (type === "sleep" && item.state === "completed") actions.append(actionButton("记录 / 重试梦境", "dream", item));
+        if (type === "sleep" && item.state === "completed" && item.current_context !== false) {
+          const label = {
+            active: "当天已有梦境正文",
+            deleted: "当天的梦境已删除",
+            disabled: "梦境生成已关闭",
+            absent: "当天尚未记录梦境",
+            attempted: "已触发，尚未写成。请核对执行记录。",
+            unresolved: "书写中或结果待确认。请先核对执行记录。",
+            retryable: "已触发但未写成。可从原记录手动重试。"
+          }[item.dream_state];
+          if (label) card.append(node("p", label, "muted"));
+          if (!["active", "disabled", "unresolved"].includes(item.dream_state)) {
+            const retry = item.dream_state === "retryable";
+            actions.append(actionButton(retry ? "重试梦境" : "记录 / 重试梦境", "dream", item));
+          }
+        }
         if (["planned", "active", "paused"].includes(item.state)) actions.append(actionButton("取消", "cancel", item));
         if (type === "reading" && !item.unavailable_reason) actions.append(actionButton("撤回原文", "withdraw", item));
         if (type === "reading" && ["completed", "cancelled"].includes(item.state)) actions.append(actionButton("删除", "remove", item));
@@ -774,6 +790,12 @@
       schedulePolling();
     } catch (error) {
       if (seq !== loadSeq) return;
+      if (background && state) {
+        // Keep all rendered lists intact on transient background poll failure; only surface a quiet notice.
+        notice(`后台同步暂时失败，已保留当前记录：${error.message}`, true);
+        schedulePolling();
+        return;
+      }
       state = selected = null;
       resetRenderKeys();
       clearTimeout(polling); polling = null;
@@ -995,7 +1017,11 @@
       syncBackfillSelection();
     }
     if (action === "dream") {
-      renderRetryOptions($("dream-retry"), retryOptions("dream", item.dream_date), "首次记录 / 删除后重写");
+      const matches = retryOptions("dream", item.dream_date);
+      renderRetryOptions($("dream-retry"), matches, "首次记录 / 删除后重写");
+      if (item.dream_state === "retryable" && matches.length === 1) {
+        $("dream-retry").value = matches[0].item.operation_id;
+      }
     }
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("backfill-date").required = action === "backfill";

@@ -995,6 +995,11 @@ html.has-work-dialog-open{overflow:hidden;overscroll-behavior:none}
 .output-live-preview-box>div{display:grid;gap:var(--sp-1);padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);min-width:0}
 .output-live-preview-box small{font-size:var(--fs-micro);color:var(--t-text-faint)}
 .output-live-preview-box pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--numeric-font),monospace;font-size:var(--fs-micro);line-height:1.5;color:var(--t-text)}
+@media(max-width:860px),(pointer:coarse){
+  .output-work-dialog{height:calc(92dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));max-height:calc(92dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .output-reader-close{width:44px;height:44px;min-width:44px;min-height:44px}
+  .output-reader-tool{min-height:44px}
+}
 @media(max-width:620px){
   .output-works{padding:var(--sp-3)}
   .output-works-controls{width:100%;margin-left:0}
@@ -1008,8 +1013,8 @@ html.has-work-dialog-open{overflow:hidden;overscroll-behavior:none}
   @keyframes work-sheet-in{from{opacity:0;transform:translateY(24px)}to{opacity:1;transform:none}}
   .output-work-dialog-head{flex-wrap:wrap;padding:var(--sp-3) var(--sp-4)}
   .output-work-dialog-tools{width:100%;justify-content:flex-end}
-  .output-reader-tool{min-height:40px;padding:0 var(--sp-2)}
-  .output-reader-close{width:40px;height:40px}
+  .output-reader-tool{min-height:44px;padding:0 var(--sp-2)}
+  .output-reader-close{width:44px;height:44px}
   .output-work-actions{padding:var(--sp-2) var(--sp-4)}
   .output-work-cover-hero{grid-template-columns:76px minmax(0,1fr);margin:var(--sp-3) var(--sp-4) 0;padding:var(--sp-3);gap:var(--sp-3)}
   .output-work-cover-frame{width:76px}

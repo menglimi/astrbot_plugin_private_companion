@@ -676,7 +676,10 @@
         : null);
 
     dialog.innerHTML = buildDiffDialogMarkup({ presetLabel, presetDesc, diff, applyNote });
-    try { global.lucide?.createIcons?.({ root: dialog, attrs: { "aria-hidden": "true" } }); } catch {}
+    try {
+      const pending = [...(dialog?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+      if (pending.length) global.lucide?.createIcons?.({ nodes: pending, root: { querySelectorAll: s => (s === "[data-lucide]" ? pending : []) }, attrs: { "aria-hidden": "true" } });
+    } catch {}
 
     return new Promise(resolve => {
       activeDialogResolve = resolve;

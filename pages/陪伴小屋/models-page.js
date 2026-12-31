@@ -6594,7 +6594,7 @@ window.CompanionModelsPage = (() => {
       body = `<div class="model-laya-deploy-grid">
           <div class="model-laya-deploy-col">
             <p class="model-note">插件发行包不包含 Laya 包或检查点权重。将下方命令复制到 AstrBot 所在环境执行；本地首次推理会由官方 Router 自动从 Hugging Face 下载所选检查点。</p>
-            ${layaCommandBox("安装 Laya Python 包", "仅安装运行时依赖，保留现有 PyTorch", "install_command", l.data.install_command, "复制安装命令", disabled)}
+            ${layaCommandBox("安装 Laya Python 包", "本地使用 Classic 0.4.0 · multilingual 文本判断。Vega 需要独立的 Reader 和推理接口。保留现有 PyTorch。", "install_command", l.data.install_command, "复制安装命令", disabled)}
           </div>
         </div>
         <div class="model-laya-envbar">
@@ -12096,6 +12096,17 @@ window.CompanionModelsPage = (() => {
       help: "为私聊或群聊场景及不同语种单独指定朗读语音提供方与发音人。",
       aliases: ["语音渠道覆盖", "语音分渠道覆盖", "分语种语音", "渠道 TTS 覆盖"],
       location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "本地模型与关联判断提供商",
+      field: "laya.local_onnx_model_dir",
+      label: "本地 ONNX 语义防抖模型目录（Laya 判断）",
+      help: "配置私聊语义补话「本地 ONNX」模式读取 model.onnx 与 tokenizer.json 的本地目录路径。",
+      aliases: ["ONNX模型目录", "本地ONNX目录", "语义防抖模型目录", "semantic_debounce_model_dir", "private_debounce_semantic.model_dir", "laya"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-onnx-dir], [data-collapsible-id="laya-local-onnx-models"]' },
     },
     {
       group: "models.surface",

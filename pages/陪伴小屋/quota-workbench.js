@@ -2801,6 +2801,15 @@ window.CompanionQuotaWorkbench = (() => {
   }
 
   /* ---------- Persistent Live DOM Patchers (ZERO Flicker / ZERO Modal Rebuild) ---------- */
+  const domSigCache = new WeakMap();
+
+  function patchInnerIfChanged(el, html) {
+    if (!el) return false;
+    if (domSigCache.get(el) === html) return false;
+    domSigCache.set(el, html);
+    el.innerHTML = html;
+    return true;
+  }
 
   function syncMainDom(ctx, { includeAwareness = true } = {}) {
     const dom = getLiveDom(ctx);
@@ -2820,12 +2829,18 @@ window.CompanionQuotaWorkbench = (() => {
     let coreEl = dom.heroSlot.querySelector?.("[data-qw-hero-core]");
     let awSlotEl = dom.heroSlot.querySelector?.("[data-qw-awareness-slot]");
     if (!coreEl || !awSlotEl) {
-      dom.heroSlot.innerHTML = renderHero(ctx);
+      const heroCoreHtml = renderHeroCore(ctx);
+      const awHtml = q.awarenessOpen ? renderAwarenessPanel(ctx) : "";
+      dom.heroSlot.innerHTML = `<section class="qw-hero" aria-label="多站点额度概览"><div class="qw-hero-core" data-qw-hero-core>${heroCoreHtml}</div><div class="qw-awareness-slot" data-qw-awareness-slot>${awHtml}</div></section>`;
+      coreEl = dom.heroSlot.querySelector?.("[data-qw-hero-core]");
+      awSlotEl = dom.heroSlot.querySelector?.("[data-qw-awareness-slot]");
+      if (coreEl) domSigCache.set(coreEl, heroCoreHtml);
+      if (awSlotEl) domSigCache.set(awSlotEl, awHtml);
     } else {
-      coreEl.innerHTML = renderHeroCore(ctx);
+      patchInnerIfChanged(coreEl, renderHeroCore(ctx));
       if (includeAwareness) {
         const awHtml = q.awarenessOpen ? renderAwarenessPanel(ctx) : "";
-        if (awSlotEl.innerHTML !== awHtml) awSlotEl.innerHTML = awHtml;
+        patchInnerIfChanged(awSlotEl, awHtml);
       }
     }
 
@@ -2841,10 +2856,14 @@ window.CompanionQuotaWorkbench = (() => {
         const parts = renderStationCardParts(ctx, stations[i]);
         const cardEl = existingCards[i];
         if (cardEl.className !== parts.className) cardEl.className = parts.className;
-        if (cardEl.innerHTML !== parts.innerHtml) cardEl.innerHTML = parts.innerHtml;
+        patchInnerIfChanged(cardEl, parts.innerHtml);
       }
     } else {
       dom.gridEl.innerHTML = renderGridContent(ctx);
+      for (const el of [...(dom.gridEl.children || [])].filter(n => n.dataset?.qwCard)) {
+        const st = stations.find(s => s.id === el.dataset.qwCard);
+        if (st) domSigCache.set(el, renderStationCardParts(ctx, st).innerHtml);
+      }
     }
 
     ctx.syncTabBadge?.();
@@ -2862,7 +2881,8 @@ window.CompanionQuotaWorkbench = (() => {
       syncMainDom(ctx, { includeAwareness: true });
       return;
     }
-    awSlotEl.innerHTML = q.awarenessOpen ? renderAwarenessPanel(ctx) : "";
+    const awHtml = q.awarenessOpen ? renderAwarenessPanel(ctx) : "";
+    patchInnerIfChanged(awSlotEl, awHtml);
     const toggleBtn = dom.heroSlot.querySelector?.("[data-qw-toggle-awareness]");
     if (toggleBtn) toggleBtn.textContent = q.awarenessOpen ? "收起策略设置" : "配置感知策略";
   }

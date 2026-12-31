@@ -298,3 +298,129 @@ test("group tool budget card renders inside #groupToolBudgetWorkspace, validates
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body.changes)), {group_max_tool_steps: 8});
   assert.match(root.innerHTML, /下一条群消息生效/);
 });
+
+test("host-options panels align with .wb-group card tokens and isolate model_runtime subcard drafts/tokens", async () => {
+  // 1. Visual unification to .wb-group card tokens
+  const panelRule = styles.match(/\.host-options-panel\s*\{([\s\S]*?)\}/)?.[1] || "";
+  assert.match(panelRule, /background:\s*var\(--t-surface-raised\)/);
+  assert.match(panelRule, /border-radius:\s*var\(--r-md\)/);
+  assert.match(panelRule, /box-shadow:\s*var\(--t-shadow\)/);
+
+  // 2. Sibling model_runtime subcards (async_subagent & reasoning_trim) save sequentially without
+  //    token conflict or notice bleed.
+  const calls = [];
+  let tokenSeq = 1;
+  let snapshot = {
+    group_tool_budget: {group_max_tool_steps: 0},
+    group_tool_budget_bounds: {max_steps: 256},
+    group_banter_fast_path: {group_banter_fast_path_enabled: false, group_banter_fast_path_thinking_mode: "inherit", group_banter_fast_path_max_turns: 30, group_banter_fast_path_provider_id: ""},
+    kv_history_compaction: {kv_history_compaction_group_enabled: false, kv_history_compaction_private_enabled: false, kv_history_compaction_mode: "warm_llm", kv_history_compaction_trigger_ratio: 0.75, kv_history_compaction_provider_id: "", kv_history_compaction_timeout_seconds: 45, kv_history_compaction_private_max_messages: 0, kv_history_compaction_private_max_chars: 0, kv_history_compaction_group_max_messages: 0, kv_history_compaction_group_max_chars: 0, kv_history_compaction_enabled: false, kv_history_compaction_max_messages: 40, kv_history_compaction_max_chars: 24000, kv_history_compaction_step_ratio: 0.2},
+    model_runtime: {
+      pre_first_token_steering_enabled: false,
+      async_subagent_research_enabled: false,
+      async_subagent_max_concurrent: 3,
+      async_subagent_timeout_seconds: 180,
+      async_subagent_max_steps: 8,
+      trim_historical_reasoning: false,
+      trim_signed_historical_reasoning: false,
+      keep_recent_reasoning_turns: 0,
+      layered_image_decay_enabled: false,
+      layered_image_active_max_edge: 640,
+      thinking_empty_reply_continuation_enabled: true,
+    },
+    laya_runtime: {semantic_debounce_threshold: 0.8, semantic_debounce_maximum_wait_ms: 15000, semantic_debounce_inference_timeout_ms: 1500, semantic_debounce_model_dir: ""},
+    edit_tokens: {
+      group_tool_budget: "gtb-1",
+      group_banter_fast_path: "gbf-1",
+      kv_history_compaction: "kvc-1",
+      model_runtime: "mr-tok-1",
+      laya_runtime: "lr-1",
+    },
+    apply_modes: {model_runtime: "immediate_next_input"},
+  };
+  const bridge = {
+    async apiGet(route) {calls.push({method: "GET", route}); return {status: "ok", data: snapshot};},
+    async apiPost(route, body) {
+      calls.push({method: "POST", route, body});
+      const group = route.split("/").at(-1);
+      if (body.edit_token !== snapshot.edit_tokens[group]) {
+        return {status: "error", data: {code: "host_options_conflict"}};
+      }
+      tokenSeq += 1;
+      snapshot = {
+        ...snapshot,
+        [group]: {...snapshot[group], ...body.changes},
+        edit_tokens: {...snapshot.edit_tokens, [group]: `mr-tok-${tokenSeq}`},
+      };
+      return {status: "ok", data: {...snapshot, saved: true}};
+    },
+  };
+  const win = {CompanionProduct: {bridgeNow: () => bridge}};
+  vm.runInContext(source, vm.createContext({window: win, setTimeout, clearTimeout}));
+
+  const makeField = (name, init, isBool) => isBool
+    ? {name, type: "checkbox", checked: init, defaultChecked: init}
+    : {name, type: "number", value: String(init), defaultValue: String(init)};
+
+  const sub1Controls = {
+    pre_first_token_steering_enabled: makeField("pre_first_token_steering_enabled", false, true),
+    async_subagent_research_enabled: makeField("async_subagent_research_enabled", false, true),
+    async_subagent_max_concurrent: makeField("async_subagent_max_concurrent", 3, false),
+    async_subagent_timeout_seconds: makeField("async_subagent_timeout_seconds", 180, false),
+    async_subagent_max_steps: makeField("async_subagent_max_steps", 8, false),
+  };
+  const sub2Controls = {
+    trim_historical_reasoning: makeField("trim_historical_reasoning", false, true),
+    trim_signed_historical_reasoning: makeField("trim_signed_historical_reasoning", false, true),
+    keep_recent_reasoning_turns: makeField("keep_recent_reasoning_turns", 0, false),
+  };
+  const makeForm = (subcard, controls) => {
+    const msg = {textContent: "", hidden: true};
+    const btn = {disabled: false, textContent: "保存"};
+    return {
+      dataset: {hostForm: "model_runtime", hostSubcard: subcard},
+      elements: Object.values(controls),
+      _msg: msg,
+      querySelector(sel) {
+        const m = sel.match(/^\[name="(.+)"\]$/);
+        if (m) return controls[m[1]];
+        if (sel.includes("button")) return btn;
+        return msg;
+      },
+    };
+  };
+  const form1 = makeForm("async_subagent", sub1Controls);
+  const form2 = makeForm("reasoning_trim", sub2Controls);
+  const handlers1 = {}, handlers2 = {};
+  const root1 = {id: "groupToolBudgetWorkspace", dataset: {}, innerHTML: "", isConnected: true,
+    querySelectorAll: () => [form1], querySelector: () => form1,
+    addEventListener(t, h) {handlers1[t] = h;}, removeEventListener(t) {delete handlers1[t];}};
+  const root2 = {id: "kvCompactionWorkspace", dataset: {}, innerHTML: "", isConnected: true,
+    querySelectorAll: () => [form2], querySelector: () => form2,
+    addEventListener(t, h) {handlers2[t] = h;}, removeEventListener(t) {delete handlers2[t];}};
+
+  win.CompanionHostOptionsPage.mount({groupToolBudgetRoot: root1, kvCompactionRoot: root2});
+  await drain();
+
+  // Edit BOTH subcards concurrently before saving either.
+  sub1Controls.async_subagent_max_concurrent.checked = undefined;
+  sub1Controls.async_subagent_max_concurrent.value = "5";
+  sub2Controls.trim_historical_reasoning.checked = true;
+
+  // Save subcard 1 -> succeeds with mr-tok-1, updates subcard 2 token to mr-tok-2 without bleeding notice.
+  handlers1.submit({target: {closest: () => form1}, preventDefault() {}});
+  await drain();
+  const post1 = calls.filter(c => c.method === "POST")[0];
+  assert.equal(post1.body.edit_token, "mr-tok-1");
+  assert.deepEqual(JSON.parse(JSON.stringify(post1.body.changes)), {async_subagent_max_concurrent: 5});
+  // Subcard 2 must still retain its unsaved draft and NOT show subcard 1's saved notice.
+  assert.equal(sub2Controls.trim_historical_reasoning.checked, true);
+  assert.equal(form2._msg.textContent, "待保存");
+
+  // Save subcard 2 -> uses updated mr-tok-2 cleanly with ZERO 409 conflict!
+  handlers2.submit({target: {closest: () => form2}, preventDefault() {}});
+  await drain();
+  const post2 = calls.filter(c => c.method === "POST")[1];
+  assert.equal(post2.body.edit_token, "mr-tok-2");
+  assert.deepEqual(JSON.parse(JSON.stringify(post2.body.changes)), {trim_historical_reasoning: true});
+});

@@ -9,7 +9,7 @@ from PIL import Image
 from companion_v2.execution.models import TaskError
 
 from .animation import AnimationDescriptor, FrameDescriptor
-from .models import MAX_SOURCE_IMAGE_PIXELS, MIME_TYPES, ImageDescriptor
+from .models import MAX_IMAGE_BYTES, MAX_SOURCE_IMAGE_PIXELS, MIME_TYPES, ImageDescriptor
 
 
 # Native original limits, before fitting into a particular delivery channel.
@@ -56,3 +56,58 @@ def verify_static_original(metadata, raw, operation_id, *, max_bytes=MAX_ORIGINA
                     image.load()
     except (ValueError, OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         raise TaskError("image_content_changed", "image does not match its static receipt") from error
+
+
+def fit_outfit_image_budget(original: dict) -> tuple[bytes, str, int, int, str]:
+    """Ensure outfit photo bytes fit within ``MAX_IMAGE_BYTES`` (5 MiB) for proactive sharing."""
+    content = original["content"]
+    mime_type = original["mime_type"]
+    width = original["width"]
+    height = original["height"]
+    content_hash = original["content_hash"]
+    if len(content) <= MAX_IMAGE_BYTES:
+        return content, mime_type, width, height, content_hash
+    with Image.open(BytesIO(content)) as img:
+        check_static_frame(img)
+        img.load()
+        has_alpha = "A" in img.getbands() or "transparency" in img.info
+        candidates: list[tuple[bytes, str]] = []
+        for quality in (92, 85, 78):
+            try:
+                buf = BytesIO()
+                img.convert("RGBA" if has_alpha else "RGB").save(buf, format="WEBP", quality=quality, method=4)
+                data = buf.getvalue()
+                if len(data) <= MAX_IMAGE_BYTES:
+                    candidates.append((data, "image/webp"))
+                    break
+            except Exception:
+                break
+        if not candidates:
+            rgb = img.convert("RGB")
+            for quality in (92, 85, 78, 70):
+                buf = BytesIO()
+                rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+                data = buf.getvalue()
+                if len(data) <= MAX_IMAGE_BYTES:
+                    candidates.append((data, "image/jpeg"))
+                    break
+        if not candidates:
+            # Last resort: downscale cleanly while preserving aspect ratio.
+            scaled = img.convert("RGB")
+            for max_edge in (2048, 1600, 1280):
+                copy_img = scaled.copy()
+                copy_img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                copy_img.save(buf, format="JPEG", quality=85, optimize=True)
+                data = buf.getvalue()
+                if len(data) <= MAX_IMAGE_BYTES:
+                    return (
+                        data,
+                        "image/jpeg",
+                        copy_img.width,
+                        copy_img.height,
+                        sha256(data).hexdigest(),
+                    )
+            raise TaskError("contact_outfit_oversized", "outfit image exceeds proactive share byte limit")
+        encoded, encoded_mime = candidates[0]
+        return encoded, encoded_mime, img.width, img.height, sha256(encoded).hexdigest()

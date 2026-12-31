@@ -2,11 +2,13 @@
 
 import unittest
 from datetime import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.role_work.life.configuration import GROUP as LIFE_GROUP, target_for
 from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.models import RoleActivityState
 from companion_v2.role_work.life.scheduling import next_bedtime
 from companion_v2.role_work.state.management import StateManagement
 from companion_v2.sources.dependencies import validation_batch
@@ -15,6 +17,26 @@ from tests.multi_life_support import MultiLifeFixture
 
 
 class LifeStatusReadSnapshotTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_dream_status_distinguishes_a_wake_source_and_a_settled_retry(self):
+        app = await self.initialize()
+        context = self.context()
+        manager = RoleLifeManagement(app, context)
+        sleep = SimpleNamespace(activity_id="night", work=SimpleNamespace(context_key=context.key),
+                                state=RoleActivityState.COMPLETED, updated_at=app.now())
+        day = "2026-09-21"
+
+        def status(*receipts, enabled=True):
+            return manager._dream_states([sleep], {"night": day}, receipts, enabled=enabled)["night"]
+
+        self.assertEqual(status(), "absent")
+        manager.life.event("sleep-completed-night", "醒来", at=sleep.updated_at)
+        self.assertEqual(status(), "attempted")
+        failed = dict(kind="dream", local_date=day, state="failed", retryable=True)
+        self.assertEqual(status(failed), "retryable")
+        unknown = dict(failed, state="unknown", retryable=False)
+        self.assertEqual(status(unknown, failed), "unresolved")
+        self.assertEqual(status(failed, enabled=False), "disabled")
+
     def shared_role_config(self):
         config = multi_config()
         config["multi_host"]["targets"][1]["bot_id"] = "bot-a"

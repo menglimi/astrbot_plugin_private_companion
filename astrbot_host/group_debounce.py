@@ -320,12 +320,16 @@ def group_debounce_text(event, *, account_id=None):
     return (text, addressed) if text.strip() and len(text) <= MAX_MERGED_CHARS else None
 
 
-def is_bare_image_followup(event, trigger):
-    """Allow a recent photo candidate only on a textual or empty self mention."""
-    if (not trigger.get("mentioned") or trigger.get("mentions_others") or trigger.get("mentions_all")
+def is_bare_image_followup(event, trigger, *, reason=None):
+    """Recognize direct name/wake-word questions without relabeling them as mentions."""
+    addressed = trigger.get("mentioned") or trigger.get("native_wakeup") or reason == "direct_word"
+    if (not addressed or trigger.get("mentions_others") or trigger.get("mentions_all")
             or trigger.get("reply_ids") or trigger.get("has_image")):
         return False
     parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+    if not trigger.get("mentioned") and not any(
+            _part_kind(part) == "Plain" and str(getattr(part, "text", "")).strip() for part in parts):
+        return False
     return bool(parts) and all(_part_kind(part) in {"At", "Plain"} for part in parts)
 
 

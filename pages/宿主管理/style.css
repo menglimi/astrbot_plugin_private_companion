@@ -301,6 +301,7 @@ dialog::backdrop { background: var(--backdrop); }
 .topology-canvas { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; gap: clamp(14px, 3vw, 38px); min-height: 160px; margin-top: 17px; }
 .topology-links { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
 .topology-column { position: relative; z-index: 1; min-width: 0; animation: topology-column-in .36s var(--ease-out) both; }
+.is-topology-settled .topology-column, .is-topology-settled .topology-node { animation: none; }
 .topology-column:nth-of-type(2) { animation-delay: .04s; }
 .topology-column:nth-of-type(3) { animation-delay: .08s; }
 .topology-column-heading { display: flex; align-items: center; gap: 9px; min-height: 34px; margin-bottom: 9px; }

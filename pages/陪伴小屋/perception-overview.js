@@ -1909,9 +1909,15 @@ window.CompanionPerceptionOverviewPage = (() => {
       }).join("")}</ul>` : "";
     if (focusedId && !canSkipRootWrite) root.querySelector(`#${focusedId}`)?.focus?.({preventScroll:true});
     if (window.lucide?.createIcons) {
-      if (!canSkipRootWrite) window.lucide.createIcons({root, attrs:{"aria-hidden":"true"}});
-      if (balanceWorkspace && balanceExpanded) window.lucide.createIcons({root:balanceWorkspace, attrs:{"aria-hidden":"true"}});
-      if (previewPanel && activePreviewItemId) window.lucide.createIcons({root:previewPanel, attrs:{"aria-hidden":"true"}});
+      const hydrateScoped = scope => {
+        if (!scope?.querySelectorAll) return;
+        const pending = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+        if (!pending.length) return;
+        window.lucide.createIcons({nodes: pending, root: {querySelectorAll: s => (s === "[data-lucide]" ? pending : [])}, attrs: {"aria-hidden": "true"}});
+      };
+      if (!canSkipRootWrite) hydrateScoped(root);
+      if (balanceWorkspace && balanceExpanded) hydrateScoped(balanceWorkspace);
+      if (previewPanel && activePreviewItemId) hydrateScoped(previewPanel);
     }
     lastDay = ""; updateClock();
   }

@@ -33,7 +33,7 @@ class DreamPreferenceTests(unittest.TestCase):
         self.assertIn("轻微混搭", mixed)
         intimate = dream_instruction({"dream_intimate_theme_enabled": True})
         self.assertIn("暧昧或亲密", intimate)
-        self.assertIn("不写露骨细节", intimate)
+        self.assertIn("不构成现实事件", intimate)
         self.assertIn("轻而短暂", dream_instruction({"dream_afterglow_mode": "轻"}))
         self.assertIn("适度、可感", dream_instruction({"dream_afterglow_mode": "标准"}))
         self.assertIn("明显一些", dream_instruction({"dream_afterglow_mode": "明显"}))

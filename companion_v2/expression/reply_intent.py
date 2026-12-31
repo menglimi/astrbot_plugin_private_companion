@@ -59,5 +59,4 @@ def reply_context_intent(input_text, reply_text):
         return ""
     reply = reply_text.strip()[:1000]
     original = input_text.strip()[:400] if isinstance(input_text, str) else ""
-    return ("角色本轮实际回应：" + reply + ("\n用户原话：" + original if original else "")
-            + "\n表情用于补充角色回应的态度，不机械复刻用户情绪。")
+    return reply if not original else f"对方说：{original}\n我回：{reply}"

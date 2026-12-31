@@ -17,7 +17,7 @@ window.CompanionYsmStudio = (() => {
   const layout = `
     <header class="ysm-top">
       <div class="ysm-brand"><i data-lucide="box"></i><h1>YSM 角色</h1><span data-ysm-role></span></div>
-      <button type="button" data-ysm-close autofocus class="ysm-icon" aria-label="关闭工作台" title="关闭工作台"><i data-lucide="x"></i></button>
+      <button type="button" data-ysm-close class="ysm-icon" aria-label="关闭工作台" title="关闭工作台"><i data-lucide="x"></i></button>
     </header>
     <div class="ysm-alert" data-ysm-alert hidden><p data-ysm-problem></p><button type="button" data-ysm-retry>重新读取</button></div>
     <fieldset class="ysm-form" data-ysm-form>
@@ -790,6 +790,7 @@ window.CompanionYsmStudio = (() => {
       get("problem").textContent = room.error;
       button("retry", "正在读取小屋角色…", api.retry);
     }
+    try { get("close")?.focus?.({preventScroll: true}); } catch {}
     void run("", () => enter(draft.request ? "generate" : actor ? "home" : "sheet"));
     return () => {
       if (draft.sync === syncDraft) draft.sync = null;

@@ -1691,12 +1691,31 @@ function renderStageBar(){
   const host=$('#stageFurniture');
   if(!host)return;
   const selected=window.CompanionShell?.furniture||null;
+  const existingButtons=host.querySelectorAll?.('button[data-shell-furniture]');
+  const hasLiveButtons=Boolean(
+    existingButtons&&existingButtons.length===STAGE_BAR_ITEMS.length
+    &&STAGE_BAR_ITEMS.every(([id],idx)=>existingButtons[idx]?.dataset?.shellFurniture===id)
+  );
+  if(hasLiveButtons){
+    existingButtons.forEach(button=>{
+      const active=button.dataset.shellFurniture===selected;
+      if(button.getAttribute?.('aria-pressed')!==String(active)){
+        button.setAttribute('aria-pressed',String(active));
+      }
+    });
+    if(host.querySelectorAll?.('i[data-lucide], span[data-lucide]')?.length)icons(host);
+    return;
+  }
   const next=STAGE_BAR_ITEMS.map(([id,icon,label])=>
-    `<button type="button" data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
+    `<button type="button" data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}<span>${label}</span></button>`
   ).join('');
-  if(next===stageBarMarkupCache&&host.childElementCount)return;
+  if(next===stageBarMarkupCache&&host.childElementCount){
+    if(host.querySelectorAll?.('i[data-lucide], span[data-lucide]')?.length)icons(host);
+    return;
+  }
   stageBarMarkupCache=next;
   host.innerHTML=next;
+  icons(host);
 }
 
 /* 右栏。选中家具时顶部多一段「它的用途与状态」，下面仍是三块概览——
@@ -1757,12 +1776,13 @@ function renderShellSide(){
     const vitalityCompatible=nextVitality===shellSideVitality||(Boolean(vitalitySlot)&&Boolean(nextVitality));
     if(ageCompatible&&agendaHost&&vitalityCompatible){
       if(nextAge!==shellSideAge)ageNode.textContent=nextAge;
-      if(nextSchedule!==shellSideSchedule&&agendaHost.innerHTML!==nextSchedule){
+      if(nextSchedule!==shellSideSchedule){
         const previous=agendaHost.querySelector?.('.home-agenda-scroll');
         const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
         const scrollTop=previous?.scrollTop||0;
         const restoreFocus=previous?.contains?.(document.activeElement)||false;
         agendaHost.innerHTML=nextSchedule;
+        icons(agendaHost);
         const current=agendaHost.querySelector?.('.home-agenda-scroll');
         const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
         if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
@@ -1826,13 +1846,15 @@ async function refreshHomeAgendaClock(refresh=false){
   const host=$('[data-home-agenda-clock]');
   if(!host)return;
   const next=scheduleCard();
-  if(host.innerHTML!==next){
+  if(next===shellSideSchedule&&host.childElementCount)return;
+  if(next!==shellSideSchedule||!host.childElementCount){
     const previous=host.querySelector('.home-agenda-scroll');
     const previousFocusKey=previous?.dataset?.agendaFocusKey||'';
     const scrollTop=previous?.scrollTop||0;
     const restoreFocus=previous?.contains(document.activeElement)||false;
     host.innerHTML=next;
     shellSideSchedule=next;
+    icons(host);
     const current=host.querySelector('.home-agenda-scroll');
     const sameFocus=Boolean(previous&&current&&previousFocusKey===(current.dataset?.agendaFocusKey||''));
     if(current){if(sameFocus)current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
@@ -3345,9 +3367,10 @@ function bindShellNavChrome(nav){
   syncShellStickyMetrics();
   scheduleShellNavFadeRefresh(nav);
 }
+let navigationListMarkupCache='';
 function renderShellNavigation(){
   const navigationList=$('#navigationList');
-  if(navigationList){const nextNav=navigationMarkup();if(navigationList.innerHTML!==nextNav)navigationList.innerHTML=nextNav;}
+  if(navigationList){const nextNav=navigationMarkup();if(nextNav!==navigationListMarkupCache||!navigationList.childElementCount){navigationListMarkupCache=nextNav;navigationList.innerHTML=nextNav;icons(navigationList);}}
   const shell=window.CompanionShell;
   const helpLink=$('.rail-foot [data-shell-section="help"]');
   if(shell?.section==='help')helpLink?.setAttribute('aria-current','page');
@@ -3422,7 +3445,14 @@ function renderShell(){
     ||directory.find(item=>item.station===shell?.furniture)?.name
     ||(shell?.furniture==='wardrobe'?'衣柜陈设':'陪伴小屋');
   const breadcrumb=$('#breadcrumb');
-  if(breadcrumb){breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;icons(breadcrumb);}
+  if(breadcrumb){
+    const crumbKey=`${shell?.section?'插件配置':'小屋'}|${label}`;
+    if(breadcrumb.dataset?.crumbKey!==crumbKey||!breadcrumb.childElementCount){
+      breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
+      if(breadcrumb.dataset)breadcrumb.dataset.crumbKey=crumbKey;
+      icons(breadcrumb);
+    }
+  }
   document.title='陪伴小屋';
   renderHomeEnvironment();
   renderStageBar();
@@ -4122,7 +4152,7 @@ function appearancePanel(){
   const current=product.appearance();
   /* 色卡不再传色值，只给 id。卡内的颜色由 CSS 从 tokens.css 的真实令牌取，
      所以色卡里画出来的就是那套主题的实际底色与强调色。 */
-  const swatch=item=>`<button class="theme-swatch ${current.theme===item.id?'active':''}" data-appearance="theme" data-appearance-value="${item.id}" aria-pressed="${current.theme===item.id}"><span class="theme-swatch-preview" data-theme="${item.id}" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-line"></span><span class="swatch-line short"></span><span class="swatch-chip"></span></span><span class="theme-swatch-copy"><strong>${escapeHTML(item.label)}</strong><small>${escapeHTML(item.note)}</small></span>${current.theme===item.id?I('check'):''}</button>`;
+  const swatch=item=>`<button class="theme-swatch ${current.theme===item.id?'active':''}" data-appearance="theme" data-appearance-value="${item.id}" aria-pressed="${current.theme===item.id}"><span class="theme-swatch-preview" data-theme="${item.id}" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-line"></span><span class="swatch-line short"></span><span class="swatch-chip"></span></span><span class="theme-swatch-copy"><strong>${escapeHTML(item.label)}</strong><small>${escapeHTML(item.note)}</small></span><span class="theme-swatch-check" aria-hidden="true"${current.theme===item.id?'':' hidden'}>${I('check')}</span></button>`;
   const themeSection=`<section class="appearance-block" aria-label="主题"><div class="appearance-block-head"><h3>主题</h3></div>${themeGroups.filter(([,list])=>list.length).map(([groupName,list])=>`<div class="theme-group"><span class="theme-group-label">${groupName}</span><div class="theme-swatch-grid">${list.map(swatch).join('')}</div></div>`).join('')}
   <div class="option-row"><div>跟随小屋光照<small>小屋进入夜晚时自动切到深色主题。默认关闭；开启后仍会保留你手动选择的主题，只在时段真正改变时切换。</small></div><button class="switch" role="switch" aria-checked="${product.followLight()}" data-follow-light aria-label="跟随小屋光照切换主题"></button></div></section>`;
   return `${themeSection}
@@ -4134,7 +4164,7 @@ function applyAppearanceControl(target){
   if(!name||!value)return false;
   const applied=product.setAppearance(name,value);
   /* 主题切换会整页叠化，重渲染面板会打断那次过渡；只同步按下态。 */
-  $$(`[data-appearance="${name}"]`).forEach(button=>{const on=button.dataset.appearanceValue===applied;button.classList.toggle('active',on);button.setAttribute('aria-pressed',String(on));});
+  $$(`[data-appearance="${name}"]`).forEach(button=>{const on=button.dataset.appearanceValue===applied;button.classList.toggle('active',on);button.setAttribute('aria-pressed',String(on));const check=button.querySelector?.('.theme-swatch-check');if(check)check.hidden=!on;});
   /* 换主题时小屋跟着换光照，界面与场景的明暗不再各走各的。 */
   if(name==='theme')syncLightFromTheme(applied);
   const group=appearanceGroups.find(([key])=>key===name);
@@ -11626,11 +11656,19 @@ async function openNativeConfig({plugin,path},entry,jump,fallbackLocation=null){
 }
 
 // Presets, typed paths and Dashboard deep links share one registry.
-function searchResultForPath(path){
+function searchResultForPath(path,options={}){
   const key=String(path||'').replace(/^astrbot_plugin_private_companion\./,'');
   if(!CONFIG_PATH_PATTERN.test(key))return null;
+  const preferRoot=typeof options?.preferRoot==='string'?options.preferRoot.trim():'';
   const entries=searchableConfigEntries();
   const candidates=entries.filter(result=>result.schemaPaths?.includes(key));
+  if(preferRoot){
+    const preferred=candidates.find(item=>item.location?.root===preferRoot&&item.entry?.field===key)
+      ||entries.find(item=>item.location?.root===preferRoot&&item.entry?.field===key)
+      ||candidates.find(item=>item.location?.root===preferRoot)
+      ||entries.find(item=>item.location?.root===preferRoot&&item.entry?.aliases?.includes(key));
+    if(preferred)return preferred;
+  }
   /* 优先命中陪伴小屋内原生可视化控件，绝不被同名 installation/nativeConfig 劫持进全局路径引导。 */
   const direct=candidates.find(item=>!item.location?.nativeConfig&&!item.location?.compatibility)
     ||candidates.find(item=>item.location?.nativeConfig?.path===key)
@@ -11659,9 +11697,9 @@ function searchResultForPath(path){
   return aliases.length===1?aliases[0]:null;
 }
 window.CompanionSettings={
-  async openPath(path){
+  async openPath(path,options={}){
     await ensureRouteAssets(['search','shared'],{styles:true});
-    const result=searchResultForPath(path);
+    const result=searchResultForPath(path,options);
     if(result)return openSearchSetting(result);
     toast('当前版本未提供此设置，请核对已安装的功能。');
     return false;

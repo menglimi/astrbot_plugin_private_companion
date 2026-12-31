@@ -2560,6 +2560,16 @@
   border: 1px solid var(--line-strong); color: var(--muted); font-size:var(--fs-micro); font-variant-numeric: tabular-nums; }
 .setup-guide-copy h3 { margin:0 0 var(--sp-1); color: var(--ink); font-size:var(--fs-head); line-height: 1.35; }
 .setup-guide-copy p { margin:0; color: var(--muted); font-size:var(--fs-tiny); line-height: 1.6; }
+@media (max-width: 768px) {
+  .setup-hero-tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: var(--sp-2) var(--sp-3);
+    white-space: nowrap;
+  }
+}
 @media (max-width: 720px) {
   .setup-hero-card { padding: var(--sp-4); }
   .setup-guide-item { grid-template-columns: 36px minmax(0, 1fr); }

@@ -119,7 +119,7 @@ DUAL_SPACE_CONTENT_WEIGHT = 0.45
 SOFTMAX_TOP_K = 10
 SOFTMAX_MARGIN = 0.10
 SOFTMAX_WIDENED_MARGIN = 0.18
-SOFTMAX_WIDENED_FLOOR = 0.30
+SOFTMAX_WIDENED_FLOOR = 0.0
 SOFTMAX_TEMPERATURE = 0.05
 COOLDOWN_SECONDS_SCALE = 600.0
 COOLDOWN_TURNS_SCALE = 2.0
@@ -304,13 +304,8 @@ def sample_candidates_softmax_antirepeat(
 ) -> list[dict]:
     """Clean-room anti-repeat selection using adaptive margin window + dual cooldown + Softmax(T=0.05).
 
-    1. Rank by relevance (+ affinity) and take top-10 candidates.
-    2. Retain candidates within ``<= 0.10`` of top-1; if top-1 was recently used and is
-       the sole candidate inside the narrow window, automatically widen margin to ``0.18``
-       with score floor ``0.30`` to prevent lock-in.
-    3. Multiply scores by dual-cooldown recovery factor
-       ``0.2 + 0.8 * min(1.0, min(seconds_since_last / 600.0, turns_since_last / 2.0))``.
-    4. Sample without replacement via numerically stable temperature Softmax (``T = 0.05``).
+    Apply recency and affinity before choosing the pool, so a repeated top hit
+    cannot exclude the alternatives before its cooldown takes effect.
     """
     if not candidates:
         return []
@@ -334,26 +329,24 @@ def sample_candidates_softmax_antirepeat(
         prepared.append({
             "candidate": item,
             "id": cid,
-            "base": base,
             "affinity": aff,
-            "recovery": recovery,
             "recently_used": recovery < 1.0,
             "adjusted": adjusted,
         })
 
-    prepared.sort(key=lambda row: (-row["base"], row["id"]))
+    prepared.sort(key=lambda row: (-row["adjusted"], row["id"]))
     top_pool = prepared[: max(1, int(top_k))]
     top1 = top_pool[0]
-    best_base = top1["base"]
+    best_adjusted = top1["adjusted"]
     top1_non_negative_aff = top1["affinity"] >= 0
 
     def _collect_window(allowed_margin: float, floor_val: float | None = None) -> list[dict]:
-        cutoff = best_base - allowed_margin
+        cutoff = best_adjusted - allowed_margin
         if floor_val is not None:
             cutoff = max(floor_val, cutoff)
         selected = [
             row for row in top_pool
-            if row["base"] >= cutoff and (not top1_non_negative_aff or row["affinity"] >= 0)
+            if row["adjusted"] >= cutoff and (not top1_non_negative_aff or row["affinity"] >= 0)
         ]
         return selected or [top1]
 
@@ -1644,6 +1637,15 @@ class ReactionLibrary:
                 ]
             for (candidate, item, _second_sim), review in zip(batch, reviews):
                 if not isinstance(review, Mapping) or review.get("state") == "rejected":
+                    continue
+                # Without an authored intent, a near tie between weak vector hits
+                # needs a positive visual review. Explicit sticker searches use
+                # their own selection and consent flow.
+                similarity = candidate.get("similarity")
+                if (review_reply and not explicit_request and review.get("state") != "passed"
+                        and isinstance(similarity, (int, float)) and similarity < HIGH_CONFIDENCE_VLM_SKIP_SIMILARITY
+                        and (_second_sim is None or similarity - _second_sim < 0.04
+                             or similarity < settings.embedding_score_threshold)):
                     continue
                 valid = await asyncio.to_thread(lambda it=item: (check(context), validate(it, context))[1])
                 if not valid:

@@ -40,6 +40,7 @@ from astrbot_host.group_debounce import (
     RECENT_BARE_IMAGE_EXTRA,
     RecentBareImageCache,
     extract_bare_image_locators,
+    is_bare_image_followup,
 )
 from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
 from companion_v2.adapters.astrbot.native import NativeConversationInput, NativeImageLocator
@@ -137,6 +138,32 @@ class GroupAdmissionMentionsOthersTests(GroupFixture, unittest.IsolatedAsyncioTe
 
 
 class RecentBareImageCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_name_question_can_reference_own_recent_photo(self):
+        from tests.test_main_no_reply import ENTRY
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        cache = plugin._recent_bare_image_cache()
+        photo = NativeImageLocator(0, "https://example.invalid/photo.png")
+        cache.record("room", "200", message_id="p1", locators=(photo,))
+        event = _StubGroupEvent(sender_id="200", text="小雨，刚才的图是什么？")
+        facts = {"mentioned": False}
+        for field in ("mentions_others", "mentions_all", "reply_ids", "has_image"):
+            self.assertFalse(is_bare_image_followup(event, {**facts, field: True}, reason="direct_word"))
+        self.assertFalse(is_bare_image_followup(event, facts))
+        self.assertTrue(is_bare_image_followup(event, {**facts, "native_wakeup": True}))
+        event.set_extra(TURN_INTENT_BUNDLE_EXTRA, TurnIntentBundle(
+            source="laya_bundle", scope_kind="group", group_image_reference="recent_image",
+            evaluated_heads=("group_image_reference",),
+        ))
+        prepared = {"target_id": "room", "context": NS(scope=object()),
+                    "native_input": NS(principal=NS(native_account_id="200")),
+                    "group_admission": {"reason": "direct_word", "recent_bare_image_id": "p1"},
+                    "group_trigger": facts}
+        app = NS(messages=NS(recalls=NS(recalled=lambda *args: False)))
+        self.assertTrue(await plugin._consume_group_bare_image_candidate(event, prepared, application=app))
+        self.assertEqual(frozen_image_locators(event, include_recent=True), (photo,))
+        self.assertFalse(facts["mentioned"])
+        self.assertFalse(cache.peek("room", "200"))
+
     async def test_mention_collects_only_own_unrecalled_photos_before_handoff(self):
         from astrbot_host.group_debounce import GROUP_DEBOUNCE_SCOPE, GroupDebounce, apply_group_debounced_merge
         from tests.test_main_no_reply import ENTRY
@@ -367,6 +394,19 @@ class RecentBareImageCacheTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GroupQueueAndDedupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_photo_with_mention_or_changed_caption_is_a_new_turn(self):
+        guard = CoreReplyFollowUpGuard(image_ref_dedup_window_seconds=180, host_serializes_media=False)
+        image = Image(file="3a5d8385aabbccdd1122334455667788.jpg")
+        for index, (target, text, reason) in enumerate((
+                ("", "看图", "immediate"), ("300", "看图", "duplicate_image_ref"),
+                ("100", "看图", "immediate"), ("", "上面写的是什么？", "immediate"))):
+            event = _StubGroupEvent(message_id=str(index + 1), text=text,
+                                    components=[image, Plain(text)] + ([At(qq=target)] if target else []))
+            event.message_obj.self_id = "100"
+            result = await guard.enter(event, event_ref=str(index), channel="group")
+            self.assertEqual(result["reason"], reason)
+            guard.finish_turn(event)
+
     async def test_pure_text_quoting_old_image_batches_in_multitarget(self):
         guard = CoreReplyFollowUpGuard(active_runners_getter=lambda: {}, host_serializes_media=False)
         umo = "onebot_qq:GroupMessage:batch-quote"

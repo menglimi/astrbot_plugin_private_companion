@@ -418,6 +418,7 @@ flowchart LR
 
 #### 模型路由与治理统计口径
 
+- **Laya 本地兼容范围**  本地模式使用 Classic 0.4.0 和 multilingual 文本检查点。Vega 0.5+ 的 Reader、多模态输入与弃权结果需要单独适配。试用 Vega 时建议使用独立 Python 环境，保留 AstrBot 内的 Classic 作为回退。插件的远程入口要求服务兼容 SystemOne 请求和分类结果。
 - **共享启动与细分路由**：「模型与连接」明确区分共享启动模型、后台细分任务模型、**向量模型（Embedding）**、**候选重排（Rerank）**与**视觉理解模型**；Laya 判断提供本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关与 Cloudflare Workers AI 四种接入方式，共用同一套决策分类与置信阈值；TypeSafe 官方 Jev 使用远程 SystemOne，OpenAI 兼容网关仅用于第三方 `chat/completions` 中转。本地模式会自动检测 PyTorch 版本与 CUDA 可用性，并提供保留 CUDA 的安装指引。远程判断还可在模型页填写仅作用于 Laya 请求的代理地址，不影响 AstrBot 主模型与其他插件的网络设置。
 - **真实观测，不造假数据**：「治理与维护」分别展示核心普通回复与插件后台任务的 Token 用量、Provider 实报的 Prompt Cache 命中率、缓存前缀结构签名检测，以及单次回复的 **TTFT（首字耗时）、工具执行耗时、首次/末次发送返回耗时**。宿主或上游未提供的费用或回执字段保持明确的「未知」状态，绝不伪装成 0 或已送达。
 

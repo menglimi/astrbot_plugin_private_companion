@@ -133,11 +133,13 @@ class StorageWebAPI:
         desired_inventory = active_inventory if desired == active else inventory(desired)
         plan = cleanup_plan(active, **policy, backup_directory=backup_directory,
                             installation_id=installation_id)
+        sqlite_low_io = bool(storage.get("sqlite_low_io") is True) if isinstance(storage, dict) else False
         return {"active_root": str(active), "selected_path": selected,
                 "desired_root": str(desired), "restart_required": desired != active,
                 "selected_backup_path": selected_backup, "backup_root": str(backup_directory),
                 "inventory": active_inventory,
                 "destination_free_bytes": desired_inventory["free_bytes"],
+                "sqlite_low_io": sqlite_low_io,
                 "policy": policy, "auto_backup": auto_backup_policy(configuration), "cleanup_preview": plan}
 
     # -- worker-thread helpers ------------------------------------------------
@@ -355,14 +357,19 @@ class StorageWebAPI:
                     return {"status": "ok", "data": {**data, "cleanup_result": result}}
 
                 required = {"action", "path", "backup_path", "retention_count", "retention_days"}
-                optional = set(auto_backup_policy({}))
+                optional = set(auto_backup_policy({})) | {"sqlite_low_io"}
                 if not required <= set(document) <= required | optional:
                     raise ValueError("unexpected fields")
-                schedule = {key: document[key] for key in optional if key in document}
+                schedule = {key: document[key] for key in auto_backup_policy({}) if key in document}
                 if ("auto_backup_enabled" in schedule and type(schedule["auto_backup_enabled"]) is not bool
                         or "auto_backup_interval_minutes" in schedule
                         and not valid_auto_backup_interval(schedule["auto_backup_interval_minutes"])):
                     raise ValueError("invalid automatic backup settings")
+                has_low_io = "sqlite_low_io" in document
+                if has_low_io and type(document["sqlite_low_io"]) is not bool:
+                    raise ValueError("invalid sqlite_low_io setting")
+                if has_low_io:
+                    schedule["sqlite_low_io"] = document["sqlite_low_io"]
                 selected = document["path"]
                 selected_backup = document["backup_path"]
                 count, days = document["retention_count"], document["retention_days"]
@@ -421,6 +428,13 @@ class StorageWebAPI:
                         plugin_root=Path(controller.data_root))
                     if getattr(controller, "runtime", None) is not None:
                         controller.runtime.backup_directory = next_backup_directory
+
+                if has_low_io:
+                    try:
+                        from .tuning_api import apply_host_performance_tuning
+                        await asyncio.to_thread(apply_host_performance_tuning, controller, config=candidate)
+                    except Exception:
+                        logger.warning("[CompanionV2] 保存低 IO 存储开关后热应用 SQLite 调优失败", exc_info=True)
 
                 if transfers:
                     try:

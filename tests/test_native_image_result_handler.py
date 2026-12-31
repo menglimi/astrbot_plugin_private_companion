@@ -19,6 +19,25 @@ from tests.test_native_provider_contract import FakeContext
 
 
 class NativeImageResultHandlerTests(unittest.TestCase):
+    def test_large_daily_outfit_keeps_original_receipt_and_validates_display_copy(self):
+        from astrbot_host.native_extensions.image_native.types import DAILY_OUTFIT_CALL_ID
+        from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
+
+        buf = io.BytesIO()
+        Image.new("RGB", (1600, 2000), "blue").save(buf, format="PNG", compress_level=0)
+        raw = buf.getvalue()
+        self.assertGreater(len(raw), MAX_IMAGE_BYTES)
+        original = self.result(raw)
+        invocation = self.invocation("image.edit")
+        with self.assertRaises(TaskError):
+            image_result_handler(invocation, original, observed_at=NOW)
+        invocation.tool_call_id = DAILY_OUTFIT_CALL_ID
+        result = image_result_handler(invocation, original, observed_at=NOW)
+        self.assertEqual(result.receipt_ref, original.receipt_ref)
+        self.assertEqual(original.artifacts[0].content, raw)
+        self.assertLessEqual(len(result.images[0].content), MAX_IMAGE_BYTES)
+        self.assertEqual(self.opened(result.images[0].content).size, (1600, 2000))
+
     def invocation(self, action="image.generate"):
         binding = ProviderBinding(action, "image.native", "0.5.0", "stable-image-revision")
         return NS(invocation_id="native-test", arguments_hash="original-arguments",

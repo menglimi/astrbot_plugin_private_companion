@@ -681,6 +681,15 @@ button.summary-record:hover strong,.summary-memory:hover>strong,.summary-note:ho
 @media(hover:none),(pointer:coarse){#searchDialog .search-hint{display:none}}
 @media(hover:none) and (pointer:coarse),(max-width:650px){:is(#searchDialog,#readingSourceDialog,.detail-dialog,.confirmation-dialog,.ep-dialog,.cep-permissions,.model-workspace,.contact-workspace,.wb-control,.all-functions-filter) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),select,textarea){font-size:max(16px,var(--fs-body))}}
 html:has(dialog[open]){overflow:hidden;overscroll-behavior:none}
+body:has(dialog[open]){overscroll-behavior:none;touch-action:none}
+dialog[open]{overscroll-behavior:contain;touch-action:auto}
+dialog::backdrop{touch-action:none;overscroll-behavior:none}
+@media(max-width:860px),(pointer:coarse){
+  .search-dialog{width:calc(100% - max(var(--sp-4),env(safe-area-inset-left,0px) + var(--sp-2)) - max(var(--sp-4),env(safe-area-inset-right,0px) + var(--sp-2)));max-width:calc(100% - max(var(--sp-4),env(safe-area-inset-left,0px) + var(--sp-2)) - max(var(--sp-4),env(safe-area-inset-right,0px) + var(--sp-2)));max-height:calc(100dvh - max(var(--sp-5),env(safe-area-inset-top,0px)) - max(var(--sp-5),env(safe-area-inset-bottom,0px)));margin:max(var(--sp-4),env(safe-area-inset-top,0px)) auto auto}
+  #searchDialog .search-close,.detail-dialog .dialog-head .icon-button{width:44px;height:44px;min-width:44px;min-height:44px}
+  .search-field input,.search-clear,#searchDialog .search-scope button,.search-scope button{min-height:44px}
+  .detail-dialog{max-height:calc(94dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));overscroll-behavior:contain}
+}
 .all-functions-section-nav{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
 .all-functions-section-nav button{padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);color:var(--secondary);font-size:var(--fs-micro);cursor:pointer}
 .all-functions-section-nav button:hover,.all-functions-section-nav button:focus-visible{background:var(--t-accent-quiet);color:var(--ink)}

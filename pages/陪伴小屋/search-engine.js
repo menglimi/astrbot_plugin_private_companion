@@ -301,9 +301,24 @@
     ["衣柜", "穿搭", "换装", "参考图", "wardrobe", "outfit"],
     ["屏幕", "截屏", "截图", "看屏", "屏幕解读", "screen"],
     ["摄像头", "相机", "拍照", "camera"],
-    ["米家", "家居", "智能家居", "家电", "mihome"],
+    ["米家", "家居", "智能家居", "家电", "mihome", "米家登录", "米家设备", "家电控制"],
     ["手机", "安卓", "adb", "移动端", "手机端", "phone", "mobile"],
-    ["华为健康", "运动健康", "心率", "步数", "huawei", "health"],
+    ["华为健康", "华为运动健康", "运动健康", "心率", "步数", "血氧", "睡眠提醒", "huawei", "health"],
+    ["ysm", "角色工坊", "ysm角色", "体素角色", "三视图", "bbmodel", "模型包导入", "试住"],
+    ["主动生命力", "预算水库", "三时段预算水库", "晚间黄金档", "时段留池", "vitality", "budget_reservoir"],
+    ["情绪余温", "两段式追问", "轻唤敲门", "pre-poke", "afterglow", "微续念", "微续念走廊"],
+    ["短起手", "首泡短句", "2-4字起手", "短反应起手", "allow_short_lead_bubble"],
+    ["去尾句号", "剥离尾句号", "短气泡去句号", "气泡句号", "strip_trailing_bubble_period"],
+    ["独立延迟表情包", "纯图气泡", "表情延迟发", "2-5.5秒纯图", "post_reply_sticker_inline_after_text"],
+    ["批量冻结", "Epoch冻结", "工具结果批折叠", "tool_result_epoch_min_chars", "tool_result_epoch_min_items"],
+    ["群图看图思考", "群图低思考", "后台识图思考", "group_vision_thinking_effort"],
+    ["防互刷", "机器人互刷", "Peer-Bot", "互刷熔断", "group_peer_bot_ids"],
+    ["表达预审", "安全预审", "批量预审", "表达自动预审", "7天回滚", "prereview_mode"],
+    ["低IO", "4C4G", "关闭mmap", "sqlite_low_io"],
+    ["主动换头像", "QQ头像", "改个性签名", "改QQ昵称", "改群名片", "主动改资料", "self_profile"],
+    ["慢热攻略", "慢热模式", "关系慢热", "relationship_slow_burn_enabled"],
+    ["双轨稳态", "生理负荷", "活跃度与应激", "homeostasis"],
+    ["灵动工作台", "灵动中心", "极客高配", "稳妥经典", "真人灵魂推荐", "ldsj"],
     ["天气", "气温", "预报", "和风", "weather"],
     ["历法", "节气", "黄历", "日历", "农历", "节假日", "calendar", "solar"],
     ["余额", "费用", "计价", "汇率", "预算", "单价", "成本", "token", "budget", "pricing", "额度看板", "多站点", "中转站", "quota"],
@@ -1036,6 +1051,7 @@
     auto_backup_interval_minutes: 'input[name="auto_backup_interval_minutes"]',
     retention_count: 'input[name="retention_count"]',
     retention_days: 'input[name="retention_days"]',
+    sqlite_low_io: '[data-storage-low-io-toggle], [data-search-key="storage.sqlite_low_io"]',
   };
 
   const HOST_OPTION_VOICE_FIELDS = new Set([
@@ -1059,7 +1075,11 @@
   ]);
   function pluginConfigCanonicalOwner(itemOrPath) {
     const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
-    if (!path || !path.includes(".")) return null;
+    if (!path) return null;
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
+      return { group: "host.reasoning_trim", field: path };
+    }
+    if (!path.includes(".")) return null;
     const dot = path.indexOf(".");
     const section = path.slice(0, dot);
     const field = path.slice(dot + 1);
@@ -1089,6 +1109,19 @@
     }
     if (path === "runtime.group_auto_quote_policy") {
       return { group: "conversation.presentation", field: "group_auto_quote_policy" };
+    }
+    if (path === "runtime.group_zone_c_temporal_elision_enabled"
+        || path === "runtime.group_laya_peer_framing_enabled"
+        || path === "runtime.group_voluntary_silence_enabled"
+        || path === "runtime.group_post_gen_freshness_gate_enabled"
+        || path === "runtime.passive_cadence_opener_diversity_enabled") {
+      return { group: "conversation.presentation", field };
+    }
+    if (section === "private_debounce_semantic" && ["threshold", "maximum_wait_ms", "inference_timeout_ms"].includes(field)) {
+      return { group: "decision.laya", field: path };
+    }
+    if (path === "private_debounce_semantic.model_dir") {
+      return { group: "models.surface", field: "laya.local_onnx_model_dir" };
     }
     if (section === "segmentation") {
       return { group: "conversation.presentation", field };
@@ -1122,9 +1155,6 @@
     }
     if (path === "runtime.pre_first_token_steering_enabled" || (section === "runtime" && field.startsWith("async_subagent_"))) {
       return { group: "host.model_runtime", field };
-    }
-    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning" || path === "keep_recent_reasoning_turns") {
-      return { group: "host.reasoning_trim", field: path };
     }
     if (path === "media.layered_image_decay_enabled" || path === "media.layered_image_active_max_edge") {
       return { group: "host.layered_image", field };
@@ -1441,16 +1471,72 @@
           selector: '[data-wb-field="group_auto_quote_policy"], #replyWorkspace',
         };
       }
+      if (field === "group_zone_c_temporal_elision_enabled") {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#decisionReplyWorkspace",
+          targetField: field,
+          selector: '[data-wb-field="group_zone_c_temporal_elision_enabled"], #decisionReplyWorkspace',
+          cottageControl: true,
+        };
+      }
+      if (field === "group_laya_peer_framing_enabled" || field === "group_voluntary_silence_enabled" || field === "group_post_gen_freshness_gate_enabled") {
+        return {
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya",
+          root: "#layaControlCenter",
+          targetField: field,
+          selector: `[data-laya-hub-row="${field}"], [data-wb-field="${field}"], #layaControlCenter`,
+          cottageControl: true,
+        };
+      }
+      if (field === "passive_cadence_opener_diversity_enabled") {
+        return {
+          next: "manage", tab: "expression", subtab: "segment", expressionModule: "expression-text",
+          root: "#replyWorkspace",
+          targetField: field,
+          selector: '[data-wb-field="passive_cadence_opener_diversity_enabled"], #replyWorkspace',
+          cottageControl: true,
+        };
+      }
+      if (field === "diary_backfill_max_days") {
+        return {
+          next: "life", tab: "diary", root: "#lifeConfigWorkspace",
+          selector: "#lifeConfigWorkspace",
+          hostConfigHint: "往日日记补写回看天数为插件全局设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
+      if (field === "qzone_life_publish_diary_lookback_days") {
+        return {
+          next: "manage", tab: "action", root: "#qzoneConfigWorkspace",
+          selector: "#qzoneConfigWorkspace",
+          hostConfigHint: "QQ 空间生活说说回看日记天数为插件全局设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
+      if (field === "tool_result_epoch_min_chars" || field === "tool_result_epoch_min_items") {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo", root: "#groupToolBudgetWorkspace",
+          targetField: field,
+          selector: `#groupToolBudgetWorkspace [data-wb-field="${field}"], #groupToolBudgetWorkspace`,
+          cottageControl: true,
+        };
+      }
       if (field.startsWith("post_reply_sticker_")) {
         const isAdv = field === "post_reply_sticker_min_score"
           || field === "post_reply_sticker_probability"
           || field === "post_reply_sticker_aesthetic_min_alignment";
+        const isSub = field === "post_reply_sticker_placement_mode"
+          || field === "post_reply_sticker_inline_after_text"
+          || field === "post_reply_sticker_context_borrow_enabled"
+          || field === "post_reply_sticker_aesthetic_gate_enabled";
         return {
           next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter",
           targetField: `runtime.${field}`,
           selector: isAdv
             ? `[data-search-key="runtime.${field}"], [data-laya-adv-field="runtime.${field}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`
-            : `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"], #layaControlCenter`,
+            : isSub
+              ? `[data-search-key="runtime.${field}"], [data-laya-sub-toggle="runtime.${field}"], [data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter`
+              : `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"], #layaControlCenter`,
+          cottageControl: true,
         };
       }
       if (field.startsWith("kv_history_compaction_")) {
@@ -1491,10 +1577,21 @@
         hostConfigHint: "运行期等待超时与任务槽位上限为插件全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
       };
     }
+    if (section === "self_profile") {
+      return {
+        next: "manage", tab: "setup", root: "#setupGuideHost",
+        targetField: path,
+        selector: '[data-experience-presets-host], #setupGuideHost',
+        openExperiencePreset: "natural_upgraded",
+        experienceField: path,
+        cottageControl: true,
+      };
+    }
     if (section === "storage") {
       return {
         next: "manage", tab: "data", subtab: "storage", root: "#storageWorkspace",
         selector: STORAGE_FIELD_SELECTORS[field] || "[data-storage-form]",
+        ...(field === "sqlite_low_io" ? { cottageControl: true } : {}),
       };
     }
     if (section === "performance") {
@@ -2637,6 +2734,28 @@
         aliases: ["布置房间", "房间布置", "家具摆放", "房屋样式", "装修小屋", "小屋布局"],
         location: { next: "life", tab: "home", roomEditor: true, root: "#roomEditor", selector: "[data-room-house], #roomEditor" },
       },
+      {
+        group: "room.ysm",
+        groupTitle: "外观与设置 · YSM 角色工坊",
+        section: "ysm",
+        sectionTitle: "YSM 角色工坊",
+        field: "ysm_studio",
+        label: "YSM 角色工坊（三视图转体素 / 模型包导入 / 试住）",
+        help: "打开陪伴小屋 YSM 角色工作台，支持上传三视图或 .ysm / .bbmodel 源模型包并实时试住预览。",
+        aliases: ["YSM", "YSM角色", "YSM角色工坊", "角色工坊", "三视图", "体素角色", "bbmodel", "模型包导入", "试住", "room.ysm.studio"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-room-animation], #appearanceWorkspace" },
+      },
+      {
+        group: "proactive.vitality",
+        groupTitle: "主动联系 · 生命力仪表盘",
+        section: "vitality",
+        sectionTitle: "主动生命力仪表盘",
+        field: "proactive_vitality_panel",
+        label: "主动生命力仪表盘（三时段预算水库 / 两段式情绪余温 / 微续念）",
+        help: "免配置实时观测主动联系 v6 生命力指标、三时段预算水库余额、情绪余温追问与微续念走廊状态（小屋首页侧栏实时展示，此处直达主动联系总控）。",
+        aliases: ["主动生命力", "生命力仪表盘", "预算水库", "三时段预算水库", "两段式情绪余温", "情绪余温", "微续念", "微续念走廊", "proactive.vitality", "proactive_vitality"],
+        location: { next: "manage", tab: "contact", contactView: "dial", root: "#contactWorkspace", selector: "#contactWorkspace" },
+      },
       /* 4e. weather-source-page.js */
       {
         group: "weather.source",
@@ -2869,6 +2988,17 @@
         groupTitle: "自我 · 相处资料",
         section: "affect",
         sectionTitle: "互动情绪与关系弧光",
+        field: "relationship_slow_burn_enabled",
+        label: "慢热攻略模式（需手动确认）",
+        help: "默认关闭；开启后初期保持克制礼貌与自然试探，随真实互动逐步建立信任与熟稔。",
+        aliases: ["慢热攻略", "慢热攻略模式", "慢热模式", "关系慢热", "slow_burn", "relationship_slow_burn_enabled", "relationship.affect.relationship_slow_burn_enabled"],
+        location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "relationship_slow_burn_enabled", selector: '[data-self-affect-field="relationship_slow_burn_enabled"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
+      },
+      {
+        group: "relationship.affect",
+        groupTitle: "自我 · 相处资料",
+        section: "affect",
+        sectionTitle: "互动情绪与关系弧光",
         field: "positive_half_life_minutes",
         label: "情绪自然回落节奏",
         help: "一段时间不聊后，互动情绪慢慢回到平稳状态的自然半衰时长。",
@@ -2907,12 +3037,42 @@
         field: "acquaintance_learning_enabled",
         label: "持续更新熟人卡（单用户熟人卡学习开关）",
         help: "仅对当前选中的用户生效，控制是否在日常互动中持续提炼并更新该用户的熟人卡印象。",
-        aliases: ["持续更新熟人卡", "熟人卡学习", "单用户熟人卡学习", "acquaintance_learning_enabled", "person.learning.acquaintance_learning_enabled"],
+        aliases: ["持续更新熟人卡", "熟人卡学习", "单用户熟人卡学习", "acquaintance_learning_enabled", "person.acquaintance_learning_enabled", "person.learning.acquaintance_learning_enabled"],
         location: {
           next: "manage", tab: "identity-people",
           workspaceFocus: { workspace: "identity", selector: '[data-search-key="person.learning.acquaintance_learning_enabled"]' },
         },
       },
+      ...[
+        ["group_public_profile", "群内可公开的关系和称呼", "给当前成员填写允许在群内使用的关系、称呼和相处方式。"],
+        ["group_recall_notes", "群内按需回忆的私聊摘要", "填写本人明确询问时可以在获准群聊公开的主题和简短摘要。"],
+      ].map(([field, label, help]) => ({
+        group: "person.learning", groupTitle: "关系与权限 · 成员档案",
+        section: "person_learning", sectionTitle: "熟人卡学习",
+        field, label, help, aliases: [field, `person.learning.${field}`],
+        location: {
+          next: "manage", tab: "identity-people",
+          workspaceFocus: { workspace: "identity", selector: `[data-search-key="person.learning.${field}"]` },
+        },
+      })),
+      /* 4m-1. 表达学习 · 角色级私聊采集与应用范围（规范路径 expression.learning.role.* 兜底别名） */
+      ...([
+        ["private_source_mode", "角色私聊表达采集范围", ["私聊表达采集范围", "expression_private_source_mode"]],
+        ["private_source_subject_ids", "角色私聊表达采集对象名单", ["私聊表达采集对象", "expression_private_source_subject_ids"]],
+        ["private_application_mode", "角色私聊表达应用范围", ["私聊表达应用范围", "expression_private_application_mode"]],
+        ["private_application_subject_ids", "角色私聊表达应用对象名单", ["私聊表达应用对象", "expression_private_application_subject_ids"]],
+      ].map(([field, label, extra]) => ({
+        group: "expression.learning.role",
+        groupTitle: "学习与反思 · 表达学习",
+        section: "role_scope",
+        sectionTitle: "角色私聊范围",
+        field,
+        path: `expression.learning.role.${field}`,
+        label,
+        help: "按角色控制私聊表达习惯的采集来源与应用对象范围。",
+        aliases: [field, `expression.learning.role.${field}`, ...extra],
+        location: { next: "manage", tab: "learning", subtab: "policy", root: "#expressionLearningConfigWorkspace", selector: `[data-wb-field="${field}"], #expressionLearningConfigWorkspace` },
+      }))),
       /* 4m-2. 主动联系 · 重要纪念日列表（自动读取自人物与关系档案，定位至生日与纪念日设置） */
       {
         group: "proactive.contact",
@@ -3481,8 +3641,9 @@
       "runtime.tool_result_compaction_preset": ["保守无损", "conservative_lossless", "工具结果折叠预设", "无损折叠", "tool_result_compaction_preset"],
       "runtime.group_tool_discovery_enabled": ["按需加载工具", "延迟工具发现", "延迟工具检索", "group_tool_discovery_enabled"],
     };
-    if (Array.isArray(catalog.plugin_config)) {
-      for (const item of catalog.plugin_config) {
+    const configuration = [catalog.plugin_config, catalog.cottage_config].filter(Array.isArray).flat();
+    if (configuration.length) {
+      for (const item of configuration) {
         if (!item?.path) continue;
         if (item.path === "model.provider_id" || item.path === "model.fallback_provider_id") continue;
         const extraAliases = PLUGIN_CONFIG_EXTRA_ALIASES[item.path] || [];

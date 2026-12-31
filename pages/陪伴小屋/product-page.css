@@ -35,6 +35,12 @@
 .reading-source-shelf:not([hidden]){display:flex;flex-direction:column;gap:var(--sp-2);min-height:0;padding:var(--sp-4);border-right:1px solid var(--t-line)}
 .reading-source-shelf ul{min-height:0;padding:0;margin:0;list-style:none;overflow:auto;overscroll-behavior:contain;max-height:320px}
 .reading-source-shelf li{padding:var(--sp-2) 0;overflow-wrap:anywhere;border-bottom:1px solid var(--t-line)}
+@media(max-width:860px),(pointer:coarse){
+  .reading-source-dialog{width:min(760px,calc(100vw - max(var(--sp-4),env(safe-area-inset-left,0px) + var(--sp-2)) - max(var(--sp-4),env(safe-area-inset-right,0px) + var(--sp-2))));max-width:calc(100vw - max(var(--sp-4),env(safe-area-inset-left,0px) + var(--sp-2)) - max(var(--sp-4),env(safe-area-inset-right,0px) + var(--sp-2)))}
+  .reading-source-dialog form{max-height:calc(92dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+  .reading-source-dialog footer{padding-bottom:calc(var(--sp-3) + env(safe-area-inset-bottom,0px))}
+  .reading-source-dialog footer .button,.reading-source-head button{min-height:44px}
+}
 @media(max-width:640px){
   .reading-source-dialog form{max-height:calc(100dvh - max(var(--sp-5),env(safe-area-inset-top,0px)) - max(var(--sp-5),env(safe-area-inset-bottom,0px)))}
   .reading-source-layout:has(.reading-source-shelf:not([hidden])){grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}

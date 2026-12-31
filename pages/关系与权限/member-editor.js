@@ -794,7 +794,12 @@
       resetToRoleButton(state, "person", "acquaintance_card_chars"));
     if (state.sectionErrors.person_learning) usage.body.append(retry(state, person, sectionErrorText(state, "person_learning")));
     else usage.body.append(field(state, "person_learning", "acquaintance_learning_enabled", "持续更新熟人卡"),
-      overrideStatus(state, "person_learning", "acquaintance_learning_enabled"));
+      overrideStatus(state, "person_learning", "acquaintance_learning_enabled"),
+      field(state, "person_learning", "group_public_profile", "允许在群内使用的关系、称呼和相处方式",
+        {rows: 2, suffix: "最多 160 字", placeholder: "例如：搭档，叫小舟，语气轻松。仅填可以公开的内容。"}),
+      field(state, "person_learning", "group_recall_notes", "本人询问时可在群内公开的私聊摘要",
+        {rows: 3, suffix: "每行一个主题，合计 1200 字", placeholder: "旅行计划：周六去公园。\n本人可问「你还记得我私聊里说的旅行计划吗？」"}),
+      element("p", "需在群聊回复的内容护栏中开启相应选项。仅对本账号和本角色生效。", "muted"));
     const updated = block("最近互动", "");
     updated.body.append(facts([["最近往来", shortTime(person.total?.last_seen)],
       ["首次往来", shortTime(person.total?.first_seen)],
@@ -1979,7 +1984,7 @@
     // 熟人卡弹窗在重绘后重建，保证里面的草稿与保存条跟着最新状态。
     if (current.card) openCard(state, person);
     reportDraft();
-    window.lucide?.createIcons();
+    { const _n = [...(panel?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({ nodes: _n, root: { querySelectorAll: s => (s === "[data-lucide]" ? _n : []) }, attrs: { "aria-hidden": "true" } }); }
   }
   async function saveSettings(person, state) {
     if (state.busy || !state.dirty.size) return;

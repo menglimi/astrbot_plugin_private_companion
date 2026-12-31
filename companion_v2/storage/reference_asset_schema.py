@@ -79,11 +79,15 @@ REFERENCE_ASSET_TABLES = frozenset({
 # registration is written, so an over-long list is refused rather than silently
 # truncated at use time.
 REFERENCE_LIMIT_SCALE = "per_role"
+MAX_REFERENCE_LIMIT = 96
 
 
-def reference_limit() -> int:
-    """Registrations one role may hold. Declared here, enforced by the service."""
-    return 24
+def reference_limit(runtime=None) -> int:
+    """Per-role write capacity shared by all windows of this host."""
+    raw = getattr(runtime, "reference_asset_limit", 24)
+    if isinstance(raw, str) and raw.strip().isdecimal() and len(raw.strip()) <= 4:
+        raw = int(raw)
+    return min(MAX_REFERENCE_LIMIT, max(24, raw)) if type(raw) is int else 24
 
 
 # --- Additive multi-slot wardrobe & outfit-bundle tables ---------------------
@@ -139,9 +143,9 @@ WARDROBE_EXTENSION_STATEMENTS = (
 )
 
 
-def wardrobe_outfit_limit() -> int:
+def wardrobe_outfit_limit(runtime=None) -> int:
     """Maximum active named outfit bundles one role may hold."""
-    return 24
+    return reference_limit(runtime)
 
 
 def ensure_wardrobe_extension_tables(target) -> bool:

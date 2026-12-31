@@ -146,28 +146,37 @@ button { color: inherit; }
 .reconnect-button[hidden] { display: none; }
 
 .mode-tabs {
-  height: 44px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(104px, 1fr));
+  min-height: 44px;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
   padding: 4px;
   border-radius: 999px;
   background: var(--surface-2);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
 }
 
+.mode-tabs::-webkit-scrollbar { display: none; }
+
 .mode-tabs button {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-width: 0;
-  padding: 0 18px;
+  min-width: 88px;
+  min-height: 36px;
+  padding: 0 16px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
   cursor: pointer;
   transition: color 160ms ease, background 160ms ease, box-shadow 160ms ease;
 }
@@ -183,10 +192,7 @@ button { color: inherit; }
 .mode-tabs button.active[data-mode-tab="watch"] svg { color: var(--blue); }
 .mode-tabs button.active[data-mode-tab="work"] svg { color: var(--green); }
 .mode-tabs button.active[data-mode-tab="novel"] svg { color: var(--coral); }
-.mode-tabs.has-work { grid-template-columns: repeat(3, minmax(96px, 1fr)); }
-.mode-tabs.has-novel { grid-template-columns: repeat(3, minmax(88px, 1fr)); }
-.mode-tabs.has-work.has-novel { grid-template-columns: repeat(4, minmax(82px, 1fr)); }
-.mode-tabs svg { width: 16px; }
+.mode-tabs svg { width: 16px; height: 16px; flex: 0 0 auto; }
 
 .icon-button {
   width: 42px;
@@ -1578,62 +1584,83 @@ body.call-camera-on .call-identity { animation: none; opacity: 0; transform: tra
     grid-row: 2;
     grid-column: 1 / -1;
     width: 100%;
-    height: 42px;
+    min-height: 50px;
+    height: auto;
     display: flex;
     align-items: center;
-    gap: 3px;
+    flex-wrap: nowrap;
+    gap: 4px;
     padding: 3px;
-    overflow: hidden;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
   }
   .mode-tabs button {
-    flex: 1 1 0;
-    min-width: 0;
-    height: 36px;
-    padding: 0 6px;
-    gap: 4px;
+    flex: 1 0 auto;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 10px;
+    gap: 5px;
     font-size: 12.5px;
     line-height: 1;
     white-space: nowrap;
+    flex-shrink: 0;
   }
   .mode-tabs svg { width: 14px; height: 14px; flex: 0 0 auto; }
   .top-actions { grid-column: 2; grid-row: 1; }
+  .top-actions .icon-button { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .settings-panel {
-    top: 118px;
+    top: 126px;
     right: 12px;
     width: min(348px, calc(100% - 24px));
-    max-height: calc(100dvh - 130px);
+    max-height: calc(100dvh - 138px);
   }
   .view { min-height: calc(100vh - 170px); }
   body[data-mode="call"] .topbar {
     top: 8px;
     width: calc(100% - 16px);
     min-height: 58px;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    gap: 7px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
     margin: 0;
     padding: 7px 10px;
   }
-  body[data-mode="call"] .mode-tabs {
-    grid-row: auto;
-    grid-column: auto;
-    width: auto;
-    height: 40px;
-    grid-template-columns: repeat(2, 42px);
+  body[data-mode="call"] .mode-tabs,
+  body[data-mode="call"] .mode-tabs.has-work,
+  body[data-mode="call"] .mode-tabs.has-novel,
+  body[data-mode="call"] .mode-tabs.has-work.has-novel {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: 50px;
+    height: auto;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    overflow-x: auto;
   }
-  body[data-mode="call"] .mode-tabs.has-work { grid-template-columns: repeat(3, 42px); }
-  body[data-mode="call"] .mode-tabs button { padding: 0; }
-  body[data-mode="call"] .mode-tabs span { display: none; }
-  body[data-mode="call"] .top-actions { grid-row: auto; grid-column: auto; }
-  body[data-mode="call"] .settings-panel { top: 76px; max-height: calc(100dvh - 88px); }
+  body[data-mode="call"] .mode-tabs button {
+    flex: 1 0 auto;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 10px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  body[data-mode="call"] .mode-tabs span { display: inline; }
+  body[data-mode="call"] .top-actions { grid-row: 1; grid-column: 2; }
+  body[data-mode="call"] .settings-panel { top: 126px; max-height: calc(100dvh - 138px); }
   .call-view { min-height: 100dvh; gap: 0; padding: 0; }
   .call-presence { inset: 0; min-height: 100%; padding: 0; }
   .call-visual-stage { inset: 0; min-height: 0; }
   .avatar-stage, .camera-stage { inset: 0; width: auto; max-height: none; }
-  .call-identity { top: 82px; left: 18px; }
-  .voice-bars { top: 140px; left: 18px; }
-  .camera-companion { top: 80px; left: 16px; }
-  .camera-live { top: 84px; right: 68px; }
-  .camera-action { top: 80px; right: 16px; }
+  .call-identity { top: 132px; left: 18px; }
+  .voice-bars { top: 190px; left: 18px; }
+  .camera-companion { top: 130px; left: 16px; }
+  .camera-live { top: 134px; right: 68px; }
+  .camera-action { top: 130px; right: 16px; }
   .call-view > .transcript {
     left: 14px;
     bottom: 164px;
@@ -1692,8 +1719,8 @@ body.call-camera-on .call-identity { animation: none; opacity: 0; transform: tra
   .video-rate { width: 56px; min-width: 56px; height: 34px; padding: 0 4px; border-radius: 9px; }
   .video-center-toggle { width: 60px; height: 60px; }
   .video-empty { transform: translateY(-21px); }
-  .top-actions { gap: 5px; }
-  .top-actions .icon-button { width: 38px; height: 38px; border-radius: 12px; }
+  .top-actions { gap: 6px; }
+  .top-actions .icon-button { width: 44px; height: 44px; min-width: 44px; min-height: 44px; border-radius: 12px; }
   .invite-link-row { grid-template-columns: 1fr; }
   .invite-link-row .text-button { justify-content: center; }
   .work-view { padding: 10px; gap: 10px; }
@@ -1831,8 +1858,6 @@ body[data-mode="novel"] { height: 100dvh; overflow: hidden; }
 body[data-mode="novel"] .message-composer { position: fixed; left: 50%; bottom: 9px; width: min(680px, calc(100% - 32px)); margin: 0; transform: translateX(-50%); }
 
 @media (max-width: 860px) {
-  body[data-mode="novel"] .topbar .mode-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  body[data-mode="novel"] .topbar .mode-tabs.has-work.has-novel { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .novel-mobile-only { display: grid; }
   body[data-mode="novel"] .novel-view { position: fixed; inset: 118px 0 84px; height: auto; grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(170px, 34%); gap: 8px; padding: 8px; }
   .novel-library { position: fixed; inset: 118px auto 0 0; z-index: 36; width: min(86vw, 330px); border-radius: 0 8px 0 0; box-shadow: var(--shadow-lift); transform: translateX(-105%); transition: transform 180ms ease; }

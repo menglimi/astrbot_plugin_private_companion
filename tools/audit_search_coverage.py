@@ -848,7 +848,7 @@ for (const item of catalog.plugin_config || []) {
 }
 
 /* 1b. Canonical cottage-owned plugin_config sections must be deduplicated, never duplicated */
-for (const forbiddenDupGroup of ["plugin_config.segmentation", "plugin_config.poke"]) {
+for (const forbiddenDupGroup of ["plugin_config.segmentation", "plugin_config.poke", "plugin_config.private_debounce_semantic"]) {
   if (byGroup.has(forbiddenDupGroup)) {
     errors.push(`Duplicate plugin_config group was not deduplicated: ${forbiddenDupGroup}`);
   }
@@ -907,7 +907,6 @@ const requiredGroups = [
   "plugin_config.news",
   "plugin_config.qq_pre_reply_reaction",
   "plugin_config.qzone_credential_watch",
-  "plugin_config.private_debounce_semantic",
 ];
 for (const group of requiredGroups) {
   if (!byGroup.has(group) || byGroup.get(group).length === 0) {
@@ -1470,6 +1469,13 @@ if (!layaHubApi || !layaHubApi._helpers) {
   if (bundleSubsystems.length < 11) {
     errors.push(`Gate 8: TURN_INTENT_SUBSYSTEMS must list all 11 bundle subsystems, got ${bundleSubsystems.length}`);
   }
+  const seenSwitchIds = new Set();
+  for (const sw of helpers.ALL_SWITCHES || []) {
+    if (seenSwitchIds.has(sw.id)) {
+      errors.push(`Gate 8: duplicate switch id in Laya Control Center: "${sw.id}"`);
+    }
+    seenSwitchIds.add(sw.id);
+  }
 
   /* 8a. Every switch & advanced control in Laya Control Center must be searchable */
   const expectedSearchFieldsForId = id => {
@@ -1730,6 +1736,69 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
   if (!bgStreamSpec || bgStreamSpec.natural !== "inherit") {
     errors.push(`Gate 9: model.background_streaming_policy recommended default must be "inherit", got ${bgStreamSpec?.natural}`);
   }
+  /* 9b. Progressive 50-card / 5-category / 3-scene-pill catalog + 3 bug fixes + red-tier iron law */
+  if (!Array.isArray(expApi.EXPERIENCE_PRESETS) || expApi.EXPERIENCE_PRESETS.length !== 3) {
+    errors.push(`Gate 9: expected exactly 3 scene presets, got ${expApi.EXPERIENCE_PRESETS?.length}`);
+  }
+  if (!Array.isArray(expApi.MENTAL_CATEGORIES) || expApi.MENTAL_CATEGORIES.length !== 5) {
+    errors.push(`Gate 9: expected exactly 5 mental categories, got ${expApi.MENTAL_CATEGORIES?.length}`);
+  }
+  if (!Array.isArray(expApi.CAPABILITY_CARDS) || expApi.CAPABILITY_CARDS.length !== 50) {
+    errors.push(`Gate 9: expected exactly 50 progressive capability cards, got ${expApi.CAPABILITY_CARDS?.length}`);
+  }
+  if (expApi.CARD_BY_PATH) {
+    for (const item of expApi.EXPERIENCE_FIELDS) {
+      if (!expApi.CARD_BY_PATH.get(item.canonicalPath)) {
+        errors.push(`Gate 9: orphan EXPERIENCE_FIELDS item not mapped to any capability card: ${item.canonicalPath}`);
+      }
+    }
+  }
+  const visionCaptionSpec = expApi.lookupFieldByPath?.("conversation.group_participation.group_vision_caption_mode");
+  if (!visionCaptionSpec || visionCaptionSpec.natural !== "eager_background") {
+    errors.push(`Gate 9: BUG-EP-1 regression: group_vision_caption_mode.natural must be "eager_background", got ${visionCaptionSpec?.natural}`);
+  }
+  const mcEcoCard = (expApi.ECOSYSTEM_UPGRADE_LINKS || []).find(c => c.id === "mc");
+  for (const deadMc of [
+    "group_memory.multi_person_cards_enabled",
+    "retrieval.ppr_hub_debiasing_enabled",
+    "retrieval.synonym_bridge_enabled",
+    "retrieval.multimodal_image_embedding_enabled",
+  ]) {
+    if (mcEcoCard?.items?.some(it => it.path === deadMc)) {
+      errors.push(`Gate 9: BUG-EP-2 regression: dead MC link "${deadMc}" still in ECOSYSTEM_UPGRADE_LINKS`);
+    }
+  }
+  const requiredRedTierPaths = [
+    "model.background_temperature_locked",
+    "self_profile.proactive_enabled",
+    "self_profile.allow_avatar",
+    "self_profile.allow_signature",
+    "self_profile.allow_nickname",
+    "self_profile.allow_group_card",
+    "relationship.affect.relationship_slow_burn_enabled",
+    "expression.learning.prereview_mode",
+    "conversation.presentation.strip_trailing_bubble_period",
+  ];
+  for (const redPath of requiredRedTierPaths) {
+    const spec = expApi.lookupFieldByPath?.(redPath);
+    if (!spec) {
+      errors.push(`Gate 9: missing required red-tier manual field in EXPERIENCE_FIELDS: ${redPath}`);
+      continue;
+    }
+    if (!spec.optional || !(spec.manualOnly || spec.riskTier === "manual")) {
+      errors.push(`Gate 9: red-tier violation: ${redPath} must be optional + manualOnly/riskTier="manual"`);
+    }
+    if (spec.geek === true) {
+      errors.push(`Gate 9: red-tier violation: ${redPath} must NEVER have geek=true`);
+    }
+    for (const preset of expApi.EXPERIENCE_PRESETS || []) {
+      for (const patch of preset.patches || []) {
+        if (patch.group === spec.group && Object.prototype.hasOwnProperty.call(patch.changes, spec.field)) {
+          errors.push(`Gate 9: red-tier violation: ${redPath} leaked into scene preset "${preset.id}"`);
+        }
+      }
+    }
+  }
   const top3Probes = [
     ["插件规则极简去客服味模式", "conversation.presentation.prompt_minimal_persona_mode"],
     ["思考过程第一人称内心独白引导", "conversation.presentation.first_person_thinking_monologue_enabled"],
@@ -1746,6 +1815,17 @@ if (!expApi || !Array.isArray(expApi.EXPERIENCE_FIELDS)) {
     ["群聊热缓存异步对话压缩", "runtime.kv_history_compaction_group_enabled"],
     ["按模型上限自动触发比例", "runtime.kv_history_compaction_trigger_ratio"],
     ["在消息里说出金额", "proactive.contact.balance_include_amount_in_message"],
+    ["短起手", "conversation.presentation.allow_short_lead_bubble"],
+    ["去尾句号", "conversation.presentation.strip_trailing_bubble_period"],
+    ["独立延迟表情包", "runtime.post_reply_sticker_inline_after_text"],
+    ["主动换头像", "self_profile.allow_avatar"],
+    ["慢热攻略", "relationship.affect.relationship_slow_burn_enabled"],
+    ["表达预审", "expression.learning.prereview_mode"],
+    ["Epoch 批量冻结", "runtime.tool_result_epoch_min_chars"],
+    ["低IO", "storage.sqlite_low_io"],
+    ["YSM 角色工坊", "room.ysm.ysm_studio"],
+    ["主动生命力", "proactive.vitality.proactive_vitality_panel"],
+    ["华为运动健康", "huawei.health.huawei_health_sync"],
   ];
   for (const [query, expectedPath] of top3Probes) {
     const isLayaCatalog = expectedPath.startsWith("laya.");

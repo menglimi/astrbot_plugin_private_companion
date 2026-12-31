@@ -61,9 +61,10 @@ DEFAULT_LEXICAL_FALLBACK_WEIGHT = 1.0
 # V1 parity constants for the reaction caller (``reaction_asset_library.py``).
 VECTOR_LED_MIN_CANDIDATES = 8      # :1249
 VECTOR_LED_LEXICAL_CAP = 0.5       # :1319
-SEMANTIC_CLUSTER_BONUS = 0.4       # :1301
-SEMANTIC_CLUSTER_BONUS_CAP = 0.7   # :1301
-VECTOR_LED_SEMANTIC_BONUS_CAP = 0.3  # :1320
+# Emotion clusters supply a tie-breaker, not standalone evidence of a match.
+SEMANTIC_CLUSTER_BONUS = 0.05
+SEMANTIC_CLUSTER_BONUS_CAP = 0.10
+VECTOR_LED_SEMANTIC_BONUS_CAP = 0.10
 
 # One embedding request is bounded by the gateway; a backfill run may span several.
 BACKFILL_REQUEST_CHUNK = 24

@@ -71,6 +71,7 @@ class MultiLifeRecoveryTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase)
 
     async def test_sleep_recovers_per_target_and_finished_books_and_journals_are_not_replayed(self):
         self.native.selections["qq-second"] = "second"
+        self.window_personas["qq-second:FriendMessage:200"] = "second"
         app = await self.initialize()
         pairs = (("first", "role-a"), ("second", "role-b"))
         for target, role in pairs:
@@ -101,7 +102,8 @@ class MultiLifeRecoveryTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase)
         saved = {(target, role): (await self.status(target, role))["journals"] for target, role in pairs}
         calls = len(self.native.provider.client.state.calls)
         app = await self.reload()
-        await self.until(lambda: all(identifier in self.routine(target, role).results
+        # A restart recognizes persisted dreams without launching another worker.
+        await self.until(lambda: all(identifier in self.routine(target, role)._dreams
                                     for (target, role), identifier in zip(pairs, (sleep_a, sleep_b))))
         await self.settled()
         for target, role in pairs:
@@ -110,8 +112,11 @@ class MultiLifeRecoveryTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase)
             self.assertEqual({r["state"] for r in status["receipts"] if r["operation_id"]}, {"written"})
             self.assertEqual({a["state"] for a in status["activities"]}, {"completed"})
             self.assertIsNone(status["failure_code"])
-        self.assertEqual(len(self.native.provider.client.state.calls), calls)
-        self.assertEqual({r["generation"] for r in app.runtime.read_all(
+        for payload, _ in self.native.provider.client.state.calls[calls:]:
+            # Independent self-review may run after a restart.
+            for purpose in ("original_reading_span", "writing_date", "material_candidates", "parent_journal"):
+                self.assertNotIn(purpose, str(payload["messages"]))
+        self.assertEqual({r["generation"] for r in app.configuration.store.read_all(
             "SELECT generation FROM configuration_applications WHERE group_id = 'role.life'", ())}, {3})
         self.assertEqual(len(app.journal_schedule._schedules), 2)
 
