@@ -6594,7 +6594,7 @@ window.CompanionModelsPage = (() => {
       body = `<div class="model-laya-deploy-grid">
           <div class="model-laya-deploy-col">
             <p class="model-note">插件发行包不包含 Laya 包或检查点权重。将下方命令复制到 AstrBot 所在环境执行；本地首次推理会由官方 Router 自动从 Hugging Face 下载所选检查点。</p>
-            ${layaCommandBox("安装 Laya Python 包", "仅安装运行时依赖，保留现有 PyTorch", "install_command", l.data.install_command, "复制安装命令", disabled)}
+            ${layaCommandBox("安装 Laya Python 包", "本地使用 Classic 0.4.0 · multilingual 文本判断。Vega 需要独立的 Reader 和推理接口。保留现有 PyTorch。", "install_command", l.data.install_command, "复制安装命令", disabled)}
           </div>
         </div>
         <div class="model-laya-envbar">
