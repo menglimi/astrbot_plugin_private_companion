@@ -67,6 +67,7 @@ _COMFY_TAG_MODEL_HINTS = (
 _COMFY_NATURAL_MODEL_HINTS = (
     "flux", "qwen-image", "qwen_image", "qwenimage", "hidream", "sd3",
     "auraflow", "lumina", "kolors", "hunyuan", "chroma", "z-image", "z_image",
+    "moss_image", "moss-image", "mossimage",
 )
 _COMFY_NATURAL_NODE_CLASSES = frozenset({
     "EmptyFlux2LatentImage", "FluxGuidance", "ModelSamplingFlux",
@@ -402,7 +403,8 @@ def compact_visual_persona(persona: str, *, max_chars: int = MAX_VISUAL_PERSONA_
     return joined
 
 
-def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generate") -> str:
+def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generate",
+                                    fallback: str = "tag") -> str:
     """Classify a ComfyUI workflow config as ``'tag'`` or ``'natural'``."""
     if isinstance(workflows, str):
         try:
@@ -418,15 +420,14 @@ def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generat
             preferred = workflows.get(op_key)
             if isinstance(preferred, Mapping):
                 entries.append(preferred)
-            for key, value in workflows.items():
-                if key != op_key and isinstance(value, Mapping):
-                    entries.append(value)
+            else:
+                entries.extend(value for value in workflows.values() if isinstance(value, Mapping))
     elif isinstance(workflows, (list, tuple)):
         for item in workflows:
             if isinstance(item, Mapping):
                 entries.append(item)
     if not entries:
-        return "tag"
+        return fallback
 
     # 1. Explicit prompt mapping format declaration takes highest priority.
     formats: set[str] = set()
@@ -477,7 +478,7 @@ def _classify_comfyui_workflow_mode(workflows: Any, *, operation: str = "generat
             break
     if saw_natural_hint and not saw_tag_hint:
         return "natural"
-    return "tag"
+    return "tag" if saw_tag_hint else fallback
 
 
 def infer_scene_includes_character(scene_prompt: str, *, subject_mode: str = "") -> bool:
@@ -604,6 +605,7 @@ def _classify_route_name(
     settings: Mapping[str, Any],
     nai: Mapping[str, Any],
     operation: str = "generate",
+    comfy_fallback: str = "tag",
 ) -> ImageBackendProfile | None:
     if not isinstance(route, str) or not route:
         return None
@@ -626,7 +628,8 @@ def _classify_route_name(
         if isinstance(comfy_cfg, Mapping) and not comfy_cfg.get("base_url") and settings.get("backend") != "comfyui":
             return None
         if isinstance(comfy_cfg, Mapping):
-            mode = _classify_comfyui_workflow_mode(comfy_cfg.get("workflows"), operation=operation)
+            mode = _classify_comfyui_workflow_mode(comfy_cfg.get("workflows"), operation=operation,
+                                                  fallback=comfy_fallback)
             if mode == "natural":
                 return ImageBackendProfile(mode="natural", backend="comfyui", prompt_format="natural")
         return ImageBackendProfile(mode="tag", backend="comfyui", prompt_format="traditional")
@@ -656,6 +659,7 @@ def _profile_from_output_configuration(
     *,
     operation: str = "generate",
     preferred_route: str | None = None,
+    comfy_fallback: str = "tag",
 ) -> ImageBackendProfile | None:
     if not isinstance(config, Mapping):
         return None
@@ -688,11 +692,13 @@ def _profile_from_output_configuration(
         if matched is not None:
             routes = [matched, *(r for r in routes if r != matched)]
         elif not routes:
-            direct = _classify_route_name(cleaned_preferred, settings=settings, nai=nai, operation=operation)
+            direct = _classify_route_name(cleaned_preferred, settings=settings, nai=nai, operation=operation,
+                                          comfy_fallback=comfy_fallback)
             if direct is not None:
                 return direct
     for route in routes:
-        profile = _classify_route_name(route, settings=settings, nai=nai, operation=operation)
+        profile = _classify_route_name(route, settings=settings, nai=nai, operation=operation,
+                                       comfy_fallback=comfy_fallback)
         if profile is not None:
             return profile
     return None
@@ -1191,6 +1197,11 @@ _DAILY_OUTFIT_NATURAL_SYSTEM_PROMPT = (
     "personality rules, text, watermarks, logos, or collage panels."
 )
 
+_MESSAGE_BODY_GUIDANCE = (
+    "Treat message_body as dialogue data. Its concrete clothing, action, setting and participants "
+    "take priority over stale background details. Respect include_character and do not render dialogue as text.\n"
+)
+
 _SCENE_TAG_SYSTEM_PROMPT = (
     "You are an expert NovelAI / Danbooru image prompt author.\n"
     "Convert the provided scene description (and optional character appearance) into "
@@ -1550,6 +1561,7 @@ async def author_scene_image_prompt(
     port: Any,
     context: Any,
     scene_prompt: str,
+    message_body: str = "",
     include_character: bool | None = None,
     role_profile: Mapping[str, Any] | None = None,
     persona: str = "",
@@ -1585,22 +1597,24 @@ async def author_scene_image_prompt(
         else infer_scene_includes_character(cleaned)
     )
 
+    llm_payload = {
+        "source": source,
+        "include_character": effective_include_char,
+        "has_identity_reference": bool(identity),
+        "scene_description": cleaned[:800],
+        "extracted_appearance_tags": extract_appearance_tags(persona, role_profile) if effective_include_char else [],
+    }
+    if message_body:
+        llm_payload["message_body"] = message_body[:1500]
+    guidance = _MESSAGE_BODY_GUIDANCE if message_body else ""
     if not backend_profile.is_tag_based:
-        if _has_cjk(cleaned) or _looks_like_raw_json_blob(cleaned):
-            appearance_tags = extract_appearance_tags(persona, role_profile) if effective_include_char else []
-            llm_payload = {
-                "source": source,
-                "include_character": effective_include_char,
-                "has_identity_reference": bool(identity),
-                "scene_description": cleaned[:800],
-                "extracted_appearance_tags": appearance_tags,
-            }
+        if message_body or _has_cjk(cleaned) or _looks_like_raw_json_blob(cleaned):
             raw_nat = await _invoke_prompt_authoring_llm(
                 app=app,
                 port=port,
                 context=context,
                 at=observed_at,
-                system_prompt=_SCENE_NATURAL_SYSTEM_PROMPT,
+                system_prompt=guidance + _SCENE_NATURAL_SYSTEM_PROMPT,
                 user_payload=llm_payload,
                 max_output_tokens=DEFAULT_LLM_MAX_OUTPUT_TOKENS,
                 author_llm=author_llm,
@@ -1629,7 +1643,7 @@ async def author_scene_image_prompt(
         )
 
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
-    if not _has_cjk(cleaned) and not _looks_like_raw_json_blob(cleaned):
+    if not message_body and not _has_cjk(cleaned) and not _looks_like_raw_json_blob(cleaned):
         already_tags = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=MAX_LLM_TAG_PROMPT_CHARS)
         if already_tags is not None:
             if effective_include_char:
@@ -1657,20 +1671,12 @@ async def author_scene_image_prompt(
                 strategy="passthrough_tag",
             )
 
-    appearance_tags = extract_appearance_tags(persona, role_profile) if effective_include_char else []
-    llm_payload = {
-        "source": source,
-        "include_character": effective_include_char,
-        "has_identity_reference": bool(identity),
-        "scene_description": cleaned[:800],
-        "extracted_appearance_tags": appearance_tags,
-    }
     raw = await _invoke_prompt_authoring_llm(
         app=app,
         port=port,
         context=context,
         at=observed_at,
-        system_prompt=_SCENE_TAG_SYSTEM_PROMPT,
+        system_prompt=guidance + _SCENE_TAG_SYSTEM_PROMPT,
         user_payload=llm_payload,
         max_output_tokens=DEFAULT_LLM_MAX_OUTPUT_TOKENS,
         author_llm=author_llm,

@@ -761,10 +761,16 @@ class NativeExtensionRegistry(AstrBotToolPort):
         api = self.image_extension_api()
         if api is not None and callable(getattr(api, "output_configuration", None)):
             try:
+                from companion_v2.conversation.media.output_settings import effective_settings
+                preferences = effective_settings(self.runtime, context) if context is not None and self.runtime else {}
+            except Exception:
+                preferences = {}
+            try:
                 profile = _profile_from_output_configuration(
                     api.output_configuration(),
                     operation=operation,
                     preferred_route=cleaned_route,
+                    comfy_fallback="natural" if preferences.get("prompt_format") == "natural" else "tag",
                 )
                 if profile is not None:
                     return {
@@ -965,7 +971,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
 
     async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
                                   on_dispatch=None, subject_mode=None, extra_references=(),
-                                  preferred_route=None):
+                                  preferred_route=None, message_body=""):
         context = run.task.spec.context
         normalized_extra = self._normalize_extra_references(extra_references, identity=identity)
         route_anchor = identity or (normalized_extra[0][0] if normalized_extra else None)
@@ -1011,6 +1017,11 @@ class NativeExtensionRegistry(AstrBotToolPort):
             run.begin_effect()
         invocation = ExternalToolInvocation(invocation_id, run.task.task_id, call_id,
             context, declaration.descriptor, encode_prompt(arguments), run.task.spec.deadline_at, run.validate, run)
+        if message_body:
+            from .image_enrichment import image_enrichment_context
+            with image_enrichment_context({"message_body": message_body}, context):
+                return await self.invoke(declaration.host_tool_id, invocation, role_references_only=True,
+                                         on_dispatch=on_dispatch)
         return await self.invoke(declaration.host_tool_id, invocation, role_references_only=True,
                                  on_dispatch=on_dispatch)
 

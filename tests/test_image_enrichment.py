@@ -69,6 +69,15 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("temperature_c", self.request["nai_prompt"]["positive"])
         self.assertNotIn("当前拍摄时段", self.request["nai_prompt"]["positive"])
 
+    async def test_background_body_is_scoped_and_forward_markers_are_removed(self):
+        body = "我穿着蓝色外套走到车站了。"
+        with module.image_enrichment_context({"message_body": body}, self.context):
+            await self.enrich()
+        self.assertEqual(self.fields()["message_body"], body)
+        self.assertEqual(module._prepared(self.context), {})
+        wrapped = {"text": "[合并转发聊天记录 · 共2条]\n[图片]画一盏灯[语音]"}
+        self.assertEqual(module._original_request(wrapped, {}), "画一盏灯")
+
     async def test_foreground_original_and_authorized_material_reach_model_and_backend(self):
         original = "请保持半身裁切、红色衣服和两个主体"
         before = deepcopy(self.request["arguments"])

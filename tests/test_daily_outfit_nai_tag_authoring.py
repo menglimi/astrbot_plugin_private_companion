@@ -433,6 +433,18 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(valid, "1girl, solo, silver hair, amber eyes, trench coat, rainy day, no text")
 
+    async def test_proactive_body_reaches_author_even_for_comma_separated_english(self):
+        from unittest.mock import AsyncMock, patch
+        body = "换上蓝色外套，在车站等你。"
+        llm = AsyncMock(return_value='{"prompt":"1girl, solo, blue coat, train station, standing, sunset, no text"}')
+        with patch("companion_v2.references.prompt_authoring._invoke_prompt_authoring_llm", llm):
+            result = await author_scene_image_prompt(
+                app=None, port=_nai_port_stub(), context=None, message_body=body, include_character=True,
+                scene_prompt="Anime slice-of-life illustration, soft morning indoor lighting, warm and cute atmosphere",
+            )
+        self.assertEqual(llm.call_args.kwargs["user_payload"]["message_body"], body)
+        self.assertIn("blue coat", result.prompt)
+
     async def test_scene_authoring_handles_qzone_life_and_proactive_for_nai_vs_natural(self):
         # 1. NAI backend + Chinese scenery prompt (include_character=False) -> pure English tags with no humans
         authored_scenery = await author_scene_image_prompt(
@@ -1086,6 +1098,7 @@ class ComfyUIProactiveAndSafetyHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         # 2. Natural-language ComfyUI checkpoints (Flux, Qwen-Image) stay natural mode even when mapping omits format.
         for ckpt, loader, key in (
+            ("moss_image.safetensors", "UNETLoader", "unet_name"),
             ("flux1-dev.safetensors", "UNETLoader", "unet_name"),
             ("qwen-image-v1.safetensors", "UNETLoader", "unet_name"),
         ):
