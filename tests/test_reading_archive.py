@@ -1,9 +1,12 @@
 """The reading archive repository: provider-owned entries, CAS writes, grounded reviews."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ReferenceValidationError
@@ -86,6 +89,61 @@ class EntryTests(ArchiveTestCase):
             self.archive.put_entry(self.owner, provider_entry(title="又一次"), expected=1)
         self.assertEqual(caught.exception.code, "archive_conflict")
         self.assertEqual(self.archive.get(self.owner, "entry-1").title, "改过标题")
+
+    def test_sequential_overwrites_advance_revision_and_keep_latest_entry(self):
+        first = self.archive.put_entry(self.owner, provider_entry(title="第一版"))
+        second = self.archive.put_entry(self.owner, provider_entry(title="第二版"))
+        third = self.archive.put_entry(self.owner, provider_entry(title="第三版"), expected=2)
+        self.assertEqual([entry.revision for entry in (first, second, third)], [1, 2, 3])
+        self.assertEqual(third.title, "第三版")
+
+    def test_concurrent_expected_revision_allows_only_one_writer(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        barrier = Barrier(2)
+        original_transaction = self.runtime.transaction
+
+        def synchronized_transaction(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_transaction(*args, **kwargs)
+
+        def write(title):
+            try:
+                return self.archive.put_entry(self.owner, provider_entry(title=title), expected=1)
+            except TaskError as error:
+                return error
+
+        with patch.object(self.runtime, "transaction", side_effect=synchronized_transaction):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(write, ("第一次", "第二次")))
+
+        stored = [result for result in results if not isinstance(result, TaskError)]
+        conflicts = [result for result in results if isinstance(result, TaskError)]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual([error.code for error in conflicts], ["archive_conflict"])
+        latest = self.archive.get(self.owner, "entry-1")
+        self.assertEqual(latest.revision, 2)
+        self.assertEqual(latest.title, stored[0].title)
+
+    def test_concurrent_unconditional_writes_serialize_revision_updates(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        barrier = Barrier(2)
+        original_transaction = self.runtime.transaction
+
+        def synchronized_transaction(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_transaction(*args, **kwargs)
+
+        def write(title):
+            return self.archive.put_entry(self.owner, provider_entry(title=title))
+
+        with patch.object(self.runtime, "transaction", side_effect=synchronized_transaction):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(write, ("第一次", "第二次")))
+
+        self.assertEqual(len(results), 2)
+        latest = self.archive.get(self.owner, "entry-1")
+        self.assertEqual(latest.revision, 3)
+        self.assertIn(latest.title, {"第一次", "第二次"})
 
     def test_entries_are_scoped_to_their_owner(self):
         self.archive.put_entry(self.owner, provider_entry())
