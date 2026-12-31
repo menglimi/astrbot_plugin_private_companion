@@ -170,9 +170,10 @@ class MemorySchedule:
                     connection.execute("UPDATE memory_schedules SET enabled = 0, revision = revision + 1 WHERE schedule_id = ?", (key,))
                 return key, False
             return
-        if row and (json.loads(row["settings_json"]).get("configuration_token") == token
-                    and TaskContext.restore(json.loads(row["context_json"])).key == context.key
-                    and json.loads(row["settings_json"])["role_instruction"] == role_instruction):
+        if (row and bool(row["enabled"]) == enabled
+                and json.loads(row["settings_json"]).get("configuration_token") == token
+                and TaskContext.restore(json.loads(row["context_json"])).key == context.key
+                and json.loads(row["settings_json"])["role_instruction"] == role_instruction):
             return
         result = self._configure(context, schedule_id=key, expected_revision=row["revision"] if row else 0,
             role_instruction=role_instruction, zone=values["memory.reflection_timezone"],
