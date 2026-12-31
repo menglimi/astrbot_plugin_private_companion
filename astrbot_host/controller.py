@@ -682,6 +682,7 @@ class AstrBotStagingController:
 
         self.session.application.attach_laya_decision(laya_for_context)
         self.session.application.poke_policy_resolver = lambda: self.poke_policy
+        self.session.application.host_config_resolver = lambda: self.config
         if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
             self._laya_decision_port = register_laya_decision_port(
                 LayaDecisionPort(lambda: build_laya_decision_service(

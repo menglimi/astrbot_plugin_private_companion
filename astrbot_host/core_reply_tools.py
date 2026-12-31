@@ -1099,16 +1099,55 @@ class CoreReplyToolSession:
             getattr(scope, "account_id", "") or ev_msg_self_id or getattr(scope, "bot_id", "") or ""
         ).strip()
 
-    def _self_profile_policy_token(self) -> tuple[int, int]:
+    def _self_profile_config(self) -> Mapping | None:
+        """Read live plugin-level ``config["self_profile"]`` from host resolver or container."""
+        app = getattr(self, "application", None)
+        resolver = getattr(app, "host_config_resolver", None)
+        if callable(resolver):
+            try:
+                cfg = resolver()
+            except Exception:
+                logger.warning("[CompanionV2] 读取宿主动态配置 self_profile 失败", exc_info=True)
+                cfg = None
+            if isinstance(cfg, Mapping):
+                sec = cfg.get("self_profile")
+                if isinstance(sec, Mapping):
+                    return sec
+        for container in (
+            app,
+            getattr(self, "prepared", None),
+            getattr(self, "state", None),
+        ):
+            cfg = (
+                container.get("config")
+                if isinstance(container, Mapping)
+                else getattr(container, "config", None)
+            )
+            if isinstance(cfg, Mapping):
+                sec = cfg.get("self_profile")
+                if isinstance(sec, Mapping):
+                    return sec
+        return None
+
+    def _self_profile_policy_token(self) -> tuple:
         """Lock-free dedicated revision token avoiding global write_epoch churn."""
         runtime = getattr(self.application, "runtime", None)
+        cfg_sec = self._self_profile_config()
+        cfg_sig = (
+            bool(cfg_sec.get("proactive_enabled") is True),
+            bool(cfg_sec.get("allow_avatar") is True),
+            bool(cfg_sec.get("allow_signature") is True),
+            bool(cfg_sec.get("allow_nickname") is True),
+            bool(cfg_sec.get("allow_group_card") is True),
+        ) if isinstance(cfg_sec, Mapping) else (False, False, False, False, False)
         if runtime is None:
-            return (0, 0)
+            return (0, 0, cfg_sig)
         from companion_v2.capabilities.privacy import group_sensitive_tools_epoch
         from companion_v2.ports.self_profile import self_profile_policy_epoch
         return (
             self_profile_policy_epoch(runtime),
             group_sensitive_tools_epoch(runtime),
+            cfg_sig,
         )
 
     def _self_profile_enabled(self) -> bool:
@@ -1130,11 +1169,12 @@ class CoreReplyToolSession:
         if not role_id or not account_id:
             return False
         from companion_v2.ports.self_profile import SelfProfileLedger
+        cfg_override = self._self_profile_config()
 
         if getattr(scope, "kind", None) is ScopeKind.GROUP:
             if not group_sensitive_tools_allowed(runtime, self.context):
                 return False
-            policy = SelfProfileLedger(runtime).read_policy(role_id, account_id)
+            policy = SelfProfileLedger(runtime, config_override=cfg_override).read_policy(role_id, account_id)
             return bool(policy.self_profile_allow_group_card)
         actor_subject = getattr(getattr(self.context, "actor", None), "subject", None)
         if actor_subject is None:
@@ -1142,7 +1182,7 @@ class CoreReplyToolSession:
         from companion_v2.capabilities.privacy import is_core
         if not is_core(runtime, actor_subject):
             return False
-        policy = SelfProfileLedger(runtime).read_policy(role_id, account_id)
+        policy = SelfProfileLedger(runtime, config_override=cfg_override).read_policy(role_id, account_id)
         return bool(
             policy.self_profile_allow_avatar
             or policy.self_profile_allow_signature
@@ -1315,7 +1355,7 @@ class CoreReplyToolSession:
         )
         service = SelfProfileService(
             port,
-            SelfProfileLedger(runtime),
+            SelfProfileLedger(runtime, config_override=self._self_profile_config()),
             allowed_media_roots=media_roots,
             http_redirect_probe=default_avatar_http_get_probe,
         )

@@ -2418,6 +2418,7 @@ def attach_post_reply_sticker_to_message(
             "post_reply_sticker_min_score",
             "post_reply_sticker_probability",
             "post_reply_sticker_placement_mode",
+            "post_reply_sticker_inline_after_text",
             "post_reply_sticker_context_borrow_enabled",
             "post_reply_sticker_aesthetic_gate_enabled",
             "post_reply_sticker_aesthetic_min_alignment",

@@ -965,18 +965,77 @@ def resolve_performance_plan(
 
     journal_mode = normalize_journal_mode(effective.get("journal_mode"), default=DEFAULT_JOURNAL_MODE)
 
-    sqlite_prof = SqliteTuningProfile(
-        tier=tier_label,
-        reader_pool_size=int(effective["reader_pool_size"]),
-        cache_size_kib=cache_kib,
-        reader_cache_size_kib=reader_cache_kib,
-        mmap_size=int(effective["mmap_size_mb"]) * _MIB,
-        sidecar_cache_size_kib=int(effective["sidecar_cache_size_mb"]) * 1024,
-        sidecar_mmap_size=int(effective["sidecar_mmap_size_mb"]) * _MIB,
-        journal_size_limit=int(effective["journal_size_limit_mb"]) * _MIB,
-        synchronous=sync_mode,
-        journal_mode=journal_mode,
-    )
+    storage_cfg = config.get("storage") if isinstance(config, Mapping) else None
+    sqlite_low_io = isinstance(storage_cfg, Mapping) and storage_cfg.get("sqlite_low_io") is True
+    if sqlite_low_io:
+        try:
+            low_io_prof = auto_sqlite_profile(
+                total_memory_bytes=hardware.effective_memory_bytes,
+                cpu_count=hardware.cpu_count,
+                low_io=True,
+            )
+        except TypeError:
+            low_io_prof = SqliteTuningProfile(
+                tier="low_io",
+                reader_pool_size=3,
+                cache_size_kib=16384,
+                reader_cache_size_kib=8192,
+                mmap_size=0,
+                sidecar_cache_size_kib=4096,
+                sidecar_mmap_size=0,
+                journal_size_limit=16 * _MIB,
+            )
+        # Low-IO mode strictly tightens caps and never enlarges cache/pool above
+        # the resolved baseline or Anti-OOM clamped limits on low-memory hosts.
+        low_io_reader_pool = min(int(effective["reader_pool_size"]), low_io_prof.reader_pool_size)
+        low_io_cache_mb = min(int(effective["cache_size_mb"]), max(1, low_io_prof.cache_size_kib // 1024))
+        low_io_sidecar_cache_mb = min(
+            int(effective["sidecar_cache_size_mb"]),
+            max(1, low_io_prof.sidecar_cache_size_kib // 1024),
+        )
+        low_io_journal_mb = min(
+            int(effective["journal_size_limit_mb"]),
+            max(1, low_io_prof.journal_size_limit // _MIB),
+        )
+        low_io_cache_kib = low_io_cache_mb * 1024
+        low_io_reader_cache_kib = min(reader_cache_kib, low_io_prof.reader_cache_size_kib, low_io_cache_kib)
+        effective["reader_pool_size"] = low_io_reader_pool
+        effective["cache_size_mb"] = low_io_cache_mb
+        effective["sidecar_cache_size_mb"] = low_io_sidecar_cache_mb
+        effective["mmap_size_mb"] = 0
+        effective["sidecar_mmap_size_mb"] = 0
+        effective["journal_size_limit_mb"] = low_io_journal_mb
+        low_io_extra = {
+            k: getattr(low_io_prof, k)
+            for k in ("wal_autocheckpoint", "busy_timeout_ms")
+            if hasattr(low_io_prof, k)
+        }
+        sqlite_prof = SqliteTuningProfile(
+            tier=low_io_prof.tier,
+            reader_pool_size=low_io_reader_pool,
+            cache_size_kib=low_io_cache_kib,
+            reader_cache_size_kib=low_io_reader_cache_kib,
+            mmap_size=0,
+            sidecar_cache_size_kib=low_io_sidecar_cache_mb * 1024,
+            sidecar_mmap_size=0,
+            journal_size_limit=low_io_journal_mb * _MIB,
+            synchronous=sync_mode,
+            journal_mode=journal_mode,
+            **low_io_extra,
+        )
+    else:
+        sqlite_prof = SqliteTuningProfile(
+            tier=tier_label,
+            reader_pool_size=int(effective["reader_pool_size"]),
+            cache_size_kib=cache_kib,
+            reader_cache_size_kib=reader_cache_kib,
+            mmap_size=int(effective["mmap_size_mb"]) * _MIB,
+            sidecar_cache_size_kib=int(effective["sidecar_cache_size_mb"]) * 1024,
+            sidecar_mmap_size=int(effective["sidecar_mmap_size_mb"]) * _MIB,
+            journal_size_limit=int(effective["journal_size_limit_mb"]) * _MIB,
+            synchronous=sync_mode,
+            journal_mode=journal_mode,
+        )
 
     return PerformancePlan(
         selected_profile=selected_profile,

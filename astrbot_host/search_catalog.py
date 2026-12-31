@@ -310,6 +310,43 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "回复后表情插入位置", "表情混排", "自然混排", "natural_mixed", "after_text",
         "post_reply_sticker_placement_mode",
     ),
+    "runtime.post_reply_sticker_inline_after_text": (
+        "独立延迟表情包", "纯图气泡", "表情延迟发", "2-5.5秒纯图", "同气泡发表情",
+        "post_reply_sticker_inline_after_text", "runtime.post_reply_sticker_inline_after_text",
+    ),
+    "runtime.group_zone_c_temporal_elision_enabled": (
+        "轻量时间线", "时间线省略", "去冗余时间戳", "Zone-C", "group_zone_c_temporal_elision_enabled",
+    ),
+    "runtime.group_laya_peer_framing_enabled": (
+        "群友视角", "同辈视角", "Laya同辈视角", "去审题感", "group_laya_peer_framing_enabled",
+    ),
+    "runtime.group_voluntary_silence_enabled": (
+        "自主静默", "群聊不强行接话", "自然静默", "group_voluntary_silence_enabled",
+    ),
+    "runtime.group_post_gen_freshness_gate_enabled": (
+        "新鲜度复核", "时效复核", "生成后复核", "防过时回复", "group_post_gen_freshness_gate_enabled",
+    ),
+    "runtime.passive_cadence_opener_diversity_enabled": (
+        "开场去重", "防固定开头", "开场句式多样性", "passive_cadence_opener_diversity_enabled",
+    ),
+    "self_profile.proactive_enabled": (
+        "主动换资料", "主动改资料", "自主更新QQ资料", "self_profile_proactive_enabled", "self_profile.proactive_enabled",
+    ),
+    "self_profile.allow_avatar": (
+        "主动换头像", "QQ头像", "更换QQ头像", "self_profile_allow_avatar", "self_profile.allow_avatar",
+    ),
+    "self_profile.allow_signature": (
+        "改个性签名", "修改QQ签名", "主动改签名", "self_profile_allow_signature", "self_profile.allow_signature",
+    ),
+    "self_profile.allow_nickname": (
+        "改QQ昵称", "修改昵称", "主动改昵称", "self_profile_allow_nickname", "self_profile.allow_nickname",
+    ),
+    "self_profile.allow_group_card": (
+        "改群名片", "修改群名片", "主动改群名片", "self_profile_allow_group_card", "self_profile.allow_group_card",
+    ),
+    "storage.sqlite_low_io": (
+        "低IO", "4C4G", "关闭mmap", "SQLite低IO", "sqlite_low_io", "storage.sqlite_low_io",
+    ),
     "runtime.post_reply_sticker_context_borrow_enabled": (
         "顺手偷图", "表情包上下文借用", "借用群聊表情包", "偷图",
         "post_reply_sticker_context_borrow_enabled",
@@ -477,12 +514,111 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
     ),
     "model.thinking_empty_reply_continuation_enabled": ConfigSearchMeta(
         canonical_key="model.thinking_empty_reply_continuation_enabled",
-        ui_surface="host_config_only",
+        ui_surface="cottage_control",
         route=RouteSpec(
             tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
-            selector="#modelWorkspace",
+            target_field="thinking_empty_reply_continuation_enabled",
+            selector='#modelRuntimeHostWorkspace [data-wb-field="thinking_empty_reply_continuation_enabled"], #modelResilienceSection, #modelRuntimeHostWorkspace',
         ),
-        host_hint_override="推理模型纯思考空回复原地自愈为插件全局回复容错设置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
+    ),
+    "runtime.group_zone_c_temporal_elision_enabled": ConfigSearchMeta(
+        canonical_key="conversation.presentation.group_zone_c_temporal_elision_enabled",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
+            target_field="group_zone_c_temporal_elision_enabled",
+            selector='[data-wb-field="group_zone_c_temporal_elision_enabled"], #decisionReplyWorkspace',
+        ),
+    ),
+    "runtime.group_laya_peer_framing_enabled": ConfigSearchMeta(
+        canonical_key="conversation.presentation.group_laya_peer_framing_enabled",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+            target_field="group_laya_peer_framing_enabled",
+            selector='[data-laya-hub-row="group_laya_peer_framing_enabled"], [data-wb-field="group_laya_peer_framing_enabled"], #layaControlCenter',
+        ),
+    ),
+    "runtime.group_voluntary_silence_enabled": ConfigSearchMeta(
+        canonical_key="conversation.presentation.group_voluntary_silence_enabled",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+            target_field="group_voluntary_silence_enabled",
+            selector='[data-laya-hub-row="group_voluntary_silence_enabled"], [data-wb-field="group_voluntary_silence_enabled"], #layaControlCenter',
+        ),
+    ),
+    "runtime.group_post_gen_freshness_gate_enabled": ConfigSearchMeta(
+        canonical_key="conversation.presentation.group_post_gen_freshness_gate_enabled",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", subtab="laya", decision_view="laya", root="#layaControlCenter",
+            target_field="group_post_gen_freshness_gate_enabled",
+            selector='[data-laya-hub-row="group_post_gen_freshness_gate_enabled"], [data-wb-field="group_post_gen_freshness_gate_enabled"], #layaControlCenter',
+        ),
+    ),
+    "runtime.passive_cadence_opener_diversity_enabled": ConfigSearchMeta(
+        canonical_key="conversation.presentation.passive_cadence_opener_diversity_enabled",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="expression", subtab="segment", expression_module="expression-text", root="#replyWorkspace",
+            target_field="passive_cadence_opener_diversity_enabled",
+            selector='[data-wb-field="passive_cadence_opener_diversity_enabled"], #replyWorkspace',
+        ),
+    ),
+    "runtime.diary_backfill_max_days": ConfigSearchMeta(
+        canonical_key="runtime.diary_backfill_max_days",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="diary", next="life", root="#lifeConfigWorkspace",
+            selector="#lifeConfigWorkspace",
+        ),
+        host_hint_override="往日日记补写回看天数为插件全局设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+    "runtime.qzone_life_publish_diary_lookback_days": ConfigSearchMeta(
+        canonical_key="runtime.qzone_life_publish_diary_lookback_days",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="action", root="#qzoneConfigWorkspace",
+            selector="#qzoneConfigWorkspace",
+        ),
+        host_hint_override="QQ 空间生活说说回看日记天数为插件全局设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
+    "runtime.tool_result_epoch_min_chars": ConfigSearchMeta(
+        canonical_key="runtime.tool_result_epoch_min_chars",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+            target_field="tool_result_epoch_min_chars",
+            selector='#groupToolBudgetWorkspace [data-wb-field="tool_result_epoch_min_chars"], #groupToolBudgetWorkspace',
+        ),
+    ),
+    "runtime.tool_result_epoch_min_items": ConfigSearchMeta(
+        canonical_key="runtime.tool_result_epoch_min_items",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+            target_field="tool_result_epoch_min_items",
+            selector='#groupToolBudgetWorkspace [data-wb-field="tool_result_epoch_min_items"], #groupToolBudgetWorkspace',
+        ),
+    ),
+    "media.group_vision_thinking_effort": ConfigSearchMeta(
+        canonical_key="media.group_vision_thinking_effort",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
+            target_field="group_vision_thinking_effort",
+            selector='[data-wb-field="group_vision_thinking_effort"], #decisionReplyWorkspace',
+        ),
+    ),
+    "storage.sqlite_low_io": ConfigSearchMeta(
+        canonical_key="storage.sqlite_low_io",
+        ui_surface="cottage_control",
+        route=RouteSpec(
+            tab="data", subtab="storage", root="#storageWorkspace",
+            target_field="sqlite_low_io",
+            selector='[data-storage-low-io-toggle], [data-search-key="storage.sqlite_low_io"]',
+        ),
     ),
     "runtime.group_talk_value": ConfigSearchMeta(
         canonical_key="runtime.group_talk_value",
@@ -541,12 +677,12 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
     ),
     "runtime.pre_first_token_steering_enabled": ConfigSearchMeta(
         canonical_key="conversation.runtime.pre_first_token_steering_enabled",
-        ui_surface="host_config_only",
+        ui_surface="cottage_control",
         route=RouteSpec(
-            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
-            selector="#decisionReplyWorkspace",
+            tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+            target_field="pre_first_token_steering_enabled",
+            selector='#asyncSubagentWorkspaceSection [data-wb-field="pre_first_token_steering_enabled"], #asyncSubagentWorkspaceSection',
         ),
-        host_hint_override="首字发出前实时补话打断为插件全局运行期设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
     ),
 }
 
@@ -556,6 +692,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     direct = PLUGIN_CONFIG_META.get(path)
     if direct is not None:
         return direct
+    if path.startswith("self_profile."):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="cottage_control",
+            route=RouteSpec(
+                tab="setup", root="#setupGuideHost",
+                target_field=path,
+                selector='[data-experience-presets-host], #setupGuideHost',
+            ),
+        )
     if path.startswith("runtime.group_banter_fast_path_"):
         field = path.split(".", 1)[1]
         return ConfigSearchMeta(
@@ -568,14 +714,15 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             ),
         )
     if path.startswith("runtime.async_subagent_"):
+        field = path.split(".", 1)[1]
         return ConfigSearchMeta(
             canonical_key=path,
-            ui_surface="host_config_only",
+            ui_surface="cottage_control",
             route=RouteSpec(
                 tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
-                selector="#groupToolBudgetWorkspace",
+                target_field=field,
+                selector=f'#asyncSubagentWorkspaceSection [data-wb-field="{field}"], #asyncSubagentWorkspaceSection',
             ),
-            host_hint_override="重检索异步后台协查为插件全局运行期并发设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
         )
     if path.startswith("runtime.post_reply_sticker_"):
         field = path.split(".", 1)[1]
@@ -584,11 +731,22 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             "post_reply_sticker_probability",
             "post_reply_sticker_aesthetic_min_alignment",
         }
+        is_sub = field in {
+            "post_reply_sticker_placement_mode",
+            "post_reply_sticker_inline_after_text",
+            "post_reply_sticker_context_borrow_enabled",
+            "post_reply_sticker_aesthetic_gate_enabled",
+        }
         selector = (
             f'[data-search-key="runtime.{field}"], [data-laya-adv-field="runtime.{field}"], '
             f'[data-laya-collapsible="advanced_thresholds"], #layaControlCenter'
             if is_adv
-            else f'[data-search-key="runtime.{field}"], [data-laya-hub-row="runtime.{field}"], #layaControlCenter'
+            else (
+                f'[data-search-key="runtime.{field}"], [data-laya-sub-toggle="runtime.{field}"], '
+                f'[data-laya-hub-row="runtime.post_reply_sticker_enabled"], #layaControlCenter'
+                if is_sub
+                else f'[data-search-key="runtime.{field}"], [data-laya-hub-row="runtime.{field}"], #layaControlCenter'
+            )
         )
         return ConfigSearchMeta(
             canonical_key=path,
@@ -600,14 +758,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
             ),
         )
     if path.startswith("media.layered_image_"):
+        field = path.split(".", 1)[1]
         return ConfigSearchMeta(
             canonical_key=path,
-            ui_surface="host_config_only",
+            ui_surface="cottage_control",
             route=RouteSpec(
                 tab="understanding", understanding_tab="image",
-                root="#contextImageWorkspace", selector="#contextImageWorkspace",
+                root="#contextImageWorkspace",
+                target_field=field,
+                selector=f'#layeredImageSection [data-wb-field="{field}"], #layeredImageSection, #layeredImageHostWorkspace',
             ),
-            host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
     if path.startswith("runtime.kv_history_compaction_"):
         field = path.split(".", 1)[1]
@@ -1500,6 +1660,14 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
             "aliases": ["群聊回复后顺手配表情包", "runtime.post_reply_sticker_enabled", "post_reply_sticker_enabled", "回复后表情", "表情补片", "顺手配表情", "Laya 控制中心"],
         },
         {
+            "key": "runtime.post_reply_sticker_inline_after_text",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "回复后表情独立延迟纯图气泡 / 同气泡发送（Laya 控制中心）",
+            "hint": "默认关闭：自有表情包在文字发出后延迟 2.0–5.5 秒作为独立纯图气泡补发；开启则附在文字气泡末尾同发。",
+            "aliases": ["独立延迟表情包", "纯图气泡", "表情延迟发", "同气泡发表情", "runtime.post_reply_sticker_inline_after_text", "post_reply_sticker_inline_after_text", "Laya 控制中心"],
+        },
+        {
             "key": "visual_gate_engine",
             "group": "decision.laya",
             "section": "laya",
@@ -1768,6 +1936,20 @@ def build_static_cold_search_catalog() -> dict[str, Any]:
     }
 
 
+def _cottage_config_items() -> list[dict[str, Any]]:
+    """Expose declared metadata for cottage-owned hidden runtime knobs routed in search."""
+    if not CONF_SCHEMA_PATH.is_file():
+        return []
+    schema = _read_json(CONF_SCHEMA_PATH)
+    all_leaves = _walk_schema_leaves(schema, expose_invisible_sections=frozenset({"runtime"}))
+    cottage_paths = frozenset({"runtime.diary_backfill_max_days", "runtime.qzone_life_publish_diary_lookback_days"})
+    return [
+        {k: v for k, v in item.items() if k not in {"default", "description", "section_hint"}}
+        for item in all_leaves
+        if item.get("path") in cottage_paths
+    ]
+
+
 def build_search_catalog(controller: Any = None) -> dict[str, Any]:
     """Build full searchable metadata payload without exposing secrets."""
     config = getattr(controller, "config", None) if controller is not None else None
@@ -1782,6 +1964,7 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
         "version": 1,
         "model_tasks": tasks,
         "plugin_config": plugin_items,
+        "cottage_config": _cottage_config_items(),
         "native_extensions": extensions,
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),

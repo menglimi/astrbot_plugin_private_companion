@@ -2071,17 +2071,25 @@ class ExpressionStyleService:
                         (committed_run_id, owner_key, digest(context.scope), encode(run_document),
                          job["material_hash"], output.summary, at))
                     counters["adopted"] = 0
+                    prereview_mode = str(getattr(policy, "prereview_mode", "manual") or "manual").strip().lower()
                     for ordinal, item in enumerate(accepted):
                         tier_decision = classify_candidate_tier(
                             item,
                             source_kind=source_kind,
                             min_confidence=policy.auto_adopt_min_confidence,
                         )
-                        adopt = (
+                        safe_trial_adopt = (
+                            prereview_mode == "safe_auto_trial"
+                            and tier_decision.tier == "A"
+                            and item.confidence >= policy.auto_adopt_min_confidence
+                        )
+                        legacy_auto_adopt = (
                             policy.auto_adopt_enabled
                             and tier_decision.tier != "B"
                             and item.confidence >= policy.auto_adopt_min_confidence
                         )
+                        adopt = safe_trial_adopt or legacy_auto_adopt
+                        adopt_actor = "safe_auto_trial" if (safe_trial_adopt and not legacy_auto_adopt) else "auto_adopt"
                         if adopt:
                             counters["adopted"] += 1
                         signal_id = committed_run_id + ":signal:" + str(ordinal)
@@ -2093,16 +2101,26 @@ class ExpressionStyleService:
                             (signal_id, committed_run_id, owner_key, digest(context.scope),
                              item.dimension, item.observation, item.proposal, encode(item.applicability),
                              item.confidence, encode(sorted(item.evidence_handles)), "adopted" if adopt else "pending",
-                             at, at if adopt else None, "auto_adopt" if adopt else None,
-                             digest(["auto_adopt", signal_id]) if adopt else None, ordinal))
+                             at, at if adopt else None, adopt_actor if adopt else None,
+                             digest([adopt_actor, signal_id]) if adopt else None, ordinal))
                         if adopt:
                             pending_audits_by_scope.setdefault(digest(context.scope), []).append({
                                 "signal_id": signal_id,
                                 "previous_state": "pending",
                                 "next_state": "adopted",
                                 "tier": tier_decision.tier,
-                                "actor": "auto_adopt",
+                                "actor": adopt_actor,
                                 "reason": tier_decision.reason,
+                                "summary": item.proposal,
+                            })
+                        elif prereview_mode == "batch_assisted" and tier_decision.tier == "A":
+                            pending_audits_by_scope.setdefault(digest(context.scope), []).append({
+                                "signal_id": signal_id,
+                                "previous_state": "pending",
+                                "next_state": "pending",
+                                "tier": tier_decision.tier,
+                                "actor": "batch_assisted",
+                                "reason": f"batch_assisted_tier_a:{tier_decision.reason}",
                                 "summary": item.proposal,
                             })
                         if item.expression is not None:

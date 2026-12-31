@@ -656,11 +656,44 @@ class SelfProfilePort(Protocol):
     ) -> SelfProfileResult: ...
 
 
+def merge_self_profile_policy(
+    ledger_policy: SelfProfilePolicy,
+    config_section: Mapping[str, Any] | None,
+) -> SelfProfilePolicy:
+    """Merge plugin-level ``config["self_profile"]`` grants with a per-(role, account) policy.
+
+    When ``proactive_enabled`` is False (the safe default), the plugin config grants
+    nothing and ``ledger_policy`` is returned unchanged. When ``proactive_enabled`` is
+    True, each explicitly enabled ``allow_*`` flag activates the corresponding capability
+    and enables proactive self-profile execution while preserving the ledger's
+    ``allowed_avatar_sources`` whitelist and custom anti-risk cooldown durations.
+    """
+    if not isinstance(config_section, Mapping) or config_section.get("proactive_enabled") is not True:
+        return ledger_policy
+    return replace(
+        ledger_policy,
+        self_profile_proactive_enabled=True,
+        self_profile_allow_avatar=bool(
+            ledger_policy.self_profile_allow_avatar or config_section.get("allow_avatar") is True
+        ),
+        self_profile_allow_signature=bool(
+            ledger_policy.self_profile_allow_signature or config_section.get("allow_signature") is True
+        ),
+        self_profile_allow_nickname=bool(
+            ledger_policy.self_profile_allow_nickname or config_section.get("allow_nickname") is True
+        ),
+        self_profile_allow_group_card=bool(
+            ledger_policy.self_profile_allow_group_card or config_section.get("allow_group_card") is True
+        ),
+    )
+
+
 class SelfProfileLedger:
     """SQLite ``runtime_metadata``-backed policy & rollback snapshot ledger."""
 
-    def __init__(self, runtime) -> None:
+    def __init__(self, runtime, *, config_override: Mapping[str, Any] | None = None) -> None:
         self.runtime = runtime
+        self._config_override = config_override if isinstance(config_override, Mapping) else None
 
     def _pair_digest(self, role_id: str, account_id: str) -> str:
         inst = getattr(self.runtime, "installation_id", "") or ""
@@ -689,7 +722,7 @@ class SelfProfileLedger:
             except TypeError:
                 cached_entry = None
             if cached_entry is not None and cached_entry[0] == epoch and key in cached_entry[1]:
-                return cached_entry[1][key]
+                return merge_self_profile_policy(cached_entry[1][key], self._config_override)
         row = self.runtime.read_one(
             "SELECT value FROM runtime_metadata WHERE key = ?",
             (key,),
@@ -711,7 +744,7 @@ class SelfProfileLedger:
                     _POLICY_CACHE[self.runtime] = (cur_epoch, bucket)
             except TypeError:
                 pass
-        return policy
+        return merge_self_profile_policy(policy, self._config_override)
 
     def write_policy(
         self,

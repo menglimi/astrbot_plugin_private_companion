@@ -80,6 +80,7 @@ DEFAULTS = {
     "group_member_ids": "",
     "auto_adopt_enabled": False,
     "auto_adopt_min_confidence": 0.85,
+    "prereview_mode": "manual",
     "demoted_release_hours": 120,
     "mmr_diversity_enabled": True,
     "top_level_text_only": True,
@@ -100,11 +101,12 @@ BOOLEAN_FIELDS = ("private_learning_enabled", "group_learning_enabled", "private
                   "group_application_enabled", "sample_review_enabled", "style_review_enabled",
                   "auto_adopt_enabled", "auto_eviction_enabled", "mmr_diversity_enabled", "top_level_text_only")
 ROLE_BOOLEAN_FIELDS = tuple(name for name in BOOLEAN_FIELDS if name not in SCOPED_FIELDS)
-TEXT_FIELDS = {"learning_mode": 16}
+TEXT_FIELDS = {"learning_mode": 16, "prereview_mode": 24}
 GROUP_TEXT_FIELDS = {"group_member_mode": 16, "group_member_ids": 4000}
 INTEGER_FIELDS = tuple(LIMITS)
 ROLE_INTEGER_FIELDS = tuple(name for name in INTEGER_FIELDS if name not in SCOPED_FIELDS)
 MODES = ("light", "balanced", "aggressive")
+PREREVIEW_MODES = ("manual", "batch_assisted", "safe_auto_trial")
 
 
 def member_ids(value):
@@ -486,6 +488,7 @@ class ExpressionLearningSettings:
     minimum_confidence: float = 0.65
     auto_adopt_enabled: bool = False
     auto_adopt_min_confidence: float = 0.85
+    prereview_mode: str = "manual"
     auto_eviction_enabled: bool = True
     demoted_release_hours: int = 120
     mmr_diversity_enabled: bool = True
@@ -496,6 +499,8 @@ class ExpressionLearningSettings:
             raise ConfigurationError("expression_settings_invalid", "expression learning switches must be boolean")
         if self.learning_mode not in MODES or self.group_member_mode not in ("all", "selected"):
             raise ConfigurationError("expression_settings_invalid", "unknown expression learning mode")
+        if self.prereview_mode not in PREREVIEW_MODES:
+            raise ConfigurationError("expression_settings_invalid", "unknown expression prereview mode")
         for name, maximum in TEXT_FIELDS.items():
             if type(getattr(self, name)) is not str or len(getattr(self, name)) > maximum:
                 raise ConfigurationError("expression_settings_invalid", "expression text setting is invalid")

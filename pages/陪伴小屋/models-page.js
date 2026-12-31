@@ -12099,6 +12099,17 @@ window.CompanionModelsPage = (() => {
     },
     {
       group: "models.surface",
+      groupTitle: "模型与连接 · Laya 判断（引擎机房）",
+      section: "laya",
+      sectionTitle: "本地模型与关联判断提供商",
+      field: "laya.local_onnx_model_dir",
+      label: "本地 ONNX 语义防抖模型目录（Laya 判断）",
+      help: "配置私聊语义补话「本地 ONNX」模式读取 model.onnx 与 tokenizer.json 的本地目录路径。",
+      aliases: ["ONNX模型目录", "本地ONNX目录", "语义防抖模型目录", "semantic_debounce_model_dir", "private_debounce_semantic.model_dir", "laya"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-onnx-dir], [data-collapsible-id="laya-local-onnx-models"]' },
+    },
+    {
+      group: "models.surface",
       groupTitle: "模型与连接 · 计价与汇率",
       section: "pricing",
       sectionTitle: "阶梯定价与按次计价",

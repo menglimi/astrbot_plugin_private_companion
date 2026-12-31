@@ -1159,6 +1159,15 @@ window.CompanionLayaControlCenter = (() => {
       title: "回复后表情插入位置",
       normalize: raw => (String(raw || "").trim().toLowerCase() === "natural_mixed" ? "natural_mixed" : "after_text"),
     }),
+    "runtime.post_reply_sticker_inline_after_text": Object.freeze({
+      id: "runtime.post_reply_sticker_inline_after_text",
+      source: "laya_runtime",
+      field: "post_reply_sticker_inline_after_text",
+      scopeType: "global",
+      kind: "bool",
+      title: "回复后表情与文字同气泡发送",
+      normalize: raw => raw === true,
+    }),
     "runtime.post_reply_sticker_context_borrow_enabled": Object.freeze({
       id: "runtime.post_reply_sticker_context_borrow_enabled",
       source: "laya_runtime",
@@ -1731,9 +1740,9 @@ window.CompanionLayaControlCenter = (() => {
     },
     {
       id: "proactive_judge_prescreen",
-      label: "主动开场预筛",
-      requirement: "Laya + 主动联系与自评",
-      detail: "主动草稿进入完整自评 LLM 前先做快速放行或拦截预筛。",
+      label: "主动开场与情绪余温预筛",
+      requirement: "Laya + 主动联系与自评（软信号不硬 drop + 两段式余温 4 分类 JEV）",
+      detail: "主动草稿先走快速软信号预筛，两段式情绪余温追问结合 JEV 4 分类识别接茬意图。",
       jump: { next: "manage", tab: "contact", contactView: "sources", label: "开口自评" },
       masterJump: { next: "manage", tab: "contact", contactView: "dial", label: "主动联系总开关" },
     },
@@ -4658,15 +4667,21 @@ window.CompanionLayaControlCenter = (() => {
     }
     if (spec.id === "runtime.post_reply_sticker_enabled") {
       const place = resolveCompanionSubValue("runtime.post_reply_sticker_placement_mode");
+      const inlineAfter = resolveCompanionSubValue("runtime.post_reply_sticker_inline_after_text");
       const borrow = resolveCompanionSubValue("runtime.post_reply_sticker_context_borrow_enabled");
       const aesthetic = resolveCompanionSubValue("runtime.post_reply_sticker_aesthetic_gate_enabled");
-      if (!place.available && !borrow.available && !aesthetic.available) return "";
+      if (!place.available && !inlineAfter.available && !borrow.available && !aesthetic.available) return "";
       const disabled = state.busy ? "disabled" : "";
       const parts = [];
       if (place.available) {
         const nextMode = place.value === "natural_mixed" ? "after_text" : "natural_mixed";
         const modeLabel = place.value === "natural_mixed" ? "自然混排" : "文字后补发";
         parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_placement_mode" data-laya-sub-next="${esc(nextMode)}" data-search-key="runtime.post_reply_sticker_placement_mode" title="切换回复后表情包插入位置：文字发完后补发或按语义自然混排" ${disabled}><span class="laya-hub-subtoggle-text">插入位置：<b>${esc(modeLabel)}</b>${place.dirty ? " *" : ""}</span></button>`);
+      }
+      if (inlineAfter.available) {
+        const nextInline = !inlineAfter.value;
+        const inlineLabel = inlineAfter.value ? "文字同气泡" : "独立延迟纯图";
+        parts.push(`<button type="button" class="laya-hub-subtoggle" data-laya-sub-toggle="runtime.post_reply_sticker_inline_after_text" data-laya-sub-next="${esc(String(nextInline))}" data-search-key="runtime.post_reply_sticker_inline_after_text" title="默认独立延迟 2.0–5.5 秒补发纯图气泡；点击可切回与文字同气泡发送" ${disabled}><span class="laya-hub-subtoggle-text">发送节奏：<b>${esc(inlineLabel)}</b>${inlineAfter.dirty ? " *" : ""}</span></button>`);
       }
       if (borrow.available) {
         const nextBorrow = !borrow.value;
@@ -7008,6 +7023,12 @@ window.CompanionLayaControlCenter = (() => {
         help: "贴上情感气泡表情后在用户尾注里告知主模型，避免重复表达且不破坏缓存。",
         aliases: ["告知主模型已贴表情", "贴表情回传提示", "turn_note_enabled", "qq_pre_reply_reaction.turn_note_enabled"],
       },
+      {
+        field: "runtime.post_reply_sticker_inline_after_text",
+        label: "回复后表情独立延迟纯图气泡 / 同气泡发送（Laya 控制中心）",
+        help: "默认关闭：自有表情包在文字发出后延迟 2.0–5.5 秒作为独立纯图气泡补发；开启则附在文字气泡末尾同发。",
+        aliases: ["独立延迟表情包", "纯图气泡", "表情延迟发", "同气泡发表情", "post_reply_sticker_inline_after_text", "runtime.post_reply_sticker_inline_after_text"],
+      },
     ].map(item => ({
       group: "decision.laya",
       groupTitle: "决策 · Laya 控制中心",
@@ -7027,7 +7048,7 @@ window.CompanionLayaControlCenter = (() => {
       },
     }));
 
-    const dedicatedAdvIds = new Set(["followup_confidence_threshold"]);
+    const dedicatedAdvIds = new Set(["harassment.judge_threshold", "followup_confidence_threshold"]);
     const extraAdvancedEntries = ADVANCED_CONTROLS
       .filter(spec => spec.source !== "laya_decision_field" && !dedicatedAdvIds.has(spec.id))
       .map(spec => ({
@@ -7163,6 +7184,7 @@ window.CompanionLayaControlCenter = (() => {
           selector: '[data-search-key="followup_confidence_threshold"], [data-laya-adv-field="followup_confidence_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter',
         },
       },
+      ...companionSubSearchEntries,
       ...extraAdvancedEntries,
       ...DECISION_FIELD_SPECS.map(dim => ({
         group: "decision.laya",

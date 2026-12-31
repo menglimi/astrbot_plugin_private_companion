@@ -38,10 +38,13 @@ MEMORY_COMPANION_LAYA_FIELDS: dict[str, str] = {
     "enable_p5_b1_recall_gate": "private_companion_bridge.enable_p5_b1_recall_gate",
     "summary_worthiness_gate_enabled": "memory_summary.worthiness_gate_enabled",
     "temporal_llm_fallback_enabled": "retrieval.temporal_llm_fallback_enabled",
+    "temporal_llm_provider_id": "retrieval.temporal_llm_provider_id",
+    "first_person_verifier_timeout_seconds": "memory_assertions.first_person_verifier_timeout_seconds",
 }
 _STRING_FIELDS = frozenset({
     "recall_gate_mode",
     "write_gate_engine",
+    "temporal_llm_provider_id",
     "scene_auto_decision_gate",
     "provider_id",
     "adapter",
@@ -56,6 +59,7 @@ _BOOL_FIELDS = frozenset({
 _NUMBER_FIELDS = frozenset({
     "recall_gate_timeout_seconds",
     "write_gate_async_timeout_seconds",
+    "first_person_verifier_timeout_seconds",
     "timeout_seconds",
 })
 _STRING_LIST_FIELDS = frozenset({"enabled_scenes"})

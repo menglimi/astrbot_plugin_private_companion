@@ -45,7 +45,7 @@ from .qq_pre_reply_reaction import (
 from .settings import (DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX,
                        parse_runtime_compaction_settings, read_stored_poke)
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
-                              configured_balance_source, display_amount,
+                              configured_balance_source,
                               balance_observation_data, balance_failure_data,
                               propagate_balance_port)
 from .weather_settings import WeatherHostSettings
@@ -146,6 +146,14 @@ LAYA_RUNTIME_SPECS = {
         None,
         "after_text",
     ),
+    "post_reply_sticker_inline_after_text": (
+        "runtime",
+        "post_reply_sticker_inline_after_text",
+        "bool",
+        None,
+        None,
+        False,
+    ),
     "post_reply_sticker_context_borrow_enabled": (
         "runtime",
         "post_reply_sticker_context_borrow_enabled",
@@ -181,6 +189,7 @@ LAYA_RUNTIME_FIELDS = frozenset(LAYA_RUNTIME_SPECS)
 # section_name=None denotes a top-level plugin config key.
 MODEL_RUNTIME_SPECS = {
     "background_streaming_policy": ("model", "background_streaming_policy", "enum", ("inherit", "on", "off"), None, "inherit"),
+    "background_reasoning_policy": ("model", "background_reasoning_policy", "enum", ("inherit", "smart", "low", "off"), None, "inherit"),
     "background_temperature_locked": ("model", "background_temperature_locked", "bool", None, None, False),
     "thinking_empty_reply_continuation_enabled": ("model", "thinking_empty_reply_continuation_enabled", "bool", None, None, True),
     "trim_historical_reasoning": (None, "trim_historical_reasoning", "bool", None, None, True),
@@ -188,11 +197,20 @@ MODEL_RUNTIME_SPECS = {
     "keep_recent_reasoning_turns": (None, "keep_recent_reasoning_turns", "int", 0, 20, 0),
     "layered_image_decay_enabled": ("media", "layered_image_decay_enabled", "bool", None, None, True),
     "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 1024, 640),
+    "group_vision_thinking_effort": ("media", "group_vision_thinking_effort", "enum", ("follow", "off", "minimal", "low", "medium", "high"), None, "minimal"),
     "pre_first_token_steering_enabled": ("runtime", "pre_first_token_steering_enabled", "bool", None, None, True),
+    "tool_result_epoch_min_chars": ("runtime", "tool_result_epoch_min_chars", "int", 0, 500_000, 24000),
+    "tool_result_epoch_min_items": ("runtime", "tool_result_epoch_min_items", "int", 0, 200, 6),
     "async_subagent_research_enabled": ("runtime", "async_subagent_research_enabled", "bool", None, None, True),
     "async_subagent_max_concurrent": ("runtime", "async_subagent_max_concurrent", "int", 1, 8, 3),
     "async_subagent_timeout_seconds": ("runtime", "async_subagent_timeout_seconds", "int", 15, 600, 180),
     "async_subagent_max_steps": ("runtime", "async_subagent_max_steps", "int", 1, 20, 8),
+    "self_profile_proactive_enabled": ("self_profile", "proactive_enabled", "bool", None, None, False),
+    "self_profile_allow_avatar": ("self_profile", "allow_avatar", "bool", None, None, False),
+    "self_profile_allow_signature": ("self_profile", "allow_signature", "bool", None, None, False),
+    "self_profile_allow_nickname": ("self_profile", "allow_nickname", "bool", None, None, False),
+    "self_profile_allow_group_card": ("self_profile", "allow_group_card", "bool", None, None, False),
+    "sqlite_low_io": ("storage", "sqlite_low_io", "bool", None, None, False),
 }
 GROUP_BANTER_FAST_PATH_SPECS = {
     "group_banter_fast_path_enabled": ("runtime", "group_banter_fast_path_enabled", "bool", None, None, False),
@@ -707,6 +725,7 @@ class HostOptionsWebAPI:
 
                 result = await asyncio.to_thread(_read_options)
                 return outcome_response(result)
+            pending_low_io_config = None
             async with self.controller._control_lock:
                 operator = self._operator()
                 raw = await request.body()
@@ -717,7 +736,22 @@ class HostOptionsWebAPI:
                     if group == "weather" else self._configure(operator, group, data))
                 cache_keys = ("model", "balance_config", "native_perception") if group == "model_runtime" else ("balance_config", "native_perception")
                 invalidate_perception_cache(self.controller, *cache_keys)
-                return outcome_response(result)
+                if group == "model_runtime" and (
+                    "sqlite_low_io" in data.get("changes", {})
+                    or "sqlite_low_io" in data.get("reset", ())
+                ):
+                    pending_low_io_config = deepcopy(dict(self.controller.config))
+            if pending_low_io_config is not None:
+                try:
+                    from .tuning_api import apply_host_performance_tuning
+                    await asyncio.to_thread(
+                        apply_host_performance_tuning,
+                        self.controller,
+                        config=pending_low_io_config,
+                    )
+                except Exception:
+                    logger.warning("[CompanionV2] 模型运行时保存低 IO 开关后热应用 SQLite 调优失败", exc_info=True)
+            return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -1058,6 +1092,16 @@ class HostOptionsWebAPI:
         if not callable(save):
             raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
         save(candidate)
+        if any(name.startswith("self_profile_") for name in touched):
+            try:
+                from companion_v2.ports.self_profile import _bump_self_profile_policy_epoch
+                session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+                app = getattr(session, "application", None) if session is not None else None
+                rt = getattr(self.controller, "runtime", None) or (getattr(app, "runtime", None) if app is not None else None)
+                if rt is not None:
+                    _bump_self_profile_policy_epoch(rt)
+            except Exception:
+                logger.warning("[CompanionV2] 刷新自主资料策略版本号失败", exc_info=True)
         refresh = getattr(self.controller, "refresh_settings", None)
         if callable(refresh):
             refresh()

@@ -465,11 +465,12 @@ class GroupFreshnessAndAddresseeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(attached, bool)
 
     def test_backward_compatible_defaults(self):
-        self.assertFalse(GROUP_RHYTHM_DEFAULTS["group_eavesdrop_non_recipient_framing_enabled"])
-        self.assertFalse(INFLIGHT_BURST_DEFAULTS["inflight_same_sender_burst_merge_enabled"])
+        # Tier-1 bugfix guards default ON; optional behavioral quote remains opt-in.
+        self.assertTrue(GROUP_RHYTHM_DEFAULTS["group_eavesdrop_non_recipient_framing_enabled"])
+        self.assertTrue(INFLIGHT_BURST_DEFAULTS["inflight_same_sender_burst_merge_enabled"])
         self.assertEqual(INFLIGHT_BURST_DEFAULTS["inflight_same_sender_burst_window_seconds"], 10)
         self.assertFalse(OUTBOUND_DEFAULTS["private_burst_probabilistic_quote_enabled"])
-        self.assertFalse(OUTBOUND_DEFAULTS["same_target_antirepeat_enabled"])
+        self.assertTrue(OUTBOUND_DEFAULTS["same_target_antirepeat_enabled"])
 
     async def test_b1_b2_n2_cadence_prefetch_antirepeat_confirm_and_turn_notes_injection(self):
         from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
