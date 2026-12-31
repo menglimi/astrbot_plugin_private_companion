@@ -554,13 +554,17 @@ def detect_passive_cadence_streaks(
                     repeated_opener_prefix_hits = sk_hits
                     repeated_opener_prefix_triggered = True
 
-    # 6. 0ms char-level repetitive user-echo opener detection using true adjacent
-    # (user -> assistant) pairs from dialogue_view so trailing current-turn user
-    # inputs or group interjections never cause off-by-one misalignment.
+    # 6. 0ms char-level repetitive user-echo opener detection over true adjacent
+    # (user -> assistant) pairs. ``dialogue_view`` is the ordered projection used by
+    # the production host; ``recent_user_turns``/``recent_assistant_turns`` are
+    # independently filtered and therefore cannot prove adjacency. Never infer a
+    # pair from equal list lengths or matching text: identical user phrases can be
+    # genuine history. Empty or non-chat entries stay as barriers so a media-only
+    # turn cannot make an older user message look adjacent to a later reply.
     user_echo_opener_hits = 0
     paired_turns: list[tuple[str, str]] = []
     if dialogue_view:
-        clean_view: list[tuple[str, str]] = []
+        ordered_view: list[tuple[str, str]] = []
         for item in dialogue_view:
             role_val = ""
             raw_txt = ""
@@ -570,23 +574,13 @@ def detect_passive_cadence_streaks(
             elif isinstance(item, (tuple, list)) and len(item) >= 2:
                 role_val = str(item[0] or "")
                 raw_txt = str(item[1] or "")
-            if role_val in ("user", "assistant"):
-                vis = visible_text(raw_txt)
-                if vis:
-                    clean_view.append((role_val, vis))
-        for idx in range(1, len(clean_view)):
-            prev_role, prev_text = clean_view[idx - 1]
-            cur_role, cur_text = clean_view[idx]
-            if prev_role == "user" and cur_role == "assistant":
+            ordered_view.append((role_val, visible_text(raw_txt) if role_val in ("user", "assistant") else ""))
+        for idx in range(1, len(ordered_view)):
+            prev_role, prev_text = ordered_view[idx - 1]
+            cur_role, cur_text = ordered_view[idx]
+            if prev_role == "user" and prev_text and cur_role == "assistant" and cur_text:
                 paired_turns.append((cur_text, prev_text))
         paired_turns = paired_turns[-3:]
-    elif user_clean and len(assistant_clean) >= 2:
-        aligned_users = list(user_clean)
-        if current_clean and aligned_users and aligned_users[-1] == current_clean and len(aligned_users) > len(assistant_clean):
-            aligned_users = aligned_users[:-1]
-        if len(aligned_users) == len(assistant_clean):
-            pair_count = min(len(assistant_clean), 3)
-            paired_turns = list(zip(assistant_clean[-pair_count:], aligned_users[-pair_count:]))
     for a_msg, u_msg in paired_turns:
         if detect_user_echo_opener(a_msg, u_msg) >= 0.65:
             user_echo_opener_hits += 1
