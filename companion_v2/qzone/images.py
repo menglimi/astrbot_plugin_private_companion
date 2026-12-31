@@ -13,6 +13,9 @@ from PIL import Image, UnidentifiedImageError
 
 from companion_v2.conversation.media.codec import check_static_frame
 from companion_v2.conversation.media.external_generated_album import EXTERNAL_IMAGE_PREFIX
+from companion_v2.conversation.media.proactive_generated_album import (
+    INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+)
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.refs import RoleOwnerRef
 from companion_v2.qzone.capability import PUBLISH_ACTION
@@ -110,7 +113,7 @@ def _outfit_album_image(application, context, at, image_id):
     return image
 
 
-def _external_album_image(application, context, at, generated, image_id):
+def _direct_album_image(application, context, at, generated, image_id):
     require(application.tasks.identity.authorize(
         context.actor, scope=context.scope, capability=PUBLISH_ACTION, observed_at=at))
     if generated is None or image_id in hidden_album_ids(application.runtime, context):
@@ -121,6 +124,20 @@ def _external_album_image(application, context, at, generated, image_id):
     if image.content_hash != item.descriptor.content_hash:
         raise TaskError("qzone_image_invalid", "相册图片与原始素材不一致")
     return image
+
+
+_external_album_image = _direct_album_image
+
+
+def _is_direct_generated_album_id(image_id):
+    """Return True for role-owned album projections stored outside ``sources``/``assets``."""
+    if not isinstance(image_id, str) or not image_id.startswith("generated-image:"):
+        return False
+    from .life_images import INVOCATION_PREFIX as QZONE_LIFE_INVOCATION_PREFIX
+    return image_id.startswith((
+        f"generated-image:{PROACTIVE_INVOCATION_PREFIX}",
+        f"generated-image:{QZONE_LIFE_INVOCATION_PREFIX}",
+    ))
 
 
 def album_images(application, context, at, image_ids, *, planner=None):
@@ -141,8 +158,11 @@ def album_images(application, context, at, image_ids, *, planner=None):
             images.append(_outfit_album_image(application, context, at, image_id))
             candidates.append(image_id)
             continue
-        if isinstance(image_id, str) and image_id.startswith(EXTERNAL_IMAGE_PREFIX):
-            images.append(_external_album_image(application, context, at, generated, image_id))
+        if isinstance(image_id, str) and (
+            image_id.startswith(EXTERNAL_IMAGE_PREFIX)
+            or _is_direct_generated_album_id(image_id)
+        ):
+            images.append(_direct_album_image(application, context, at, generated, image_id))
             candidates.append(image_id)
             continue
         if generated is None:
