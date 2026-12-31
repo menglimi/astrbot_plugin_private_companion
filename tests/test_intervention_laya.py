@@ -51,6 +51,9 @@ class InterventionLayaTests(unittest.TestCase):
         self.assertIn("值得复核", question["criteria"]["both"])
         self.assertIn("不代表两者最终都会发生变化", question["criteria"]["both"])
         self.assertIn("没有新的、尚未反映", question["criteria"]["none"])
+        self.assertIn("未来的约定", question["criteria"]["calendar"])
+        self.assertIn("时间冲突", question["criteria"]["calendar"])
+        self.assertNotIn("五点", str(intervention_question({"allowed_domains": ["state"]})))
 
     def test_intervention_state_marks_missing_role_reply_without_inventing_one(self):
         state = json.loads(render_intervention_state({
@@ -81,7 +84,7 @@ class InterventionLayaTests(unittest.TestCase):
                         return "state"
 
                 service = LayaDecisionService(store, runtime=runtime, origin_key="role-key")
-                service._client = lambda _values: RecordedClient()
+                service._client = lambda _values, *, lane=None: RecordedClient()
                 service.set_trace(event_ref="role-intervention-test", source="role_intervention")
                 result = asyncio.run(service.classify_intervention({
                     "scope_kind": "private", "user_text": "private intervention text",

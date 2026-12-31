@@ -358,8 +358,7 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         observe_core_reaction_response(event, response)
         reaction = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"]
         self.assertEqual(reaction["reason"], "reply_context")
-        self.assertIn("角色本轮实际回应：你好呀，挥手！", reaction["intent"])
-        self.assertIn("用户原话：很难受", reaction["intent"])
+        self.assertEqual(reaction["intent"], "对方说：很难受\n我回：你好呀，挥手！")
         await event.send(MessageChain(chain=[Plain(response.completion_text)]))
         self.assertEqual(event.sent[0].get_plain_text(), "你好呀，挥手！")
         self.assertEqual(len(event.sent), 2)
@@ -386,8 +385,7 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
             completion_text="<pc_tts>おはよう。手を振って。</pc_tts>早上好呀，挥挥手！")
         observe_core_reaction_response(event, response)
         intent = core["_reaction_reply"]["intent"]
-        self.assertIn("角色本轮实际回应：早上好呀，挥挥手！", intent)
-        self.assertIn("用户原话：早上好", intent)
+        self.assertEqual(intent, "对方说：早上好\n我回：早上好呀，挥挥手！")
         self.assertNotIn("pc_tts", intent)
         self.assertNotIn("おはよう", intent)
 

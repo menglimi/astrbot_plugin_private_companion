@@ -474,6 +474,20 @@ class Selection:
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unreviewed_flat_embeddings_can_decline_automatic_attachment(self):
+        selection = self.harness(items=(("a", "生气"), ("b", "得意")))
+        selection.offers("a", "b", basis="embedding")
+        for item, similarity in zip(selection.lookup.items, (0.64, 0.63)):
+            item["similarity"] = similarity
+        async def choose(explicit):
+            return await selection.library._select(
+                CONTEXT, "回家路上慢点", lambda *_: True, lambda *_: None, gate_checked=True,
+                review_reply=True, explicit_request=explicit,
+            )
+        with patch.object(selection.library, "_review", return_value={"state": "not_requested"}):
+            self.assertEqual((await choose(False))[0], [])
+            self.assertTrue((await choose(True))[0])
+
     def setUp(self):
         temporary = TemporaryDirectory(prefix="companion-v2-reaction-selection-")
         self.addCleanup(temporary.cleanup)
