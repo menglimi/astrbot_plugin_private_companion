@@ -10,6 +10,7 @@ idempotency rules as the rest of the cottage.
 
 from contextlib import ExitStack
 import json
+import logging
 import re
 from dataclasses import asdict
 
@@ -96,6 +97,8 @@ from ..conversation.content.authoring_service import (GROUP as AUTHORING_GROUP,
     configuration_fields as authoring_fields)
 
 from .service import ConfigurationService
+
+logger = logging.getLogger(__name__)
 
 
 class GroupEditor:
@@ -411,7 +414,7 @@ class GroupEditor:
         try:
             self._post_commit_configure(operator, data, result)
         except Exception:
-            pass
+            logger.exception("post-commit configure failed for group %s", self.group)
         self.app.notify()
         return result
 
