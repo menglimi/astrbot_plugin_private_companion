@@ -73,17 +73,51 @@ def _normalize_text(value: str) -> str:
     return text.strip()
 
 
+def _text_readability(text: str) -> int:
+    score = 0
+    for character in text:
+        codepoint = ord(character)
+        if character in "\r\n\t":
+            score += 1
+        elif not character.isprintable():
+            score -= 20
+        elif 0xE000 <= codepoint <= 0xF8FF:
+            score -= 10
+        elif 0x3040 <= codepoint <= 0x30FF:
+            score -= 5
+        elif 0x3400 <= codepoint <= 0x9FFF:
+            score += 3
+        else:
+            score += 1
+    return score
+
+
 def _decode_text(data: bytes) -> str:
     if not data:
         return ""
-    candidates = ("utf-8-sig", "utf-16", "gb18030", "big5")
-    for encoding in candidates:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入")
+    if data.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        try:
+            return _normalize_text(data.decode(encoding))
+        except UnicodeDecodeError as exc:
+            raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入") from exc
+    try:
+        return _normalize_text(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        pass
+    candidates: list[tuple[int, str]] = []
+    for encoding in ("gb18030", "big5"):
         try:
             text = data.decode(encoding)
         except (UnicodeDecodeError, LookupError):
             continue
-        if text and text.count("\ufffd") == 0:
-            return _normalize_text(text)
+        score = _text_readability(text)
+        if text and score > 0:
+            candidates.append((score, text))
+    if candidates:
+        return _normalize_text(max(candidates, key=lambda item: item[0])[1])
     raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入")
 
 
