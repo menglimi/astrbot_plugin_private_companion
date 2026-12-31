@@ -446,6 +446,7 @@ class AstrBotStagingController:
                                                  backup_directory=backup_directory)
         runtime = StorageRuntime.open(data_root=root / "runtime", installation_id=configuration.scope.installation_id)
         runtime.backup_directory = backup_directory
+        runtime.reference_asset_limit = self.config.get("reference_asset_limit", 24)
         try:
             from .tuning_api import apply_host_performance_tuning
             apply_host_performance_tuning(self, runtime=runtime)

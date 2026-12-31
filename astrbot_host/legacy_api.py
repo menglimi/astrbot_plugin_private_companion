@@ -1149,8 +1149,8 @@ class LegacyMigrationWebAPI:
             "wardrobe_ids": sorted({row["item_id"] for row in wardrobe}),
             "active_asset_count": active_assets,
             "active_wardrobe_count": active_wardrobe,
-            "reference_slots": max(0, reference_limit() - active_assets),
-            "wardrobe_slots": max(0, reference_limit() - active_wardrobe),
+            "reference_slots": max(0, reference_limit(session.application.runtime) - active_assets),
+            "wardrobe_slots": max(0, reference_limit(session.application.runtime) - active_wardrobe),
             "reference_bytes": max(0, MAX_ROLE_REFERENCE_BYTES - used_bytes),
             "registered": True,
         }
@@ -2059,7 +2059,7 @@ class LegacyMigrationWebAPI:
                 result["errors"].append({"filename": item.filename,
                     "reason": getattr(error, "code", type(error).__name__)})
 
-        active_assets = repository.list(owner, state=ReferenceState.ACTIVE, limit=reference_limit())
+        active_assets = repository.list(owner, state=ReferenceState.ACTIVE)
         active_hash_to_id = {asset.content_hash.sha256: asset.asset_id for asset in active_assets}
         for item in wardrobe_batch:
             asset_id = None

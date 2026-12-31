@@ -18,7 +18,7 @@ from companion_v2.configuration.models import ConfigLayer, ConfigurationError
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import AudienceRef, ReferenceValidationError, ScopeKind
 from companion_v2.references.models import (ContentDigest, ReferenceKind, ReferenceRole,
-                                            ReferenceSource, ReferenceState, WardrobeItem)
+                                            ReferenceSource, ReferenceState, WardrobeItem, WardrobeOutfit)
 from companion_v2.references.management import ReferenceMaterialManagement
 from companion_v2.references.repositories import ReferenceAssetRepository
 from companion_v2.references.service import OWNED_REFERENCE_PREFIX, ReferenceAssetService
@@ -157,6 +157,28 @@ class ReferenceAssetServiceTests(MessageFixture):
         # Nothing was written and nothing was dropped.
         self.assertEqual(len(self.service.list_assets(self.context)), reference_limit())
         self.assertIsNone(self.service.assets.get(self.owner, "asset-overflow"))
+
+    def test_configurable_limits_are_independent_and_reduction_preserves_access(self):
+        repository = self.service.assets
+        for value, expected in ((150, 96), (1, 24), ("invalid", 24), ("25", 25)):
+            self.runtime.reference_asset_limit = value
+            self.assertEqual(repository.capacity, expected)
+            self.assertEqual(repository.outfit_capacity, expected)
+        now = self.tasks.now()
+        for index in range(25):
+            self.register(f"asset-{index}")
+            repository.put_item(self.owner, WardrobeItem(f"item-{index}", "外套"), created_at=now)
+            outfit = WardrobeOutfit(f"set-{index}", "出门", slot_items=(("whole", f"item-{index}"),))
+            repository.put_outfit(self.owner, outfit, created_at=now)
+        self.runtime.reference_asset_limit = 24
+        for query in (repository.list, repository.list_items, repository.list_outfits):
+            self.assertEqual(len(query(self.owner)), 25)
+        self.register("asset-0", label="updated")
+        repository.put_outfit(self.owner, outfit, created_at=now)
+        repository.withdraw_item(self.owner, "item-0", updated_at=now)
+        with self.assertRaises(TaskError) as caught:
+            repository.put_item(self.owner, WardrobeItem("item-0", "外套"), created_at=now)
+        self.assertEqual(caught.exception.code, "wardrobe_limit_reached")
 
     def test_re_registering_the_same_asset_is_not_blocked_by_the_ceiling(self):
         for index in range(reference_limit()):
@@ -314,7 +336,7 @@ class ReferenceUsageTests(ReferenceAssetServiceTests):
         prompt = image_reference_instruction(material)
         self.assertIn('"preferred_scene":"home-night"', prompt)
         self.assertIn("用户明确换装要求优先", prompt)
-        self.assertIn("[场景预设:对应名称]", prompt)
+        self.assertIn("[场景预设:名称]", prompt)
 
     def test_replacing_base_identity_invalidates_other_editors_for_that_role(self):
         first = self.register("asset-a")

@@ -68,6 +68,7 @@ from companion_v2.storage.generated_album import (
     read_copy_retention, sync_generated_album_folder,
 )
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
+from companion_v2.storage.reference_asset_schema import MAX_REFERENCE_LIMIT
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -539,6 +540,7 @@ class ReferenceMaterialManagement:
         }
         return {
             "settings": {"references": reference_options, "wardrobe": wardrobe_options},
+            "reference_asset_limit": self.repository.capacity,
             "album_capabilities": {"retention": True, "scheduled_retention": True, "purge": True, "orphans": True},
             "scene_presets": parse_scene_presets(image_settings(self.runtime, context)["scene_presets_json"]),
             "references": reference_views,
@@ -651,7 +653,7 @@ class ReferenceMaterialManagement:
     def reorder_references(self, operator, context, *, expected_asset_ids, asset_ids, at):
         owner = self._admit(operator, context, at)
         for value in (expected_asset_ids, asset_ids):
-            if (type(value) is not list or len(value) > 24
+            if (type(value) is not list or len(value) > MAX_REFERENCE_LIMIT
                     or any(type(item) is not str or not item or len(item) > 128 for item in value)
                     or len(set(value)) != len(value)):
                 raise TaskError("reference_order_invalid", "the gallery order must contain unique reference IDs")

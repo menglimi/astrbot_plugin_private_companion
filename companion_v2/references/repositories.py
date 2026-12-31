@@ -1,7 +1,7 @@
 """Transactional store for role reference material.
 
 One role's registrations are identified by a role-owned key, so a window looking at
-the role sees the same wardrobe. The 24-entry ceiling is enforced when a
+the role sees the same wardrobe. The configured ceiling is enforced when a
 registration is *written*: an over-long list is refused here rather than being
 silently truncated when something finally wants to use it.
 """
@@ -12,6 +12,7 @@ import json
 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.storage.reference_asset_schema import (
+    MAX_REFERENCE_LIMIT,
     reference_limit,
     wardrobe_outfit_limit,
 )
@@ -114,6 +115,29 @@ class ReferenceAssetRepository:
     def __init__(self, runtime: StorageRuntime):
         self._runtime = runtime
 
+    @property
+    def capacity(self):
+        return reference_limit(self._runtime)
+
+    @property
+    def outfit_capacity(self):
+        return wardrobe_outfit_limit(self._runtime)
+
+    def _read_limit(self, limit, state):
+        # Reducing write capacity must not hide existing entries or break reordering.
+        ceiling = self.capacity if state == ReferenceState.WITHDRAWN else MAX_REFERENCE_LIMIT
+        return ceiling if limit is None else max(1, min(int(limit), ceiling))
+
+    @staticmethod
+    def _check_capacity(connection, owner, table, key, identifier, capacity, code):
+        # Updates of active entries are allowed even after a capacity reduction.
+        counts = connection.execute(
+            f"SELECT COUNT(*) AS n, MAX({key} = ?) AS updating FROM {table} WHERE owner_key = ? AND state = ?",
+            (identifier, owner, ReferenceState.ACTIVE.value),
+        ).fetchone()
+        if not counts["updating"] and counts["n"] >= capacity:
+            raise TaskError(code, f"this role already holds {capacity} active entries in {table}")
+
     # --- reference assets --------------------------------------------------------
 
     def get(self, owner, asset_id):
@@ -127,7 +151,7 @@ class ReferenceAssetRepository:
         A role filter consults the declared-role rows, not just the primary column:
         a material that was granted a second role must be found by it.
         """
-        ceiling = reference_limit() if limit is None else max(1, min(int(limit), reference_limit()))
+        ceiling = self._read_limit(limit, state)
         clauses = ["a.owner_key = ?"]
         parameters = [owner]
         if state is not None:
@@ -175,13 +199,11 @@ class ReferenceAssetRepository:
         """Register one material, refusing to grow past the declared ceiling."""
         if payload is not None and (not isinstance(payload, bytes) or not asset.verify(payload)):
             raise TaskError("reference_payload_mismatch", "stored reference bytes must match their registration")
-        if not ignore_limit:
-            existing = self.get(owner, asset.asset_id)
-            if existing is None and self.count_active(owner) >= reference_limit():
-                raise TaskError("reference_limit_reached",
-                                f"this role already holds {reference_limit()} active registrations")
         roles = {asset.role}
         with self._runtime.transaction() as connection:
+            if not ignore_limit and asset.state is ReferenceState.ACTIVE:
+                self._check_capacity(connection, owner, "reference_assets", "asset_id", asset.asset_id,
+                                     self.capacity, "reference_limit_reached")
             existing = connection.execute(
                 "SELECT position FROM reference_assets WHERE owner_key = ? AND asset_id = ?",
                 (owner, asset.asset_id),
@@ -360,7 +382,7 @@ class ReferenceAssetRepository:
         return _item_from_row(row) if row else None
 
     def list_items(self, owner, *, state=ReferenceState.ACTIVE, limit=None, order_by_updated=False, slot=None):
-        ceiling = reference_limit() if limit is None else max(1, min(int(limit), reference_limit()))
+        ceiling = self._read_limit(limit, state)
         clauses = ["w.owner_key = ?"]
         parameters = [owner]
         if state is not None:
@@ -386,15 +408,13 @@ class ReferenceAssetRepository:
         return self.count_items(owner, state=ReferenceState.ACTIVE)
 
     def put_item(self, owner, item, *, created_at, ignore_limit=False):
-        if not ignore_limit:
-            existing = self.get_item(owner, item.item_id)
-            if existing is None and self.count_active_items(owner) >= reference_limit():
-                raise TaskError("wardrobe_limit_reached",
-                                f"this role already holds {reference_limit()} active wardrobe items")
         if item.asset_id is not None and self.get(owner, item.asset_id) is None:
             raise TaskError("reference_asset_missing", "the wardrobe picture is not registered")
         updated_iso = created_at.isoformat()
         with self._runtime.transaction() as connection:
+            if not ignore_limit and item.state is ReferenceState.ACTIVE:
+                self._check_capacity(connection, owner, "wardrobe_items", "item_id", item.item_id,
+                                     self.capacity, "wardrobe_limit_reached")
             connection.execute(
                 """INSERT OR REPLACE INTO wardrobe_items
                    (owner_key, item_id, asset_id, name, description, tags_json, source, state,
@@ -431,7 +451,7 @@ class ReferenceAssetRepository:
         return _outfit_from_row(row) if row else None
 
     def list_outfits(self, owner, *, state=ReferenceState.ACTIVE, limit=None):
-        ceiling = wardrobe_outfit_limit() if limit is None else max(1, min(int(limit), wardrobe_outfit_limit()))
+        ceiling = self._read_limit(limit, state)
         clauses = ["owner_key = ?"]
         parameters = [owner]
         if state is not None:
@@ -455,19 +475,9 @@ class ReferenceAssetRepository:
             raise TaskError("wardrobe_outfit_slot_conflict",
                             "a wardrobe outfit cannot combine whole with upper or lower slots")
         with self._runtime.transaction() as connection:
-            if not ignore_limit:
-                existing = connection.execute(
-                    "SELECT 1 FROM wardrobe_outfits WHERE owner_key = ? AND outfit_id = ?",
-                    (owner, outfit.outfit_id)).fetchone()
-                if existing is None:
-                    active_count = connection.execute(
-                        "SELECT COUNT(*) AS n FROM wardrobe_outfits WHERE owner_key = ? AND state = ?",
-                        (owner, ReferenceState.ACTIVE.value)).fetchone()["n"]
-                    if active_count >= wardrobe_outfit_limit():
-                        raise TaskError(
-                            "wardrobe_outfit_limit_reached",
-                            f"this role already holds {wardrobe_outfit_limit()} active wardrobe outfits",
-                        )
+            if not ignore_limit and outfit.state is ReferenceState.ACTIVE:
+                self._check_capacity(connection, owner, "wardrobe_outfits", "outfit_id", outfit.outfit_id,
+                                     self.outfit_capacity, "wardrobe_outfit_limit_reached")
             referenced_ids = tuple(dict.fromkeys(outfit.item_ids))
             if referenced_ids:
                 placeholders = ",".join("?" for _ in referenced_ids)
