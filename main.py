@@ -1771,7 +1771,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         pending_entries, all_entries, pending_attachments, all_attachments = drained
         if not pending_entries and not pending_attachments:
             return debounced_entries
-        merged_text = "\n".join(str(item[1]).strip() for item in all_entries if str(item[1]).strip())
+        merged_text = "\n".join(str(item[1]).strip() for item in all_entries if item and str(item[1]).strip())
         existing_forwards = get_parsed_forwards(event)
         merged_forwards = merge_followup_forwards(
             event, pending_entries, policy=resolve_forward_intake_policy(self.staging),
