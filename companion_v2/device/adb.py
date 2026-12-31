@@ -32,7 +32,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _UI_DUMP_FALLBACK_PATH = "/data/local/tmp/companion-window.xml"
 ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 ADB_KEYBOARD_PACKAGE = "com.android.adbkeyboard"
-_IME_ID = re.compile(r"^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$")
+_IME_ID = re.compile(r"\A[A-Za-z0-9_.:-]+/[A-Za-z0-9_.:-]+\Z")
 KEY_EVENTS = frozenset({
     "HOME", "BACK", "RECENTS", "APP_SWITCH", "MENU", "ENTER", "DEL", "SPACE",
     "TAB", "WAKEUP", "VOLUME_UP", "VOLUME_DOWN", "MUTE",
@@ -608,22 +608,22 @@ class AdbClient:
     def ime_list(self) -> tuple[str, ...]:
         output = self.shell("ime", "list", "-s", timeout=SCREENSHOT_TIMEOUT)
         return tuple(line.strip() for line in output.splitlines()
-                     if _IME_ID.match(line.strip()))
+                     if _IME_ID.fullmatch(line.strip()))
 
     def ime_current(self) -> str:
         output = self.shell("settings", "get", "secure", "default_input_method",
                             timeout=SCREENSHOT_TIMEOUT).strip().strip('"')
         if output.casefold() in ("null", "none", ""):
             return ""
-        if not _IME_ID.match(output):
+        if not _IME_ID.fullmatch(output):
             raise AdbError("adb_ime_unreadable", "the device did not report a readable current input method")
         return output
 
     def ime_set(self, ime_id: str) -> None:
         value = (ime_id or "").strip()
-        if not _IME_ID.match(value):
+        if not _IME_ID.fullmatch(value):
             raise AdbError("adb_ime_invalid", "an input method id must be package/class")
-        output = self.shell("ime", "set", value, timeout=SCREENSHOT_TIMEOUT)
+        output = self.shell("ime", "set", shlex.quote(value), timeout=SCREENSHOT_TIMEOUT)
         lowered = output.casefold()
         if "error" in lowered or "not found" in lowered or "unknown" in lowered:
             raise AdbError("adb_ime_set_failed", output.strip()[:300] or "the input method was refused")
@@ -779,7 +779,7 @@ class ImeTextInput:
 
     def __init__(self, client: AdbClient, *, ime_id: str = ADB_KEYBOARD_IME,
                  restore_seconds: int = 30, scheduler=None) -> None:
-        if not _IME_ID.match(ime_id or ""):
+        if not _IME_ID.fullmatch(ime_id or ""):
             raise ValueError("an input method id must be package/class")
         if type(restore_seconds) is not int or not 5 <= restore_seconds <= 120:
             raise ValueError("IME restore delay must be between 5 and 120 seconds")

@@ -300,6 +300,98 @@ class AdbClientTests(unittest.TestCase):
         self.assertIn("boom", str(caught.exception))
 
 
+class AdbClientImeTests(unittest.TestCase):
+    def client(self, fake=None):
+        return AdbClient("adb.exe", serial="SER123", runner=fake or FakeAdb())
+
+    def test_ime_set_accepts_valid_ids_with_allowed_punctuation(self):
+        valid_ids = (
+            "com.example/.InputMethod",
+            "com.example_1/com.example.InputMethod",
+            "com.example-ime:variant/.Ime_2-Main:Extra",
+        )
+        for ime_id in valid_ids:
+            with self.subTest(ime_id=ime_id):
+                fake = FakeAdb()
+                fake.responses[("-s", "SER123", "shell", "ime", "set", ime_id)] = ""
+                self.client(fake).ime_set(ime_id)
+                self.assertIn(("-s", "SER123", "shell", "ime", "set", ime_id),
+                              [call[1:] for call in fake.calls])
+
+    def test_ime_set_rejects_shell_injection_before_calling_adb(self):
+        invalid_ids = (
+            "com.example/.Ime$HOME",
+            "com.example/.Ime with space",
+            "com.example/.Ime;reboot",
+            "com.example/.Ime`id`",
+            "com.example/.Ime\nreboot",
+            "com.example/.Ime|id",
+            "com.example/.Ime&id",
+        )
+        for ime_id in invalid_ids:
+            with self.subTest(ime_id=ime_id):
+                fake = FakeAdb()
+                with self.assertRaises(AdbError) as caught:
+                    self.client(fake).ime_set(ime_id)
+                self.assertEqual(caught.exception.code, "adb_ime_invalid")
+                self.assertEqual(fake.calls, [])
+
+    def test_ime_set_passes_a_shell_quoted_argument_to_adb(self):
+        ime_id = "com.example-ime:variant/.Ime_2-Main:Extra"
+        quoted = "'com.example-ime:variant/.Ime_2-Main:Extra'"
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "ime", "set", quoted)] = ""
+        with patch("companion_v2.device.adb.shlex.quote", return_value=quoted) as quote:
+            self.client(fake).ime_set(ime_id)
+        quote.assert_called_once_with(ime_id)
+        self.assertIn(("-s", "SER123", "shell", "ime", "set", quoted),
+                      [call[1:] for call in fake.calls])
+
+    def test_ime_list_returns_only_valid_ids(self):
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "ime", "list", "-s")] = (
+            "  com.android.adbkeyboard/.AdbIME  \n"
+            "com.example_1/.Input-IME:Main\n"
+            "com.example/.Ime$HOME\n"
+            "com.example/.Ime with space\n"
+            "com.example/.Ime;reboot\n"
+            "not-an-ime-id\n"
+            "\n"
+        )
+        self.assertEqual(
+            self.client(fake).ime_list(),
+            ("com.android.adbkeyboard/.AdbIME", "com.example_1/.Input-IME:Main"),
+        )
+        self.assertIn(("-s", "SER123", "shell", "ime", "list", "-s"),
+                      [call[1:] for call in fake.calls])
+
+    def test_ime_current_returns_a_valid_quoted_id(self):
+        ime_id = "com.example_1/.Input-IME:Main"
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "settings", "get", "secure",
+                        "default_input_method")] = f'"{ime_id}"\n'
+        self.assertEqual(self.client(fake).ime_current(), ime_id)
+
+    def test_ime_current_treats_unset_values_as_empty(self):
+        for response in ("null\n", "NONE\n", '""\n', "\n"):
+            with self.subTest(response=response):
+                fake = FakeAdb()
+                fake.responses[("-s", "SER123", "shell", "settings", "get", "secure",
+                                "default_input_method")] = response
+                self.assertEqual(self.client(fake).ime_current(), "")
+
+    def test_ime_current_rejects_an_unreadable_or_injected_id(self):
+        for response in ("com.example/.Ime$HOME\n", "com.example/.Ime;reboot\n",
+                         "com.example/.Ime with space\n"):
+            with self.subTest(response=response):
+                fake = FakeAdb()
+                fake.responses[("-s", "SER123", "shell", "settings", "get", "secure",
+                                "default_input_method")] = response
+                with self.assertRaises(AdbError) as caught:
+                    self.client(fake).ime_current()
+                self.assertEqual(caught.exception.code, "adb_ime_unreadable")
+
+
 class PhoneActionTests(unittest.TestCase):
     def test_parse_rejects_unknown_fields(self):
         with self.assertRaises(ValueError):
