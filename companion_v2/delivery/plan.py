@@ -38,19 +38,23 @@ MAX_VOICE_TIMEOUT_SECONDS = 300
 MAX_VOICE_PROVIDER_ID_CHARS = 512
 
 
-def _number(value, *, field_name):
-    """A platform message number or account id, in its canonical decimal form.
+def account_id_is_valid(value, *, allow_opaque=False):
+    """Reject signed numeric account ids; native boundaries may carry opaque ids."""
+    if type(value) is not str:
+        return False
+    if value.isascii() and value.isdecimal():
+        return 1 <= len(value) <= 20 and not value.startswith("0")
+    if not allow_opaque or not value or value != value.strip():
+        return False
+    if value.isdecimal() or (value[0] in "+-" and value[1:].isdecimal()) or value in {"+", "-"}:
+        return False
+    return True
 
-    OneBot v11 identifiers are signed; SnowLuma and some other implementations
-    return negative message ids, so the sign is part of the identifier.
-    """
-    if type(value) is not str or not value.isascii():
+
+def _number(value, *, field_name):
+    """A platform account id, in its canonical positive decimal form."""
+    if not account_id_is_valid(value):
         raise ValueError(f"{field_name} requires the platform's decimal identifier")
-    digits = value[1:] if value.startswith("-") else value
-    if not digits.isdecimal():
-        raise ValueError(f"{field_name} requires the platform's decimal identifier")
-    if not 1 <= len(digits) <= 20 or digits.startswith("0"):
-        raise ValueError(f"{field_name} is outside the supported identifier range")
     return value
 
 
@@ -259,4 +263,4 @@ def parse_json_document(value, *, field_name):
 
 
 __all__ = ["CONTENT_KINDS", "DeliveryContent", "OutboundPlan", "PokePlan", "VoicePlan",
-           "content_digest", "parse_json_document", "plan_from_document"]
+           "account_id_is_valid", "content_digest", "parse_json_document", "plan_from_document"]

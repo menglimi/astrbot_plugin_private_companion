@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
 from companion_v2.conversation.voice_reply import speech_covers_visible
-from .plan import CONTENT_KINDS
+from .plan import CONTENT_KINDS, account_id_is_valid
 
 
 _KINDS = frozenset(("text", "image", "voice", "at", "face"))
@@ -64,7 +64,7 @@ def _voice_component_is_valid(voice):
 
 
 def _mention_component_is_valid(mention):
-    return type(mention) is str and mention.isascii() and mention.isdecimal() and not mention.startswith("0")
+    return account_id_is_valid(mention)
 
 
 def _face_component_is_valid(face):
