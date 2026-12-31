@@ -8,9 +8,10 @@ before deleting those exact primary keys from the hot database):
 1. ``conversation_native_sends``
 2. ``conversation_native_observations`` (preserves open-turn rows and latest row per context)
 3. ``conversation_native_turns`` (preserves open turns and latest turn per context)
-4. ``proactive_contacts`` (preserves ``judge_pending`` and latest row per origin_key)
-5. ``background_deliveries`` (terminal states only; archives paired receipts first and
+4. ``background_deliveries`` (terminal states only; archives paired receipts first and
    protects rows referenced by ``agenda_dispatches``)
+5. ``proactive_contacts`` (preserves ``judge_pending``, latest row per origin_key, and
+   any contact still referenced by a live ``background_deliveries.request_json.source_ref``)
 6. ``sources`` (archives only cold rows with zero live ``evidence`` or live
    ``conversation_native_observations`` references)
 """
@@ -231,6 +232,16 @@ def _row_dict(row: Any) -> dict[str, Any]:
 
 def _text(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _proactive_contact_live_delivery_guard(alias: str) -> str:
+    """Keep contacts referenced by live delivery JSON; SQLite cannot enforce this soft reference."""
+    return (
+        "AND NOT EXISTS (SELECT 1 FROM background_deliveries ref "
+        "WHERE ref.owner = 'proactive.contact' "
+        "AND json_valid(ref.request_json) "
+        f"AND json_extract(ref.request_json, '$.source_ref') = +{alias}.contact_id)"
+    )
 
 
 def _ensure_archive_indexes(runtime: Any) -> None:
@@ -505,10 +516,15 @@ def _archive_proactive_contacts(
 ) -> int:
     if not table_exists(runtime, "proactive_contacts"):
         return 0
+    delivery_guard = (
+        _proactive_contact_live_delivery_guard("c")
+        if table_exists(runtime, "background_deliveries") else ""
+    )
     rows = runtime.read_all(
-        """SELECT c.* FROM proactive_contacts c
+        f"""SELECT c.* FROM proactive_contacts c
            WHERE c.created_at < ?
              AND COALESCE(json_extract(c.record_json, '$.decision'), '') != 'judge_pending'
+             {delivery_guard}
              AND EXISTS (
                  SELECT 1 FROM proactive_contacts newer
                  WHERE newer.origin_key = c.origin_key
@@ -533,7 +549,10 @@ def _archive_proactive_contacts(
     store._insert_rows("archived_proactive_contacts", cols, tuples)
     ph = ",".join("?" for _ in ids)
     with runtime.transaction() as conn:
-        cur = conn.execute(f"DELETE FROM proactive_contacts WHERE contact_id IN ({ph})", tuple(ids))
+        cur = conn.execute(
+            f"DELETE FROM proactive_contacts AS c WHERE c.contact_id IN ({ph}) {delivery_guard}",
+            tuple(ids),
+        )
         return max(0, cur.rowcount)
 
 
@@ -712,10 +731,10 @@ def archive_cold_history(
     turns_archived = _archive_native_turns(
         runtime, store, cutoff_iso=cutoff_iso, archived_at=archived_at, batch_size=effective_batch,
     )
-    proactive_archived = _archive_proactive_contacts(
+    deliveries_archived = _archive_background_deliveries(
         runtime, store, cutoff_iso=cutoff_iso, archived_at=archived_at, batch_size=effective_batch,
     )
-    deliveries_archived = _archive_background_deliveries(
+    proactive_archived = _archive_proactive_contacts(
         runtime, store, cutoff_iso=cutoff_iso, archived_at=archived_at, batch_size=effective_batch,
     )
     sources_archived = _archive_cold_sources(

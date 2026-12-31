@@ -501,6 +501,92 @@ class TelemetryO1HashingAndPrivateCursorSimHashTests(unittest.TestCase):
 
 
 class SixTableColdHistoryArchiveTests(unittest.TestCase):
+    def test_proactive_contact_kept_while_live_delivery_json_source_ref_points_to_it(self):
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = stamp(now - timedelta(days=45))
+        new_ts = stamp(now - timedelta(days=2))
+        recent_delivery_ts = stamp(now - timedelta(days=1))
+
+        def insert_contact(conn, operation_id, contact_id, created_at):
+            conn.execute(
+                "INSERT INTO operations (operation_id, owner, installation_id, platform, scope_kind, "
+                "native_scope_id, lineage_id, operation_revision, idempotency_key, parameter_hash, "
+                "state, commit_state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (operation_id, "proactive", "inst-arch-live-ref", "qq", "private", "u1",
+                 "lin-" + operation_id, 1, "idem-" + operation_id, "ph", "completed", "committed",
+                 created_at, created_at),
+            )
+            conn.execute(
+                "INSERT INTO proactive_contacts VALUES (?,?,?,?,?,?,?,?)",
+                (contact_id, "task-" + contact_id, "ctx1", '{"decision":"send"}', "hi", "ph",
+                 operation_id, created_at),
+            )
+
+        def insert_delivery(conn, delivery_id, source_ref, delivered_at):
+            request = json.dumps({
+                "owner": "proactive.contact",
+                "logical_key": source_ref,
+                "source_ref": source_ref,
+            })
+            conn.execute(
+                "INSERT INTO background_deliveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (delivery_id, "proactive.contact", "ctx1", request, "ph", "{}",
+                 "task-" + delivery_id, "delivered", None, delivered_at, "r1", "p1",
+                 delivered_at, ""),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp), installation_id="inst-arch-live-ref")
+            try:
+                with runtime.transaction() as conn:
+                    insert_contact(conn, "op-contact-old", "contact-old", old_ts)
+                    insert_contact(conn, "op-contact-new", "contact-new", new_ts)
+                    insert_delivery(conn, "delivery-old", "contact-old", old_ts)
+                    insert_delivery(conn, "delivery-live", "contact-old", recent_delivery_ts)
+
+                stats = archive_cold_history(runtime, ttl_days=30, now=now)
+                self.assertEqual(stats["background_deliveries_archived"], 1)
+                self.assertEqual(stats["proactive_contacts_archived"], 0)
+                self.assertEqual(
+                    {r["contact_id"] for r in runtime.read_all("SELECT contact_id FROM proactive_contacts", ())},
+                    {"contact-old", "contact-new"},
+                )
+                self.assertEqual(
+                    {r["delivery_id"] for r in runtime.read_all("SELECT delivery_id FROM background_deliveries", ())},
+                    {"delivery-live"},
+                )
+                self.assertEqual(runtime.read_all(
+                    """SELECT d.delivery_id FROM background_deliveries d
+                       WHERE d.owner = 'proactive.contact'
+                         AND COALESCE(json_extract(d.request_json, '$.source_ref'), '') != ''
+                         AND NOT EXISTS (
+                             SELECT 1 FROM proactive_contacts c
+                             WHERE c.contact_id = json_extract(d.request_json, '$.source_ref')
+                         )""",
+                    (),
+                ), ())
+
+                later = now + timedelta(days=40)
+                stats = archive_cold_history(runtime, ttl_days=30, now=later)
+                self.assertEqual(stats["background_deliveries_archived"], 1)
+                self.assertEqual(stats["proactive_contacts_archived"], 1)
+                self.assertEqual(
+                    {r["contact_id"] for r in runtime.read_all("SELECT contact_id FROM proactive_contacts", ())},
+                    {"contact-new"},
+                )
+                self.assertEqual(runtime.read_all("SELECT delivery_id FROM background_deliveries", ()), ())
+
+                archive_path = Path(tmp) / HISTORY_ARCHIVE_FILENAME
+                with closing(sqlite3.connect(str(archive_path))) as arch:
+                    self.assertEqual(
+                        arch.execute("SELECT COUNT(*) FROM archived_proactive_contacts").fetchone()[0], 1,
+                    )
+                    self.assertEqual(
+                        arch.execute("SELECT COUNT(*) FROM archived_background_deliveries").fetchone()[0], 2,
+                    )
+            finally:
+                runtime.close()
+
     def test_archives_old_rows_across_all_6_tables_with_zero_loss_and_protects_live_refs(self):
         now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         old_ts = stamp(now - timedelta(days=45))
@@ -726,6 +812,9 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                 p_pc = plan_text(
                     "SELECT c.* FROM proactive_contacts c WHERE c.created_at < ? "
                     "AND COALESCE(json_extract(c.record_json, '$.decision'), '') != 'judge_pending' "
+                    "AND NOT EXISTS (SELECT 1 FROM background_deliveries ref "
+                    "WHERE ref.owner = 'proactive.contact' AND json_valid(ref.request_json) "
+                    "AND json_extract(ref.request_json, '$.source_ref') = +c.contact_id) "
                     "AND EXISTS (SELECT 1 FROM proactive_contacts newer "
                     "WHERE newer.origin_key = c.origin_key AND newer.created_at >= c.created_at "
                     "AND (newer.created_at > c.created_at OR newer.contact_id > c.contact_id)) "
@@ -733,6 +822,10 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                     (old_ts, 500),
                 )
                 self.assertIn("idx_proactive_contacts_created_at", p_pc)
+                self.assertRegex(
+                    p_pc,
+                    r"SEARCH ref USING (?:COVERING )?INDEX idx_background_deliveries_owner_source_",
+                )
                 self.assertNotIn("ANY(", p_pc)
                 self.assertNotIn("TEMP B-TREE", p_pc)
             finally:
