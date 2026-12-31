@@ -183,6 +183,7 @@ PRIVATE_TOOL_LIMITS = {
 GROUP_SAFETY_DEFAULTS = {"enable_group_injection_guard": True,
                          "enable_group_privacy_guard": True,
                          "enable_group_reality_promise_guard": True}
+GROUP_SHARING_DEFAULTS = {"group_relationship_mode": "default", "group_private_recall_enabled": False}
 
 # Master switches for the decision page's silence policy. Detail windows remain
 # in their own sections; this is the one place that says whether that source may
@@ -230,6 +231,7 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(("streaming", "part_gap_ms", "image_position", "rules_enabled"))
     | frozenset(("voice_enabled", *("voice_" + key for key in VOICE_FIELDS)))
     | frozenset(GROUP_AIR_DEFAULTS)
+    | frozenset(GROUP_SHARING_DEFAULTS)
     | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(GROUP_DEBOUNCE_DEFAULTS)
     | frozenset(PRIVATE_CLOSING_DEFAULTS)
     | frozenset(PRIVATE_DEBOUNCE_DEFAULTS) | frozenset(PRIVATE_REPLY_DECISION_DEFAULTS)
@@ -616,7 +618,7 @@ def validate(values):
         "private_debounce_image_hold_ttl_minutes",
     }
     wakeup = set(GROUP_WAKEUP_DEFAULTS)
-    safety = set(GROUP_SAFETY_DEFAULTS)
+    safety = set(GROUP_SAFETY_DEFAULTS) | set(GROUP_SHARING_DEFAULTS)
     silence = set(SILENCE_DEFAULTS)
     prompt_diet = set(PROMPT_DIET_DEFAULTS)
     thinking_monologue = set(THINKING_MONOLOGUE_DEFAULTS)
@@ -698,6 +700,10 @@ def validate(values):
         inflight_burst_settings(values)
         rich_send_settings(values)
         group_safety_settings(values)
+        if values.get("group_relationship_mode", "default") not in ("default", "off", "identity", "public"):
+            raise ValueError("invalid group relationship mode")
+        if type(values.get("group_private_recall_enabled", False)) is not bool:
+            raise ValueError("invalid group private recall switch")
         silence_settings(values)
         prompt_diet_settings(values)
         thinking_monologue_settings(values)
@@ -763,6 +769,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(PRIVATE_INTERRUPT_DEFAULTS)
     defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
+    defaults.update(GROUP_SHARING_DEFAULTS)
     defaults.update(GROUP_RHYTHM_DEFAULTS)
     defaults.update(INFLIGHT_BURST_DEFAULTS)
     defaults.update(RICH_SEND_DEFAULTS)

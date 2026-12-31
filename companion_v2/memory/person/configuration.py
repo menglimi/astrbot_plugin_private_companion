@@ -83,9 +83,15 @@ def relationship_target_for(context):
 
 
 def learning_configuration_fields():
-    return (FieldDefinition(
-        "person.learning.acquaintance_learning_enabled", LEARNING_GROUP, "person", ValueKind.BOOLEAN, True,
-        layers=(ConfigLayer.RELATIONSHIP,), apply_mode=ApplyMode.IMMEDIATE, core_only=True),)
+    options = dict(layers=(ConfigLayer.RELATIONSHIP,), apply_mode=ApplyMode.IMMEDIATE, core_only=True)
+    return (
+        FieldDefinition("person.learning.acquaintance_learning_enabled", LEARNING_GROUP, "person",
+                        ValueKind.BOOLEAN, True, **options),
+        FieldDefinition("person.learning.group_public_profile", LEARNING_GROUP, "person",
+                        ValueKind.TEXT, "", maximum_chars=160, **options),
+        FieldDefinition("person.learning.group_recall_notes", LEARNING_GROUP, "person",
+                        ValueKind.TEXT, "", maximum_chars=1200, **options),
+    )
 
 
 def legacy_window_target_for(context):
@@ -115,7 +121,40 @@ class AcquaintanceSettings:
         self.configuration = configuration
         self.owner = SparseConfigurationOwner(configuration.runtime)
         self.definitions = configuration.registry.group(GROUP)
-        self.learning_definitions = configuration.registry.group(LEARNING_GROUP)
+        from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, GROUP_SHARING_DEFAULTS
+        self.learning_definitions = tuple(
+            field for field in configuration.registry.group(LEARNING_GROUP)
+            if field.field_id == "person.learning.acquaintance_learning_enabled")
+        self.sharing_fields = tuple(field for field in configuration.registry.groups.get(REPLY_GROUP, ())
+                                    if field.field_id.removeprefix(REPLY_GROUP + ".") in GROUP_SHARING_DEFAULTS)
+
+    def _apply_group_sharing(self, context, settings):
+        from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, ReplyConfigurationOwner, target_for
+        owner = ReplyConfigurationOwner(self.configuration.runtime)
+        fields = owner.read(target_for(context), self.sharing_fields).fields
+        mode = fields[REPLY_GROUP + ".group_relationship_mode"].value
+        recall = fields[REPLY_GROUP + ".group_private_recall_enabled"].value is True
+        if mode != "default":
+            settings["person.cross_window_group_identity_enabled"] = mode in ("identity", "public")
+        if mode != "default" or recall:
+            settings["person.private_group_context_mode"] = "base"
+        settings["group_relationship_mode"] = mode
+        settings["group_private_recall_enabled"] = recall
+
+    def public_group_fields(self, private_context, *, profile=False, recall=False):
+        """Read only locally confirmed fields of the authenticated private account."""
+        if (private_context.scope.kind is not ScopeKind.PRIVATE
+                or private_context.audience.recipients != (private_context.actor.subject,)):
+            return {}
+        names = []
+        if profile:
+            names.append("group_public_profile")
+        if recall:
+            names.append("group_recall_notes")
+        fields = tuple(self.configuration.registry.fields[LEARNING_GROUP + "." + name] for name in names)
+        local = self.owner.read_local(target_for(private_context), fields)
+        return {name: local.fields[LEARNING_GROUP + "." + name].value for name in names
+                if local.fields[LEARNING_GROUP + "." + name].explicit}
 
     def read(self, context):
         with self.configuration.runtime.read_snapshot():
@@ -138,6 +177,8 @@ class AcquaintanceSettings:
                     for field_id, effective in window_snap.fields.items():
                         if effective.explicit:
                             settings[field_id] = effective.value
+                if self.sharing_fields:
+                    self._apply_group_sharing(context, settings)
             if context.scope.kind is ScopeKind.PRIVATE and context.audience.recipients == (context.actor.subject,):
                 legacy = legacy_window_snapshot(self.configuration.runtime, context)
                 mapping = {

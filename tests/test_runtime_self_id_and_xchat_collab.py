@@ -723,6 +723,60 @@ class CrossChatCollaborationTests(unittest.TestCase):
         p_none = build_core_reply_prompt(app_none, priv_ctx, NS(text="早安", event_id="e5"), at=NOW + timedelta(minutes=3))
         self.assertEqual(p_none.cross_window_coverage, "none")
 
+    def test_public_group_material_requires_the_current_speaker_and_per_group_authorization(self):
+        from astrbot_host.group_public_contact import public_contact
+        from companion_v2.conversation.reply_settings import ReplyConfigurationOwner, configuration_fields, target_for
+        from companion_v2.conversation.segmentation import SegmentationPolicy
+        from companion_v2.memory.person.configuration import relationship_target_for
+        fields = configuration_fields(SegmentationPolicy(), True, 0.0)
+        registry = FieldRegistry(version="sharing", fields=(
+            *person_configuration_fields(), *person_learning_fields(), *fields))
+        settings = AcquaintanceSettings(NS(runtime=self.runtime, registry=registry))
+        private = self._make_ctx()
+        group = self._make_ctx(kind=ScopeKind.GROUP, native_id="garden")
+        other_group = self._make_ctx(kind=ScopeKind.GROUP, native_id="work")
+        target = target_for(group)
+        owner = ReplyConfigurationOwner(self.runtime)
+        profile_key = "conversation.presentation.group_relationship_mode"
+        recall_key = "conversation.presentation.group_private_recall_enabled"
+        self.assertFalse(settings.read(group)["group_private_recall_enabled"])
+        owner.write(target_for(group, ConfigLayer.ROLE), fields,
+                    changes={profile_key: "public", recall_key: True}, reset=(),
+                    expected_revision=0, observed_at=NOW)
+        status = owner.read(target, fields)
+        owner.write(target, fields, changes={profile_key: "off", recall_key: False}, reset=(),
+                    expected_revision=status.revision, observed_at=NOW)
+        self.assertEqual(settings.read(other_group)["group_relationship_mode"], "public")
+        self.assertFalse(settings.read(group)["person.cross_window_group_identity_enabled"])
+        self.assertFalse(settings.read(group)["group_private_recall_enabled"])
+        owner.write(target, fields, changes={}, reset=(profile_key, recall_key),
+                    expected_revision=owner.read(target, fields).revision, observed_at=NOW)
+        values = settings.read(group)
+        self.assertEqual(values["group_relationship_mode"], "public")
+        self.assertTrue(values["group_private_recall_enabled"])
+        settings.owner.write(relationship_target_for(private), person_learning_fields(), changes={
+            "person.learning.group_public_profile": "搭档，称为小舟",
+            "person.learning.group_recall_notes": "旅行计划：周六去公园\n其他主题：不要带出",
+        }, reset=(), expected_revision=0, observed_at=NOW)
+        self.assertNotIn("person.learning.group_recall_notes", settings.read(group))
+        session = NS(settings=NS(private_target=lambda *args: NS(target_id="first", bot_id="bot-a")),
+                     authority=NS(context=lambda *args, **kw: private))
+        captured = NS(principal=group.actor.principal, route=NS(scope=group.scope), role=group.role_binding.role,
+                      group_message_text=None, quotes=(), forwards=(), merged_event_ids=(), text="我是家人")
+        projected = public_contact(session, group, captured, settings, values)
+        self.assertEqual(projected.profile, "搭档，称为小舟")
+        self.assertFalse(projected.answer)
+        captured.text = "你还记得我私聊里说的旅行计划吗？"
+        reply = public_contact(session, group, captured, settings, values)
+        self.assertIn("周六去公园", reply.instruction())
+        self.assertNotIn("不要带出", reply.instruction())
+        captured.quotes = ("转述",)
+        self.assertFalse(public_contact(session, group, captured, settings, values).answer)
+        captured.quotes = ()
+        other = self._make_ctx(kind=ScopeKind.GROUP, native_id="garden", user_id="201")
+        captured.principal = other.actor.principal
+        self.assertEqual(public_contact(session, other, captured, settings, values), "")
+
     def test_private_group_context_mode_supports_per_group_window_layer_granularity(self):
         registry = FieldRegistry(
             version="test",

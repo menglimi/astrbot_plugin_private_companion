@@ -115,6 +115,7 @@ def invalidate_daily_pin_cache(
         return int(invalidate(role_key=context_key, section=section) or 0)
     except TypeError:
         return int(invalidate(role_key=context_key) or 0)
+from .group_public_contact import PublicGroupContact
 from companion_v2.conversation.static_contract import (
     CURRENT_TIME_MEANING,
     EDITABLE_STATIC_MATERIAL_RULES,
@@ -1326,7 +1327,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                         "当前相识资料", "", (card,)),
                         stable=False)
     cross_window_coverage = "none"
-    if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
+    if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, PublicGroupContact):
+        optional("private_group_context", private_group_context.instruction, include_in_background=False)
+    elif context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
         pgc_clean = private_group_context.strip()
         cross_window_coverage = "signal_only" if pgc_clean == _PRIVATE_GROUP_SUMMARY_STUB else "full_turns"
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"

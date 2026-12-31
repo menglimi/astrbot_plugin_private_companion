@@ -3043,6 +3043,18 @@
           workspaceFocus: { workspace: "identity", selector: '[data-search-key="person.learning.acquaintance_learning_enabled"]' },
         },
       },
+      ...[
+        ["group_public_profile", "群内可公开的关系和称呼", "给当前成员填写允许在群内使用的关系、称呼和相处方式。"],
+        ["group_recall_notes", "群内按需回忆的私聊摘要", "填写本人明确询问时可以在获准群聊公开的主题和简短摘要。"],
+      ].map(([field, label, help]) => ({
+        group: "person.learning", groupTitle: "关系与权限 · 成员档案",
+        section: "person_learning", sectionTitle: "熟人卡学习",
+        field, label, help, aliases: [field, `person.learning.${field}`],
+        location: {
+          next: "manage", tab: "identity-people",
+          workspaceFocus: { workspace: "identity", selector: `[data-search-key="person.learning.${field}"]` },
+        },
+      })),
       /* 4m-1. 表达学习 · 角色级私聊采集与应用范围（规范路径 expression.learning.role.* 兜底别名） */
       ...([
         ["private_source_mode", "角色私聊表达采集范围", ["私聊表达采集范围", "expression_private_source_mode"]],

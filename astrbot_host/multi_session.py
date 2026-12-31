@@ -1897,6 +1897,12 @@ class MultiHostSession:
             values = await asyncio.to_thread(settings_owner.read, context)
         except Exception:
             return ""
+        if values.get("group_relationship_mode") == "public" or values.get("group_private_recall_enabled") is True:
+            from .group_public_contact import public_contact
+            try:
+                return await asyncio.to_thread(public_contact, self, context, captured, settings_owner, values)
+            except (ValueError, TypeError, KeyError, AttributeError, TaskError):
+                return ""
         mode = str(values.get("person.private_group_context_mode") or "base").strip().lower()
         if mode not in ("summary", "transparent"):
             return ""
