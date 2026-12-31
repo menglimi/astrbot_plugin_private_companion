@@ -39,6 +39,8 @@ import urllib.error
 from urllib.parse import urljoin, urlsplit
 import urllib.request
 
+from companion_v2.conversation.media.models import open_bounded_image
+
 logger = logging.getLogger(__name__)
 
 USER_AGENT = (
@@ -293,7 +295,7 @@ def shrink(data, *, size=DESCRIBE_SIZE):
     try:
         from PIL import Image
 
-        with Image.open(io.BytesIO(data)) as image:
+        with open_bounded_image(data, image_module=Image) as image:
             image.load()
             if max(image.size) > size:
                 image.thumbnail((size, size), Image.LANCZOS)

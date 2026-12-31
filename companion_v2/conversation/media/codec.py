@@ -2,14 +2,20 @@
 
 from hashlib import sha256
 from io import BytesIO
-import warnings
 
 from PIL import Image
 
 from companion_v2.execution.models import TaskError
 
 from .animation import AnimationDescriptor, FrameDescriptor
-from .models import MAX_IMAGE_BYTES, MAX_SOURCE_IMAGE_PIXELS, MIME_TYPES, ImageDescriptor
+from .models import (
+    MAX_IMAGE_BYTES,
+    MAX_SOURCE_IMAGE_PIXELS,
+    MIME_TYPES,
+    ImageDescriptor,
+    open_bounded_image,
+    validate_image_decode_bounds,
+)
 
 
 # Native original limits, before fitting into a particular delivery channel.
@@ -27,9 +33,12 @@ def image_descriptor(data):
 def check_static_frame(image):
     """Reject non-static originals and oversized canvases before pixel decoding."""
     if (Image.MIME.get(image.format) not in MIME_TYPES
-            or image.width * image.height > MAX_ORIGINAL_PIXELS
             or getattr(image, "is_animated", False) or getattr(image, "n_frames", 1) != 1):
         raise ValueError("expected a bounded single-frame image")
+    try:
+        validate_image_decode_bounds(image, max_pixels=MAX_ORIGINAL_PIXELS)
+    except ValueError as error:
+        raise ValueError("expected a bounded single-frame image") from error
 
 
 def verify_static_original(metadata, raw, operation_id, *, max_bytes=MAX_ORIGINAL_BYTES, decode=False):
@@ -43,17 +52,15 @@ def verify_static_original(metadata, raw, operation_id, *, max_bytes=MAX_ORIGINA
                 or metadata.get("size_bytes", len(raw)) != len(raw)
                 or metadata.get("sha256") != sha256(raw).hexdigest()):
             raise ValueError("invalid receipt")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw)) as image:
-                check_static_frame(image)
-                if (image.size != (metadata["width"], metadata["height"])
-                        or Image.MIME[image.format] != metadata.get("media_type")):
-                    raise ValueError("image metadata mismatch")
-                image.verify()
-            if decode:
-                with Image.open(BytesIO(raw)) as image:
-                    image.load()
+        with open_bounded_image(raw, image_module=Image, max_pixels=MAX_ORIGINAL_PIXELS) as image:
+            check_static_frame(image)
+            if (image.size != (metadata["width"], metadata["height"])
+                    or Image.MIME[image.format] != metadata.get("media_type")):
+                raise ValueError("image metadata mismatch")
+            image.verify()
+        if decode:
+            with open_bounded_image(raw, image_module=Image, max_pixels=MAX_ORIGINAL_PIXELS) as image:
+                image.load()
     except (ValueError, OSError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         raise TaskError("image_content_changed", "image does not match its static receipt") from error
 
@@ -67,7 +74,7 @@ def fit_outfit_image_budget(original: dict) -> tuple[bytes, str, int, int, str]:
     content_hash = original["content_hash"]
     if len(content) <= MAX_IMAGE_BYTES:
         return content, mime_type, width, height, content_hash
-    with Image.open(BytesIO(content)) as img:
+    with open_bounded_image(content, image_module=Image, max_pixels=MAX_ORIGINAL_PIXELS) as img:
         check_static_frame(img)
         img.load()
         has_alpha = "A" in img.getbands() or "transparency" in img.info

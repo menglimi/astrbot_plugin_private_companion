@@ -6,13 +6,12 @@ import base64
 import binascii
 from dataclasses import dataclass, field
 from hashlib import sha256
-from io import BytesIO
-import warnings
 
 from PIL import Image, UnidentifiedImageError
 
 from companion_v2.conversation.media.codec import check_static_frame
 from companion_v2.conversation.media.external_generated_album import EXTERNAL_IMAGE_PREFIX
+from companion_v2.conversation.media.models import ImageDecodeBoundsError, open_bounded_image
 from companion_v2.conversation.media.proactive_generated_album import (
     INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
 )
@@ -49,18 +48,18 @@ class PublishImage:
         if not isinstance(content, bytes) or not content or len(content) > MAX_IMAGE_BYTES:
             raise TaskError("qzone_image_invalid", "图片为空或超过 12 MiB")
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(BytesIO(content)) as picture:
-                    actual = Image.MIME.get(picture.format, "")
-                    width, height = picture.size
-                    if actual not in MIME_FORMATS or (mime_type and actual != mime_type):
-                        raise ValueError("image format mismatch")
-                    if generated:
-                        check_static_frame(picture)
-                    picture.verify()
-                with Image.open(BytesIO(content)) as picture:
-                    picture.load()
+            with open_bounded_image(content, image_module=Image) as picture:
+                actual = Image.MIME.get(picture.format, "")
+                width, height = picture.size
+                if actual not in MIME_FORMATS or (mime_type and actual != mime_type):
+                    raise ValueError("image format mismatch")
+                if generated:
+                    check_static_frame(picture)
+                picture.verify()
+            with open_bounded_image(content, image_module=Image) as picture:
+                picture.load()
+        except ImageDecodeBoundsError:
+            raise TaskError("qzone_image_invalid", "图片分辨率超出安全限制，请缩小图片后再试") from None
         except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError,
                 Image.DecompressionBombWarning):
             raise TaskError("qzone_image_invalid", "图片损坏或格式不支持，请选择 PNG、JPEG、WebP 或 GIF") from None

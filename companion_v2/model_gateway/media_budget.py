@@ -27,6 +27,11 @@ import threading
 from typing import Any
 from uuid import uuid4
 
+from companion_v2.conversation.media.models import (
+    ImageDecodeBoundsError,
+    open_bounded_image,
+)
+
 
 DEFAULT_MAX_INLINE_IMAGES = 4
 DEFAULT_MAX_INLINE_BYTES = 6 * 1024 * 1024
@@ -648,7 +653,12 @@ def _detect_image_mime(raw: bytes) -> str:
 
 
 def downscale_image_bytes(raw: bytes, max_dimension: int) -> tuple[bytes, str]:
-    """Pure-domain Pillow downscaler preserving aspect ratio (never upscales)."""
+    """Pure-domain Pillow downscaler preserving aspect ratio (never upscales).
+
+    Oversized, bomb-like, or undecodable inputs fall back to the original bytes
+    after header inspection only. Callers exposing bytes to a model wire must
+    validate them first.
+    """
     mime = _detect_image_mime(raw)
     if max_dimension <= 0:
         return raw, mime
@@ -657,7 +667,7 @@ def downscale_image_bytes(raw: bytes, max_dimension: int) -> tuple[bytes, str]:
     except Exception:
         return raw, mime
     try:
-        with PILImage.open(io.BytesIO(raw)) as img:
+        with open_bounded_image(raw, image_module=PILImage) as img:
             width, height = img.size
             if max(width, height) <= max_dimension:
                 return raw, mime
@@ -680,10 +690,27 @@ def _probe_image_size(raw: bytes) -> tuple[int, int] | None:
     try:
         from PIL import Image as PILImage
 
-        with PILImage.open(io.BytesIO(raw)) as img:
+        with open_bounded_image(raw, image_module=PILImage) as img:
             return int(img.size[0]), int(img.size[1])
     except Exception:
         return None
+
+
+def _validate_materialized_image(raw: bytes) -> tuple[int, int]:
+    """Validate a wire image header before any passthrough, cache, or resize."""
+    try:
+        from PIL import Image as PILImage
+    except ImportError as exc:
+        raise ImageDecodeBoundsError("Pillow is required to validate image bytes") from exc
+    try:
+        with open_bounded_image(raw, image_module=PILImage) as image:
+            return int(image.size[0]), int(image.size[1])
+    except ImageDecodeBoundsError:
+        raise
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise ImageDecodeBoundsError(
+            f"image header could not be validated safely: {type(exc).__name__}"
+        ) from exc
 
 
 def _decode_data_uri(uri: str) -> tuple[bytes, str] | None:
@@ -813,8 +840,12 @@ def _materialize_retained_image(
     use_cache: bool,
     downscaler: Callable[[bytes, int], tuple[bytes, str]] = downscale_image_bytes,
     cache: VisualByteCache | None = None,
-) -> tuple[str, int, int, int, bool, bool, bool]:
-    """Materialize one retained image at ``max_edge`` (0 = no downscale)."""
+) -> tuple[str, int, int, int, bool, bool, bool] | None:
+    """Materialize one retained image at ``max_edge`` (0 = no downscale).
+
+    ``None`` means the bytes failed header validation and must be replaced by a
+    text caption; unsafe originals are never returned to the model wire.
+    """
     active_cache = _LAYERED_ENCODE_CACHE if cache is None else cache
     did_lazy_load = False
     raw: bytes | None = None
@@ -841,9 +872,13 @@ def _materialize_retained_image(
         raw, mime = decoded
         original_data_url = url
 
+    try:
+        header_dims = _validate_materialized_image(raw)
+    except ImageDecodeBoundsError:
+        return None
+    known_dims = header_dims
+
     if max_edge <= 0 or (known_dims is not None and max(known_dims) <= max_edge):
-        if known_dims is None:
-            known_dims = _probe_image_size(raw) or (max_edge or 640, max_edge or 640)
         if original_data_url is not None:
             return original_data_url, known_dims[0], known_dims[1], len(raw), False, False, did_lazy_load
         encoded_b64 = base64.b64encode(raw).decode("ascii")
@@ -860,17 +895,23 @@ def _materialize_retained_image(
 
     scaled_bytes, scaled_mime = downscaler(raw, max_edge)
     did_pil_encode = scaled_bytes is not raw
-    if not did_pil_encode and original_data_url is not None:
-        dims = known_dims or _probe_image_size(raw) or (max_edge, max_edge)
-        result = (original_data_url, dims[0], dims[1], len(raw))
+    if did_pil_encode:
+        try:
+            scaled_dims = _validate_materialized_image(scaled_bytes)
+        except ImageDecodeBoundsError:
+            return None
     else:
-        dims = (
-            known_dims
-            if (not did_pil_encode and known_dims is not None)
-            else (_probe_image_size(scaled_bytes) or (max_edge, max_edge))
-        )
+        scaled_dims = known_dims
+    if not did_pil_encode and original_data_url is not None:
+        result = (original_data_url, known_dims[0], known_dims[1], len(raw))
+    else:
         encoded_b64 = base64.b64encode(scaled_bytes).decode("ascii")
-        result = (f"data:{scaled_mime};base64,{encoded_b64}", dims[0], dims[1], len(scaled_bytes))
+        result = (
+            f"data:{scaled_mime};base64,{encoded_b64}",
+            scaled_dims[0],
+            scaled_dims[1],
+            len(scaled_bytes),
+        )
 
     if use_cache:
         active_cache[digest_key] = result
@@ -1016,6 +1057,25 @@ def apply_layered_image_budget(
                 if slot.tier == "evicted":
                     msg_changed = True
                     continue
+                materialized = _materialize_retained_image(
+                    url=slot.url,
+                    placeholder=slot.placeholder,
+                    max_edge=slot.max_edge,
+                    use_cache=use_cache,
+                    downscaler=downscaler,
+                    cache=cache,
+                )
+                if materialized is None:
+                    if slot.tier == "hd":
+                        hd_count = max(0, hd_count - 1)
+                    elif slot.tier == "thumbnail":
+                        thumb_count = max(0, thumb_count - 1)
+                    evicted_count += 1
+                    new_parts.append(
+                        text_factory(message, format_evicted_image_caption(slot.description))
+                    )
+                    msg_changed = True
+                    continue
                 (
                     materialized_url,
                     out_w,
@@ -1024,14 +1084,7 @@ def apply_layered_image_budget(
                     did_downscale,
                     did_encode,
                     did_lazy,
-                ) = _materialize_retained_image(
-                    url=slot.url,
-                    placeholder=slot.placeholder,
-                    max_edge=slot.max_edge,
-                    use_cache=use_cache,
-                    downscaler=downscaler,
-                    cache=cache,
-                )
+                ) = materialized
                 if did_downscale:
                     pil_downscale_calls += 1
                 if did_encode:

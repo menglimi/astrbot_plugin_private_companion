@@ -16,14 +16,18 @@ import subprocess
 import sys
 import tempfile
 from threading import Lock
-import warnings
 import zipfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PIL import Image, ImageOps
 
 from companion_v2.conversation.media.external_generated_album import ExternalImageDescriptor
-from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, ImageDescriptor
+from companion_v2.conversation.media.models import (
+    MAX_IMAGE_BYTES,
+    ImageDecodeBoundsError,
+    ImageDescriptor,
+    open_bounded_image,
+)
 from companion_v2.conversation.media.output_settings import effective_settings as image_settings, parse_scene_presets
 from companion_v2.conversation.media.qzone_generated_album import QzoneLifeImageDescriptor
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
@@ -329,11 +333,9 @@ def _image_dimensions(payload: bytes) -> tuple[int | None, int | None]:
             _DIMENSION_CACHE.move_to_end(digest_bytes)
             return cached
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(payload)) as source:
-                oriented = ImageOps.exif_transpose(source)
-                width, height = int(oriented.width), int(oriented.height)
+        with open_bounded_image(payload, image_module=Image) as source:
+            oriented = ImageOps.exif_transpose(source)
+            width, height = int(oriented.width), int(oriented.height)
     except (Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError):
         return (None, None)
     with _THUMBNAIL_CACHE_LOCK:
@@ -361,9 +363,8 @@ def _cached_thumbnail(
         if cached is not None:
             _THUMBNAIL_CACHE.move_to_end(cache_key)
             return cached
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", Image.DecompressionBombWarning)
-        with Image.open(BytesIO(payload)) as source:
+    try:
+        with open_bounded_image(payload, image_module=Image) as source:
             source.load()
             if alpha_bg is not None:
                 preview = ImageOps.exif_transpose(source)
@@ -377,6 +378,8 @@ def _cached_thumbnail(
                 source.thumbnail((size, size), Image.Resampling.LANCZOS)
                 thumbnail = BytesIO()
                 source.convert("RGB").save(thumbnail, format="JPEG", quality=quality, optimize=True)
+    except Exception as error:
+        raise TaskError(error_code, error_message) from error
     data = thumbnail.getvalue()
     if not data or len(data) > byte_limit:
         raise TaskError(error_code, error_message)
@@ -584,20 +587,20 @@ class ReferenceMaterialManagement:
         if not isinstance(payload, bytes) or not payload or len(payload) > UPLOAD_MAX_BYTES:
             raise TaskError("reference_upload_too_large", "reference images must be 12 MiB or smaller")
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(BytesIO(payload)) as source:
-                    if source.format != expected_format:
-                        raise TaskError("reference_image_type_mismatch", "the declared image type does not match its contents")
-                    if getattr(source, "n_frames", 1) != 1:
-                        raise TaskError("reference_image_animated", "animated images cannot be registered as reference material")
-                    source.verify()
-                with Image.open(BytesIO(payload)) as source:
-                    if source.format != expected_format:
-                        raise TaskError("reference_image_type_mismatch", "the declared image type does not match its contents")
-                    source.load()
+            with open_bounded_image(payload, image_module=Image) as source:
+                if source.format != expected_format:
+                    raise TaskError("reference_image_type_mismatch", "the declared image type does not match its contents")
+                if getattr(source, "n_frames", 1) != 1:
+                    raise TaskError("reference_image_animated", "animated images cannot be registered as reference material")
+                source.verify()
+            with open_bounded_image(payload, image_module=Image) as source:
+                if source.format != expected_format:
+                    raise TaskError("reference_image_type_mismatch", "the declared image type does not match its contents")
+                source.load()
         except TaskError:
             raise
+        except ImageDecodeBoundsError as error:
+            raise TaskError("reference_image_invalid", "the image dimensions exceed safe decoding limits") from error
         except Exception as error:
             raise TaskError("reference_image_invalid", "the image is damaged or cannot be decoded") from error
         return declared_mime
@@ -1025,9 +1028,8 @@ class ReferenceMaterialManagement:
 
     @staticmethod
     def _render_album_thumbnail(payload: bytes, *, size: int = ALBUM_THUMBNAIL_SIZE) -> bytes:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(payload)) as source:
+        try:
+            with open_bounded_image(payload, image_module=Image) as source:
                 source.load()
                 preview = ImageOps.exif_transpose(source)
                 preview.thumbnail((size, size), Image.Resampling.LANCZOS)
@@ -1039,6 +1041,8 @@ class ReferenceMaterialManagement:
                     canvas = preview.convert("RGB")
                 thumbnail = BytesIO()
                 canvas.save(thumbnail, format="JPEG", quality=ALBUM_THUMBNAIL_QUALITY, optimize=True)
+        except (ImageDecodeBoundsError, OSError, ValueError) as error:
+            raise TaskError("generated_album_thumbnail_invalid", "an album preview cannot be safely decoded") from error
         data = thumbnail.getvalue()
         if not data or len(data) > THUMBNAIL_BYTES:
             raise TaskError("generated_album_thumbnail_invalid", "an album preview exceeds its image budget")

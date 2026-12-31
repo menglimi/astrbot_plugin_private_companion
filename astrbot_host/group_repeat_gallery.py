@@ -13,6 +13,11 @@ from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError
 
+from companion_v2.conversation.media.models import (
+    MAX_SOURCE_IMAGE_PIXELS,
+    ImageDecodeBoundsError,
+    open_bounded_image,
+)
 from companion_v2.conversation.participation import (
     MAX_INTERRUPT_IMAGE_LABEL,
     parse_interrupt_images,
@@ -23,7 +28,7 @@ from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unli
 
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 MAX_UPLOAD_BODY = ((MAX_UPLOAD_BYTES + 2) // 3) * 4 + 16 * 1024
-MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_PIXELS = MAX_SOURCE_IMAGE_PIXELS
 MAX_STICKER_CANDIDATES = 60
 
 MIME_TO_EXT = {
@@ -105,15 +110,14 @@ def decode_interrupt_image_data_url(data_url: object) -> tuple[bytes, str, str]:
             "图片声明类型与真实文件头不一致。",
         )
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
-            width, height = probe.size
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise TaskError("group_repeat_image_invalid", "图片分辨率超出安全限制。")
+        with open_bounded_image(raw, image_module=Image) as probe:
             if probe.format not in {"PNG", "JPEG", "WEBP", "GIF"}:
                 raise TaskError("group_repeat_image_type_invalid", "仅支持 PNG、JPG、WebP 或 GIF 图片格式。")
             probe.verify()
     except TaskError:
         raise
+    except ImageDecodeBoundsError as error:
+        raise TaskError("group_repeat_image_invalid", "图片分辨率超出安全限制。") from error
     except (OSError, ValueError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError) as error:
         raise TaskError("group_repeat_image_invalid", "图片内容损坏或无法解析。") from error
     return raw, detected_mime, ext
@@ -124,7 +128,7 @@ def build_thumbnail_data_url(raw: bytes, *, max_edge: int = 160) -> str:
     if not raw:
         return ""
     try:
-        with Image.open(io.BytesIO(raw)) as source:
+        with open_bounded_image(raw, image_module=Image) as source:
             source.seek(0)
             has_alpha = "A" in source.getbands() or "transparency" in source.info
             preview = source.convert("RGBA" if has_alpha else "RGB")
