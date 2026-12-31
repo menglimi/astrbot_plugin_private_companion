@@ -810,7 +810,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         trigger = prepared.get("group_trigger") or {}
         message_id = admission.get("recent_bare_image_id")
         cache = getattr(self, "_recent_bare_image_cache_store", None)
-        if not message_id or cache is None or not is_bare_image_followup(event, trigger):
+        if not message_id or cache is None or not is_bare_image_followup(event, trigger, reason=admission.get("reason")):
             return False
         if not trigger.get("bare_mention"):
             bundle = get_event_turn_intent_bundle(event)
@@ -3671,7 +3671,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             image_cache = getattr(self, "_recent_bare_image_cache_store", None)
             if image_cache is not None:
                 from .astrbot_host.group_debounce import is_bare_image_followup
-                if is_bare_image_followup(event, group_admission.get("trigger_facts") or {}):
+                if is_bare_image_followup(event, group_admission.get("trigger_facts") or {},
+                                          reason=group_admission.get("reason")):
                     recent = image_cache.peek(group_target, group_sender)
                     if recent and recent[-1].message_id:
                         group_admission = {**group_admission, "recent_bare_image_id": recent[-1].message_id}

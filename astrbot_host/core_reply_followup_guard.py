@@ -471,7 +471,7 @@ def _event_created_at(event: Any) -> float | None:
     return None
 
 
-def _event_is_explicit_group_address(event: Any) -> bool:
+def _event_is_explicit_group_address(event: Any, *, mention_only: bool = False) -> bool:
     """Whether a group message @-mentions the bot or replies to the bot's own message.
 
     Events whose bot account cannot be verified count as explicit, so the
@@ -487,13 +487,13 @@ def _event_is_explicit_group_address(event: Any) -> bool:
     if not account_id:
         account_id = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "").strip()
     if not account_id:
-        return True
+        return not mention_only
     try:
         from .group_admission import group_trigger_facts
         facts = group_trigger_facts(event, account_id)
     except Exception:
-        return True
-    return bool(facts.get("mentioned") or facts.get("quoted_bot"))
+        return not mention_only
+    return bool(facts.get("mentioned") or (not mention_only and facts.get("quoted_bot")))
 
 
 def _event_display_name(event: Any, fallback: str = "") -> str:
@@ -1073,7 +1073,7 @@ class CoreReplyFollowUpGuard:
         self._keys: dict[tuple[str, str], _KeyState] = {}
         self._group_waiters: dict[str, deque[_QueuedWaiter]] = {}
         self._group_wakes: dict[str, asyncio.Event] = {}
-        self._recent_image_refs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._recent_image_refs: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
         self._group_live_progress: dict[str, tuple[int, tuple[Any, ...], float]] = {}
         self._group_arrival_seq: dict[str, int] = {}
         self._group_turn_ledgers: OrderedDict[str, _GroupTurnLedger] = OrderedDict()
@@ -1166,9 +1166,8 @@ class CoreReplyFollowUpGuard:
         if window <= 0:
             self._recent_image_refs.clear()
             return
-        for key in tuple(self._recent_image_refs):
-            recorded_at = self._recent_image_refs.get(key)
-            if recorded_at is None or (now - recorded_at) > window:
+        for key, (recorded_at, _) in tuple(self._recent_image_refs.items()):
+            if (now - recorded_at) > window:
                 self._recent_image_refs.pop(key, None)
 
     def record_reference_image_sha256(
@@ -1177,6 +1176,7 @@ class CoreReplyFollowUpGuard:
         sender_id: str,
         fingerprints: tuple[str, ...] | list[str] | str,
         *,
+        caption: str = "",
         now: float | None = None,
     ) -> None:
         """Record reference-image SHA-256 hashes for short-window same-speaker dedup."""
@@ -1185,6 +1185,7 @@ class CoreReplyFollowUpGuard:
         items = (fingerprints,) if isinstance(fingerprints, str) else tuple(fingerprints or ())
         ts = self._clock() if now is None else float(now)
         self._prune_recent_image_refs(ts)
+        caption_hash = _sha256_text(caption.strip().casefold())
         for fp in items:
             clean = str(fp or "").strip().lower()
             if not clean:
@@ -1194,7 +1195,7 @@ class CoreReplyFollowUpGuard:
                 self._recent_image_refs.move_to_end(key)
             elif len(self._recent_image_refs) >= _IMAGE_REF_DEDUP_MAX_KEYS:
                 self._recent_image_refs.popitem(last=False)
-            self._recent_image_refs[key] = ts
+            self._recent_image_refs[key] = ts, caption_hash
 
     def find_recent_duplicate_image_ref(
         self,
@@ -1202,6 +1203,7 @@ class CoreReplyFollowUpGuard:
         sender_id: str,
         fingerprints: tuple[str, ...] | list[str] | str,
         *,
+        caption: str = "",
         now: float | None = None,
     ) -> str | None:
         """Return matching SHA-256 if this speaker submitted the same ref image recently."""
@@ -1212,13 +1214,14 @@ class CoreReplyFollowUpGuard:
             return None
         ts = self._clock() if now is None else float(now)
         self._prune_recent_image_refs(ts)
+        caption_hash = _sha256_text(caption.strip().casefold()) if caption.strip() else None
         for fp in items:
             clean = str(fp or "").strip().lower()
             if not clean:
                 continue
             key = (umo, sender_id, clean)
-            recorded_at = self._recent_image_refs.get(key)
-            if recorded_at is not None and (ts - recorded_at) <= self._image_ref_dedup_window_seconds:
+            recent = self._recent_image_refs.get(key)
+            if recent is not None and (caption_hash is None or recent[1] == caption_hash):
                 return clean
         return None
 
@@ -2509,12 +2512,10 @@ class CoreReplyFollowUpGuard:
         serialize_behind_active = is_media or bool(defer_text_behind_active)
         image_fingerprints = extract_event_image_fingerprints(event) if is_media else ()
 
-        # Short-window same-speaker reference image SHA-256 deduplication:
-        # 1) If the exact same speaker already had an identical reference image
-        #    active/processed recently (within the dedup window), suppress the
-        #    duplicate resubmission instead of regenerating the same image twice.
-        if is_media and image_fingerprints:
-            dup_fp = self.find_recent_duplicate_image_ref(umo, sender_id, image_fingerprints)
+        # An explicit @ or a new question is a new turn, even with the same quoted photo.
+        caption = _event_plain_text(event)
+        if image_fingerprints and not _event_is_explicit_group_address(event, mention_only=True):
+            dup_fp = self.find_recent_duplicate_image_ref(umo, sender_id, image_fingerprints, caption=caption)
             if dup_fp is not None:
                 logger.info(
                     "[CompanionV2] 群聊同发言人短窗重复参考图去重跳过 event_ref=%s sha256=%s",
@@ -2595,7 +2596,7 @@ class CoreReplyFollowUpGuard:
                 bool(other_speaker_turns) or other_speaker_host_heavy
             )
             if is_media and image_fingerprints:
-                self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
+                self.record_reference_image_sha256(umo, sender_id, image_fingerprints, caption=caption)
             self.record_group_turn(event)
             self._register_active_turn(
                 key,
@@ -2639,6 +2640,8 @@ class CoreReplyFollowUpGuard:
                     and not prior.recalled
                     and not prior.absorbed_by_leader
                     and not prior.superseded_duplicate
+                    and not prior.explicit_mention
+                    and prior.text.strip().casefold() == caption.casefold()
                     and fp_set.intersection(prior.image_fingerprints)
                 ):
                     prior.superseded_duplicate = True
@@ -2663,7 +2666,7 @@ class CoreReplyFollowUpGuard:
             sender_id=sender_id,
             message_id=_event_message_id(event),
             display_name=_event_display_name(event, sender_id),
-            text=_event_plain_text(event),
+            text=caption,
             event_ref=event_ref,
             quoted_text=_event_quoted_text(event),
             quoted_message_ids=_event_quoted_message_ids(event),
@@ -2946,7 +2949,7 @@ class CoreReplyFollowUpGuard:
                     ):
                         delay_notice = _attach_delayed_turn_age_notice(event, waited_now)
                 if is_media and image_fingerprints:
-                    self.record_reference_image_sha256(umo, sender_id, image_fingerprints)
+                    self.record_reference_image_sha256(umo, sender_id, image_fingerprints, caption=caption)
                 self.record_group_turn(event)
                 # Always register the released turn (including 180s timeout releases)
                 # so subsequent group speakers serialize cleanly instead of colliding
@@ -3445,7 +3448,7 @@ def record_followup_quoted_image_hashes(
     umo, sender_id = event_umo(event), event_sender_id(event)
     for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
         try:
-            guard.record_reference_image_sha256(umo, sender_id, fingerprints)
+            guard.record_reference_image_sha256(umo, sender_id, fingerprints, caption=_event_plain_text(event))
         except Exception:
             pass
 
