@@ -93,7 +93,8 @@ class RepeatPolicy:
                        for char in self.interrupt_text)):
             raise ValueError("the repeat interrupt text must be 1 to 20 printable lines")
         lines = [part.strip() for part in self.interrupt_text.splitlines() if part.strip()]
-        if len(lines) > MAX_INTERRUPT_LINES or any(len(line) > MAX_INTERRUPT_CHARS for line in lines):
+        if (not lines or len(lines) > MAX_INTERRUPT_LINES
+                or any(len(line) > MAX_INTERRUPT_CHARS for line in lines)):
             raise ValueError("the repeat interrupt text must be 1 to 20 printable lines (each <= 80 chars)")
 
 
