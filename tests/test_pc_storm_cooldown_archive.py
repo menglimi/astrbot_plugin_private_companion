@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -18,16 +18,34 @@ from astrbot_host.core_reply_cadence import _classify_posture_via_routed_llm, _i
 from astrbot_host.core_reply_telemetry import _request_signature, incremental_history_signature
 from astrbot_host.native_extensions.live.runtime import BoundedLRUSet
 from astrbot_host.native_extensions.live.state import LiveStateStore
+from companion_v2.conversation.native_observations import (
+    INPUT_OWNER,
+    conversation_owner,
+)
+from companion_v2.conversation.native_turns import input_event
 from companion_v2.conversation.private_reply_context import (
     _is_substantial_repeat,
     _simhash64,
     _suppress_repeated_assistant_turns,
     capture_private_reply_context,
 )
-from companion_v2.execution.models import TaskError, digest, encode, stamp
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
-from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, RoleBinding
+from companion_v2.foundation.refs import (
+    AudienceRef,
+    ScopeKind,
+    ScopeRef,
+    SourceRef,
+    SubjectKind,
+    SubjectRef,
+    VersionRef,
+)
+from companion_v2.identity_policy.models import (
+    AuthenticatedHostPrincipal,
+    ResolvedIdentity,
+    RoleBinding,
+)
+from companion_v2.memory.models import owner_key
 from companion_v2.model_gateway.aux_dispatch import (
     adapt_aux_llm_timeout,
     build_live_aux_fence,
@@ -51,6 +69,8 @@ from companion_v2.storage.history_archive import (
     archive_cold_history,
 )
 from companion_v2.storage.native_conversation_schema import TABLE_STATEMENTS as NATIVE_TABLE_STMTS
+from companion_v2.sources.models import SourceRecord
+from companion_v2.sources.repositories import SourceRepository
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -500,7 +520,307 @@ class TelemetryO1HashingAndPrivateCursorSimHashTests(unittest.TestCase):
         self.assertIn("text", entries[2])
 
 
+class _SQLiteArchiveRuntime:
+    """Minimal SQLite runtime for deterministic archive transaction-boundary tests."""
+
+    def __init__(self, data_root):
+        root = Path(data_root)
+        root.mkdir(parents=True, exist_ok=True)
+        self.data_root = root
+        self._conn = sqlite3.connect(str(root / "companion-v2.sqlite3"), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def has_table(self, name):
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,),
+        ).fetchone() is not None
+
+    def read_all(self, sql, params=()):
+        return self._conn.execute(sql, params).fetchall()
+
+    def read_one(self, sql, params=()):
+        return self._conn.execute(sql, params).fetchone()
+
+    @contextmanager
+    def transaction(self):
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+            self._conn.execute("COMMIT")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def close(self):
+        self._conn.close()
+
+
 class SixTableColdHistoryArchiveTests(unittest.TestCase):
+    @staticmethod
+    def _insert_observation(conn, observation_id, context_key, turn_id, *, kind, delivery_state, observed_at):
+        conn.execute(
+            """INSERT INTO conversation_native_observations
+               (observation_id, context_key, memory_owner, conversation_owner,
+                turn_id, event_id, kind, delivery_state, context_json,
+                source_json, content_hash, observed_at, effective_at,
+                scope_kind, role_binding_key, context_hash)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (observation_id, context_key, "m", "c", turn_id, "evt-" + observation_id,
+             kind, delivery_state, "{}", "{}", "h", observed_at, observed_at,
+             "private", "rb", "ch"),
+        )
+
+    @staticmethod
+    def _insert_turn(conn, turn_id, context_key, input_observation_id, observed_at, state="completed"):
+        conn.execute(
+            """INSERT INTO conversation_native_turns VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (turn_id, context_key, "{}", "role", input_observation_id, observed_at,
+             state, observed_at, observed_at, "private", "rb", "ch"),
+        )
+
+    def test_input_reference_delete_guard_rechecks_concurrent_turn_and_releases_later(self):
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = stamp(now - timedelta(days=45))
+        newer_old_ts = stamp(now - timedelta(days=45) + timedelta(minutes=5))
+        new_ts = stamp(now - timedelta(days=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = _SQLiteArchiveRuntime(tmp)
+            try:
+                with runtime.transaction() as conn:
+                    for stmt in NATIVE_TABLE_STMTS:
+                        conn.execute(stmt)
+                    self._insert_observation(
+                        conn, "obs-protected", "ctx-race", "turn-race",
+                        kind="input", delivery_state="input_observed", observed_at=old_ts,
+                    )
+                    self._insert_observation(
+                        conn, "obs-protected-newer", "ctx-race", "turn-race",
+                        kind="assistant", delivery_state="send_returned", observed_at=newer_old_ts,
+                    )
+                    conn.execute(
+                        "INSERT INTO conversation_native_sends VALUES (?,?,?)",
+                        ("obs-protected", "turn-race", old_ts),
+                    )
+                    self._insert_observation(
+                        conn, "obs-free", "ctx-free", "turn-free",
+                        kind="assistant", delivery_state="send_returned", observed_at=old_ts,
+                    )
+                    self._insert_observation(
+                        conn, "obs-free-newer", "ctx-free", "turn-free",
+                        kind="assistant", delivery_state="send_returned", observed_at=newer_old_ts,
+                    )
+                    conn.execute(
+                        "INSERT INTO conversation_native_sends VALUES (?,?,?)",
+                        ("obs-free", "turn-free", old_ts),
+                    )
+
+                original_insert = HistoryArchiveStore._insert_rows
+                injected = False
+
+                def insert_rows_with_concurrent_turn(store, table, columns, rows):
+                    nonlocal injected
+                    inserted = original_insert(store, table, columns, rows)
+                    if table == "archived_conversation_native_observations" and not injected:
+                        injected = True
+                        with runtime.transaction() as conn:
+                            self._insert_turn(
+                                conn, "turn-concurrent", "ctx-race", "obs-protected", old_ts,
+                            )
+                    return inserted
+
+                with patch.object(HistoryArchiveStore, "_insert_rows", insert_rows_with_concurrent_turn):
+                    stats = archive_cold_history(runtime, ttl_days=30, now=now)
+
+                self.assertTrue(injected)
+                self.assertEqual(stats["turns_archived"], 0)
+                self.assertEqual(stats["observations_archived"], 1)
+                self.assertEqual(stats["sends_archived"], 1)
+                remaining_obs = {
+                    row["observation_id"]
+                    for row in runtime.read_all("SELECT observation_id FROM conversation_native_observations", ())
+                }
+                self.assertEqual(remaining_obs, {"obs-protected", "obs-protected-newer", "obs-free-newer"})
+                remaining_sends = {
+                    row["observation_id"]
+                    for row in runtime.read_all("SELECT observation_id FROM conversation_native_sends", ())
+                }
+                self.assertEqual(remaining_sends, {"obs-protected"})
+                concurrent_turn = runtime.read_one(
+                    "SELECT input_observation_id FROM conversation_native_turns WHERE turn_id = ?",
+                    ("turn-concurrent",),
+                )
+                self.assertEqual(concurrent_turn["input_observation_id"], "obs-protected")
+
+                with runtime.transaction() as conn:
+                    self._insert_turn(conn, "turn-newer", "ctx-race", None, new_ts)
+
+                released = archive_cold_history(runtime, ttl_days=30, now=now)
+                self.assertEqual(released["turns_archived"], 1)
+                self.assertEqual(released["observations_archived"], 1)
+                self.assertEqual(released["sends_archived"], 1)
+                self.assertIsNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_observations WHERE observation_id = ?",
+                    ("obs-protected",),
+                ))
+                self.assertIsNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_sends WHERE observation_id = ?",
+                    ("obs-protected",),
+                ))
+                self.assertIsNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_turns WHERE turn_id = ?",
+                    ("turn-concurrent",),
+                ))
+            finally:
+                runtime.close()
+
+    def test_observation_delete_transaction_rolls_back_with_send_on_failure(self):
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = stamp(now - timedelta(days=45))
+        newer_old_ts = stamp(now - timedelta(days=45) + timedelta(minutes=5))
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = _SQLiteArchiveRuntime(tmp)
+            try:
+                with runtime.transaction() as conn:
+                    for stmt in NATIVE_TABLE_STMTS:
+                        conn.execute(stmt)
+                    self._insert_observation(
+                        conn, "obs-rollback", "ctx-rollback", "turn-rollback",
+                        kind="input", delivery_state="input_observed", observed_at=old_ts,
+                    )
+                    self._insert_observation(
+                        conn, "obs-rollback-newer", "ctx-rollback", "turn-rollback",
+                        kind="assistant", delivery_state="send_returned", observed_at=newer_old_ts,
+                    )
+                    conn.execute(
+                        "INSERT INTO conversation_native_sends VALUES (?,?,?)",
+                        ("obs-rollback", "turn-rollback", old_ts),
+                    )
+                    conn.execute(
+                        """CREATE TRIGGER fail_archive_send_delete
+                           BEFORE DELETE ON conversation_native_sends
+                           WHEN OLD.observation_id = 'obs-rollback'
+                           BEGIN
+                               SELECT RAISE(ABORT, 'simulated archive rollback');
+                           END"""
+                    )
+
+                with self.assertRaises(sqlite3.IntegrityError):
+                    archive_cold_history(runtime, ttl_days=30, now=now)
+
+                self.assertIsNotNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_observations WHERE observation_id = ?",
+                    ("obs-rollback",),
+                ))
+                self.assertIsNotNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_sends WHERE observation_id = ?",
+                    ("obs-rollback",),
+                ))
+                archive_path = Path(tmp) / HISTORY_ARCHIVE_FILENAME
+                with closing(sqlite3.connect(str(archive_path))) as arch:
+                    self.assertEqual(
+                        arch.execute(
+                            "SELECT COUNT(*) FROM archived_conversation_native_observations "
+                            "WHERE observation_id = ?",
+                            ("obs-rollback",),
+                        ).fetchone()[0],
+                        1,
+                    )
+                    self.assertEqual(
+                        arch.execute(
+                            "SELECT COUNT(*) FROM archived_conversation_native_sends "
+                            "WHERE observation_id = ?",
+                            ("obs-rollback",),
+                        ).fetchone()[0],
+                        1,
+                    )
+
+                with runtime.transaction() as conn:
+                    conn.execute("DROP TRIGGER fail_archive_send_delete")
+                stats = archive_cold_history(runtime, ttl_days=30, now=now)
+                self.assertEqual(stats["observations_archived"], 1)
+                self.assertEqual(stats["sends_archived"], 1)
+                self.assertIsNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_observations WHERE observation_id = ?",
+                    ("obs-rollback",),
+                ))
+                self.assertIsNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_sends WHERE observation_id = ?",
+                    ("obs-rollback",),
+                ))
+                with closing(sqlite3.connect(str(archive_path))) as arch:
+                    self.assertEqual(
+                        arch.execute(
+                            "SELECT COUNT(*) FROM archived_conversation_native_observations "
+                            "WHERE observation_id = ?",
+                            ("obs-rollback",),
+                        ).fetchone()[0],
+                        1,
+                    )
+                    self.assertEqual(
+                        arch.execute(
+                            "SELECT COUNT(*) FROM archived_conversation_native_sends "
+                            "WHERE observation_id = ?",
+                            ("obs-rollback",),
+                        ).fetchone()[0],
+                        1,
+                    )
+            finally:
+                runtime.close()
+
+    def test_orphan_send_delete_rechecks_live_observation_created_concurrently(self):
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = stamp(now - timedelta(days=45))
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = _SQLiteArchiveRuntime(tmp)
+            try:
+                with runtime.transaction() as conn:
+                    for stmt in NATIVE_TABLE_STMTS:
+                        conn.execute(stmt)
+                    conn.execute(
+                        "INSERT INTO conversation_native_sends VALUES (?,?,?)",
+                        ("send-keep", "turn-keep", old_ts),
+                    )
+                    conn.execute(
+                        "INSERT INTO conversation_native_sends VALUES (?,?,?)",
+                        ("send-drop", "turn-drop", old_ts),
+                    )
+
+                original_insert = HistoryArchiveStore._insert_rows
+                injected = False
+
+                def insert_rows_with_concurrent_observation(store, table, columns, rows):
+                    nonlocal injected
+                    inserted = original_insert(store, table, columns, rows)
+                    if (table == "archived_conversation_native_sends" and not injected
+                            and any(row[0] == "send-keep" for row in rows)):
+                        injected = True
+                        with runtime.transaction() as conn:
+                            self._insert_observation(
+                                conn, "send-keep", "ctx-send", "turn-keep",
+                                kind="assistant", delivery_state="send_returned", observed_at=old_ts,
+                            )
+                    return inserted
+
+                with patch.object(HistoryArchiveStore, "_insert_rows", insert_rows_with_concurrent_observation):
+                    stats = archive_cold_history(runtime, ttl_days=30, now=now)
+
+                self.assertTrue(injected)
+                self.assertEqual(stats["observations_archived"], 0)
+                self.assertEqual(stats["sends_archived"], 1)
+                remaining_sends = {
+                    row["observation_id"]
+                    for row in runtime.read_all("SELECT observation_id FROM conversation_native_sends", ())
+                }
+                self.assertEqual(remaining_sends, {"send-keep"})
+                self.assertIsNotNone(runtime.read_one(
+                    "SELECT 1 FROM conversation_native_observations WHERE observation_id = ?",
+                    ("send-keep",),
+                ))
+            finally:
+                runtime.close()
+
     def test_archives_old_rows_across_all_6_tables_with_zero_loss_and_protects_live_refs(self):
         now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
         old_ts = stamp(now - timedelta(days=45))
@@ -612,6 +932,113 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_latest_turn_input_observation_survives_archive_and_input_event_reads(self):
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        input_at = now - timedelta(days=45)
+        reply_at = input_at + timedelta(minutes=5)
+        installation_id = "inst-dangling-input"
+        scope = ScopeRef(
+            installation_id, "qq", ScopeKind.PRIVATE, "u1",
+            "bot-1", "acc-1", "conv-1", "win-1",
+        )
+        human = SubjectRef(installation_id, SubjectKind.HUMAN, "user-sub")
+        role = SubjectRef(installation_id, SubjectKind.BOT, "role-1")
+        context = TaskContext(
+            ResolvedIdentity(
+                AuthenticatedHostPrincipal(
+                    installation_id, "host-1", "qq", "u1", "bot-1", "acc-1",
+                ),
+                human, "bind-1", 1, 1,
+            ),
+            RoleBinding(scope, role, 1),
+            AudienceRef(scope, (human,)),
+        )
+        input_text = "最早那条输入"
+        input_observation_id = "core-input-dangling"
+        source_ref = SourceRef(
+            input_observation_id, INPUT_OWNER, scope,
+            VersionRef(input_observation_id, 1), input_at,
+        )
+        turn_id = "turn-latest"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp), installation_id=installation_id)
+            try:
+                SourceRepository(runtime).publish(
+                    SourceRecord(source_ref, context.audience, digest(input_text), input_text),
+                    observed_at=input_at,
+                ).unwrap()
+                with runtime.transaction() as conn:
+                    for stmt in NATIVE_TABLE_STMTS:
+                        conn.execute(stmt)
+                    ctx_json = encode(context)
+                    role_key = encode(context.role_binding)
+                    memory_owner = owner_key(context)
+                    owner = conversation_owner(context)
+                    conn.execute(
+                        """INSERT INTO conversation_native_turns
+                           (turn_id, context_key, context_json, role_instruction,
+                            input_observation_id, observed_at, generation_state,
+                            phase_at, last_sent_at, scope_kind, role_binding_key, context_hash)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (turn_id, context.key, ctx_json, "原角色人格提示",
+                         input_observation_id, stamp(input_at), "completed",
+                         stamp(reply_at), stamp(reply_at), "private", role_key, ""),
+                    )
+                    conn.execute(
+                        """INSERT INTO conversation_native_observations
+                           (observation_id, context_key, memory_owner, conversation_owner,
+                            turn_id, event_id, kind, delivery_state, context_json,
+                            source_json, content_hash, observed_at, effective_at,
+                            scope_kind, role_binding_key, context_hash)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (input_observation_id, context.key, memory_owner, owner,
+                         turn_id, "evt-dangling", "input", "input_observed", ctx_json,
+                         encode(source_ref), digest(input_text), stamp(input_at),
+                         stamp(input_at), "private", role_key, ""),
+                    )
+                    conn.execute(
+                        """INSERT INTO conversation_native_observations
+                           (observation_id, context_key, memory_owner, conversation_owner,
+                            turn_id, event_id, kind, delivery_state, context_json,
+                            source_json, content_hash, observed_at, effective_at,
+                            scope_kind, role_binding_key, context_hash)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ("core-output-dangling", context.key, memory_owner, owner,
+                         turn_id, "evt-reply", "assistant", "send_returned", ctx_json,
+                         '{"source_id":"src-reply"}', digest("收到"), stamp(reply_at),
+                         stamp(reply_at), "private", role_key, ""),
+                    )
+
+                stats = archive_cold_history(runtime, ttl_days=30, now=now)
+                self.assertEqual(stats["turns_archived"], 0)
+                self.assertEqual(stats["observations_archived"], 0)
+
+                observation = runtime.read_one(
+                    "SELECT * FROM conversation_native_observations WHERE observation_id = ?",
+                    (input_observation_id,),
+                )
+                self.assertIsNotNone(observation)
+                turn = runtime.read_one(
+                    "SELECT * FROM conversation_native_turns WHERE turn_id = ?", (turn_id,),
+                )
+                self.assertEqual(turn["input_observation_id"], input_observation_id)
+
+                def read_source(reference, context_arg, capability, at):
+                    checked = SourceRepository(runtime).validate_reference(
+                        reference, observed_at=at,
+                    )
+                    self.assertTrue(checked.is_success, checked.failure)
+                    return NS(content_hash=digest(input_text))
+
+                event = input_event(
+                    NS(runtime=runtime, _read_source=read_source), turn, now,
+                )
+                self.assertEqual(event.event_id, "evt-dangling")
+                self.assertEqual(event.source, source_ref)
+            finally:
+                runtime.close()
+
     def test_sources_fk_protection_savepoint_and_query_plan_indexes(self):
         from companion_v2.storage.history_archive import (
             _delete_row_fk_safe,
@@ -698,6 +1125,8 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                     "WHERE o.observed_at < ? "
                     "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
                     "WHERE t.turn_id = o.turn_id AND t.generation_state IN ('prepared', 'running')) "
+                    "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
+                    "WHERE t.input_observation_id = o.observation_id) "
                     "AND EXISTS (SELECT 1 FROM conversation_native_observations newer "
                     "WHERE newer.context_key = o.context_key AND newer.observed_at >= o.observed_at "
                     "AND (newer.observed_at > o.observed_at OR newer.observation_id > o.observation_id)) "
@@ -706,6 +1135,7 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                 )
                 self.assertIn("idx_native_obs_observed_at", p_obs)
                 self.assertIn("idx_native_obs_ctx_observed_id", p_obs)
+                self.assertIn("idx_native_turns_input_observation", p_obs)
                 self.assertNotIn("ANY(", p_obs)
                 self.assertNotIn("TEMP B-TREE", p_obs)
 

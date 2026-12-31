@@ -264,6 +264,18 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
             "ON conversation_native_turns(context_key, generation_state, observed_at)"
         ),
     ),
+    # Protects live turn input_observation_id references during cold archival
+    # without scanning every turn for each aged observation.
+    HotIndexSpec(
+        table="conversation_native_turns",
+        name="idx_native_turns_input_observation",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_turns_input_observation "
+            "ON conversation_native_turns(input_observation_id) "
+            "WHERE input_observation_id IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
     # --- conversation_native_observations -----------------------------------
     # Eliminates ANY(memory_owner) skip-scan and temp B-tree during cold archival.
     HotIndexSpec(
