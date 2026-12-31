@@ -2198,8 +2198,32 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.info("[CompanionV2] 等待平台适配器加载完成后再装配共享宿主")
             self._schedule_host_start(wait_for_platform_seconds=self.PLATFORM_STARTUP_COALESCE_SECONDS)
             return
-        if not await self._try_start_host():
-            self._schedule_host_start()
+        if not await self._try_start_host_safely():
+            self._schedule_host_start(initial_retry_delay=0.5)
+
+    def _startup_should_stop(self) -> bool:
+        return bool(self.staging._terminated or getattr(self.staging, "_stopped_by_user", False))
+
+    async def _try_start_host_safely(self) -> bool:
+        try:
+            return await self._try_start_host()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self._startup_should_stop():
+                return True
+            code = getattr(error, "code", None)
+            if not isinstance(code, str) or not code.strip():
+                if isinstance(error, (ImportError, SyntaxError)):
+                    code = "host_module_unavailable"
+                    retry = False
+                else:
+                    code = "startup_failed"
+                    retry = True
+            else:
+                retry = self._retry_startup_failure(code)
+            self._note_startup_failure("recover", code, type(error).__name__, retrying=retry)
+            return not retry
 
     async def _try_start_host(self) -> bool:
         if getattr(self.staging, "_stopped_by_user", False):
@@ -2329,11 +2353,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         elif stage == "start":
             logger.warning("[CompanionV2] staging profile 自动启动失败%s code=%s detail=%s",
                            suffix, code, detail or "unavailable")
+        elif stage == "recover":
+            logger.warning("[CompanionV2] 启动恢复失败%s code=%s error_type=%s",
+                           suffix, code, error_type or "unknown")
         else:
             logger.warning("[CompanionV2] 保存的运行档暂不能启动%s code=%s error_type=%s detail=%s",
                            suffix, code, error_type or "unknown", detail or "unavailable")
 
-    def _schedule_host_start(self, *, wait_for_platform_seconds: float = 0.0) -> None:
+    def _schedule_host_start(self, *, wait_for_platform_seconds: float = 0.0,
+                             initial_retry_delay: float = 0.0) -> None:
         if self.staging._terminated or getattr(self.staging, "_stopped_by_user", False):
             return
         session = self.staging.session
@@ -2350,10 +2378,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         task = getattr(self, "_host_start_task", None)
         if task is None or task.done():
             self._host_start_task = asyncio.create_task(
-                self._wait_for_host_start(wait_for_platform_seconds=wait_for_platform_seconds),
+                self._wait_for_host_start(
+                    wait_for_platform_seconds=wait_for_platform_seconds,
+                    initial_retry_delay=initial_retry_delay,
+                ),
                 name="companion:host-startup")
 
-    async def _wait_for_host_start(self, *, wait_for_platform_seconds: float = 0.0) -> None:
+    async def _wait_for_host_start(self, *, wait_for_platform_seconds: float = 0.0,
+                                   initial_retry_delay: float = 0.0) -> None:
         loop = asyncio.get_running_loop()
         if (wait_for_platform_seconds > 0
                 and not self.staging._terminated
@@ -2383,19 +2415,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                             await asyncio.wait_for(signal.wait(), timeout=remaining)
                         except asyncio.TimeoutError:
                             break
+        if initial_retry_delay > 0 and not self._startup_should_stop():
+            await asyncio.sleep(initial_retry_delay)
         started_at = loop.time()
         delay = 0.5
         warned = False
-        while not self.staging._terminated:
+        while not self._startup_should_stop():
             generation_before = getattr(self, "_platform_loaded_generation", 0)
-            try:
-                finished = await self._try_start_host()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                logger.warning("[CompanionV2] 启动恢复失败 code=%s error_type=%s",
-                               getattr(error, "code", "startup_failed"), type(error).__name__)
-                return
+            finished = await self._try_start_host_safely()
             if finished:
                 if (getattr(self, "_platform_loaded_generation", 0) != generation_before
                         and not self.staging._terminated
@@ -2408,6 +2435,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if callable(checker) and not checker():
                         self.staging._accepting = False
                         continue
+                return
+            if self._startup_should_stop():
                 return
             if not warned and loop.time() - started_at >= 30:
                 logger.warning("[CompanionV2] 运行档尚未进入接收状态，恢复任务仍在运行并会自动重试")
