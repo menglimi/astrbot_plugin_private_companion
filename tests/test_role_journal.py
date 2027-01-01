@@ -1,18 +1,78 @@
 from dataclasses import asdict, replace
 from datetime import timedelta
 import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from companion_v2.execution.models import TaskError, digest, encode
 from companion_v2.foundation.refs import ReferenceValidationError, SubjectKind, SubjectRef, VersionRef
 from companion_v2.role_work import RoleActivity, RoleActivityState
 from companion_v2.role_work.journal import (DreamRecall, JournalContext, JournalDerivatives, JournalDraft, JournalKey,
     JournalKind, JournalOrigin, JournalRef, JournalState, RoleJournalService)
+from companion_v2.role_work.journal import codec
+from companion_v2.role_work.journal.writing import RoleJournalWriter
 from tests.journal_support import JournalFixture
 from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
 
 
 class RoleJournalTests(JournalFixture, unittest.TestCase):
+    def test_commit_decodes_shared_ancestors_once_but_rechecks_sources(self):
+        self.save(replace(self.draft, sources=(self.source(),)))
+        first = JournalRef(self.key, 1)
+        second = JournalRef(replace(self.key, local_date="2026-09-22"), 1)
+        self.save(replace(self.draft, context=replace(self.context, key=second.key), journals=(first,)),
+                  operation="second")
+        target = replace(self.context, key=replace(self.key, local_date="2026-09-23"))
+        draft = replace(self.draft, context=target, journals=(first, second))
+        job = SimpleNamespace(target=target, recent=draft.journals, expected_revision=0,
+                              parent=None, sources=(), activities=())
+        writer = RoleJournalWriter(self.service)
+        run = SimpleNamespace(task=SimpleNamespace(task_id="third"),
+                              validate=lambda: writer._inputs(job, NOW),
+                              begin_effect=lambda: writer._inputs(job, NOW + timedelta(seconds=1)),
+                              record_operation=lambda op: writer._inputs(job, NOW + timedelta(seconds=2)))
+        sources = self.service.sources
+        with (patch.object(codec, "entry_from_row", wraps=codec.entry_from_row) as decode,
+              patch.object(sources, "validate_reference", wraps=sources.validate_reference) as check):
+            writer._commit_writing(run, job, None, draft)
+            # Both paths still check the source during all three authorizations and save.
+            self.assertEqual(check.call_count, 8)
+            self.assertEqual(decode.call_count, 2)
+        self.assertEqual(self.service.get(target.key).draft, draft)
+
+    def test_write_cache_rechecks_content_after_savepoint_rollback_and_clears_on_error(self):
+        with self.runtime.transaction(), patch.object(codec, "entry_from_row", wraps=codec.entry_from_row) as decode:
+            with self.assertRaisesRegex(RuntimeError, "abort commit"), self.service._writing_entries():
+                with self.assertRaisesRegex(RuntimeError, "retry"), self.runtime.transaction():
+                    self.save()
+                    self.assertEqual(self.service.get(self.key).draft, self.draft)
+                    raise RuntimeError("retry")
+                edited = replace(self.draft, body="新内容")
+                self.save(edited, operation="retry")  # Same key and revision as the rolled-back row.
+                self.assertEqual(self.service.get(self.key).draft, edited)
+                self.assertEqual(self.service.get(self.key).draft, edited)
+                self.assertEqual(decode.call_count, 2)
+                raise RuntimeError("abort commit")
+            self.assertEqual(self.service.get(self.key).draft, edited)
+            self.assertEqual(decode.call_count, 3)
+
+    def test_write_cache_does_not_bypass_revocation_revision_or_cycle_checks(self):
+        source = self.source()
+        self.save(replace(self.draft, sources=(source,)))
+        with self.runtime.transaction(), self.service._writing_entries():
+            self.service.get(self.key)
+            with self.assertRaises(TaskError) as cycle:
+                self.service._validated(self.key, NOW, forbidden=self.key)
+            self.assertEqual(cycle.exception.code, "journal_dependency_cycle")
+            with self.assertRaises(TaskError) as changed:
+                self.service._validated(self.key, NOW, expected_revision=2)
+            self.assertEqual(changed.exception.code, "journal_dependency_changed")
+            self.service.sources.revoke(source, expected_governance_revision=1, observed_at=NOW).unwrap()
+            with self.assertRaises(TaskError) as revoked:
+                self.service.get(self.key)
+            self.assertEqual(revoked.exception.code, "source_revoked")
+
     def test_dependency_realign_does_not_expose_a_journal_after_its_upstream_is_recreated(self):
         source = self.source()
         self.save(replace(self.draft, sources=(source,)))
