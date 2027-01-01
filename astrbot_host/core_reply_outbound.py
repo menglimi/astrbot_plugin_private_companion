@@ -21,6 +21,7 @@ from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply
 from companion_v2.conversation.passive_cadence import SameTargetReplyTracker as _SameTargetReplyTracker
 from companion_v2.conversation.peer_echo_breaker import PeerEchoLoopBreaker as _PeerEchoLoopBreaker
 from companion_v2.delivery.components import order_rank
+from companion_v2.delivery.plan import account_id_is_valid
 from companion_v2.execution.models import TaskError
 from companion_v2.expression.post_reply_sticker import (
     DEFAULT_POST_REPLY_STICKER_CONTEXT_BORROW_ENABLED,
@@ -1326,7 +1327,8 @@ def prepare_core_reply_outbound_message(
                 target_distance=target_distance,
                 response_latency_seconds=latency_seconds,
             )
-        if settings.get("reply_mention_speaker_enabled", False):
+        if (settings.get("reply_mention_speaker_enabled", False)
+                and account_id_is_valid(inputs[0][1], allow_opaque=True)):
             native_mentions = (inputs[0][1],)
     elif (isinstance(route, Mapping) and route.get("valid") and not native_ids
             and inputs and prepared.get("channel") == "group" and text.strip()
@@ -1338,7 +1340,8 @@ def prepare_core_reply_outbound_message(
                 and settings.get("reply_quote_group_enabled", True)):
             native_quote = inputs[0][0]
         if (not (plan and plan.mentions) and inputs[0][1]
-                and settings.get("reply_mention_speaker_enabled", False)):
+                and settings.get("reply_mention_speaker_enabled", False)
+                and account_id_is_valid(inputs[0][1], allow_opaque=True)):
             native_mentions = (inputs[0][1],)
 
     # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
@@ -1412,6 +1415,7 @@ def prepare_core_reply_outbound_message(
             settings.get("reply_mention_speaker_enabled", False)
             and text.strip()
             and (is_first_for_route or not settings.get("reply_quote_first_part_only", True))
+            and account_id_is_valid(alias_speaker_id, allow_opaque=True)
         ):
             explicit_alias_mentions_override = (alias_speaker_id,)
         elif trigger_sender_id and alias_speaker_id != trigger_sender_id:
@@ -1816,7 +1820,8 @@ def prepare_core_reply_outbound_message(
     mentions = [
         account
         for account in candidate_mentions
-        if not (
+        if account_id_is_valid(account, allow_opaque=True)
+        and not (
             suppress_echo_quote_and_mention
             and (
                 (target_echo_sender and str(account).strip() == target_echo_sender)
