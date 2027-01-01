@@ -5,9 +5,10 @@ hot store into a dedicated ``history-archive.sqlite3`` sidecar using a crash-saf
 copy-then-delete protocol (durable ``INSERT OR IGNORE`` in the sidecar committed
 before deleting those exact primary keys from the hot database):
 
-1. ``conversation_native_sends``
-2. ``conversation_native_observations`` (preserves open-turn rows and latest row per context)
-3. ``conversation_native_turns`` (preserves open turns and latest turn per context)
+1. ``conversation_native_turns`` (preserves open turns and latest turn per context)
+2. ``conversation_native_observations`` (preserves open-turn rows, latest row per context,
+   and every ``input_observation_id`` still referenced by a live turn)
+3. ``conversation_native_sends`` (preserves sends paired with live observations)
 4. ``background_deliveries`` (terminal states only; archives paired receipts first and
    protects rows referenced by ``agenda_dispatches``)
 5. ``proactive_contacts`` (preserves ``judge_pending``, latest row per origin_key, and
@@ -363,16 +364,23 @@ def _archive_native_observations_and_sends(
     has_turns = table_exists(runtime, "conversation_native_turns")
     has_sends = table_exists(runtime, "conversation_native_sends")
 
-    # Fetch aged observations while protecting open turns and the newest observation per context_key.
+    # Fetch aged observations while protecting open turns, the newest observation per
+    # context_key, and inputs still referenced by a live turn.
     open_guard = (
         "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
         "WHERE t.turn_id = o.turn_id AND t.generation_state IN ('prepared', 'running'))"
+        if has_turns else ""
+    )
+    input_ref_guard = (
+        "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
+        "WHERE t.input_observation_id = o.observation_id)"
         if has_turns else ""
     )
     rows = runtime.read_all(
         f"""SELECT o.* FROM conversation_native_observations o
             WHERE o.observed_at < ?
               {open_guard}
+              {input_ref_guard}
               AND EXISTS (
                   SELECT 1 FROM conversation_native_observations newer
                   WHERE newer.context_key = o.context_key
@@ -421,13 +429,33 @@ def _archive_native_observations_and_sends(
 
         store._insert_rows("archived_conversation_native_observations", obs_cols, obs_tuples)
         with runtime.transaction() as conn:
+            o_ph = ",".join("?" for _ in obs_ids)
+            obs_delete_guards = (
+                "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
+                "WHERE t.input_observation_id = conversation_native_observations.observation_id) "
+                "AND NOT EXISTS (SELECT 1 FROM conversation_native_turns t "
+                "WHERE t.turn_id = conversation_native_observations.turn_id "
+                "AND t.generation_state IN ('prepared', 'running'))"
+                if has_turns else ""
+            )
+            cur_o = conn.execute(
+                f"""DELETE FROM conversation_native_observations
+                    WHERE observation_id IN ({o_ph}) {obs_delete_guards}""",
+                tuple(obs_ids),
+            )
+            obs_archived += max(0, cur_o.rowcount)
             if send_ids:
                 s_ph = ",".join("?" for _ in send_ids)
-                cur_s = conn.execute(f"DELETE FROM conversation_native_sends WHERE observation_id IN ({s_ph})", tuple(send_ids))
+                cur_s = conn.execute(
+                    f"""DELETE FROM conversation_native_sends
+                        WHERE observation_id IN ({s_ph})
+                          AND NOT EXISTS (
+                              SELECT 1 FROM conversation_native_observations o
+                              WHERE o.observation_id = conversation_native_sends.observation_id
+                          )""",
+                    tuple(send_ids),
+                )
                 sends_archived += max(0, cur_s.rowcount)
-            o_ph = ",".join("?" for _ in obs_ids)
-            cur_o = conn.execute(f"DELETE FROM conversation_native_observations WHERE observation_id IN ({o_ph})", tuple(obs_ids))
-            obs_archived += max(0, cur_o.rowcount)
 
     # Also archive orphan cold sends older than cutoff with no remaining live observation.
     if has_sends:
@@ -450,7 +478,15 @@ def _archive_native_observations_and_sends(
             ids = [r["observation_id"] for r in orphan_sends]
             ph = ",".join("?" for _ in ids)
             with runtime.transaction() as conn:
-                cur = conn.execute(f"DELETE FROM conversation_native_sends WHERE observation_id IN ({ph})", tuple(ids))
+                cur = conn.execute(
+                    f"""DELETE FROM conversation_native_sends
+                        WHERE observation_id IN ({ph})
+                          AND NOT EXISTS (
+                              SELECT 1 FROM conversation_native_observations o
+                              WHERE o.observation_id = conversation_native_sends.observation_id
+                          )""",
+                    tuple(ids),
+                )
                 sends_archived += max(0, cur.rowcount)
     return obs_archived, sends_archived
 
@@ -725,10 +761,12 @@ def archive_cold_history(
     root = Path(data_root) if data_root is not None else Path(runtime.data_root)
     store = HistoryArchiveStore(root)
 
-    obs_archived, sends_archived = _archive_native_observations_and_sends(
+    # Archive turns before their dependent observations so a live turn can never
+    # keep an input_observation_id that was already removed from the hot store.
+    turns_archived = _archive_native_turns(
         runtime, store, cutoff_iso=cutoff_iso, archived_at=archived_at, batch_size=effective_batch,
     )
-    turns_archived = _archive_native_turns(
+    obs_archived, sends_archived = _archive_native_observations_and_sends(
         runtime, store, cutoff_iso=cutoff_iso, archived_at=archived_at, batch_size=effective_batch,
     )
     deliveries_archived = _archive_background_deliveries(
