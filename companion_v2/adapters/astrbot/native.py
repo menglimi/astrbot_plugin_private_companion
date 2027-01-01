@@ -874,9 +874,15 @@ class NativePrivateBridge:
                 account_number(scope.session_id)
             except ValueError:
                 raise TaskError("host_route_mismatch", "Telegram private routes require a numeric user ID") from None
-        if meta.name == "discord" and (scope.kind is not ScopeKind.PRIVATE
-                or scope.session_id != self.private_session_id(account, scope.native_scope_id)):
-            raise TaskError("host_route_changed", "Discord requires the authenticated private session")
+        if meta.name == "discord":
+            if scope.kind is ScopeKind.GROUP:
+                from .discord_channel import text_channel
+                if scope.session_id != scope.native_scope_id:
+                    raise TaskError("host_route_changed", "Discord group must match its original channel")
+                text_channel(native_platform_client(platform), scope.session_id)
+            elif (scope.kind is not ScopeKind.PRIVATE
+                  or scope.session_id != self.private_session_id(account, scope.native_scope_id)):
+                raise TaskError("host_route_changed", "Discord requires the authenticated private session")
         if meta.name == "webchat":
             from .webchat import is_webchat_session_for
             if (scope.kind is not ScopeKind.PRIVATE

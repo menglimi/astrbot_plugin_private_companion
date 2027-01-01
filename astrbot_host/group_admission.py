@@ -4,12 +4,16 @@ from collections.abc import Mapping
 from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids, official_mention_targets
 
 
+def _reply_preview_text(value: str, max_chars: int) -> str:
+    cleaned = " ".join(value.split())
+    return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+
+
 def _extract_reply_preview(part, *, max_chars: int = 120) -> str:
     for attr in ("message_str", "text"):
         val = getattr(part, attr, None)
         if isinstance(val, str) and val.strip():
-            cleaned = " ".join(val.split()).strip()
-            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+            return _reply_preview_text(val, max_chars)
     chain = getattr(part, "chain", None)
     if isinstance(chain, (list, tuple)):
         pieces = []
@@ -22,9 +26,7 @@ def _extract_reply_preview(part, *, max_chars: int = 120) -> str:
                 kind = getattr(getattr(item, "type", None), "value", getattr(item, "type", None))
                 if kind == "Plain" and isinstance(getattr(item, "text", None), str):
                     pieces.append(item.text)
-        cleaned = " ".join("".join(pieces).split()).strip()
-        if cleaned:
-            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+        return _reply_preview_text("".join(pieces), max_chars)
     return ""
 
 
@@ -66,7 +68,34 @@ def group_trigger_facts(event, account_id):
             replies.append(str(identifier))
         elif kind in ("image", "Image"):
             has_image = True
-    for target in official_mention_targets(event):
+    native_wakeup = getattr(event, "is_at_or_wake_command", False) is True
+    targets = official_mention_targets(event)
+    if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+        # AstrBot strips the leading mention and wakes on role pings too.
+        # Reply pings alone are not explicit mentions.
+        content = getattr(raw, "content", "")
+        targets = tuple(str(user.id) for user in getattr(raw, "mentions", ())
+                        if f"<@{user.id}>" in content or f"<@!{user.id}>" in content)
+        mentions_all = bool(getattr(raw, "mention_everyone", False))
+        implicit_ping = any(str(user.id) in bot_ids and str(user.id) not in targets
+                            for user in getattr(raw, "mentions", ()))
+        roles = getattr(raw, "role_mentions", ())
+        # Discord's managed bot role identifies its owner even when names collide.
+        if roles:
+            from companion_v2.adapters.astrbot.discord_channel import managed_bot_role
+            login = getattr(getattr(getattr(event, "client", None), "user", None), "id", None)
+            if login is not None and str(login) in bot_ids and any(
+                managed_bot_role(role, login)
+                and f"<@&{role.id}>" in content for role in roles
+            ):
+                mentioned = True
+        if roles or mentions_all or implicit_ping:
+            native_wakeup = False
+        for user in getattr(raw, "mentions", ()):
+            uid = str(user.id)
+            if uid in targets and uid not in bot_ids:
+                mentioned_other_names[uid] = " ".join(user.display_name.split())[:48]
+    for target in targets:
         if target in bot_ids:
             mentioned = True
         elif target == "all":
@@ -82,7 +111,21 @@ def group_trigger_facts(event, account_id):
     quoted_sender_id = ""
     quoted_sender_name = ""
     quoted_text_preview = ""
-    for part in getattr(message, "message", ()):
+    if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+        # Admission may run before AstrBot has populated Reply. Only trust the verified reference.
+        from companion_v2.adapters.astrbot.discord_channel import channel_quote
+        original = channel_quote(raw)
+        replies = []
+        if original is not None:
+            replies.append(str(original.id))
+            quoted_sender_id = str(original.author.id)
+            senders.add(quoted_sender_id)
+            quoted_sender_name = " ".join(original.author.display_name.split())[:48]
+            quoted_text_preview = _reply_preview_text(original.content, 120)
+        reply_parts = ()
+    else:
+        reply_parts = getattr(message, "message", ())
+    for part in reply_parts:
         kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
         if kind in ("Reply", "reply"):
             part_id = str(getattr(part, "id", ""))
@@ -111,7 +154,7 @@ def group_trigger_facts(event, account_id):
     quoted_other = bool(senders - bot_ids)
     # is_wake also means an event listener activated, so it is not a reply trigger.
     return {"mentioned": mentioned,
-            "native_wakeup": getattr(event, "is_at_or_wake_command", False) is True,
+            "native_wakeup": native_wakeup,
             "mentions_others": mentions_others, "reply_ids": tuple(dict.fromkeys(replies)),
             "mentions_all": mentions_all, "quoted_bot": quoted_bot, "quoted_other": quoted_other,
             "has_image": has_image,

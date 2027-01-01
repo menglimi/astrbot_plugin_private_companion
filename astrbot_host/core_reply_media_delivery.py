@@ -104,11 +104,11 @@ def is_optional_singing_message(message):
 async def send_discord_core_reply(event, state, message):
     """Report a managed Discord send only after its final native acknowledgement."""
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
-    from companion_v2.adapters.astrbot.discord_private import DiscordNotSent, send_private_chain
+    from companion_v2.adapters.astrbot.discord_private import DiscordNotSent, send_discord_chain
 
     prepared = state["prepared"]
     try:
-        await send_private_chain(prepared["connection_lease"].platform, prepared["context"].scope,
+        await send_discord_chain(prepared["connection_lease"].platform, prepared["context"].scope,
                                  message, before_send=state["_authorize_delivery"], event=event)
     except DiscordNotSent:
         return False

@@ -174,6 +174,13 @@ class GroupCourtesy:
         at = self.clock()
         facts = group_trigger_facts(event, target.account_id)
         text = _message_text(event, target.account_id)
+        if route.platform_name == "discord" and text and facts["mentions_others"]:
+            # AstrBot leaves Discord user mentions in Plain instead of separate At parts.
+            remainder = text
+            for uid in facts["mentioned_other_ids"]:
+                remainder = remainder.replace(f"<@{uid}>", "").replace(f"<@!{uid}>", "")
+            if not remainder.strip():
+                text = ""
         direct = facts["mentioned"] or facts["quoted_bot"] or (facts["native_wakeup"] and not facts["mentions_all"])
         turn = _Turn(room, room.epoch, route.sender_id, at, text, facts, direct=direct)
         event.set_extra(EXTRA, turn)

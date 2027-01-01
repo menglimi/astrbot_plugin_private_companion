@@ -1289,6 +1289,7 @@ class AstrBotMultiController:
             persona_window_snapshot_lookup=self.session_topology.persona_selection_snapshot,
             persona_window_snapshot_update=self.session_topology.update_persona_selection_snapshot,
             private_session_lookup=self.session_topology.private_session_id,
+            group_session_lookup=self.session_topology.route,
             news_port=configured_news_port(self.config, context=self.context,
                 deepseek_provider_resolver=search_provider_resolver,
                 search_priority_resolver=search_settings.source_priority),
@@ -2113,6 +2114,11 @@ class AstrBotMultiController:
         except (TaskError, ValueError, AttributeError, TypeError):
             decision, target = None, None
         if decision is None or not decision.claim_turn or not isinstance(target, GroupTarget):
+            # An unbound Discord channel has no trustworthy directory entry yet.
+            # Record only its verified route, even when AstrBot never calls an LLM.
+            if (getattr(getattr(event, "platform_meta", None), "name", None) == "discord"
+                    and self.session_topology.route(event.unified_msg_origin) is None):
+                self.session_topology.schedule_observe(event)
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
         if decision.lightweight_presentation_only:
             return Outcome.success({
@@ -2123,7 +2129,7 @@ class AstrBotMultiController:
             record_group_chat_activity(event)
         if decision.allow_unsolicited_admission:
             self.session.group_courtesy.observe(event, target)
-        return await self.session.prepare_group(event, target, decision=decision)
+        return await self._prepare_group(event, target, decision=decision)
 
     def freeze_unmanaged_group_decision(self, event):
         """Freeze an ``UNMANAGED`` decision on *event* in the controller's own namespace."""
@@ -2150,6 +2156,17 @@ class AstrBotMultiController:
             self, event, target, prepared, decision=decision
         )
 
+    async def _prepare_group(self, event, target, **options):
+        session = self.session
+        if event.platform_meta.name == "discord":
+            try:
+                await self.session_topology.ensure_discord_session(event)
+            except TaskError as error:
+                return Outcome.failed(error.code, str(error))
+            if self.session is not session or self.target_for_event(event) != target:
+                return Outcome.failed("host_route_changed", "Discord channel changed during observation")
+        return await session.prepare_group(event, target, **options)
+
     async def process_relay_group_presence(self, event, target, context):
         """Deliver delayed group relays after the sender is authenticated."""
         from .relay_pending_events import process_group_presence
@@ -2170,7 +2187,7 @@ class AstrBotMultiController:
         session, target = self.session, self.target_for_event(event)
         if not self.claims(event) or session is None or not isinstance(target, GroupTarget):
             return Outcome.failed("host_not_claimed", "group reply candidate requires an active configured target")
-        return await session.prepare_group(event, target, reply_candidate=True,
+        return await self._prepare_group(event, target, reply_candidate=True,
                                            merged_event_ids=merged_event_ids,
                                            latest_native_text=latest_native_text,
                                            decision=self.group_capability_decision(event))

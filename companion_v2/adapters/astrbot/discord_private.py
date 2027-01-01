@@ -1,4 +1,4 @@
-"""Authenticate Discord DM routes and use the native message acknowledgements."""
+"""Authenticate Discord DMs and deliver Discord messages with native acknowledgements."""
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
@@ -7,7 +7,7 @@ from .native import account_number, bounded_native_lookup, native_platform_clien
 
 
 class DiscordNotSent(TaskError):
-    """The DM could not be sent and no packet was accepted."""
+    """The message could not be sent and no packet was accepted."""
 
 
 def bot_id(client):
@@ -53,7 +53,6 @@ async def restore_reply_images(event):
     import aiohttp
     import discord
     from astrbot.core.message.components import Image, Plain, Reply
-    from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, MAX_INPUT_IMAGES, MAX_TURN_BYTES
 
     raw = event.message_obj.raw_message
     if raw.type != discord.MessageType.reply or raw.reference is None:
@@ -92,17 +91,34 @@ async def restore_reply_images(event):
                       sender_nickname=original.author.display_name, message_str=original.content,
                       chain=[Plain(text=original.content)] if original.content else [])
         parts.insert(0, reply)
+    append_quote_images(raw, original, parts, reply)
+
+
+def append_quote_images(raw, original, parts, reply, *, channel_id=None):
+    """Share the attachment budget between the direct message and its one native quote."""
+    from urllib.parse import urlsplit
+    from astrbot.core.message.components import Image
+    from companion_v2.conversation.media.models import MAX_INPUT_IMAGES, MAX_TURN_BYTES
+    from companion_v2.conversation.media.vision_cache import MAX_SOURCE_IMAGE_BYTES
+
     remaining = MAX_INPUT_IMAGES - sum(isinstance(p, Image) for p in parts)
-    budget = MAX_TURN_BYTES - sum(a.size for a in raw.attachments if (a.content_type or "").startswith("image/"))
+    # Discord reports source bytes. AstrBot resizes the image later for the model.
+    budget = MAX_TURN_BYTES - sum(a.size for a in raw.attachments if (a.content_type or "").lower().startswith("image/"))
     images = []
     for attachment in original.attachments:
         if remaining <= 0:
             break
         if ((attachment.content_type or "").lower() not in {"image/png", "image/jpeg", "image/webp", "image/gif"}
-                or not 0 < attachment.size <= min(budget, MAX_IMAGE_BYTES)
+                or not 0 < attachment.size <= min(budget, MAX_SOURCE_IMAGE_BYTES)
                 or not attachment.url.startswith(("https://cdn.discordapp.com/attachments/",
                                                   "https://media.discordapp.net/attachments/"))):
             continue
+        if channel_id is not None:
+            path = urlsplit(attachment.url).path
+            prefix = f"/attachments/{channel_id}/{attachment.id}/"
+            filename = path.removeprefix(prefix)
+            if filename in ("", ".", "..") or "/" in filename:
+                continue
         images.append(Image(file=attachment.url, filename=attachment.filename))
         remaining -= 1
         budget -= attachment.size
@@ -183,6 +199,13 @@ def _split_text(text):
 
 
 async def send_private_chain(platform, scope, chain, *, before_send, event=None):
+    if scope.kind is not ScopeKind.PRIVATE:
+        raise DiscordNotSent("host_route_mismatch", "Discord delivery requires the original private route")
+    return await send_discord_chain(platform, scope, chain, before_send=before_send, event=event)
+
+
+async def send_discord_chain(platform, scope, chain, *, before_send, event=None):
+    """Share packetization, dispatch fences and receipts across both Discord transports."""
     import discord
     from astrbot.core.message.components import At, AtAll, Face, File, Image, Plain, Record, Reply, Video
     from astrbot.core.message.message_event_result import MessageChain
@@ -191,15 +214,38 @@ async def send_private_chain(platform, scope, chain, *, before_send, event=None)
     from astrbot.core.platform.sources.discord.discord_platform_event import DiscordPlatformEvent
 
     channel_id = account_number(scope.session_id)
-    participant_id = account_number(scope.native_scope_id)
-    if scope.kind is not ScopeKind.PRIVATE or platform.meta().name != "discord" or platform.meta().id != scope.platform:
-        raise DiscordNotSent("host_route_mismatch", "Discord delivery requires the original private route")
+    if platform.meta().name != "discord" or platform.meta().id != scope.platform:
+        raise DiscordNotSent("host_route_mismatch", "Discord delivery requires the original platform")
     client = native_platform_client(platform)
     login = bot_id(client)
-    if event is not None and (event.client is not client or event_session(event) != channel_id
-                              or event.message_obj.sender.user_id != participant_id):
-        raise DiscordNotSent("host_route_changed", "the original Discord private event changed")
-    channel = await resolve_dm(client, channel_id, participant_id, event=event)
+    if scope.kind is ScopeKind.GROUP:
+        from .discord_channel import text_channel
+        from .group import group_event_route
+
+        if scope.account_id != scope.platform or scope.native_scope_id != channel_id:
+            raise DiscordNotSent("host_route_mismatch", "Discord requires the original channel")
+        if event is not None and (event.client is not client or group_event_route(event).route_key != (
+                scope.platform, scope.account_id, channel_id)):
+            raise DiscordNotSent("host_route_changed", "the original Discord group event changed")
+        participant_id = None
+        channel = text_channel(client, channel_id, sending=True)
+        guild_id = channel.guild.id
+
+        def route_current():
+            return text_channel(client, channel_id, sending=True) is channel and channel.guild.id == guild_id
+
+    elif scope.kind is ScopeKind.PRIVATE:
+        participant_id = account_number(scope.native_scope_id)
+        if event is not None and (event.client is not client or event_session(event) != channel_id
+                                  or event.message_obj.sender.user_id != participant_id):
+            raise DiscordNotSent("host_route_changed", "the original Discord private event changed")
+        channel = await resolve_dm(client, channel_id, participant_id, event=event)
+
+        def route_current():
+            return _dm_matches(channel, channel_id, participant_id)
+
+    else:
+        raise DiscordNotSent("host_route_mismatch", "unsupported Discord route")
 
     text_parts, attachments = [], []
     mention_peer = False
@@ -221,13 +267,13 @@ async def send_private_chain(platform, scope, chain, *, before_send, event=None)
         elif isinstance(part, (Image, Record, Video, File)):
             attachments.append(part)
         else:
-            raise DiscordNotSent("discord_component_unsupported", "Discord private delivery does not support this component")
+            raise DiscordNotSent("discord_component_unsupported", "Discord delivery does not support this component")
 
     files, embeds = [], []
     if attachments:
         if event is None:
             message = AstrBotMessage()
-            message.type = MessageType.FRIEND_MESSAGE
+            message.type = MessageType.GROUP_MESSAGE if scope.kind is ScopeKind.GROUP else MessageType.FRIEND_MESSAGE
             converter = DiscordPlatformEvent("", message, platform.meta(), channel_id, client)
         else:
             converter = event
@@ -257,8 +303,8 @@ async def send_private_chain(platform, scope, chain, *, before_send, event=None)
             try:
                 await before_send()
                 if (native_platform_client(platform) is not client or bot_id(client) != login
-                        or not _dm_matches(channel, channel_id, participant_id)):
-                    raise TaskError("host_connection_changed", "Discord private route changed during delivery")
+                        or not route_current()):
+                    raise TaskError("host_connection_changed", "Discord route changed during delivery")
                 sent = await channel.send(**options)
             except Exception as error:
                 # A refusal on packet N cannot prove packets 1..N-1 were unsent.
