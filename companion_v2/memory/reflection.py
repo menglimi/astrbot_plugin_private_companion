@@ -775,7 +775,8 @@ class MemoryReflection:
                     for evidence in saved.get("proposal", {}).get("evidence", []):
                         access.evidence(context, codec.evidence(evidence))
             if row["result_json"]:
-                summary = json.loads(row["result_json"])["summary"]
+                payload = json.loads(row["result_json"])
+                summary = payload.get("summary") if isinstance(payload, dict) else None
         except TaskError:
             pass
         result = json.loads(row["result_json"] or "{}")
