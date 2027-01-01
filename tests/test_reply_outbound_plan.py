@@ -14,7 +14,7 @@ from companion_v2.conversation.reply_settings import (
 )
 from companion_v2.conversation.segmentation import SegmentationPolicy
 from companion_v2.delivery.components import build_component_plan
-from companion_v2.delivery.plan import OutboundPlan, PokePlan, VoicePlan
+from companion_v2.delivery.plan import OutboundPlan, PokePlan, VoicePlan, account_id_is_valid
 from companion_v2.execution.models import TaskContext, digest
 from tests.group_host_support import GroupFixture, group_config
 from tests.native_adapter_support import NativeFixture, completion, final_text
@@ -87,17 +87,36 @@ class OutboundPlanContractTests(unittest.TestCase):
                                         first_text_sequence=1, text=REPLY_TEXT,
                                         inputs=(("event-1", "user-1"),)))
 
-    def test_negative_platform_message_ids_still_quote_and_address(self):
-        # OneBot v11 ids are signed: SnowLuma hands out negative message ids, and
-        # rejecting them silently disabled 引用触发消息 on those hosts.
-        settings = {"reply_quote_enabled": True}
-        quoted = outbound_plan(settings=settings, scope_kind="group", sequence=1, first_text_sequence=1,
-                               text=REPLY_TEXT, inputs=(("-7001", "-1625457822"),))
+    def test_negative_platform_message_ids_quote_but_negative_accounts_never_mention(self):
+        # OneBot v11 message ids are signed, but account ids are not.
+        quoted = outbound_plan(settings={"reply_quote_enabled": True}, scope_kind="group", sequence=1,
+                               first_text_sequence=1, text=REPLY_TEXT, inputs=(("-7001", "200"),))
         self.assertEqual(quoted.document(), {"quote": "-7001"})
-        addressed = outbound_plan(settings={"reply_mention_speaker_enabled": True}, scope_kind="group",
-                                  sequence=1, first_text_sequence=1, text=REPLY_TEXT,
-                                  inputs=(("-7001", "-1625457822"),))
-        self.assertEqual(addressed.document(), {"mentions": ["-1625457822"]})
+        both = outbound_plan(settings={"reply_quote_enabled": True, "reply_mention_speaker_enabled": True},
+                             scope_kind="group", sequence=1, first_text_sequence=1, text=REPLY_TEXT,
+                             inputs=(("-7001", "-1625457822"),))
+        self.assertEqual(both.document(), {"quote": "-7001"})
+        self.assertIsNone(outbound_plan(settings={"reply_mention_speaker_enabled": True}, scope_kind="group",
+                                        sequence=1, first_text_sequence=1, text=REPLY_TEXT,
+                                        inputs=(("7001", "-1625457822"),)))
+
+    def test_negative_account_ids_are_rejected_consistently_in_plan_and_components(self):
+        account = "-1625457822"
+        with self.assertRaises(ValueError):
+            OutboundPlan("", (account,))
+        component_plan = build_component_plan("可见文字", mentions=(account, "200"))
+        self.assertEqual(component_plan.kinds, ("at", "text"))
+        self.assertEqual(component_plan.components[0].value, "200")
+
+    def test_account_validation_rejects_negative_ids_and_explicitly_allows_opaque_native_ids(self):
+        self.assertTrue(account_id_is_valid("200"))
+        self.assertFalse(account_id_is_valid("-1625457822"))
+        self.assertFalse(account_id_is_valid("-1625457822", allow_opaque=True))
+        self.assertFalse(account_id_is_valid("-１２３", allow_opaque=True))
+        self.assertFalse(account_id_is_valid("１２３", allow_opaque=True))
+        self.assertFalse(account_id_is_valid("+", allow_opaque=True))
+        self.assertFalse(account_id_is_valid("real-user"))
+        self.assertTrue(account_id_is_valid("real-user", allow_opaque=True))
 
     def test_addressing_follows_the_same_sealed_trigger(self):
         plan = outbound_plan(settings={"reply_mention_speaker_enabled": True}, scope_kind="group", sequence=1,

@@ -260,7 +260,7 @@ def group_event_route(event):
         raise TaskError("host_scene_unsupported", "group capture requires a native group event")
     raw_meta_name = getattr(meta, "name", None)
     meta_name = str(raw_meta_name or "").strip().casefold()
-    if meta_name in {"telegram", "discord", "webchat"} or not supported_platform_name(raw_meta_name):
+    if meta_name in {"telegram", "webchat"} or not supported_platform_name(raw_meta_name):
         raise TaskError("host_route_mismatch", "the native group platform is unsupported")
     sender, login, group = event_peer_id(event), event_account_id(event), event_group_id(event)
     event_id = native_id(message.message_id)
@@ -274,6 +274,10 @@ def group_event_route(event):
                 or sender == login):
             raise TaskError("host_group_identity_mismatch", "group sender and route must match the original OneBot message")
         valid_sessions = (group, sender + "_" + group)
+    elif meta_name == "discord":
+        from .discord_channel import verify_channel_event
+        verify_channel_event(event, sender, group, event_id)
+        valid_sessions = (group,)
     elif meta_name in {"wechat_native", "vocechat"}:
         valid_sessions = (event_session_id(event),)
     else:
@@ -615,6 +619,9 @@ class NativeGroupBridge(NativePrivateBridge):
             account = self.accounts.get((route.platform_id, route.account_id))
             if target is None or account is None or target.bot_id != account.bot_id:
                 raise TaskError("host_target_unavailable", "group and account require an explicit target mapping")
+            if route.platform_name == "discord":
+                from .discord_channel import restore_channel_components
+                restore_channel_components(event)
             parts = self.component_reader(event) if self.component_reader is not None else tuple(event.message_obj.message)
             raw = getattr(event.message_obj, "raw_message", None)
             original_parts = raw.get("message") if isinstance(raw, Mapping) else None
@@ -760,6 +767,9 @@ class NativeGroupBridge(NativePrivateBridge):
                 # Host STT can replace Record with Plain before this plugin runs.
                 # Such text cannot bypass the original group media contract.
                 raise TaskError("host_group_media_unsupported", "original group components need their own source adapter")
+            if route.platform_name == "discord":
+                from .discord_channel import restore_channel_components
+                restore_channel_components(event)
             parts = self.component_reader(event) if self.component_reader is not None else tuple(event.message_obj.message)
             if not parts or len(parts) > 128:
                 raise TaskError("host_media_unsupported", "message components are empty or exceed the intake budget")

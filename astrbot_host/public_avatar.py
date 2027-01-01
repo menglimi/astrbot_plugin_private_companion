@@ -10,6 +10,7 @@ import sqlite3
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from companion_v2.conversation.media.models import open_bounded_image
 from companion_v2.role_profile.configuration import (
     MAX_AVATAR_BYTES,
     RoleProfileConfigurationOwner,
@@ -86,10 +87,13 @@ def decode_raster_avatar_data_url(
     if detected is None or detected[0] != canonical_mime:
         return None
     try:
-        with Image.open(io.BytesIO(raw), formats=(pillow_format,)) as image:
+        with open_bounded_image(
+            raw,
+            image_module=Image,
+            formats=(pillow_format,),
+            max_pixels=MAX_PUBLIC_AVATAR_PIXELS,
+        ) as image:
             width, height = image.size
-            if width <= 0 or height <= 0 or width * height > MAX_PUBLIC_AVATAR_PIXELS:
-                return None
             if pillow_format == "JPEG":
                 image.draft("RGB", (max_dimension, max_dimension))
             image.load()

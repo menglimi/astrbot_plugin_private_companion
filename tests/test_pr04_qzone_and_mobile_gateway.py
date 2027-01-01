@@ -11,12 +11,13 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
-import urllib.error
 from uuid import uuid4
 
 from PIL import Image
@@ -71,11 +72,96 @@ class _FakeHTTPResponse:
         self.bytes_read += len(data)
         return data
 
+    def read1(self, amt: int = -1) -> bytes:
+        return self.read(amt)
+
+    def close(self) -> None:
+        self._buf.close()
+
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
+        self.close()
         return False
+
+
+class _ScriptedSocket:
+    """Controllable socket double for slow DNS/connect/header/body scenarios."""
+
+    def __init__(
+        self,
+        response: bytes = b"",
+        *,
+        connect_delay: float = 0.0,
+        recv_delay: float = 0.0,
+        chunk_size: int | None = None,
+        header_end: int = 0,
+    ) -> None:
+        self._buf = bytearray(response)
+        self._timeout: float | None = None
+        self._connect_delay = connect_delay
+        self._recv_delay = recv_delay
+        self._chunk_size = chunk_size
+        self._header_end = header_end
+        self.connect_calls = 0
+        self.connect_addresses = []
+        self.connect_timeout: float | None = None
+        self.timeouts: list[float] = []
+        self.sent = b""
+        self.bytes_read = 0
+        self.body_bytes_read = 0
+        self.closed = False
+
+    def settimeout(self, value) -> None:
+        self._timeout = value
+        self.timeouts.append(value)
+
+    def gettimeout(self):
+        return self._timeout
+
+    def _wait(self, delay: float) -> None:
+        if delay <= 0:
+            return
+        timeout = self._timeout
+        if timeout is not None and delay >= timeout:
+            time.sleep(max(0.0, timeout))
+            raise TimeoutError("timed out")
+        time.sleep(delay)
+
+    def connect(self, address) -> None:
+        self.connect_calls += 1
+        self.connect_addresses.append(address)
+        self.connect_timeout = self._timeout
+        self._wait(self._connect_delay)
+
+    def sendall(self, data) -> None:
+        self.sent += bytes(data)
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        if not self._buf:
+            return 0
+        size = min(len(buffer), nbytes) if nbytes else len(buffer)
+        in_header = bool(self._header_end) and self.bytes_read < self._header_end
+        if in_header:
+            size = min(size, self._header_end - self.bytes_read)
+        else:
+            if self._recv_delay:
+                self._wait(self._recv_delay)
+            if self._chunk_size:
+                size = min(size, self._chunk_size)
+        if size <= 0:
+            return 0
+        data = bytes(self._buf[:size])
+        del self._buf[:size]
+        buffer[: len(data)] = data
+        self.bytes_read += len(data)
+        if not in_header:
+            self.body_bytes_read += len(data)
+        return len(data)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class QzoneMediaTests(unittest.IsolatedAsyncioTestCase):
@@ -273,6 +359,7 @@ class QzoneMediaTests(unittest.IsolatedAsyncioTestCase):
             "http://240.0.0.1/secret",
             "http://[::1]/secret",
             "http://[fe80::1]/secret",
+            "http://[fec0::1]/secret",
             "http://[fc00::1]/secret",
             "http://[::ffff:127.0.0.1]/secret",
             "http://[::ffff:10.0.0.1]/secret",
@@ -292,6 +379,11 @@ class QzoneMediaTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 qzone_media._validate_remote_url("https://dual.example.com/pic.jpg")
 
+        site_local = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fec0::1", 443, 0, 0))]
+        with patch("socket.getaddrinfo", return_value=site_local):
+            with self.assertRaises(ValueError):
+                qzone_media._validate_remote_url("https://site-local.example.com/pic.jpg")
+
         public_only = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
         with patch("socket.getaddrinfo", return_value=public_only):
             self.assertEqual(
@@ -300,59 +392,230 @@ class QzoneMediaTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_download_blocks_redirect_to_internal_and_enforces_hop_limit(self):
-        opened_urls = []
-        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        sockets = []
 
-        def redirect_to_internal(req, timeout=0):
-            opened_urls.append(req.full_url)
-            raise urllib.error.HTTPError(
-                req.full_url, 302, "Found", {"Location": "http://127.0.0.1:8080/admin"}, None
+        def redirect_to_internal(family, socktype, proto):
+            sock = _ScriptedSocket(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: http://127.0.0.1:8080/admin\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
+            sockets.append(sock)
+            return sock
 
         with patch("socket.getaddrinfo", return_value=public_dns), \
-             patch.object(qzone_media._NO_REDIRECT_OPENER, "open", side_effect=redirect_to_internal):
-            data, note = qzone_media.download("https://cdn.example.com/pic.jpg", limit=1024)
+             patch.object(qzone_media.socket, "socket", side_effect=redirect_to_internal):
+            data, note = qzone_media.download("http://cdn.example.com/pic.jpg", limit=1024)
         self.assertIsNone(data)
         self.assertIn("内网", note)
-        self.assertEqual(opened_urls, ["https://cdn.example.com/pic.jpg"])
+        self.assertEqual(len(sockets), 1)
 
         # Redirect loop stops at max_redirects.
-        hop_count = 0
+        sockets = []
 
-        def infinite_redirect(req, timeout=0):
-            nonlocal hop_count
-            hop_count += 1
-            raise urllib.error.HTTPError(
-                req.full_url, 302, "Found", {"Location": f"https://cdn.example.com/hop/{hop_count}"}, None
+        def infinite_redirect(family, socktype, proto):
+            sock = _ScriptedSocket(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: http://cdn.example.com/next\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
+            sockets.append(sock)
+            return sock
 
         with patch("socket.getaddrinfo", return_value=public_dns), \
-             patch.object(qzone_media._NO_REDIRECT_OPENER, "open", side_effect=infinite_redirect):
-            data2, note2 = qzone_media.download("https://cdn.example.com/start", limit=1024, max_redirects=3)
+             patch.object(qzone_media.socket, "socket", side_effect=infinite_redirect):
+            data2, note2 = qzone_media.download("http://cdn.example.com/start", limit=1024, max_redirects=3)
         self.assertIsNone(data2)
         self.assertIn("重定向", note2)
-        self.assertEqual(hop_count, 4)
+        self.assertEqual(len(sockets), 4)
+
+    def test_download_pins_validated_dns_per_redirect_and_preserves_host_and_sni(self):
+        targets = {
+            "first.example.com": "93.184.216.34",
+            "second.example.com": "93.184.216.35",
+        }
+        dns_calls = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            dns_calls.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (targets[host], port))]
+
+        sockets = []
+
+        def socket_factory(family, socktype, proto):
+            response = (
+                b"HTTP/1.1 302 Found\r\nLocation: https://second.example.com/b.jpg\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                if not sockets else
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+            )
+            sock = _ScriptedSocket(response)
+            sockets.append(sock)
+            return sock
+
+        sni_hostnames = []
+
+        def fake_wrap_socket(self, sock, server_hostname=None):
+            sni_hostnames.append(server_hostname)
+            return sock
+
+        with patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch.object(qzone_media.socket, "socket", side_effect=socket_factory), \
+             patch.object(ssl.SSLContext, "wrap_socket", fake_wrap_socket):
+            data, note = qzone_media.download("https://first.example.com/a.jpg", limit=1024)
+
+        self.assertEqual((data, note), (b"body", ""))
+        self.assertEqual(dns_calls, [("first.example.com", 443), ("second.example.com", 443)])
+        self.assertEqual(
+            [sock.connect_addresses for sock in sockets],
+            [[("93.184.216.34", 443)], [("93.184.216.35", 443)]],
+        )
+        self.assertEqual(sni_hostnames, ["first.example.com", "second.example.com"])
+        self.assertIn("\r\nHost: first.example.com\r\n", sockets[0].sent.decode("latin-1"))
+        self.assertIn("\r\nHost: second.example.com\r\n", sockets[1].sent.decode("latin-1"))
 
     def test_download_handles_bad_content_length_and_stops_streaming_bomb(self):
-        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
 
         # Malformed Content-Length must not crash.
-        resp_bad_cl = _FakeHTTPResponse(b"hello", headers={"Content-Length": "not-a-number"})
+        resp_bad_cl = _ScriptedSocket(
+            b"HTTP/1.1 200 OK\r\nContent-Length: not-a-number\r\nConnection: close\r\n\r\nhello"
+        )
         with patch("socket.getaddrinfo", return_value=public_dns), \
-             patch.object(qzone_media._NO_REDIRECT_OPENER, "open", return_value=resp_bad_cl):
-            data, note = qzone_media.download("https://cdn.example.com/a.jpg", limit=100)
+             patch.object(qzone_media.socket, "socket", return_value=resp_bad_cl):
+            data, note = qzone_media.download("http://cdn.example.com/a.jpg", limit=100)
         self.assertEqual(data, b"hello")
         self.assertEqual(note, "")
 
-        # Spoofed tiny Content-Length with huge streaming body stops early at limit + 1.
+        # A close-delimited huge body must still stop early at the byte limit.
+        header = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
         huge_body = b"A" * (512 * 1024)
-        resp_bomb = _FakeHTTPResponse(huge_body, headers={"Content-Length": "10"}, chunk_limit=4096)
+        resp_bomb = _ScriptedSocket(header + huge_body, chunk_size=4096, header_end=len(header))
         with patch("socket.getaddrinfo", return_value=public_dns), \
-             patch.object(qzone_media._NO_REDIRECT_OPENER, "open", return_value=resp_bomb):
-            data_bomb, note_bomb = qzone_media.download("https://cdn.example.com/bomb.jpg", limit=8192)
+             patch.object(qzone_media.socket, "socket", return_value=resp_bomb):
+            data_bomb, note_bomb = qzone_media.download("http://cdn.example.com/bomb.jpg", limit=8192)
         self.assertIsNone(data_bomb)
         self.assertEqual(note_bomb, "文件太大")
-        self.assertLessEqual(resp_bomb.bytes_read, 8192 + 4096)
+        self.assertLessEqual(resp_bomb.body_bytes_read, 8192 + 4096)
+
+    def test_download_enforces_total_deadline_for_slow_drip_response(self):
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        header = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+        sock = _ScriptedSocket(
+            header + b"x" * (512 * 1024),
+            recv_delay=0.01,
+            chunk_size=1,
+            header_end=len(header),
+        )
+
+        started = time.monotonic()
+        with patch("socket.getaddrinfo", return_value=public_dns), \
+             patch.object(qzone_media.socket, "socket", return_value=sock):
+            data, note = qzone_media.download(
+                "http://cdn.example.com/slow.jpg", limit=qzone_media.MAX_IMAGE_BYTES, timeout=0.05
+            )
+        elapsed = time.monotonic() - started
+
+        self.assertIsNone(data)
+        self.assertEqual(note, "媒体解析超时")
+        self.assertLess(elapsed, 0.5)
+        self.assertLess(sock.body_bytes_read, 100)
+        self.assertTrue(sock.closed)
+
+    def test_download_bounds_slow_dns_with_total_budget(self):
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        resolver_calls = []
+
+        def slow_resolver(*args, **kwargs):
+            resolver_calls.append(args)
+            time.sleep(0.3)
+            return public_dns
+
+        started = time.monotonic()
+        with patch("socket.getaddrinfo", side_effect=slow_resolver), \
+             patch.object(qzone_media.socket, "socket", side_effect=AssertionError("must not connect")):
+            data, note = qzone_media.download(
+                "http://slow-dns.example.com/pic.jpg", limit=1024, timeout=0.05
+            )
+        elapsed = time.monotonic() - started
+
+        self.assertIsNone(data)
+        self.assertEqual(note, "媒体解析超时")
+        self.assertLess(elapsed, 0.3)
+        self.assertTrue(resolver_calls)
+
+    def test_download_bounds_slow_connect_with_total_budget(self):
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        sockets = []
+
+        def slow_connector(family, socktype, proto):
+            sock = _ScriptedSocket(connect_delay=1.0)
+            sockets.append(sock)
+            return sock
+
+        started = time.monotonic()
+        with patch("socket.getaddrinfo", return_value=public_dns), \
+             patch.object(qzone_media.socket, "socket", side_effect=slow_connector):
+            data, note = qzone_media.download(
+                "http://slow-connect.example.com/pic.jpg", limit=1024, timeout=0.05
+            )
+        elapsed = time.monotonic() - started
+
+        self.assertIsNone(data)
+        self.assertEqual(note, "媒体解析超时")
+        self.assertLess(elapsed, 0.3)
+        self.assertEqual(len(sockets), 1)
+        self.assertEqual(sockets[0].connect_calls, 1)
+        self.assertIsNotNone(sockets[0].connect_timeout)
+        self.assertLessEqual(sockets[0].connect_timeout, 0.06)
+        self.assertTrue(sockets[0].closed)
+
+    def test_download_budget_remaining_after_dns_limits_connect(self):
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        sockets = []
+
+        def slow_resolver(*args, **kwargs):
+            time.sleep(0.10)
+            return public_dns
+
+        def slow_connector(family, socktype, proto):
+            sock = _ScriptedSocket(connect_delay=1.0)
+            sockets.append(sock)
+            return sock
+
+        with patch("socket.getaddrinfo", side_effect=slow_resolver), \
+             patch.object(qzone_media.socket, "socket", side_effect=slow_connector):
+            data, note = qzone_media.download(
+                "http://shared-budget.example.com/pic.jpg", limit=1024, timeout=0.25
+            )
+
+        self.assertIsNone(data)
+        self.assertEqual(note, "媒体解析超时")
+        self.assertEqual(len(sockets), 1)
+        self.assertIsNotNone(sockets[0].connect_timeout)
+        self.assertLess(sockets[0].connect_timeout, 0.21)
+
+    def test_download_bounds_slow_response_headers_with_total_budget(self):
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        header = (
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n"
+            b"X-Slow: " + b"a" * 200 + b"\r\n\r\n"
+        )
+        sock = _ScriptedSocket(header + b"hello", recv_delay=0.01, chunk_size=1)
+
+        started = time.monotonic()
+        with patch("socket.getaddrinfo", return_value=public_dns), \
+             patch.object(qzone_media.socket, "socket", return_value=sock):
+            data, note = qzone_media.download(
+                "http://slow-header.example.com/pic.jpg", limit=1024, timeout=0.05
+            )
+        elapsed = time.monotonic() - started
+
+        self.assertIsNone(data)
+        self.assertEqual(note, "媒体解析超时")
+        self.assertLess(elapsed, 0.3)
+        self.assertLess(sock.bytes_read, len(header) + 5)
 
     # --- 3. Dynamic ffmpeg + no sys.path mutation ---
 
@@ -486,6 +749,33 @@ class QzoneMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cache), 256)
         self.assertIsNone(cache.get("k-0"))
         self.assertEqual(cache.get("k-299"), "v-299")
+
+    async def test_describe_post_passes_remaining_budget_to_download_timeout(self):
+        post = QzonePost(
+            post_id="p-download-budget",
+            author_uin="1",
+            author_name="me",
+            excerpt="photo",
+            images=(QzonePhoto("https://cdn.example/budget.png", 20, 20, ("id-budget",)),),
+        )
+        seen_timeouts = []
+
+        def fake_download(url, *, limit, timeout=45.0):
+            seen_timeouts.append(timeout)
+            return None, "媒体解析超时"
+
+        async def vision_callback(b64_img, prompt):
+            return "unused"
+
+        with patch.object(qzone_media, "download", side_effect=fake_download):
+            result = await qzone_media.describe_post_async(
+                post, vision_callback=vision_callback, timeout_budget=0.5, max_concurrency=1
+            )
+
+        self.assertEqual(result["images"][0]["note"], "媒体解析超时")
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertGreater(seen_timeouts[0], 0.0)
+        self.assertLessEqual(seen_timeouts[0], 0.5)
 
 
 class QzoneServiceHardeningTests(QzoneServiceFixture):

@@ -73,17 +73,51 @@ def _normalize_text(value: str) -> str:
     return text.strip()
 
 
+def _text_readability(text: str) -> int:
+    score = 0
+    for character in text:
+        codepoint = ord(character)
+        if character in "\r\n\t":
+            score += 1
+        elif not character.isprintable():
+            score -= 20
+        elif 0xE000 <= codepoint <= 0xF8FF:
+            score -= 10
+        elif 0x3040 <= codepoint <= 0x30FF:
+            score -= 5
+        elif 0x3400 <= codepoint <= 0x9FFF:
+            score += 3
+        else:
+            score += 1
+    return score
+
+
 def _decode_text(data: bytes) -> str:
     if not data:
         return ""
-    candidates = ("utf-8-sig", "utf-16", "gb18030", "big5")
-    for encoding in candidates:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入")
+    if data.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        try:
+            return _normalize_text(data.decode(encoding))
+        except UnicodeDecodeError as exc:
+            raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入") from exc
+    try:
+        return _normalize_text(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        pass
+    candidates: list[tuple[int, str]] = []
+    for encoding in ("gb18030", "big5"):
         try:
             text = data.decode(encoding)
         except (UnicodeDecodeError, LookupError):
             continue
-        if text and text.count("\ufffd") == 0:
-            return _normalize_text(text)
+        score = _text_readability(text)
+        if text and score > 0:
+            candidates.append((score, text))
+    if candidates:
+        return _normalize_text(max(candidates, key=lambda item: item[0])[1])
     raise ValueError("无法可靠识别文本编码，请将文件转换为 UTF-8 后重新导入")
 
 
@@ -457,9 +491,11 @@ class NovelLibrary:
                     spine.append(element.attrib["idref"])
             base = Path(rootfile).parent
             chapters: list[tuple[str, str]] = []
+            chapter_failures: list[str] = []
             for identifier in spine:
                 href = manifest.get(identifier)
                 if not href:
+                    chapter_failures.append(f"{identifier}（书籍清单中缺少对应章节）")
                     continue
                 raw_href = href.split("#", 1)[0]
                 decoded_href = unquote(raw_href)
@@ -471,6 +507,9 @@ class NovelLibrary:
                     member = (base / candidate_path).as_posix()
                     if member not in candidates:
                         candidates.append(member)
+                if not candidates:
+                    chapter_failures.append(f"{href}（章节路径无效）")
+                    continue
                 raw_chapter = None
                 for member in candidates:
                     try:
@@ -479,10 +518,12 @@ class NovelLibrary:
                     except KeyError:
                         continue
                 if raw_chapter is None:
+                    chapter_failures.append(f"{candidates[-1]}（章节文件缺失）")
                     continue
                 try:
                     document = _decode_text(raw_chapter)
-                except ValueError:
+                except ValueError as exc:
+                    chapter_failures.append(f"{member}（{exc}）")
                     continue
                 chapter_text = _html_to_text(document)
                 if not chapter_text:
@@ -498,6 +539,11 @@ class NovelLibrary:
                 except ElementTree.ParseError:
                     pass
                 chapters.append((heading[:160] or f"第 {len(chapters) + 1} 章", chapter_text))
+            if chapter_failures:
+                listed = "；".join(chapter_failures[:5])
+                if len(chapter_failures) > 5:
+                    listed += f"；另有 {len(chapter_failures) - 5} 个章节"
+                raise ValueError(f"EPUB 中有章节无法读取，已停止导入：{listed}")
             if not chapters:
                 raise ValueError("EPUB 中没有识别到可阅读的章节")
             return title[:160] or fallback_title, author[:120], chapters
@@ -575,6 +621,22 @@ class NovelLibrary:
             {"chapter_index": item[0], "title": item[1], "word_count": item[2]}
             for item in cached
         ]
+
+    def reading_chapters(self, book_id: str, *, max_chars: int | None = None) -> list[dict[str, Any]]:
+        """Return the imported text in chapter order, before paragraph splitting."""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT chapter_index,title,content FROM chapters WHERE book_id=? ORDER BY chapter_index",
+                (book_id,),
+            )
+            chapters = []
+            total = 0
+            for row in rows:
+                total += len(row["content"])
+                if max_chars is not None and total > max_chars:
+                    raise ValueError(f"本次最多加入 {max_chars} 个正文字符")
+                chapters.append(dict(row))
+            return chapters
 
     def chapter(self, book_id: str, chapter_index: int) -> dict[str, Any] | None:
         cache_key = (str(book_id or ""), max(0, int(chapter_index or 0)))

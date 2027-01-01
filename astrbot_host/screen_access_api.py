@@ -14,7 +14,7 @@ from .capability_role_selection import (
     set_role_selection,
     validate_role_selection_command,
 )
-from .management_identity import dashboard_operator
+from .management_identity import current_request_username, dashboard_operator
 
 
 PREFIX = "/astrbot_plugin_private_companion/screen-access"
@@ -32,6 +32,8 @@ class ScreenAccessWebAPI:
                  "Enable or disable native Screen for one Bot role"),
                 (prefix + "/capture-source", self.capture_source, ["POST"],
                  "Select the local or remote Screen device source"),
+                (prefix + "/upgrade-screen", self.upgrade_screen, ["POST"],
+                 "Upgrade the reviewed native Screen package"),
                 *ScreenObservationWebAPI(self.controller).routes(prefix)]
 
     async def _run(self, command=None):
@@ -163,6 +165,25 @@ class ScreenAccessWebAPI:
             return await self._run(await self._command_body())
         except (ValueError, TypeError, KeyError, UnicodeError):
             return outcome_response(Outcome.failed("screen_access_request_invalid", "invalid Screen access command"))
+
+    async def upgrade_screen(self):
+        from .web_api import outcome_response
+        try:
+            username = current_request_username(request)
+            if (type(username) is not str or not username.strip() or username != username.strip()
+                    or len(username) > 128 or username.startswith("api_key:")):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            if request.query:
+                raise ValueError("query fields are not allowed")
+            command = await self._command_body()
+            if set(command) != {"previous_version", "previous_hash", "expected_revision"}:
+                raise ValueError("provide the exact previous package and revision")
+            return outcome_response(await self.controller.upgrade_screen(username=username, **command))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, UnicodeError, KeyError):
+            return outcome_response(Outcome.failed(
+                "staging_screen_upgrade_invalid", "invalid Screen upgrade request"))
 
     async def _command_body(self):
         raw = await request.body()

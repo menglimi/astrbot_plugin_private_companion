@@ -48,6 +48,10 @@ from companion_v2.storage.vision_cache_schema import (
 
 from ..group_lurking_buffer import scope_partition_keys, scope_route_and_window_keys
 from ..reset import boundary as reset_boundary
+from .models import (
+    ImageDecodeBoundsError,
+    open_bounded_image,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -159,12 +163,16 @@ def _validate_pil_header_bounds(
     max_pixels: int = MAX_SOURCE_IMAGE_PIXELS,
     max_source_edge: int = MAX_SOURCE_IMAGE_EDGE,
 ) -> tuple[int, int]:
-    width, height = int(img.size[0]), int(img.size[1])
-    if width <= 0 or height <= 0:
-        raise ValueError("image_invalid_dimensions")
-    if width > max_source_edge or height > max_source_edge or (width * height) > max_pixels:
-        raise ValueError(f"image_decompression_bomb_rejected:{width}x{height}")
-    return width, height
+    from .models import validate_image_decode_bounds
+
+    try:
+        return validate_image_decode_bounds(
+            img,
+            max_edge=max_source_edge,
+            max_pixels=max_pixels,
+        )
+    except ImageDecodeBoundsError as error:
+        raise ValueError(f"image_decompression_bomb_rejected:{img.size[0]}x{img.size[1]}") from error
 
 
 def compute_dhash64(
@@ -179,7 +187,12 @@ def compute_dhash64(
     try:
         from PIL import Image as PILImage
 
-        with PILImage.open(io.BytesIO(raw)) as img:
+        with open_bounded_image(
+            raw,
+            image_module=PILImage,
+            max_edge=max_source_edge,
+            max_pixels=max_pixels,
+        ) as img:
             _validate_pil_header_bounds(img, max_pixels=max_pixels, max_source_edge=max_source_edge)
             return _dhash64_from_pil_image(img)
     except Exception:
@@ -211,7 +224,12 @@ def decode_and_encode_bounded_webp(
     from PIL import Image as PILImage
 
     try:
-        with PILImage.open(io.BytesIO(raw)) as img:
+        with open_bounded_image(
+            raw,
+            image_module=PILImage,
+            max_edge=max_source_edge,
+            max_pixels=max_pixels,
+        ) as img:
             width, height = _validate_pil_header_bounds(
                 img,
                 max_pixels=max_pixels,

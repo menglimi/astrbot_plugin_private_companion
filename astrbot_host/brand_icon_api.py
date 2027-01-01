@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from astrbot.api.web import file_response, json_response, request
 
+from companion_v2.conversation.media.models import ImageDecodeBoundsError, open_bounded_image
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unlink_win_safe
@@ -112,20 +113,17 @@ def process_icon_bytes(raw: bytes, mime: str, ext: str) -> tuple[bytes, str, str
         return raw, mime, ext
 
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
-            width, height = probe.size
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise TaskError("brand_icon_invalid", "图片尺寸超出安全限制。")
+        with open_bounded_image(raw, image_module=Image, max_pixels=MAX_IMAGE_PIXELS) as probe:
             probe.verify()
     except TaskError:
         raise
+    except ImageDecodeBoundsError as error:
+        raise TaskError("brand_icon_invalid", "图片尺寸超出安全限制。") from error
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
         raise TaskError("brand_icon_invalid", "图片无法解析或已损坏，请更换其他图片。") from error
 
-    with Image.open(io.BytesIO(raw)) as image:
+    with open_bounded_image(raw, image_module=Image, max_pixels=MAX_IMAGE_PIXELS) as image:
         width, height = image.size
-        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-            raise TaskError("brand_icon_invalid", "图片尺寸超出安全限制。")
         is_animated = bool(getattr(image, "is_animated", False) and getattr(image, "n_frames", 1) > 1)
         if ext == "gif" and is_animated:
             if max(width, height) <= MAX_ICON_DIMENSION:

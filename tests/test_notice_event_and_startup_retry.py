@@ -218,6 +218,19 @@ def _build_main_import_stubs():
     astrbot_core_provider = ModuleType("astrbot.core.provider")
     astrbot_core_provider_entities = ModuleType("astrbot.core.provider.entities")
     astrbot_core_provider_entities.LLMResponse = object
+    astrbot_core.__path__ = []
+    astrbot_core_agent = ModuleType("astrbot.core.agent")
+    astrbot_core_agent.__path__ = []
+    astrbot_core_agent_tool = ModuleType("astrbot.core.agent.tool")
+    astrbot_core_agent_tool.FunctionTool = type("FunctionTool", (), {})
+    astrbot_core_agent_tool.ToolSet = type("ToolSet", (), {})
+    astrbot_core_message = ModuleType("astrbot.core.message")
+    astrbot_core_message.__path__ = []
+    astrbot_core_message_components = ModuleType("astrbot.core.message.components")
+    for name in ("At", "AtAll", "Face", "Image", "Plain", "Record", "Reply", "Video", "File", "Forward", "Node"):
+        setattr(astrbot_core_message_components, name, type(name, (), {}))
+    astrbot_core_message_result = ModuleType("astrbot.core.message.message_event_result")
+    astrbot_core_message_result.MessageChain = list
 
     pkg_name = "_companion_v2_issue_811_test_pkg"
     package = ModuleType(pkg_name)
@@ -235,6 +248,11 @@ def _build_main_import_stubs():
         "astrbot.core.star.star_handler": astrbot_core_star_handler,
         "astrbot.core.provider": astrbot_core_provider,
         "astrbot.core.provider.entities": astrbot_core_provider_entities,
+        "astrbot.core.agent": astrbot_core_agent,
+        "astrbot.core.agent.tool": astrbot_core_agent_tool,
+        "astrbot.core.message": astrbot_core_message,
+        "astrbot.core.message.components": astrbot_core_message_components,
+        "astrbot.core.message.message_event_result": astrbot_core_message_result,
         pkg_name: package,
     }
     dummy_modules = (
@@ -246,6 +264,7 @@ def _build_main_import_stubs():
         "astrbot_host.core_reply_decision",
         "astrbot_host.core_reply_native_send",
         "astrbot_host.core_reply_perception",
+        "astrbot_host.core_reply_prefetch",
         "astrbot_host.core_reply_preparation",
         "astrbot_host.core_reply_segmentation",
         "astrbot_host.core_reply_telemetry",
@@ -273,6 +292,7 @@ def _build_main_import_stubs():
         "astrbot_host.shared_host_migration",
         "astrbot_host.storage_location",
         "astrbot_host.stranger_notice",
+        "astrbot_host.telegram_private_media",
         "astrbot_host.upgrade_source",
     )
 
@@ -296,7 +316,7 @@ def _build_main_import_stubs():
                 return lambda _staging: NS(start=lambda: NS())
             if item == "PrivateDebounce":
                 return NS(private_plain_text=lambda _event: None)
-            if item in ("refuse_stranger", "receive_phone_confirmation",
+            if item in ("refuse_stranger", "receive_phone_command", "receive_phone_confirmation",
                         "receive_reset_command", "receive_group_llm_command"):
                 return AsyncMock(return_value=None)
             if item == "measure_core_preparation":
@@ -332,8 +352,11 @@ class MainNoticeAndHostProviderRetryTests(unittest.IsolatedAsyncioTestCase):
         plugin._session_settings_warm_task = None
         plugin._automatic_backup = NS()
         plugin._qzone_life_publisher = NS()
+        plugin._private_debounce = NS()
+        plugin.config = {}
         plugin._startup_failure_key = None
         plugin._startup_failure_at = 0.0
+        plugin._ensure_event_loop_watchdog = Mock()
         plugin.staging = staging
         return plugin
 
@@ -482,6 +505,109 @@ class MainNoticeAndHostProviderRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(staging.start.await_count, 2)
         self.assertIsNone(plugin._startup_failure_key)
         self.assertTrue(any("host_provider_required" in line and "将自动重试" in line for line in captured.output))
+
+    async def test_unexpected_startup_exception_retries_after_backoff_and_recovers(self):
+        staging = NS(
+            settings=NS(enabled=True),
+            _terminated=False,
+            _accepting=False,
+            session=None,
+            startup_readiness=Mock(return_value=None),
+            load_existing=AsyncMock(return_value=Outcome.success({"loaded": False})),
+            initialize_profile=AsyncMock(side_effect=(
+                RuntimeError("transient startup failure"),
+                Outcome.success({"initialized": True}),
+            )),
+            start=AsyncMock(return_value=Outcome.success({"state": "running"})),
+            data_root=None,
+        )
+        plugin = self._new_plugin(staging)
+        plugin.STARTUP_COLD_BOOT_GRACE_SECONDS = 0.0
+        plugin._ensure_event_loop_watchdog = Mock()
+
+        with patch.object(self.ENTRY, "warm_session_settings", new=AsyncMock()), \
+                patch.object(asyncio, "sleep", new=AsyncMock()) as sleep, \
+                self.assertLogs(self.plugin_logger.name, level="WARNING") as captured:
+            await plugin.initialize()
+            self.assertIsNotNone(plugin._host_start_task)
+            await asyncio.wait_for(plugin._host_start_task, timeout=3)
+
+        self.assertEqual(staging.load_existing.await_count, 2)
+        self.assertEqual(staging.initialize_profile.await_count, 2)
+        staging.start.assert_awaited_once()
+        sleep.assert_awaited_once_with(0.5)
+        self.assertTrue(any("启动恢复失败" in line and "RuntimeError" in line for line in captured.output))
+
+    async def test_fatal_startup_exception_stops_without_scheduling_retry(self):
+        staging = NS(
+            settings=NS(enabled=True),
+            _terminated=False,
+            _accepting=False,
+            session=None,
+            startup_readiness=Mock(return_value=None),
+            load_existing=AsyncMock(side_effect=HostControlError("host_disabled", "host is disabled")),
+            start=AsyncMock(),
+        )
+        plugin = self._new_plugin(staging)
+
+        with patch.object(self.ENTRY, "warm_session_settings", new=AsyncMock()), \
+                patch.object(asyncio, "sleep", new=AsyncMock()) as sleep, \
+                self.assertLogs(self.plugin_logger.name, level="WARNING") as captured:
+            await plugin.initialize()
+
+        self.assertIsNone(plugin._host_start_task)
+        self.assertEqual(staging.load_existing.await_count, 1)
+        staging.start.assert_not_awaited()
+        sleep.assert_not_awaited()
+        self.assertTrue(any("启动恢复失败" in line and "host_disabled" in line for line in captured.output))
+        self.assertTrue(any("host_disabled" in line and "请修正配置或重新加载插件" in line for line in captured.output))
+
+    async def test_fatal_exception_during_background_retry_stops_immediately(self):
+        staging = NS(
+            settings=NS(enabled=True),
+            _terminated=False,
+            _accepting=False,
+            session=None,
+            startup_readiness=Mock(side_effect=("host_platform_unavailable", None)),
+            load_existing=AsyncMock(side_effect=ImportError("missing native dependency")),
+            start=AsyncMock(),
+        )
+        plugin = self._new_plugin(staging)
+
+        with patch.object(self.ENTRY, "warm_session_settings", new=AsyncMock()), \
+                patch.object(asyncio, "sleep", new=AsyncMock()) as sleep, \
+                self.assertLogs(self.plugin_logger.name, level="WARNING") as captured:
+            await plugin.initialize()
+            self.assertIsNotNone(plugin._host_start_task)
+            await asyncio.wait_for(plugin._host_start_task, timeout=3)
+
+        self.assertEqual(staging.startup_readiness.call_count, 2)
+        self.assertEqual(staging.load_existing.await_count, 1)
+        staging.start.assert_not_awaited()
+        sleep.assert_awaited_once_with(0.5)
+        self.assertTrue(any("host_module_unavailable" in line and "ImportError" in line for line in captured.output))
+
+    async def test_stop_during_retry_backoff_exits_without_another_attempt(self):
+        for stop_field, stop_value in (("_terminated", True), ("_stopped_by_user", True)):
+            with self.subTest(stop_field=stop_field):
+                staging = NS(
+                    settings=NS(enabled=True),
+                    _terminated=False,
+                    _accepting=False,
+                    session=None,
+                )
+                setattr(staging, stop_field, not stop_value)
+                plugin = self._new_plugin(staging)
+                plugin._try_start_host = AsyncMock(return_value=False)
+
+                async def _stop_during_sleep(_delay):
+                    setattr(staging, stop_field, stop_value)
+
+                with patch.object(asyncio, "sleep", side_effect=_stop_during_sleep) as sleep:
+                    await asyncio.wait_for(plugin._wait_for_host_start(), timeout=3)
+
+                plugin._try_start_host.assert_awaited_once()
+                sleep.assert_awaited_once_with(0.5)
 
     async def test_non_retryable_readiness_error_does_not_schedule_retry(self):
         staging = NS(

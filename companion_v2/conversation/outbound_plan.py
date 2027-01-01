@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
-from companion_v2.delivery.plan import CONTENT_KINDS, OutboundPlan
+from companion_v2.delivery.plan import CONTENT_KINDS, OutboundPlan, account_id_is_valid
 
 
 DEFAULT_ORDER = "[]"
@@ -77,21 +77,8 @@ def sealed_inputs(runtime, batch_id):
 
 
 def _native_number(value):
-    """Only a platform message number or account id may be quoted or addressed.
-
-    OneBot v11 ids are signed integers. Some implementations (SnowLuma among
-    them) legitimately hand out negative message ids, so a leading ``-`` is part
-    of the id rather than a malformed value; dropping it made 引用触发消息 look
-    disabled on those hosts.
-    """
-    if type(value) is not str or not value.isascii():
-        return ""
-    digits = value[1:] if value.startswith("-") else value
-    if not digits.isdecimal():
-        return ""
-    if not 1 <= len(digits) <= 20 or digits.startswith("0"):
-        return ""
-    return value
+    """Only a positive platform account id may be addressed."""
+    return value if account_id_is_valid(value) else ""
 
 
 def _native_message_id(value):

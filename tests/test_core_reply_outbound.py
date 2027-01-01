@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from astrbot.core.message.components import At, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
@@ -12,7 +13,8 @@ from companion_v2.adapters.astrbot.native import NativeConversationInput
 
 
 class FakeEvent:
-    def __init__(self, first_text_segment=0):
+    def __init__(self, first_text_segment=0, *, platform_meta=None):
+        self.platform_meta = platform_meta
         self.extra = {"_companion_v2_core_reply_context": {
             "outbound_first_text_segment": first_text_segment}}
 
@@ -89,6 +91,62 @@ class CoreReplyOutboundTests(unittest.TestCase):
                                             "component_order": '["voice", "at", "text", "image"]'}),
             message)
         self.assertEqual([type(part) for part in result.chain], [Record, At, Plain, Image])
+
+    def test_native_boundary_keeps_negative_quote_but_rejects_negative_account_mention(self):
+        event = FakeEvent(platform_meta=NS(name="wechat_native"))
+        result = prepare_core_reply_outbound_message(
+            event,
+            prepared(event_id="-7001", speaker="-1625457822", settings={
+                "reply_quote_enabled": True,
+                "reply_mention_speaker_enabled": True,
+            }),
+            MessageChain(chain=[Plain("我也来说一句。")]),
+        )
+        self.assertEqual([part.id for part in result.chain if isinstance(part, Reply)], ["-7001"])
+        self.assertFalse(any(isinstance(part, At) for part in result.chain))
+
+    def test_route_fallback_keeps_negative_quote_but_rejects_negative_account_mention(self):
+        event = FakeEvent()
+        event.extra["_companion_v2_core_reply_context"]["_multitarget_active_route"] = {
+            "valid": True,
+            "slot": "1",
+            "sender_id": "-1625457822",
+            "quote_msg_id": "-7001",
+            "first_for_slot": True,
+        }
+        result = prepare_core_reply_outbound_message(
+            event,
+            prepared(event_id="-7001", speaker="200", settings={
+                "reply_quote_enabled": True,
+                "reply_mention_speaker_enabled": True,
+            }),
+            MessageChain(chain=[Plain("我也来说一句。")]),
+        )
+        self.assertEqual([part.id for part in result.chain if isinstance(part, Reply)], ["-7001"])
+        self.assertFalse(any(isinstance(part, At) for part in result.chain))
+
+    def test_explicit_alias_keeps_negative_quote_but_rejects_negative_account_mention(self):
+        event = FakeEvent()
+        captured = prepared(event_id="7001", speaker="200", settings={
+            "reply_quote_enabled": True,
+            "reply_mention_speaker_enabled": True,
+        })
+        captured["message_alias_map"] = {"m1": "-7001"}
+        captured["message_alias_meta"] = {"m1": {"speaker_id": "-1625457822"}}
+        result = prepare_core_reply_outbound_message(
+            event, captured, MessageChain(chain=[Plain("[m1] 我也来说一句。")]),
+        )
+        self.assertEqual([part.id for part in result.chain if isinstance(part, Reply)], ["-7001"])
+        self.assertFalse(any(isinstance(part, At) for part in result.chain))
+
+    def test_behavior_target_rejects_signed_numeric_account_mention(self):
+        event = FakeEvent()
+        captured = prepared(speaker="-1625457822", settings={"reply_mention_speaker_enabled": True})
+        with patch("astrbot_host.core_reply_behavior.behavior_targets", return_value=("-1625457822",)):
+            result = prepare_core_reply_outbound_message(
+                event, captured, MessageChain(chain=[Plain("我也来说一句。")]),
+            )
+        self.assertFalse(any(isinstance(part, At) for part in result.chain))
 
     def test_image_position_applies_without_an_explicit_component_order(self):
         message = MessageChain(chain=[Plain("图片在文字前。"), Image(file="base64://image")])

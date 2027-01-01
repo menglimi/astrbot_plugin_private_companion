@@ -22,6 +22,7 @@ from astrbot.core.message.components import Image, Plain, Reply
 from PIL import Image as PillowImage
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.media.models import open_bounded_image
 from companion_v2.conversation.group_interjection import REPEAT_FOLLOW, REPEAT_INTERRUPT
 from companion_v2.conversation.group_timing import clean_group_text, repeat_burst, repeat_signature
 from companion_v2.conversation.native_participation import _speech_record
@@ -910,7 +911,7 @@ def _read_interrupt_image_bytes(path: str, *, application: Any = None, context: 
         if not payload or len(payload) > MAX_IMAGE_BYTES:
             return None
     try:
-        with PillowImage.open(BytesIO(payload)) as image:
+        with open_bounded_image(payload, image_module=PillowImage) as image:
             fmt = str(image.format or "").upper()
             if fmt not in {"PNG", "JPEG", "GIF", "WEBP", "BMP"}:
                 return None
@@ -1790,8 +1791,22 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     await asyncio.to_thread(
         _observe, ledger.mark_core_reply, context, native.event_id, stage="send_started", at=controller.now(),
     )
+
+    async def send_repeat(message):
+        if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+            from .core_reply_media_delivery import send_discord_core_reply
+
+            async def authorize():
+                require(await controller.authorize_core_reply(event, target, prepared))
+
+            state = {"prepared": prepared, "_authorize_delivery": authorize}
+            if not await send_discord_core_reply(event, state, message):
+                raise TaskError("discord_message_rejected", "Discord rejected the repeat")
+        else:
+            await event.send(message)
+
     try:
-        await event.send(primary_message)
+        await send_repeat(primary_message)
     except BaseException as error:
         await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="unknown", at=controller.now())
         await asyncio.to_thread(
@@ -1810,7 +1825,7 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         try:
             if pause_sec > 0:
                 await asyncio.sleep(pause_sec)
-            await event.send(followup_image_message)
+            await send_repeat(followup_image_message)
             followup_sent = True
         except asyncio.CancelledError:
             raise

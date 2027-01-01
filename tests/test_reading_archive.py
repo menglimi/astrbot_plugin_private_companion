@@ -1,9 +1,12 @@
 """The reading archive repository: provider-owned entries, CAS writes, grounded reviews."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ReferenceValidationError
@@ -41,6 +44,16 @@ class ArchiveTestCase(unittest.TestCase):
     def tearDown(self):
         self.runtime.close()
         self.root.cleanup()
+
+    def synchronize_transactions(self):
+        barrier = Barrier(2)
+        original_transaction = self.runtime.transaction
+
+        def synchronized_transaction(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_transaction(*args, **kwargs)
+
+        return patch.object(self.runtime, "transaction", side_effect=synchronized_transaction)
 
 
 class EntryTests(ArchiveTestCase):
@@ -86,6 +99,61 @@ class EntryTests(ArchiveTestCase):
             self.archive.put_entry(self.owner, provider_entry(title="又一次"), expected=1)
         self.assertEqual(caught.exception.code, "archive_conflict")
         self.assertEqual(self.archive.get(self.owner, "entry-1").title, "改过标题")
+
+    def test_sequential_overwrites_advance_revision_and_keep_latest_entry(self):
+        first = self.archive.put_entry(self.owner, provider_entry(title="第一版"))
+        second = self.archive.put_entry(self.owner, provider_entry(title="第二版"))
+        third = self.archive.put_entry(self.owner, provider_entry(title="第三版"), expected=2)
+        self.assertEqual([entry.revision for entry in (first, second, third)], [1, 2, 3])
+        self.assertEqual(third.title, "第三版")
+
+    def test_concurrent_expected_revision_allows_only_one_writer(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        barrier = Barrier(2)
+        original_transaction = self.runtime.transaction
+
+        def synchronized_transaction(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_transaction(*args, **kwargs)
+
+        def write(title):
+            try:
+                return self.archive.put_entry(self.owner, provider_entry(title=title), expected=1)
+            except TaskError as error:
+                return error
+
+        with patch.object(self.runtime, "transaction", side_effect=synchronized_transaction):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(write, ("第一次", "第二次")))
+
+        stored = [result for result in results if not isinstance(result, TaskError)]
+        conflicts = [result for result in results if isinstance(result, TaskError)]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual([error.code for error in conflicts], ["archive_conflict"])
+        latest = self.archive.get(self.owner, "entry-1")
+        self.assertEqual(latest.revision, 2)
+        self.assertEqual(latest.title, stored[0].title)
+
+    def test_concurrent_unconditional_writes_serialize_revision_updates(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        barrier = Barrier(2)
+        original_transaction = self.runtime.transaction
+
+        def synchronized_transaction(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_transaction(*args, **kwargs)
+
+        def write(title):
+            return self.archive.put_entry(self.owner, provider_entry(title=title))
+
+        with patch.object(self.runtime, "transaction", side_effect=synchronized_transaction):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(write, ("第一次", "第二次")))
+
+        self.assertEqual(len(results), 2)
+        latest = self.archive.get(self.owner, "entry-1")
+        self.assertEqual(latest.revision, 3)
+        self.assertIn(latest.title, {"第一次", "第二次"})
 
     def test_entries_are_scoped_to_their_owner(self):
         self.archive.put_entry(self.owner, provider_entry())
@@ -189,6 +257,46 @@ class ReviewTests(ArchiveTestCase):
         self.assertEqual(updated.revision, 2)
         self.assertEqual(updated.body, "改过")
 
+    def test_concurrent_expected_review_updates_allow_only_one_writer(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        self.archive.put_review(self.owner, ArchiveReview(
+            "review-1", "entry-1", "初稿", 3, ("ref",), 1, at(2), at(2)))
+
+        def write(body):
+            try:
+                return self.archive.put_review(self.owner, ArchiveReview(
+                    "review-1", "entry-1", body, 5, ("ref",), 1, at(2), at(3)), expected=1)
+            except TaskError as error:
+                return error
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, ("第一次", "第二次")))
+
+        stored = [result for result in results if not isinstance(result, TaskError)]
+        conflicts = [result for result in results if isinstance(result, TaskError)]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual([error.code for error in conflicts], ["archive_conflict"])
+        latest = self.archive.review(self.owner, "review-1")
+        self.assertEqual(latest.revision, 2)
+        self.assertEqual(latest.body, stored[0].body)
+
+    def test_concurrent_unconditional_review_writes_serialize_revision_updates(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        self.archive.put_review(self.owner, ArchiveReview(
+            "review-1", "entry-1", "初稿", 3, ("ref",), 1, at(2), at(2)))
+
+        def write(body):
+            return self.archive.put_review(self.owner, ArchiveReview(
+                "review-1", "entry-1", body, 5, ("ref",), 1, at(2), at(3)))
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, ("第一次", "第二次")))
+
+        self.assertEqual(len(results), 2)
+        latest = self.archive.review(self.owner, "review-1")
+        self.assertEqual(latest.revision, 3)
+        self.assertIn(latest.body, {"第一次", "第二次"})
+
     def test_reviews_are_listed_per_entry(self):
         self.archive.put_entry(self.owner, provider_entry("entry-1"))
         self.archive.put_entry(self.owner, provider_entry("entry-2"))
@@ -223,9 +331,90 @@ class ConsentTests(ArchiveTestCase):
         self.assertEqual(revoked.state, ConsentState.REVOKED)
         self.assertEqual(revoked.revision, 2)
 
+    def test_concurrent_expected_consent_updates_allow_only_one_writer(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        self.archive.put_consent(self.owner, ArchiveConsent(
+            "entry-1", '{"subject":"member-1"}', ConsentState.GRANTED, 1, at(2)))
+
+        def write(day):
+            try:
+                return self.archive.put_consent(self.owner, ArchiveConsent(
+                    "entry-1", '{"subject":"member-1"}', ConsentState.REVOKED, 1, at(day)),
+                    expected=1)
+            except TaskError as error:
+                return error
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, (3, 4)))
+
+        stored = [result for result in results if not isinstance(result, TaskError)]
+        conflicts = [result for result in results if isinstance(result, TaskError)]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual([error.code for error in conflicts], ["archive_conflict"])
+        latest = self.archive.consent(self.owner, "entry-1", '{"subject":"member-1"}')
+        self.assertEqual(latest.revision, 2)
+        self.assertEqual(latest.updated_at, stored[0].updated_at)
+
+    def test_concurrent_unconditional_consent_writes_serialize_revision_updates(self):
+        self.archive.put_entry(self.owner, provider_entry())
+        self.archive.put_consent(self.owner, ArchiveConsent(
+            "entry-1", '{"subject":"member-1"}', ConsentState.GRANTED, 1, at(2)))
+
+        def write(day):
+            return self.archive.put_consent(self.owner, ArchiveConsent(
+                "entry-1", '{"subject":"member-1"}', ConsentState.REVOKED, 1, at(day)))
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, (3, 4)))
+
+        self.assertEqual(len(results), 2)
+        latest = self.archive.consent(self.owner, "entry-1", '{"subject":"member-1"}')
+        self.assertEqual(latest.revision, 3)
+        self.assertIn(latest.updated_at, {at(3), at(4)})
+
     def test_consent_is_absent_until_granted(self):
         self.archive.put_entry(self.owner, provider_entry())
         self.assertIsNone(self.archive.consent(self.owner, "entry-1", '{"subject":"member-1"}'))
+
+
+class TriggerCursorTests(ArchiveTestCase):
+    def test_concurrent_expected_trigger_cursor_updates_allow_only_one_writer(self):
+        self.archive.put_trigger_cursor(self.owner, "share", at=at(2))
+
+        def write(day):
+            try:
+                return self.archive.put_trigger_cursor(self.owner, "share", at=at(day), expected=1)
+            except TaskError as error:
+                return error
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, (3, 4)))
+
+        stored = [result for result in results if not isinstance(result, TaskError)]
+        conflicts = [result for result in results if isinstance(result, TaskError)]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual([error.code for error in conflicts], ["archive_conflict"])
+        self.assertEqual(self.archive.trigger_cursor(self.owner, "share"), stored[0])
+        revision = self.runtime.read_one(
+            "SELECT revision FROM reading_archive_triggers WHERE owner_key = ? AND action = ?",
+            (self.owner, "share"))["revision"]
+        self.assertEqual(revision, 2)
+
+    def test_concurrent_unconditional_trigger_cursor_writes_serialize_revision_updates(self):
+        self.archive.put_trigger_cursor(self.owner, "share", at=at(2))
+
+        def write(day):
+            return self.archive.put_trigger_cursor(self.owner, "share", at=at(day))
+
+        with self.synchronize_transactions(), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, (3, 4)))
+
+        self.assertEqual(len(results), 2)
+        self.assertIn(self.archive.trigger_cursor(self.owner, "share"), {at(3), at(4)})
+        revision = self.runtime.read_one(
+            "SELECT revision FROM reading_archive_triggers WHERE owner_key = ? AND action = ?",
+            (self.owner, "share"))["revision"]
+        self.assertEqual(revision, 3)
 
 
 class ReferentialIntegrityTests(ArchiveTestCase):

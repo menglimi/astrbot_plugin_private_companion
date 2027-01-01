@@ -258,6 +258,34 @@ class DiscordWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([part.file for part in reply.chain], [cdn])
         self.assertEqual(frozen_image_locators(event)[0].sender_id, str(PEER))
 
+    async def test_quote_source_and_shared_turn_byte_limits(self):
+        from companion_v2.adapters.astrbot.discord_private import restore_reply_images
+        from companion_v2.conversation.media.models import MAX_TURN_BYTES
+        from companion_v2.conversation.media.vision_cache import MAX_SOURCE_IMAGE_BYTES
+
+        def attachment(number, size):
+            return NS(content_type="image/png", size=size, filename="image.png",
+                      url=f"https://cdn.discordapp.com/attachments/{CHANNEL}/{number}/image.png")
+
+        for direct, sizes, expected in (
+            (0, [MAX_SOURCE_IMAGE_BYTES + 1, MAX_SOURCE_IMAGE_BYTES], [1]),
+            (MAX_TURN_BYTES - 7_494_153, [7_494_153, 1], [0]),
+            (MAX_TURN_BYTES - 7_494_153 + 1, [7_494_153, 1], [1]),
+        ):
+            with self.subTest(direct=direct):
+                event = raw_event(self.platform, self.channel)
+                raw = event.message_obj.raw_message
+                raw.type = discord.MessageType.reply
+                raw.attachments = [attachment(900, direct)] if direct else []
+                original = Mock(spec=discord.Message, id=399, channel=self.channel, author=raw.author,
+                                guild=None, webhook_id=None, content="caption",
+                                attachments=[attachment(i, size) for i, size in enumerate(sizes)])
+                raw.reference = NS(message_id=399, channel_id=CHANNEL, guild_id=None, resolved=original)
+                await restore_reply_images(event)
+                reply = event.message_obj.message[0]
+                self.assertEqual([part.file for part in reply.chain if isinstance(part, Image)],
+                                 [original.attachments[i].url for i in expected])
+
     async def test_splits_before_sending_and_limits_mentions_and_quote(self):
         long_text = "你" * 2000 + "尾部 <@999> @everyone"
         message = MessageChain(chain=[Reply(id="400"), At(qq=str(PEER)), AtAll(), At(qq="999"), Plain(long_text),
@@ -405,6 +433,9 @@ class DiscordWireTests(unittest.IsolatedAsyncioTestCase):
         guild_channel.id, guild_channel.guild = CHANNEL, NS(id=601, get_member=lambda _: None)
         guild_channel.name = "synthetic-test"
         guild_event = raw_event(self.platform, guild_channel)
+        with self.assertRaises(ValueError):
+            event_session(guild_event)
+        # A guild-shaped event on a client that only knows the DM is not trusted.
         with self.assertRaises(TaskError):
             group_event_route(guild_event)
 
@@ -458,7 +489,7 @@ class DiscordHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         state.user = self.client.user
         def attachment(number):
             url = f"https://cdn.discordapp.com/attachments/{CHANNEL}/{number}/img.png?ex=123"
-            return dict(id=str(number), filename="img.png", size=90, content_type="image/png",
+            return dict(id=str(number), filename="img.png", size={401: 7_494_153, 402: 4_965_232}[number], content_type="image/png",
                         url=url, proxy_url=url, width=3, height=2)
 
         def message(number, author, text):

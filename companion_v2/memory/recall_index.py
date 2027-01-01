@@ -641,8 +641,14 @@ class RecallIndex:
         by_reason = Counter()
         fingerprint_items = []
         with self.runtime.read_snapshot():
+            # Projections can share one authoritative object across partitions. Keep
+            # even None local to this snapshot; pruning must recheck the preview.
+            reasons = {}
             for row in doc_rows:
-                reason = self.permanent_unavailable_reason(context, row, now=at)
+                key = (row["producer"], row["object_id"])
+                if key not in reasons:
+                    reasons[key] = self.permanent_unavailable_reason(context, row, now=at)
+                reason = reasons[key]
                 if reason is None:
                     continue
                 partition = row["owner"]

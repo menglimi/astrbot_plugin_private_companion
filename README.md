@@ -29,9 +29,9 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 本仓库版本 | `7.7.2`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.7.3`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
-| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信）、`vocechat`（私聊与频道）、`webchat`（AstrBot 内置 ChatUI） |
+| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信、服务器文字频道）、`vocechat`（私聊与频道）、`webchat`（AstrBot 内置 ChatUI） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
 | 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Live` 六项能力随包内置，游戏由独立 CEP Provider 提供 |
@@ -187,6 +187,8 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 8. **第 8 步 · 主动消息测试**：执行一次主动联系测试，在「运行统计」中核对正文、表情图、TTS 语音及戳一戳的实际封装与投递结果。
 
 使用 Discord 私信时（推荐 AstrBot 4.29.4 或 4.30.5），启用 AstrBot 官方 `discord` 适配器，然后用自己的账号给 Bot 发一条私信。陪伴小屋按适配器实例 ID 和发件人的数字用户 ID 配置授权，AstrBot 会话白名单使用私信频道 ID。详见 [Discord 私信接入](docs/DISCORD_PRIVATE_ADAPTATION.md)。
+
+Discord 服务器的普通文字频道沿用群聊设置。每个频道独立授权，群 ID 填频道 ID。详见 [Discord 文字频道接入](docs/DISCORD_CHANNEL_ADAPTATION.md)。
 
 使用 VoceChat 时，先安装与当前 AstrBot 版本兼容的第三方适配器，在「机器人」里创建 VoceChat 实例，填写服务器地址、Bot API Key 和 Bot UID。将 VoceChat 的机器人 Webhook 指向该实例监听的地址、端口和路径。陪伴小屋中的 `platform_id` 和 `account_id` 均使用 AstrBot 实例 ID，私聊的 `participant_id` 填用户 UID，频道的 `group_id` 填 GID。授权后可通过私聊或在频道中 @ 机器人验证收发。AstrBot 4.30.3 的验收使用了修正平台构造、文件上传和发送回执的本地兼容版。[适配器上游仓库](https://github.com/HikariFroya/astrbot_plugin_vocechat)
 

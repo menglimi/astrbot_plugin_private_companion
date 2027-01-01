@@ -139,9 +139,8 @@ class AstrBotStagingHostTests(unittest.IsolatedAsyncioTestCase):
         provider = NativeScreenProvider(self.root / "screen-native", version=version,
             capture=lambda: b"unused", now=lambda: NOW)
         # Exercise the bundled provider with an explicit synthetic release version.
-        with patch("astrbot_host.native_extensions.builtins.PRODUCT_VERSION", version):
-            lease = BundledNativeLease(SCREEN_PACKAGE_ID, provider,
-                furniture=FurnitureDescriptor("screen", SCREEN_EXTENSION, "屏幕台", "screen"))
+        lease = BundledNativeLease(SCREEN_PACKAGE_ID, provider, package_version=version,
+            furniture=FurnitureDescriptor("screen", SCREEN_EXTENSION, "屏幕台", "screen"))
         self.addCleanup(lease.close)
         previous_patch = getattr(self, "_screen_fixture_patch", None)
         if previous_patch is not None:

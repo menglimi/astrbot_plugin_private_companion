@@ -29,7 +29,7 @@ tools/phone_probe.py  不启动 AstrBot 的真机探针
 
 - 不提供通用 shell：只有 `tap/swipe/text/key/launch/screencap/uiautomator/wm size/ime/force-stop` 这些具名操作。
 - 每次外部命令都有超时；输出有 1 MiB 上限；截图有 8 MiB 上限。
-- `input text` 只接受可打印 ASCII，空格转 `%s`；中文走 ADBKeyboard（见下一节），未启用时明确报 `adb_text_unsupported`，不猜。
+- `input text` 只接受安全可打印 ASCII（字母数字、空格与常用安全标点），空格转 `%s`，保留普通百分号，原文的 `%s` 和百分号紧接空格时交给 ADBKeyboard；反斜杠、shell 元字符与控制字符不走这条路径。中文/emoji 或其他被拒绝的文本走 ADBKeyboard（见下一节），未启用时明确报 `adb_text_unsupported`，不猜。
 - `launch` 只接受完整包名，并用 `monkey` 的 LAUNCHER 类别，不做 `am start` 任意 Intent。
 - `force_stop` 默认不在 `allowed` 里，必须显式加进去；它只用于"App 自己持有屏幕锁、正常退出无效"的场合。
 - 没有 install/uninstall/push/pull/root；这些要等权限层单独设计。
@@ -96,7 +96,7 @@ tools/phone_probe.py  不启动 AstrBot 的真机探针
 
 ## 中文输入（ADBKeyboard）
 
-`input text` 只支持可打印 ASCII。要可靠输入中文/emoji，需要在手机上装一次
+`input text` 只支持安全可打印 ASCII（字母数字、空格与常用安全标点）；反斜杠、shell 元字符和控制字符会被拒绝。含中文/emoji 或其他被拒绝字符的文本在启用 ADBKeyboard 后会回退到该通道，未启用时明确报 `adb_text_unsupported`。要可靠输入中文/emoji，需要在手机上装一次
 [ADBKeyboard](https://github.com/senzhk/ADBKeyBoard)，然后：
 
 ```powershell

@@ -1,19 +1,39 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
-from companion_v2.execution.models import TaskSpec, digest, encode
+from companion_v2.execution.models import (
+    AudienceRef,
+    AuthenticatedHostPrincipal,
+    ResolvedIdentity,
+    RoleBinding,
+    ScopeRef,
+    SubjectKind,
+    SubjectRef,
+    TaskContext,
+    TaskSpec,
+    digest,
+    encode,
+)
 from companion_v2.execution.runner import RunResult
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.models import AuthorizationTier
+from companion_v2.memory.context import MemoryContext
 from companion_v2.memory.management import MemoryManagement
 from companion_v2.memory.models import AtomRef, owner_key
 from companion_v2.memory.reflection import KIND, reflection_output_tokens, reflection_profile
+from companion_v2.memory.scheduling import MemorySchedule
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.model_gateway.routing import configuration_fields
+from companion_v2.storage.memory_schema import MEMORY_STATEMENTS
+from companion_v2.storage.runtime import StorageRuntime
 from tests.test_host_application import HostFixture
 from tests.test_role_tool_loop import answered
 
@@ -85,6 +105,21 @@ class MemoryReflectionTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         next_batch = reflection.prepare(context, request_id="incremental", start=self.clock.now() - timedelta(hours=1),
             end=self.clock.now(), role_instruction="原角色人格提示").unwrap()
         self.assertEqual(next_batch["state"], "empty")
+
+    async def test_status_keeps_receipts_when_legacy_results_have_no_summary(self):
+        host, context, prepared = await self.setup_reflection()
+        reflection = host.application.memory_reflection
+        batch_id = prepared["batch_id"]
+        completed = (await reflection.run(context, batch_id)).unwrap()
+        self.assertTrue(completed["summary"])
+        for payload in ({}, [], None):
+            with self.subTest(payload=payload):
+                with reflection.runtime.transaction() as connection:
+                    connection.execute("UPDATE memory_reflections SET result_json = ? WHERE batch_id = ?",
+                                       (json.dumps(payload), batch_id))
+                status = reflection.status(context, batch_id).unwrap()
+                self.assertIsNone(status["summary"])
+                self.assertEqual(status["receipts"], completed["receipts"])
 
     async def test_expired_short_proposal_does_not_stop_reflection_batch(self):
         host, context, prepared = await self.setup_reflection()
@@ -261,6 +296,65 @@ class MemoryReflectionTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(row)
         saved = json.loads(row["settings_json"])
         self.assertEqual(saved["configuration_token"], app.memory.settings.read(context)[1])
+
+    def test_schedule_reenables_after_delegation_without_repeated_writes(self):
+        scope = ScopeRef("inst", "onebot", ScopeKind.PRIVATE, "u1", "bot", "acct", "conv", "session")
+        principal = AuthenticatedHostPrincipal("inst", "host", "onebot", "u1", "bot", "acct")
+        subject = SubjectRef("inst", SubjectKind.HUMAN, "u1")
+        actor = ResolvedIdentity(principal, subject, "bind", 1, 1)
+        role = RoleBinding(scope, SubjectRef("inst", SubjectKind.BOT, "role"), 1)
+        context = TaskContext(actor, role, AudienceRef(scope, (subject,)))
+        settings = NS(delegated=False)
+        values = {
+            "memory.enabled": True,
+            "memory.reflection_enabled": True,
+            "memory.reflection_response_format": "text",
+            "memory.reflection_timezone": "UTC",
+            "memory.reflection_time": "23:50",
+            "memory.ownership_mode": "auto",
+            "memory.pause_background_reflection_when_delegated": True,
+        }
+        settings.read = lambda _context: (dict(values), "tok-1")
+        fake_mem = NS(delegated=lambda: settings.delegated, settings=settings,
+                      writer=NS(access=NS(check=lambda *_args, **_kwargs: None)))
+        fake_mem.context = MemoryContext(fake_mem)
+        tasks = NS(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
+        reflection = NS(memory=fake_mem, tasks=tasks, runtime=None)
+        with TemporaryDirectory() as tmp:
+            runtime = StorageRuntime.open_configuration(data_root=Path(tmp) / "data", installation_id="inst")
+            try:
+                runtime.ensure_schema("memory-schedules-test",
+                    lambda connection: [connection.execute(statement) for statement in MEMORY_STATEMENTS])
+                reflection.runtime = runtime
+                schedule = object.__new__(MemorySchedule)
+                schedule.reflection, schedule.runtime = reflection, runtime
+                schedule.workers, schedule.notify = {}, lambda: None
+                key = "memory-daily-" + owner_key(context)
+
+                schedule._sync_configuration(context, "role")
+                initial = runtime.read_one("SELECT enabled, revision FROM memory_schedules WHERE schedule_id = ?", (key,))
+                self.assertEqual(initial["enabled"], 1)
+
+                settings.delegated = True
+                schedule._sync_configuration(context, "role")
+                paused = runtime.read_one("SELECT enabled, revision FROM memory_schedules WHERE schedule_id = ?", (key,))
+                self.assertEqual(paused["enabled"], 0)
+                self.assertEqual(paused["revision"], initial["revision"] + 1)
+
+                settings.delegated = False
+                schedule._sync_configuration(context, "role")
+                resumed = runtime.read_one("SELECT enabled, revision FROM memory_schedules WHERE schedule_id = ?", (key,))
+                self.assertEqual(resumed["enabled"], 1)
+                self.assertEqual(resumed["revision"], paused["revision"] + 1)
+
+                with patch.object(schedule, "_configure", wraps=schedule._configure) as configure:
+                    schedule._sync_configuration(context, "role")
+                configure.assert_not_called()
+                unchanged = runtime.read_one("SELECT enabled, revision FROM memory_schedules WHERE schedule_id = ?", (key,))
+                self.assertEqual(unchanged["enabled"], 1)
+                self.assertEqual(unchanged["revision"], resumed["revision"])
+            finally:
+                runtime.close()
 
     async def test_schedule_pause_during_provider_response_fences_commit(self):
         host, context, _ = await self.setup_reflection(prepare=False)

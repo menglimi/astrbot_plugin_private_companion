@@ -21,10 +21,20 @@ from companion_v2.adapters.astrbot.connections import NativeAccountConnections
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.provider import provider_fingerprint
 from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings, assemble_providers
+from companion_v2.capabilities import (
+    CapabilityDesiredState, CapabilityManagementService, CapabilityPackageDescriptor,
+    CapabilityRepository,
+)
+from companion_v2.capabilities.screen_access import (
+    ACTION as SCREEN_ACTION, PACKAGE_ID as SCREEN_PACKAGE_ID,
+    PROVIDER as SCREEN_PROVIDER,
+)
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
 from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind, SubjectKind, SubjectRef
+from companion_v2.foundation.refs import OperationRef, ScopeKind, SubjectKind, SubjectRef, VersionRef
+from companion_v2.identity_policy.object_access import ObjectAccessPolicy
+from companion_v2.screen import SCREEN_EXTENSION, SCREEN_PROCESS, SCREEN_READ
 from .extension_bus import bind_extension_vision_cache
 from .integration_registry import IntegrationRegistry
 from companion_v2.storage.runtime import StorageRuntime
@@ -35,6 +45,7 @@ from .multi_settings import MultiHostSettings, find_persona_mapping
 from .bootstrap_provider import resolve_bootstrap_provider
 from .live_provider_catalog import get_live_provider
 from .group_settings import GroupTarget
+from .management_identity import dashboard_operator
 from .native import installed_native_types, native_text_provider
 from .persona_catalog import refresh_persona_mapping_cache
 from .backup_api import guard_restore_startup
@@ -1289,6 +1300,7 @@ class AstrBotMultiController:
             persona_window_snapshot_lookup=self.session_topology.persona_selection_snapshot,
             persona_window_snapshot_update=self.session_topology.update_persona_selection_snapshot,
             private_session_lookup=self.session_topology.private_session_id,
+            group_session_lookup=self.session_topology.route,
             news_port=configured_news_port(self.config, context=self.context,
                 deepseek_provider_resolver=search_provider_resolver,
                 search_priority_resolver=search_settings.source_priority),
@@ -2113,6 +2125,11 @@ class AstrBotMultiController:
         except (TaskError, ValueError, AttributeError, TypeError):
             decision, target = None, None
         if decision is None or not decision.claim_turn or not isinstance(target, GroupTarget):
+            # An unbound Discord channel has no trustworthy directory entry yet.
+            # Record only its verified route, even when AstrBot never calls an LLM.
+            if (getattr(getattr(event, "platform_meta", None), "name", None) == "discord"
+                    and self.session_topology.route(event.unified_msg_origin) is None):
+                self.session_topology.schedule_observe(event)
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
         if decision.lightweight_presentation_only:
             return Outcome.success({
@@ -2123,7 +2140,7 @@ class AstrBotMultiController:
             record_group_chat_activity(event)
         if decision.allow_unsolicited_admission:
             self.session.group_courtesy.observe(event, target)
-        return await self.session.prepare_group(event, target, decision=decision)
+        return await self._prepare_group(event, target, decision=decision)
 
     def freeze_unmanaged_group_decision(self, event):
         """Freeze an ``UNMANAGED`` decision on *event* in the controller's own namespace."""
@@ -2150,6 +2167,17 @@ class AstrBotMultiController:
             self, event, target, prepared, decision=decision
         )
 
+    async def _prepare_group(self, event, target, **options):
+        session = self.session
+        if event.platform_meta.name == "discord":
+            try:
+                await self.session_topology.ensure_discord_session(event)
+            except TaskError as error:
+                return Outcome.failed(error.code, str(error))
+            if self.session is not session or self.target_for_event(event) != target:
+                return Outcome.failed("host_route_changed", "Discord channel changed during observation")
+        return await session.prepare_group(event, target, **options)
+
     async def process_relay_group_presence(self, event, target, context):
         """Deliver delayed group relays after the sender is authenticated."""
         from .relay_pending_events import process_group_presence
@@ -2170,7 +2198,7 @@ class AstrBotMultiController:
         session, target = self.session, self.target_for_event(event)
         if not self.claims(event) or session is None or not isinstance(target, GroupTarget):
             return Outcome.failed("host_not_claimed", "group reply candidate requires an active configured target")
-        return await session.prepare_group(event, target, reply_candidate=True,
+        return await self._prepare_group(event, target, reply_candidate=True,
                                            merged_event_ids=merged_event_ids,
                                            latest_native_text=latest_native_text,
                                            decision=self.group_capability_decision(event))
@@ -2517,6 +2545,130 @@ class AstrBotMultiController:
                 return Outcome.success(self.authority.revoke_delivery(target_id))
             except Exception as error:
                 return self._failure(error)
+
+    @staticmethod
+    def _screen_package(package):
+        if (not isinstance(package, CapabilityPackageDescriptor)
+                or package.extension_id != SCREEN_EXTENSION
+                or package.package_id != SCREEN_PACKAGE_ID
+                or set(package.capabilities) != {SCREEN_READ, SCREEN_PROCESS}
+                or set(package.dataset_owners) != {"screen"}):
+            raise TaskError("staging_screen_package_invalid", "loaded Screen package has an unexpected identity")
+
+    @staticmethod
+    def _screen_authority_snapshot(runtime):
+        return (
+            tuple(tuple(row) for row in runtime.read_all(
+                "SELECT extension_id, role_kind, role_id, enabled, revision, updated_at "
+                "FROM capability_role_selections ORDER BY extension_id, role_kind, role_id", ())),
+            tuple(tuple(row) for row in runtime.read_all(
+                "SELECT extension_id, capability_id, subject_kind, subject_id, installation_id, "
+                "platform, scope_kind, native_scope_id, state, revision, updated_at "
+                "FROM capability_authorizations ORDER BY extension_id, capability_id, subject_kind, "
+                "subject_id, installation_id, platform, scope_kind, native_scope_id", ())),
+            tuple(tuple(row) for row in runtime.read_all(
+                "SELECT grant_id, subject_kind, subject_id, capability, payload_json "
+                "FROM identity_grants ORDER BY grant_id", ())),
+        )
+
+    async def upgrade_screen(self, *, username: str, previous_version: str, previous_hash: str,
+                             expected_revision: int) -> Outcome[dict[str, object]]:
+        """Explicitly replace the loaded Screen package without changing existing authority."""
+        async with self._lifecycle_lock:
+            try:
+                async with self._control_lock:
+                    if self._terminated:
+                        raise TaskError("staging_host_terminated", "the shared host has stopped")
+                    settings = self._settings()
+                    session = self.session or self.last_session
+                    runtime = self.runtime
+                    registry = self.native_extensions
+                    if session is None or runtime is None:
+                        raise TaskError("staging_not_initialized", "load the shared V2 profile first")
+                    if self._accepting or session.application.state not in ("new", "stopped"):
+                        raise TaskError("staging_screen_session_active",
+                                        "stop the shared host before upgrading Screen")
+                    entries = tuple(item for item in registry.declarations()
+                        if item.descriptor.tool.action == SCREEN_ACTION) if registry else ()
+                    if len(entries) != 1 or registry.current_declaration(entries[0].host_tool_id) != entries[0]:
+                        raise TaskError("staging_screen_provider_unavailable",
+                                        "one active native Screen provider is required")
+                    declaration = entries[0]
+                    descriptor = declaration.descriptor
+                    if (declaration.host_tool_id != f"native:{SCREEN_PACKAGE_ID}:{SCREEN_ACTION}"
+                            or descriptor.package.extension_id != SCREEN_EXTENSION
+                            or descriptor.binding.capability != SCREEN_PROCESS
+                            or descriptor.binding.provider != SCREEN_PROVIDER
+                            or descriptor.source_owner != "screen"):
+                        raise TaskError("staging_screen_provider_changed",
+                                        "loaded native Screen declaration changed")
+                if (type(previous_version) is not str or not previous_version
+                        or type(previous_hash) is not str or not previous_hash
+                        or type(expected_revision) is not int or expected_revision < 1):
+                    raise TaskError("staging_screen_upgrade_invalid",
+                                    "provide the exact installed Screen package and revision")
+                package = descriptor.package
+                with runtime.transaction():
+                    at = self.now()
+                    operator = dashboard_operator(runtime, username, at=at)
+                    management = CapabilityManagementService(runtime)
+                    management_scope = management.management_scope(SCREEN_EXTENSION)
+                    require(ObjectAccessPolicy(runtime).scope_access(operator,
+                        scope=management_scope, action="capability.update", observed_at=at))
+                    self._screen_package(package)
+                    capabilities = CapabilityRepository(runtime)
+                    current = require(capabilities.installation(extension_id=SCREEN_EXTENSION))
+                    if (current.package_id != package.package_id
+                            or current.package_version != previous_version
+                            or current.artifact_hash != previous_hash
+                            or current.revision != expected_revision
+                            or current.desired_state is not CapabilityDesiredState.ACTIVE):
+                        raise TaskError("staging_screen_upgrade_conflict",
+                                        "installed Screen package differs from the reviewed revision")
+                    if package.package_version == previous_version:
+                        raise TaskError("staging_screen_upgrade_invalid",
+                                        "a package change requires a new version")
+                    authority_before = self._screen_authority_snapshot(runtime)
+                    require(capabilities.register_descriptor(package, registered_at=at))
+                    operation_key = uuid4().hex
+                    selected = management.select_package(operator,
+                        extension_id=SCREEN_EXTENSION, action="update",
+                        package_id=package.package_id, package_version=package.package_version,
+                        artifact_hash=package.artifact_hash, expected_revision=expected_revision,
+                        operation=OperationRef("screen-upgrade-" + operation_key, management.OWNER,
+                            management_scope, VersionRef("screen-upgrade", 1), operation_key),
+                        observed_at=at)
+                    if selected.failure is not None:
+                        code = selected.failure.code
+                        if code in {"capability_revision_conflict", "capability_not_installed",
+                                    "capability_not_admissible"}:
+                            code = "staging_screen_upgrade_conflict"
+                        elif code in {"capability_artifact_mismatch", "capability_descriptor_not_found"}:
+                            code = "staging_screen_upgrade_invalid"
+                        raise TaskError(code, selected.failure.reason)
+                    updated = require(capabilities.installation(extension_id=SCREEN_EXTENSION))
+                    if ((updated.package_id, updated.package_version, updated.artifact_hash,
+                            updated.desired_state, updated.revision) !=
+                            (package.package_id, package.package_version, package.artifact_hash,
+                             CapabilityDesiredState.ACTIVE, expected_revision + 1)
+                            or self._screen_authority_snapshot(runtime) != authority_before):
+                        raise TaskError("staging_screen_upgrade_failed",
+                                        "Screen upgrade could not be verified or committed")
+                self.last_failure = None
+                return Outcome.success({"upgraded": True, "profile_id": settings.profile_id,
+                    "installation_id": runtime.installation_id,
+                    "previous_version": previous_version,
+                    "package_version": updated.package_version,
+                    "artifact_hash": updated.artifact_hash, "revision": updated.revision,
+                    "scope": None, "started": False})
+            except (TaskError, HostControlError) as error:
+                result = Outcome.failed(error.code, str(error))
+            except Exception as error:
+                logger.error("[CompanionV2] 多宿主 Screen 升级失败 error_type=%s", type(error).__name__)
+                result = Outcome.failed("staging_screen_upgrade_failed",
+                                        "Screen upgrade could not be verified or committed")
+            self.last_failure = {"code": result.failure.code, "reason": result.failure.reason}
+            return result
 
     async def stop(self, *, grace_seconds=0.5):
         self._stopped_by_user = True

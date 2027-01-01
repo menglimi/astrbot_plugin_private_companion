@@ -61,6 +61,11 @@ class OutboundComponentPlanTests(unittest.TestCase):
         self.assertFalse(plan.text_hidden)
         self.assertEqual(ordered_components("visible", ("first",), None), plan.components[:2])
 
+    def test_negative_account_ids_are_not_rendered_as_mentions(self):
+        plan = build_component_plan("visible", mentions=("-1625457822", "200"))
+        self.assertEqual(plan.kinds, ("at", "text"))
+        self.assertEqual(plan.components[0].value, "200")
+
     def test_unknown_position_degrades_to_after_media(self):
         plan = build_component_plan("visible", (), RECORD, position="stale-position", speech="spoken")
         self.assertEqual(plan.kinds, ("text", "voice"))

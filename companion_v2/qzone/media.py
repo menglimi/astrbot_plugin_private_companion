@@ -21,6 +21,7 @@ import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
 import inspect
 import io
 import ipaddress
@@ -31,13 +32,15 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
 from urllib.parse import urljoin, urlsplit
 import urllib.request
+
+from companion_v2.conversation.media.models import open_bounded_image
 
 logger = logging.getLogger(__name__)
 
@@ -112,16 +115,6 @@ def clear_media_cache() -> None:
     _MEDIA_CACHE.clear()
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Disable urllib automatic redirect following so every hop is re-validated."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def _headers() -> dict[str, str]:
     return {"User-Agent": USER_AGENT, "Referer": REFERER}
 
@@ -149,6 +142,8 @@ def _resolve_ffmpeg() -> str:
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.is_site_local:
+            return True
         if ip_obj.ipv4_mapped is not None and _is_forbidden_ip(ip_obj.ipv4_mapped):
             return True
         if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
@@ -168,8 +163,8 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
-def _validate_remote_url(url: str) -> str:
-    """Validate that *url* is a public http/https target safe against SSRF."""
+def _parse_remote_url(url: str) -> tuple[str, str, str, int, object | None]:
+    """Validate URL structure and return ``(url, scheme, host, port, literal_ip)``."""
     if not isinstance(url, str):
         raise ValueError("地址无效")
     cleaned = url.strip()
@@ -193,19 +188,74 @@ def _validate_remote_url(url: str) -> str:
     if not hostname:
         raise ValueError("地址缺少主机名")
     lowered_host = hostname.lower()
-    if lowered_host == "localhost" or lowered_host.endswith(".localhost") or "%" in hostname:
-        raise ValueError("禁止访问内网地址")
     try:
         literal_ip = ipaddress.ip_address(hostname)
     except ValueError:
         literal_ip = None
+    if (
+        lowered_host == "localhost"
+        or lowered_host.endswith(".localhost")
+        or "%" in hostname
+    ):
+        raise ValueError("禁止访问内网地址")
     if literal_ip is not None:
         if _is_forbidden_ip(literal_ip):
             raise ValueError("禁止访问内网地址")
-        return cleaned
     target_port = port or (443 if scheme == "https" else 80)
+    return cleaned, scheme, hostname, target_port, literal_ip
+
+
+def _literal_address_info(ip_obj, port: int) -> tuple:
+    family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+    sockaddr = (str(ip_obj), port, 0, 0) if ip_obj.version == 6 else (str(ip_obj), port)
+    return (family, socket.SOCK_STREAM, 0, "", sockaddr)
+
+
+def _validate_remote_target(
+    url: str, *, deadline: float | None = None
+) -> tuple[str, str, str, int, list[tuple]]:
+    """Validate *url* and return parsed fields plus all validated socket targets."""
+    if deadline is not None and deadline - time.monotonic() <= 0.0:
+        raise ValueError("媒体解析超时")
+    cleaned, scheme, hostname, target_port, literal_ip = _parse_remote_url(url)
+    if literal_ip is not None:
+        return (
+            cleaned,
+            scheme,
+            hostname,
+            target_port,
+            [_literal_address_info(literal_ip, target_port)],
+        )
     try:
-        addr_infos = socket.getaddrinfo(hostname, target_port, type=socket.SOCK_STREAM)
+        addr_infos = _resolve_public_addresses(
+            hostname, target_port, deadline=deadline
+        )
+    except TimeoutError:
+        raise ValueError("媒体解析超时") from None
+    if not addr_infos:
+        raise ValueError("域名解析失败")
+    return cleaned, scheme, hostname, target_port, list(addr_infos)
+
+
+def _validate_remote_url(url: str, *, deadline: float | None = None) -> str:
+    """Validate that *url* is a public http/https target safe against SSRF."""
+    cleaned, _scheme, _hostname, _port, _addr_infos = _validate_remote_target(
+        url, deadline=deadline
+    )
+    return cleaned
+
+
+def _resolve_public_addresses(
+    hostname: str, port: int, *, deadline: float | None = None
+) -> list[tuple]:
+    """Resolve *hostname* without exceeding *deadline* and reject private IPs."""
+    timeout = None if deadline is None else deadline - time.monotonic()
+    if timeout is not None and timeout <= 0.0:
+        raise TimeoutError("域名解析超时")
+    try:
+        addr_infos = _getaddrinfo_with_deadline(hostname, port, timeout)
+    except TimeoutError:
+        raise
     except OSError:
         raise ValueError("域名解析失败") from None
     if not addr_infos:
@@ -220,10 +270,323 @@ def _validate_remote_url(url: str) -> str:
             raise ValueError("地址无效") from None
         if _is_forbidden_ip(resolved_ip):
             raise ValueError("禁止访问内网地址")
-    return cleaned
+    return addr_infos
 
 
-def _read_bounded_response(response, *, limit: int) -> tuple[bytes | None, str]:
+def _getaddrinfo_with_deadline(
+    hostname: str, port: int, timeout: float | None
+) -> list[tuple]:
+    """Run blocking ``getaddrinfo`` in a worker and bound it by the deadline.
+
+    Python's resolver API has no portable timeout, so the lookup runs in a
+    daemon thread and the caller stops waiting at the absolute deadline. A
+    still-running lookup is abandoned rather than allowed to block the
+    download budget.
+    """
+    if timeout is None:
+        return socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if timeout <= 0.0:
+        raise TimeoutError("域名解析超时")
+    result: dict[str, object] = {}
+    done = threading.Event()
+
+    def resolve() -> None:
+        try:
+            result["value"] = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # noqa: BLE001 - relay resolver failure
+            result["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(
+        target=resolve, name="qzone-dns-resolve", daemon=True
+    )
+    thread.start()
+    if not done.wait(timeout):
+        raise TimeoutError("域名解析超时")
+    error = result.get("error")
+    if error is not None:
+        if isinstance(error, TimeoutError):
+            raise error
+        if isinstance(error, OSError):
+            raise error
+        raise OSError(str(error)) from error
+    return list(result.get("value") or ())
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Buffered-reader raw stream that arms the connection deadline per recv."""
+
+    def __init__(self, connection: "_DeadlineSocket") -> None:
+        super().__init__()
+        self._connection = connection
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        return self._connection.recv_into(buffer)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            super().close()
+        finally:
+            self._connection._release_file()
+
+
+def _connect_with_deadline(sock, address, deadline: float) -> None:
+    """Connect using the remaining budget and reject a post-deadline success."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError("媒体解析超时")
+    sock.settimeout(remaining)
+    try:
+        sock.connect(address)
+    except OSError:
+        if deadline - time.monotonic() <= 0.0:
+            raise TimeoutError("媒体解析超时") from None
+        raise
+    if deadline - time.monotonic() <= 0.0:
+        raise TimeoutError("媒体解析超时")
+
+
+class _DeadlineSocket:
+    """Socket facade that re-arms the absolute deadline before every blocking call."""
+
+    def __init__(self, sock, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._file_refs = 0
+        self._closed = False
+        self._raw_closed = False
+
+    def _arm(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("媒体解析超时")
+        self._sock.settimeout(remaining)
+
+    def settimeout(self, timeout) -> None:
+        self._sock.settimeout(timeout)
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def sendall(self, data) -> None:
+        self._arm()
+        self._sock.sendall(data)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._arm()
+        return self._sock.recv(bufsize, flags)
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        self._arm()
+        return self._sock.recv_into(buffer, nbytes, flags)
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering=None,
+        encoding=None,
+        errors=None,
+        newline=None,
+    ):
+        if "r" not in mode or "b" not in mode:
+            return self._sock.makefile(mode, buffering, encoding, errors, newline)
+        self._file_refs += 1
+        raw = _DeadlineReader(self)
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw)
+
+    def _release_file(self) -> None:
+        self._file_refs = max(0, self._file_refs - 1)
+        if self._closed and self._file_refs == 0:
+            self._close_raw()
+
+    def _close_raw(self) -> None:
+        if self._raw_closed:
+            return
+        self._raw_closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._closed = True
+        if self._file_refs == 0:
+            self._close_raw()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a pre-resolved IP under one shared deadline."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        address: tuple,
+        deadline: float,
+        **kwargs,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=max(0.001, deadline - time.monotonic()),
+            **kwargs,
+        )
+        self._qzone_address = address
+        self._qzone_deadline = deadline
+
+    def _remaining(self) -> float:
+        remaining = self._qzone_deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("媒体解析超时")
+        return remaining
+
+    def connect(self) -> None:
+        remaining = self._remaining()
+        family, socktype, proto, _canonname, sockaddr = self._qzone_address
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(remaining)
+            _connect_with_deadline(sock, sockaddr, self._qzone_deadline)
+            self._qzone_raw_sock = sock
+            self.sock = _DeadlineSocket(sock, self._qzone_deadline)
+            self._refresh_socket_timeout()
+        except BaseException:
+            sock.close()
+            raise
+
+    def _refresh_socket_timeout(self) -> None:
+        if self.sock is not None:
+            self.sock.settimeout(self._remaining())
+
+    def send(self, data) -> None:
+        self._refresh_socket_timeout()
+        super().send(data)
+
+    def getresponse(self):
+        self._refresh_socket_timeout()
+        return super().getresponse()
+
+
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnection):
+    """HTTPS variant that verifies the original hostname/SNI while pinned to an IP."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        tls_hostname: str,
+        context: ssl.SSLContext,
+        **kwargs,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._tls_hostname = tls_hostname
+        self._context = context
+
+    def connect(self) -> None:
+        super().connect()
+        raw = self._qzone_raw_sock
+        self._refresh_socket_timeout()
+        self.sock = None
+        try:
+            self.sock = _DeadlineSocket(
+                self._context.wrap_socket(raw, server_hostname=self._tls_hostname),
+                self._qzone_deadline,
+            )
+        except BaseException:
+            raw.close()
+            raise
+        self._refresh_socket_timeout()
+
+
+def _open_with_deadline(
+    url: str,
+    *,
+    scheme: str,
+    hostname: str,
+    port: int,
+    addr_infos: list[tuple],
+    deadline: float,
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """Open one request and return its response before body reading starts.
+
+    DNS, TCP connect, TLS handshake, request send, and response-header parsing
+    all share *deadline*; no phase resets the timeout.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError("媒体解析超时")
+    parsed = urlsplit(url)
+    last_error: BaseException | None = None
+    for address in addr_infos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("媒体解析超时")
+        conn: _DeadlineHTTPConnection
+        if scheme == "https":
+            conn = _DeadlineHTTPSConnection(
+                hostname,
+                port,
+                address=address,
+                deadline=deadline,
+                tls_hostname=hostname,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = _DeadlineHTTPConnection(
+                hostname,
+                port,
+                address=address,
+                deadline=deadline,
+            )
+        host_header = f"[{hostname}]" if ":" in hostname else hostname
+        default_port = 443 if scheme == "https" else 80
+        if port != default_port:
+            host_header = f"{host_header}:{port}"
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        try:
+            conn.connect()
+            conn.request(
+                "GET",
+                target,
+                headers={"Host": host_header, **_headers(), "Connection": "close"},
+            )
+            response = conn.getresponse()
+            return conn, response
+        except TimeoutError:
+            conn.close()
+            raise
+        except OSError as exc:
+            conn.close()
+            last_error = exc
+            if deadline - time.monotonic() <= 0.0:
+                raise TimeoutError("媒体解析超时") from exc
+            continue
+        except BaseException:
+            conn.close()
+            raise
+    if last_error is not None:
+        raise last_error
+    raise OSError("域名解析失败")
+
+
+def _read_bounded_response(
+    response, *, limit: int, deadline: float, connection=None
+) -> tuple[bytes | None, str]:
     if limit <= 0:
         return None, "文件太大"
     headers = getattr(response, "headers", None)
@@ -237,9 +600,21 @@ def _read_bounded_response(response, *, limit: int) -> tuple[bytes | None, str]:
             return None, "文件太大"
     chunks: list[bytes] = []
     total = 0
+    read = getattr(response, "read1", None) or response.read
     while True:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0.0:
+            return None, "媒体解析超时"
+        if connection is not None:
+            try:
+                connection._refresh_socket_timeout()
+            except TimeoutError:
+                return None, "媒体解析超时"
         remaining = (limit - total) + 1
-        chunk = response.read(min(DOWNLOAD_CHUNK_BYTES, remaining))
+        try:
+            chunk = read(min(DOWNLOAD_CHUNK_BYTES, remaining))
+        except TimeoutError:
+            return None, "媒体解析超时"
         if not chunk:
             break
         total += len(chunk)
@@ -252,39 +627,69 @@ def _read_bounded_response(response, *, limit: int) -> tuple[bytes | None, str]:
 def download(url, *, limit, timeout: float = 45.0, max_redirects: int = MAX_REDIRECTS):
     """Fetch one public CDN object with SSRF, redirect, and byte-limit guards.
 
-    Returns ``(bytes, note)``.
+    ``timeout`` is one total wall-clock budget for validation, redirects, and
+    body reads. Returns ``(bytes, note)``.
     """
     if not isinstance(url, str):
         return None, "地址无效"
     current_url = url.strip()
     hops = max(0, int(max_redirects))
-    per_hop_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + max(0.05, float(timeout))
     for hop in range(hops + 1):
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0.0:
+            return None, "媒体解析超时"
         try:
-            current_url = _validate_remote_url(current_url)
+            current_url, scheme, hostname, port, addr_infos = _validate_remote_target(
+                current_url, deadline=deadline
+            )
         except ValueError as exc:
             return None, str(exc) or "地址无效"
-        request = urllib.request.Request(current_url, headers=_headers())
+        connection = None
         try:
-            with _NO_REDIRECT_OPENER.open(request, timeout=per_hop_timeout) as response:
-                return _read_bounded_response(response, limit=int(limit))
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            location = exc.headers.get("Location") if exc.headers else None
+            connection, response = _open_with_deadline(
+                current_url,
+                scheme=scheme,
+                hostname=hostname,
+                port=port,
+                addr_infos=addr_infos,
+                deadline=deadline,
+            )
             try:
-                exc.close()
-            except Exception:  # noqa: BLE001
-                pass
-            if status in (301, 302, 303, 307, 308):
-                if not location:
+                status = int(response.status)
+                location = response.getheader("Location")
+                if status in (301, 302, 303, 307, 308):
+                    if not location:
+                        return None, f"HTTP {status}"
+                    if hop >= hops:
+                        return None, "重定向次数过多"
+                    current_url = urljoin(current_url, str(location).strip())
+                    continue
+                if status >= 400:
                     return None, f"HTTP {status}"
-                if hop >= hops:
-                    return None, "重定向次数过多"
-                current_url = urljoin(current_url, str(location).strip())
-                continue
-            return None, f"HTTP {status}"
+                return _read_bounded_response(
+                    response,
+                    limit=int(limit),
+                    deadline=deadline,
+                    connection=connection,
+                )
+            finally:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        except TimeoutError:
+            return None, "媒体解析超时"
         except Exception as exc:  # noqa: BLE001 - any network fault becomes a note
+            if deadline - time.monotonic() <= 0.0:
+                return None, "媒体解析超时"
             return None, type(exc).__name__
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:  # noqa: BLE001
+                    pass
     return None, "重定向次数过多"
 
 
@@ -293,7 +698,7 @@ def shrink(data, *, size=DESCRIBE_SIZE):
     try:
         from PIL import Image
 
-        with Image.open(io.BytesIO(data)) as image:
+        with open_bounded_image(data, image_module=Image) as image:
             image.load()
             if max(image.size) > size:
                 image.thumbnail((size, size), Image.LANCZOS)
@@ -909,7 +1314,7 @@ async def describe_post_async(
                 return {"index": idx, "text": "", "note": "媒体解析超时"}
             try:
                 data, note = await asyncio.wait_for(
-                    asyncio.to_thread(download, url, limit=MAX_IMAGE_BYTES, timeout=min(45.0, max(0.05, rem))),
+                    asyncio.to_thread(download, url, limit=MAX_IMAGE_BYTES, timeout=max(0.05, rem)),
                     timeout=rem,
                 )
             except asyncio.TimeoutError:
@@ -959,7 +1364,7 @@ async def describe_post_async(
                 return {"index": idx, "seconds": seconds, "frames": [], "audio": "", "note": "媒体解析超时"}
             try:
                 data, note = await asyncio.wait_for(
-                    asyncio.to_thread(download, url, limit=MAX_VIDEO_BYTES, timeout=min(45.0, max(0.05, rem))),
+                    asyncio.to_thread(download, url, limit=MAX_VIDEO_BYTES, timeout=max(0.05, rem)),
                     timeout=rem,
                 )
             except asyncio.TimeoutError:

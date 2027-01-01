@@ -5,6 +5,9 @@ window.CompanionScreenAccess = (() => {
   const messages = {
     screen_provider_unavailable:"未检测到可用的 Screen 原生扩展。请在 Screen 插件配置中启用 native_v2 并重载该插件后重试。",
     screen_provider_changed:"屏幕陪伴扩展已变化，请重新加载 V2 运行实例。",
+    staging_screen_provider_unavailable:"未检测到可用的 Screen 原生扩展。请确认 Screen 包已加载后重试。",
+    staging_screen_provider_changed:"屏幕陪伴扩展已变化，请重新加载 V2 运行实例。",
+    staging_screen_package_invalid:"当前屏幕陪伴包身份不匹配，请检查 V2 屏幕陪伴包版本。",
     screen_package_changed:"屏幕陪伴包版本已变化。请升级已装配版本后再调整私聊授权。",
     screen_access_changed:"授权状态已变化，请重新读取后再保存。",
     capability_not_installed:"当前尚未启用屏幕陪伴。",
@@ -219,7 +222,7 @@ window.CompanionScreenAccess = (() => {
     };
     busy = true; notice = "正在升级屏幕陪伴…"; render();
     try {
-      const result = await product.request("POST", "staging/upgrade-screen", previous);
+      const result = await product.request("POST", path + "/upgrade-screen", previous);
       if (!current(ticket)) return;
       if (result?.upgraded !== true || result.package_version !== status.package_version) throw {code:"invalid_response"};
       busy = false;

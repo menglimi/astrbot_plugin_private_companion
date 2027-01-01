@@ -73,26 +73,39 @@ class ReadingArchiveRepository:
 
     def put_entry(self, owner, entry, *, expected=None):
         """Create or replace one entry, refusing a manual write over a provider entry."""
-        current = self.get(owner, entry.entry_id)
-        revision = current.revision if current else 0
-        if expected is not None and expected != revision:
-            raise TaskError("archive_conflict", "the archive entry changed; refresh before saving")
-        if current is not None and entry.origin is EntryOrigin.MANUAL and current.origin is EntryOrigin.PROVIDER:
-            raise TaskError("archive_entry_provider_owned",
-                            "a provider-owned entry cannot be replaced by a manual one")
         source = entry.source
         with self._runtime.transaction() as connection:
-            connection.execute(
-                """INSERT OR REPLACE INTO reading_archive_entries
-                   (owner_key, entry_id, kind, title, author, origin, source_json, provider_id,
-                    provider_version, asset_ref, metadata_json, state, revision, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (owner, entry.entry_id, entry.kind.value, entry.title, entry.author, entry.origin.value,
-                 _json({"provider_id": source.provider_id, "provider_version": source.provider_version,
-                        "asset_ref": source.asset_ref}) if source else None,
-                 source.provider_id if source else None, source.provider_version if source else None,
-                 source.asset_ref if source else None, _json(dict(entry.metadata)), entry.state.value,
-                 revision + 1, entry.created_at.isoformat(), entry.updated_at.isoformat()))
+            current = self.get(owner, entry.entry_id)
+            revision = current.revision if current else 0
+            if expected is not None and expected != revision:
+                raise TaskError("archive_conflict", "the archive entry changed; refresh before saving")
+            if current is not None and entry.origin is EntryOrigin.MANUAL and current.origin is EntryOrigin.PROVIDER:
+                raise TaskError("archive_entry_provider_owned",
+                                "a provider-owned entry cannot be replaced by a manual one")
+            values = (
+                entry.kind.value, entry.title, entry.author, entry.origin.value,
+                _json({"provider_id": source.provider_id, "provider_version": source.provider_version,
+                       "asset_ref": source.asset_ref}) if source else None,
+                source.provider_id if source else None, source.provider_version if source else None,
+                source.asset_ref if source else None, _json(dict(entry.metadata)), entry.state.value,
+                entry.created_at.isoformat(), entry.updated_at.isoformat())
+            if current is None:
+                connection.execute(
+                    """INSERT INTO reading_archive_entries
+                       (owner_key, entry_id, kind, title, author, origin, source_json, provider_id,
+                        provider_version, asset_ref, metadata_json, state, revision, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (owner, entry.entry_id, *values[:10], revision + 1, *values[10:]))
+            else:
+                changed = connection.execute(
+                    """UPDATE reading_archive_entries
+                       SET kind = ?, title = ?, author = ?, origin = ?, source_json = ?,
+                           provider_id = ?, provider_version = ?, asset_ref = ?, metadata_json = ?,
+                           state = ?, revision = revision + 1, created_at = ?, updated_at = ?
+                       WHERE owner_key = ? AND entry_id = ? AND revision = ?""",
+                    (*values, owner, entry.entry_id, revision))
+                if changed.rowcount != 1:
+                    raise TaskError("archive_conflict", "the archive entry changed; refresh before saving")
         return self.get(owner, entry.entry_id)
 
     def set_state(self, owner, entry_id, state, *, expected, updated_at):
@@ -161,18 +174,31 @@ class ReadingArchiveRepository:
                              updated_at=_parse(row["updated_at"]))
 
     def put_review(self, owner, review, *, expected=None):
-        current = self.review(owner, review.review_id)
-        revision = current.revision if current else 0
-        if expected is not None and expected != revision:
-            raise TaskError("archive_conflict", "the review changed; refresh before saving")
-        if self.get(owner, review.entry_id) is None:
-            raise TaskError("archive_entry_missing", "the archive entry is unavailable")
         with self._runtime.transaction() as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO reading_archive_reviews VALUES (?,?,?,?,?,?,?,?,?)",
-                (owner, review.review_id, review.entry_id, review.body, review.rating,
-                 _json(list(review.evidence)), review.created_at.isoformat(), review.updated_at.isoformat(),
-                 revision + 1))
+            current = self.review(owner, review.review_id)
+            revision = current.revision if current else 0
+            if expected is not None and expected != revision:
+                raise TaskError("archive_conflict", "the review changed; refresh before saving")
+            if self.get(owner, review.entry_id) is None:
+                raise TaskError("archive_entry_missing", "the archive entry is unavailable")
+            values = (review.entry_id, review.body, review.rating, _json(list(review.evidence)),
+                      review.created_at.isoformat(), review.updated_at.isoformat())
+            if current is None:
+                connection.execute(
+                    """INSERT INTO reading_archive_reviews
+                       (owner_key, review_id, entry_id, body, rating, evidence_json,
+                        created_at, updated_at, revision)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (owner, review.review_id, *values, revision + 1))
+            else:
+                changed = connection.execute(
+                    """UPDATE reading_archive_reviews
+                       SET entry_id = ?, body = ?, rating = ?, evidence_json = ?,
+                           created_at = ?, updated_at = ?, revision = revision + 1
+                       WHERE owner_key = ? AND review_id = ? AND revision = ?""",
+                    (*values, owner, review.review_id, revision))
+                if changed.rowcount != 1:
+                    raise TaskError("archive_conflict", "the review changed; refresh before saving")
         return self.review(owner, review.review_id)
 
     # --- consents ----------------------------------------------------------------
@@ -187,14 +213,28 @@ class ReadingArchiveRepository:
                               state=ConsentState(row["state"]), revision=row["revision"],
                               updated_at=_parse(row["updated_at"]))
 
-    def put_consent(self, owner, consent):
-        current = self.consent(owner, consent.entry_id, consent.subject_json)
-        revision = (current.revision if current else 0) + 1
+    def put_consent(self, owner, consent, *, expected=None):
         with self._runtime.transaction() as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO reading_archive_consents VALUES (?,?,?,?,?,?)",
-                (owner, consent.entry_id, consent.subject_json, consent.state.value, revision,
-                 consent.updated_at.isoformat()))
+            current = self.consent(owner, consent.entry_id, consent.subject_json)
+            revision = current.revision if current else 0
+            if expected is not None and expected != revision:
+                raise TaskError("archive_conflict", "the consent changed; refresh before saving")
+            if current is None:
+                connection.execute(
+                    """INSERT INTO reading_archive_consents
+                       (owner_key, entry_id, subject_json, state, revision, updated_at)
+                       VALUES (?,?,?,?,?,?)""",
+                    (owner, consent.entry_id, consent.subject_json, consent.state.value,
+                     revision + 1, consent.updated_at.isoformat()))
+            else:
+                changed = connection.execute(
+                    """UPDATE reading_archive_consents
+                       SET state = ?, revision = revision + 1, updated_at = ?
+                       WHERE owner_key = ? AND entry_id = ? AND subject_json = ? AND revision = ?""",
+                    (consent.state.value, consent.updated_at.isoformat(), owner, consent.entry_id,
+                     consent.subject_json, revision))
+                if changed.rowcount != 1:
+                    raise TaskError("archive_conflict", "the consent changed; refresh before saving")
         return self.consent(owner, consent.entry_id, consent.subject_json)
 
     # --- trigger cursors ---------------------------------------------------------
@@ -205,12 +245,24 @@ class ReadingArchiveRepository:
             "SELECT * FROM reading_archive_triggers WHERE owner_key = ? AND action = ?", (owner, action))
         return _parse(row["last_at"]) if row else None
 
-    def put_trigger_cursor(self, owner, action, *, at):
-        current = self._runtime.read_one(
-            "SELECT revision FROM reading_archive_triggers WHERE owner_key = ? AND action = ?",
-            (owner, action))
-        revision = (current["revision"] if current else 0) + 1
+    def put_trigger_cursor(self, owner, action, *, at, expected=None):
         with self._runtime.transaction() as connection:
-            connection.execute("INSERT OR REPLACE INTO reading_archive_triggers VALUES (?,?,?,?)",
-                               (owner, action, at.isoformat(), revision))
+            current = connection.execute(
+                "SELECT revision FROM reading_archive_triggers WHERE owner_key = ? AND action = ?",
+                (owner, action)).fetchone()
+            revision = current["revision"] if current else 0
+            if expected is not None and expected != revision:
+                raise TaskError("archive_conflict", "the trigger cursor changed; refresh before saving")
+            if current is None:
+                connection.execute(
+                    "INSERT INTO reading_archive_triggers (owner_key, action, last_at, revision) "
+                    "VALUES (?,?,?,?)", (owner, action, at.isoformat(), revision + 1))
+            else:
+                changed = connection.execute(
+                    "UPDATE reading_archive_triggers SET last_at = ?, revision = revision + 1 "
+                    "WHERE owner_key = ? AND action = ? AND revision = ?",
+                    (at.isoformat(), owner, action, revision))
+                if changed.rowcount != 1:
+                    raise TaskError("archive_conflict",
+                                    "the trigger cursor changed; refresh before saving")
         return self.trigger_cursor(owner, action)

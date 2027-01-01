@@ -964,6 +964,7 @@ class MaintenanceDomainEpochAndJournalBatchTests(HostFixture, unittest.IsolatedA
 
     async def test_journal_chain_validation_deduplicates_queries_and_still_observes_revocation(self):
         from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
+        from companion_v2.role_work.journal import codec
         from companion_v2.role_work.journal.models import (
             JournalContext,
             JournalDraft,
@@ -1016,10 +1017,13 @@ class MaintenanceDomainEpochAndJournalBatchTests(HostFixture, unittest.IsolatedA
         with app.runtime.read_snapshot() as conn:
             conn.set_trace_callback(statements.append)
             try:
-                status = manager.status(operator)
+                with patch.object(codec, "entry_from_row", wraps=codec.entry_from_row) as decode:
+                    status = manager.status(operator)
             finally:
                 conn.set_trace_callback(None)
         self.assertEqual(len(status["journals"]), 10)
+        # Prefetch and the dependency index each decode once. Audience checks reuse the prefetch.
+        self.assertLessEqual(decode.call_count, 2 * len(prev_refs))
         self.assertTrue(all(j["unavailable_reason"] is None for j in status["journals"]))
         source_reads = [sql for sql in statements if "FROM sources WHERE" in sql]
         self.assertEqual(len(source_reads), 1, source_reads)

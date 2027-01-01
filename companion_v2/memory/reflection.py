@@ -757,6 +757,9 @@ class MemoryReflection:
         manifest = json.loads(row["manifest_json"])
         # Metadata/receipts survive withdrawal. The human summary is shown only
         # while all of its original inputs remain readable.
+        result = json.loads(row["result_json"] or "{}")
+        if not isinstance(result, dict):
+            result = {}
         summary = None
         try:
             for raw in manifest["evidence"]:
@@ -774,11 +777,9 @@ class MemoryReflection:
                         raise TaskError("memory_forgotten", "the reflection depended on forgotten memory")
                     for evidence in saved.get("proposal", {}).get("evidence", []):
                         access.evidence(context, codec.evidence(evidence))
-            if row["result_json"]:
-                summary = json.loads(row["result_json"])["summary"]
+            summary = result.get("summary")
         except TaskError:
             pass
-        result = json.loads(row["result_json"] or "{}")
         receipts = json.loads(row["receipts_json"])
         job = self.runtime.read_one("SELECT * FROM memory_reflection_jobs WHERE batch_id = ? ORDER BY created_at DESC, job_id DESC LIMIT 1",
                                     (batch_id,))
@@ -787,7 +788,7 @@ class MemoryReflection:
                     "modelled": "待写入", "failed": "整理失败，待处理", "partial": "部分已保存，仍有待处理项",
                     "abandoned": "本次整理已放弃",
                     "complete": "整理完成", "empty": "本批次无可整理材料"}.get(row["state"], "待核对"),
-                "receipts": json.loads(row["receipts_json"])["items"], "remaining_sources": manifest["remaining_sources"],
+                "receipts": receipts["items"], "remaining_sources": manifest["remaining_sources"],
                 "coverage": manifest["coverage"], "unavailable_sources": manifest["unavailable_sources"],
                 "deferred_sources": manifest.get("deferred_sources", 0),
                 "continuation_needed": self.selection.continuation_needed(context, manifest),

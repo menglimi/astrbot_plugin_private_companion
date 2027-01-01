@@ -272,6 +272,20 @@ def group_plain_text(event):
     return result[0] if result is not None else None
 
 
+def _discord_separate_turn(event, account_id):
+    """Do not fold a quote or a message addressed elsewhere into another Discord turn."""
+    if getattr(getattr(event, "platform_meta", None), "name", None) != "discord":
+        return False
+    from .group_admission import group_trigger_facts
+
+    raw = event.message_obj.raw_message
+    if raw.reference is not None:
+        return True
+    facts = group_trigger_facts(event, account_id)
+    return (facts["mentions_others"] or facts["mentions_all"]
+            or (bool(raw.role_mentions) and not facts["mentioned"]))
+
+
 def group_debounce_text(event, *, account_id=None):
     """Read text and direct-address evidence without rewriting the native event."""
     message = getattr(event, "message_obj", None)
@@ -279,7 +293,7 @@ def group_debounce_text(event, *, account_id=None):
     if kind != "GroupMessage":
         return None
     addressed = getattr(event, "is_at_or_wake_command", False) is True
-    if addressed and account_id is None:
+    if (addressed and account_id is None) or _discord_separate_turn(event, account_id):
         return None
     bot_ids = bot_mention_ids(event, account_id) if account_id is not None else ()
     raw = getattr(message, "raw_message", None)
@@ -354,7 +368,7 @@ def group_bare_image_attachments(event, *, account_id=None):
     if kind != "GroupMessage":
         return None
     addressed = getattr(event, "is_at_or_wake_command", False) is True
-    if addressed and account_id is None:
+    if (addressed and account_id is None) or _discord_separate_turn(event, account_id):
         return None
     bot_ids = bot_mention_ids(event, account_id) if account_id is not None else ()
     raw = getattr(message, "raw_message", None)

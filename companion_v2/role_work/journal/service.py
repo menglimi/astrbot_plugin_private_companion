@@ -4,10 +4,11 @@ Only current, unrevoked inputs are available to consumers. Subjective writing is
 never published as a factual SourceRecord or written to a relationship account.
 """
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
-from threading import get_ident
+from threading import get_ident, local
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
@@ -54,6 +55,17 @@ class RoleJournalService:
         self.operations = OperationRepository(runtime)
         self.sources = SourceRepository(runtime)
         self.life = PersistentRoleLifeLedger(runtime, now=self.now)
+        self._writing = local()
+
+    @contextmanager
+    def _writing_entries(self):
+        """Share decoded entries, never rows or validation results, during one synchronous commit."""
+        previous = getattr(self._writing, "entries", None)
+        self._writing.entries = {}
+        try:
+            yield
+        finally:
+            self._writing.entries = previous
 
     def _time(self, observed_at):
         return normalize_utc(self.now() if observed_at is None else observed_at, field="journal operation time")
@@ -186,7 +198,8 @@ class RoleJournalService:
         # only for the same audience, and still check each incoming reference.
         cache_key = ("role_journal.validated", scope, recipient)
         validated_cache = batch.extras.setdefault(cache_key, {}) if batch is not None else None
-        entry_cache = batch.extras.setdefault("role_journal.entries", {}) if batch is not None else None
+        entry_cache = (batch.extras.setdefault("role_journal.entries", {}) if batch is not None
+                       else getattr(self._writing, "entries", None))
         pending = [(key, expected_revision)]
         checked = {}
         checked_sources = set()
@@ -215,8 +228,11 @@ class RoleJournalService:
             entry_key = row["entry_key"]
             entry = None
             if entry_cache is not None:
+                # Read batches share revision keys with the life status prefetch.
+                # A write can reuse a revision after a savepoint rollback.
+                version = row["revision"] if batch is not None else (row["revision"], row["content_json"])
                 cached_parsed = entry_cache.get(entry_key)
-                if cached_parsed is not None and cached_parsed[0] == row["revision"]:
+                if cached_parsed is not None and cached_parsed[0] == version:
                     entry = cached_parsed[1]
             if entry is None:
                 try:
@@ -224,7 +240,7 @@ class RoleJournalService:
                 except (AttributeError, KeyError, TypeError, ValueError) as error:
                     raise TaskError("journal_unavailable", "stored journal content could not be decoded") from error
                 if entry_cache is not None:
-                    entry_cache[entry_key] = (row["revision"], entry)
+                    entry_cache[entry_key] = (version, entry)
             if scope is not None:
                 if entry.draft.context.scope != scope or any(a.scope != scope for a in entry.activity_evidence):
                     raise TaskError("journal_context_mismatch", "journal ancestry belongs to another conversation")
