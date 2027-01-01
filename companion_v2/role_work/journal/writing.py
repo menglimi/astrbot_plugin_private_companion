@@ -484,7 +484,7 @@ class RoleJournalWriter:
 
     def _commit_writing(self, run, job, parent, material):
         # The local effect and its receipt share one transaction and the final lease check.
-        with self.runtime.transaction():
+        with self.runtime.transaction(), self.journal._writing_entries():
             run.validate()
             self._target_current(job)
             run.begin_effect()
