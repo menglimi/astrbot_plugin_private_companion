@@ -228,8 +228,9 @@ class RoleJournalService:
             entry_key = row["entry_key"]
             entry = None
             if entry_cache is not None:
-                # A savepoint rollback can reuse a revision. Compare the full input to entry_from_row.
-                version = (row["revision"], row["content_json"])
+                # Read batches share revision keys with the life status prefetch.
+                # A write can reuse a revision after a savepoint rollback.
+                version = row["revision"] if batch is not None else (row["revision"], row["content_json"])
                 cached_parsed = entry_cache.get(entry_key)
                 if cached_parsed is not None and cached_parsed[0] == version:
                     entry = cached_parsed[1]
