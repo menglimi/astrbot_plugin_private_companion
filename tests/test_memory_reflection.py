@@ -106,6 +106,21 @@ class MemoryReflectionTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             end=self.clock.now(), role_instruction="原角色人格提示").unwrap()
         self.assertEqual(next_batch["state"], "empty")
 
+    async def test_status_keeps_receipts_when_legacy_results_have_no_summary(self):
+        host, context, prepared = await self.setup_reflection()
+        reflection = host.application.memory_reflection
+        batch_id = prepared["batch_id"]
+        completed = (await reflection.run(context, batch_id)).unwrap()
+        self.assertTrue(completed["summary"])
+        for payload in ({}, [], None):
+            with self.subTest(payload=payload):
+                with reflection.runtime.transaction() as connection:
+                    connection.execute("UPDATE memory_reflections SET result_json = ? WHERE batch_id = ?",
+                                       (json.dumps(payload), batch_id))
+                status = reflection.status(context, batch_id).unwrap()
+                self.assertIsNone(status["summary"])
+                self.assertEqual(status["receipts"], completed["receipts"])
+
     async def test_expired_short_proposal_does_not_stop_reflection_batch(self):
         host, context, prepared = await self.setup_reflection()
         reflection = host.application.memory_reflection

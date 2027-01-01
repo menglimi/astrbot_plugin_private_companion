@@ -622,6 +622,22 @@ class NovelLibrary:
             for item in cached
         ]
 
+    def reading_chapters(self, book_id: str, *, max_chars: int | None = None) -> list[dict[str, Any]]:
+        """Return the imported text in chapter order, before paragraph splitting."""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT chapter_index,title,content FROM chapters WHERE book_id=? ORDER BY chapter_index",
+                (book_id,),
+            )
+            chapters = []
+            total = 0
+            for row in rows:
+                total += len(row["content"])
+                if max_chars is not None and total > max_chars:
+                    raise ValueError(f"本次最多加入 {max_chars} 个正文字符")
+                chapters.append(dict(row))
+            return chapters
+
     def chapter(self, book_id: str, chapter_index: int) -> dict[str, Any] | None:
         cache_key = (str(book_id or ""), max(0, int(chapter_index or 0)))
         with self._lock:
