@@ -258,6 +258,7 @@ async def _verify_current_binding(bridge, scope, binding):
 
 class MultiPrivateBridge(NativePrivateBridge):
     def __init__(self, *args, settings, authority, group_quote_loader=None, group_forward_loader=None,
+                 group_session_lookup=None,
                  group_component_reader=None, **kwargs):
         self.settings, self.authority = settings, authority
         self.targets = {target.route_key: target for target in settings.targets}
@@ -271,7 +272,7 @@ class MultiPrivateBridge(NativePrivateBridge):
                          "forward_loader": group_forward_loader,
                          "forward_type": kwargs.get("forward_type") if group_forward_loader is not None else None}
         self.groups = MultiGroupBridge(*args, group_targets=settings.group_targets, authority=authority,
-                                       settings=settings, **group_options)
+                                       settings=settings, group_session_lookup=group_session_lookup, **group_options)
 
     def _store_adapter_platform_name(self, pid: str, platform_name: str) -> None:
         store_bridge_adapter_platform_name(self, pid, platform_name)
@@ -602,7 +603,8 @@ class MultiPrivateBridge(NativePrivateBridge):
 class MultiGroupBridge(NativeGroupBridge):
     _MAX_EPHEMERAL_TARGETS = 128
 
-    def __init__(self, *args, authority, settings, **kwargs):
+    def __init__(self, *args, authority, settings, group_session_lookup=None, **kwargs):
+        self.group_session_lookup = group_session_lookup
         self.authority, self.settings = authority, settings
         self._ephemeral_targets: OrderedDict[tuple[str, str, str], GroupTarget] = OrderedDict()
         self._ephemeral_turn_tokens: dict[tuple[str, str, str], set[str]] = {}
@@ -611,6 +613,16 @@ class MultiGroupBridge(NativeGroupBridge):
     def sync_settings(self, settings):
         """让运行中的桥接看到刚确认的群目标，而不必重载插件。"""
         self.settings = settings
+        self.group_targets = {target.route_key: target for target in settings.group_targets}
+
+    def platform(self, scope):
+        platform = super().platform(scope)
+        if platform.meta().name == "discord":
+            umo = self._umo(scope.platform, scope.session_id)
+            if not self.group_session_lookup or self.group_session_lookup(umo) != (
+                    scope.platform, "group", scope.native_scope_id):
+                raise TaskError("host_route_changed", "Discord channel was not observed under this Bot")
+        return platform
 
     def register_ephemeral_target(self, target: GroupTarget) -> None:
         """Keep a bounded in-memory lookup for runtime-only non-whitelisted group targets."""
@@ -862,6 +874,7 @@ class MultiHostSession:
                  provider_fingerprint, runtime_instance_id, now, native_tool_port=None, news_port=None,
                  solar_term_port=None, qzone_transport=None, balance_port=None, weather_ports=None,
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
+                 group_session_lookup=None,
                  search_port_factory=None, connection_manager=None, config_reader=None, group_roster=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
         self.native_context = native_context
@@ -902,7 +915,7 @@ class MultiHostSession:
             persona_selection_lookup=native_types.persona_selection_lookup,
             persona_window_snapshot_lookup=persona_window_snapshot_lookup,
             persona_window_snapshot_update=persona_window_snapshot_update,
-            private_session_lookup=private_session_lookup,
+            private_session_lookup=private_session_lookup, group_session_lookup=group_session_lookup,
             file_settings=lambda scope, role: file_intake_settings(runtime, scope, role))
         # Connection refresh updates bridge.platforms in place even when an account
         # is still waiting/offline. Record each platform's baseline only once an

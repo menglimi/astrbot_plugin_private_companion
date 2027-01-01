@@ -116,6 +116,21 @@ class SessionTopology:
         self._write_lock = asyncio.Lock()
         self._persona_role_snapshot = {}
         self._discovered_webchat_sessions = {}
+        self._discord_directory = (None, {})
+
+    def _discord_observation(self, instance, umo):
+        # Group admission and every outgoing packet check this same binding.
+        # The directory is atomically replaced, so only reparse changed files.
+        try:
+            info = self.path.stat()
+        except FileNotFoundError:
+            return {}
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        previous, rows = self._discord_directory
+        if previous != stamp:
+            rows = self._observed()
+            self._discord_directory = (stamp, rows)
+        return rows.get(digest([instance, instance, umo]), {})
 
     def route(self, umo):
         if not isinstance(umo, str) or len(parts := umo.split(":")) != 3:
@@ -132,14 +147,25 @@ class SessionTopology:
                 return None
             return parts[0], "private", parsed[0]
         if name == "discord":
-            if platform is None or parts[1] != "FriendMessage":
+            if platform is None or parts[1] not in ("FriendMessage", "GroupMessage"):
                 return None
             try:
                 login = discord_bot_id(native_platform_client(platform))
             except (AttributeError, ValueError):
                 return None
-            row = self._observed().get(digest([parts[0], parts[0], umo]), {})
-            if row.get("discord_bot_id") == login and row.get("participant_id"):
+            row = self._discord_observation(parts[0], umo)
+            if row.get("discord_bot_id") != login:
+                return None
+            if parts[1] == "GroupMessage":
+                from companion_v2.adapters.astrbot.discord_channel import text_channel
+                try:
+                    channel = text_channel(native_platform_client(platform), parts[2])
+                except (TaskError, ValueError, AttributeError, TypeError):
+                    return None
+                if row.get("group_id") == parts[2] and row.get("discord_guild_id") == str(channel.guild.id):
+                    return parts[0], "group", parts[2]
+                return None
+            if row.get("participant_id"):
                 return parts[0], "private", row["participant_id"]
             return None
         if name != "wechat_native" or platform is None:
@@ -269,7 +295,15 @@ class SessionTopology:
         return None
 
     async def ensure_discord_session(self, event):
-        """Persist the authenticated channel before a private turn binds its role."""
+        """Persist the authenticated Discord route before binding a role."""
+        if getattr(event.message_obj.type, "value", None) == "GroupMessage":
+            route = group_event_route(event)
+            expected = (route.platform_id, "group", route.group_id)
+            if self.route(event.unified_msg_origin) != expected:
+                await self.observe(event)
+                if self.route(event.unified_msg_origin) != expected:
+                    raise TaskError("host_route_changed", "the Discord guild channel could not be bound")
+            return
         channel = event_session_id(event)
         instance = event.platform_meta.id
         peer = event_peer_id(event)
@@ -653,11 +687,19 @@ class SessionTopology:
             return
         name = getattr(event.platform_meta, "name", None)
         if name == "discord":
-            if getattr(event.message_obj.type, "value", None) != "FriendMessage":
+            if getattr(event.message_obj.type, "value", None) == "GroupMessage":
+                try:
+                    native = group_event_route(event)
+                except (TaskError, AttributeError, ValueError, TypeError):
+                    return
+                route = (native.platform_id, "group", native.group_id)
+                guild_id = str(event.message_obj.raw_message.guild.id)
+            elif getattr(event.message_obj.type, "value", None) == "FriendMessage":
+                event_session_id(event)
+                route = (event.platform_meta.id, "private", event_peer_id(event))
+            else:
                 return
-            event_session_id(event)
             discord_login = discord_bot_id(event.client)
-            route = (event.platform_meta.id, "private", event_peer_id(event))
         elif name == "wechat_native":
             event_session_id(event)
             message = event.message_obj
@@ -701,7 +743,7 @@ class SessionTopology:
               or session.session_id != event_session_id(event) or session.platform_id != platform_id
               or session.platform_name != platform_id or meta.id != platform_id):
             return
-        if name == "discord" and self.private_session_id(platform_id, login, peer) != session.session_id:
+        if name == "discord" and kind == "private" and self.private_session_id(platform_id, login, peer) != session.session_id:
             await resolve_dm(event.client, session.session_id, peer, event=event)
         manager = controller.context.conversation_manager
         cid = await bounded_native_lookup(manager.get_curr_conversation_id(event.unified_msg_origin),
@@ -720,6 +762,10 @@ class SessionTopology:
                     or discord_bot_id(event.client) != discord_login):
                 return
             row["discord_bot_id"] = discord_login
+            if kind == "group":
+                if group_event_route(event) != native or str(event.message_obj.raw_message.guild.id) != guild_id:
+                    return
+                row["discord_guild_id"] = guild_id
         if kind == "group":
             group = getattr(message, "group", None)
             group_name = platform_label(getattr(group, "group_name", None), peer)
@@ -743,7 +789,12 @@ class SessionTopology:
                 recorded = previous.get("discord_bot_id")
                 if previous.get("account_id") == row["account_id"] and recorded and recorded != row["discord_bot_id"]:
                     raise TaskError("host_account_changed", "the Discord instance was previously bound to another Bot")
-            route = (row["account_id"], "private", row["participant_id"])
+            if row.get("group_id"):
+                if rows.get(key, {}).get("discord_guild_id", row["discord_guild_id"]) != row["discord_guild_id"]:
+                    raise TaskError("host_route_changed", "the Discord channel belongs to another guild")
+                route = (row["account_id"], "group", row["group_id"])
+            else:
+                route = (row["account_id"], "private", row["participant_id"])
         else:
             route = self.route(row.get("unified_msg_origin"))
         if route:

@@ -26,7 +26,7 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
 
-from .discord_private import DiscordNotSent, send_private_chain
+from .discord_private import DiscordNotSent, send_discord_chain
 
 
 logger = logging.getLogger(__name__)
@@ -280,7 +280,7 @@ class AstrBotPlatformSender:
                             envelope.before_dispatch()
                             dispatched = True
 
-                    discord_ids = await send_private_chain(platform, scope, chain, before_send=before_send)
+                    discord_ids = await send_discord_chain(platform, scope, chain, before_send=before_send)
                 else:
                     await platform.send_by_session(session, chain)
             except DiscordNotSent as error:

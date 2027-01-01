@@ -234,6 +234,15 @@ def _telegram_client_from_event(event: Any):
     return None
 
 
+def _current_discord_channel(event, group_id):
+    from companion_v2.adapters.astrbot.discord_channel import text_channel
+
+    channel = text_channel(event.client, group_id)
+    if channel is not event.message_obj.raw_message.channel:
+        raise ValueError("Discord channel changed")
+    return channel
+
+
 def _discord_guild_from_event(event: Any, group_id: str):
     guild = getattr(event, "guild", None)
     if guild is not None:
@@ -641,6 +650,18 @@ class GroupRosterService:
                 platform_roster_supported=False,
             )
 
+        if eff_family in _DISCORD_FAMILIES and getattr(getattr(event, "message_obj", None), "raw_message", None) is not None:
+            # Pycord already caches guild members. Re-evaluate channel overwrites on
+            # each read, including permission changes inside the normal roster TTL.
+            try:
+                channel = _current_discord_channel(event, eff_gid)
+                return await self._fetch_discord(event, channel.guild, eff_gid, platform_family=eff_family)
+            except Exception as error:
+                logger.debug("Discord channel roster unavailable: %s", type(error).__name__)
+                return GroupRosterSnapshot(platform_family=eff_family, group_id=eff_gid,
+                                           completeness="observed_only", source="observed_fallback",
+                                           platform_roster_supported=False)
+
         key = (eff_plat, eff_self, eff_gid)
         cached = self._read_usable_cache(key, fresh=fresh)
         if cached is not None:
@@ -773,7 +794,7 @@ class GroupRosterService:
             return None, None
 
         # Fast path: warm cache hit when not requesting fresh and platform has full roster.
-        if not fresh:
+        if not fresh and family not in _DISCORD_FAMILIES:
             cached = self.peek_cached(platform_id, bot_self_id, group_id)
             if cached is not None and cached.completeness == "full":
                 found = cached.by_id.get(uid)
@@ -829,13 +850,23 @@ class GroupRosterService:
             return None, None
 
         # Tier-1C Discord guild.get_member
-        guild = _discord_guild_from_event(event, group_id)
+        if family in _DISCORD_FAMILIES and getattr(getattr(event, "message_obj", None), "raw_message", None) is not None:
+            try:
+                guild = _current_discord_channel(event, group_id).guild
+            except Exception:
+                return None, None
+        else:
+            guild = _discord_guild_from_event(event, group_id)
         if guild is not None and callable(getattr(guild, "get_member", None)) and uid.isdigit():
             try:
                 dc_member = guild.get_member(int(uid))
             except Exception:
                 dc_member = None
             if dc_member is not None:
+                channel = getattr(getattr(getattr(event, "message_obj", None), "raw_message", None), "channel", None)
+                if channel is not None and (str(channel.id) != group_id or not channel.permissions_for(dc_member).view_channel):
+                    self._remove_member_from_warm_cache(platform_id, bot_self_id, group_id, uid)
+                    return None, False
                 parsed = self._parse_discord_member(dc_member, owner_id=str(getattr(guild, "owner_id", "") or ""))
                 if parsed is not None:
                     self._upsert_member_in_warm_cache(platform_id, bot_self_id, group_id, parsed)
@@ -1257,11 +1288,21 @@ class GroupRosterService:
     ) -> GroupRosterSnapshot | None:
         if guild is None:
             return await self._fetch_standard_event_group(event, group_id, platform_family=platform_family)
-        group_name = sanitize_roster_text(getattr(guild, "name", None) or "")
+        channel = getattr(getattr(getattr(event, "message_obj", None), "raw_message", None), "channel", None)
         owner_id = _normalize_id(getattr(guild, "owner_id", None))
-        raw_count = getattr(guild, "member_count", None)
-        member_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else None
-        raw_members = getattr(guild, "members", None) or ()
+        if channel is not None:
+            # Pycord filters TextChannel.members by view_channel. Never fall back to
+            # guild.members or get_group() when a restricted channel has no roster.
+            if str(channel.id) != group_id or getattr(channel, "guild", None) is not guild:
+                raise ValueError("Discord roster belongs to another channel")
+            raw_members = channel.members
+            group_name = sanitize_roster_text(channel.name)
+            member_count = len(raw_members) if guild.chunked else None
+        else:
+            group_name = sanitize_roster_text(getattr(guild, "name", None) or "")
+            raw_count = getattr(guild, "member_count", None)
+            member_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else None
+            raw_members = getattr(guild, "members", None) or ()
         members_list: list[RosterMember] = []
         by_id: dict[str, RosterMember] = {}
         admin_ids: list[str] = []
@@ -1275,11 +1316,16 @@ class GroupRosterService:
                 owner_id = parsed.user_id
             elif parsed.role == "admin":
                 admin_ids.append(parsed.user_id)
-        if not members_list:
+        if not members_list and channel is None:
             std = await self._fetch_standard_event_group(event, group_id, platform_family=platform_family)
             if std is not None:
                 return std
         completeness = "full" if members_list else "metadata_and_observed_only"
+        if channel is not None:
+            if owner_id not in by_id:
+                owner_id = ""
+            if not guild.chunked:
+                completeness = "metadata_and_observed_only"
         return GroupRosterSnapshot(
             platform_family=platform_family,
             group_id=group_id,

@@ -1791,8 +1791,22 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     await asyncio.to_thread(
         _observe, ledger.mark_core_reply, context, native.event_id, stage="send_started", at=controller.now(),
     )
+
+    async def send_repeat(message):
+        if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+            from .core_reply_media_delivery import send_discord_core_reply
+
+            async def authorize():
+                require(await controller.authorize_core_reply(event, target, prepared))
+
+            state = {"prepared": prepared, "_authorize_delivery": authorize}
+            if not await send_discord_core_reply(event, state, message):
+                raise TaskError("discord_message_rejected", "Discord rejected the repeat")
+        else:
+            await event.send(message)
+
     try:
-        await event.send(primary_message)
+        await send_repeat(primary_message)
     except BaseException as error:
         await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="unknown", at=controller.now())
         await asyncio.to_thread(
@@ -1811,7 +1825,7 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         try:
             if pause_sec > 0:
                 await asyncio.sleep(pause_sec)
-            await event.send(followup_image_message)
+            await send_repeat(followup_image_message)
             followup_sent = True
         except asyncio.CancelledError:
             raise
