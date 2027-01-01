@@ -137,7 +137,7 @@ test("版本变化时仅通过确认后提交精确旧包信息升级", async ()
   assert.equal(confirmations.length, 1);
   assert.match(confirmations[0].message, /当前私聊授权会保留/);
   assert.equal(calls[1].method, "POST");
-  assert.equal(calls[1].path, "staging/upgrade-screen");
+  assert.equal(calls[1].path, "/screen-access/upgrade-screen");
   assert.equal(JSON.stringify(calls[1].body), JSON.stringify({
     previous_version: "3.3.0", previous_hash: "old-hash", expected_revision: 2,
   }));
