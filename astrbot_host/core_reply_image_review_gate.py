@@ -68,6 +68,10 @@ from companion_v2.conversation.media.review import (
     review_settings,
 )
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.media.models import (
+    ImageDecodeBoundsError,
+    open_bounded_image,
+)
 from companion_v2.decision.prompt import (
     IMAGE_REVIEW_RUBRIC_CHOICES,
     image_review_rubric_question,
@@ -412,16 +416,14 @@ def _detect_mime(raw: bytes) -> str:
 
 def _maybe_downscale(raw: bytes, max_dimension: int) -> tuple[bytes, str]:
     mime = _detect_mime(raw)
-    if max_dimension <= 0:
-        return raw, mime
     try:
         from PIL import Image as PILImage
     except Exception:
         return raw, mime
     try:
-        with PILImage.open(io.BytesIO(raw)) as img:
+        with open_bounded_image(raw, image_module=PILImage) as img:
             width, height = img.size
-            if max(width, height) <= max_dimension:
+            if max_dimension <= 0 or max(width, height) <= max_dimension:
                 return raw, mime
             resized = img.copy()
             resized.thumbnail((max_dimension, max_dimension))
@@ -433,6 +435,8 @@ def _maybe_downscale(raw: bytes, max_dimension: int) -> tuple[bytes, str]:
             data = out.getvalue()
             if data:
                 return data, ("image/png" if fmt == "PNG" else "image/jpeg")
+    except ImageDecodeBoundsError:
+        raise
     except Exception:
         pass
     return raw, mime
@@ -1046,7 +1050,18 @@ async def review_image_bytes_for_group_gate(
             private_fallback_sent=cached.private_fallback_sent,
         )
 
-    scaled_bytes, mime = await asyncio.to_thread(_maybe_downscale, raw_bytes, max_dim)
+    try:
+        scaled_bytes, mime = await asyncio.to_thread(_maybe_downscale, raw_bytes, max_dim)
+    except ImageDecodeBoundsError:
+        decision, _ = decide("unavailable", settings, ran=False)
+        return ImageReviewGateVerdict(
+            allowed=False,
+            decision=decision,
+            label="unavailable",
+            reason="图片尺寸超出安全审核范围，已按安全策略拦截群聊发送",
+            sha256=sha,
+            fallback_eligible=(decision == WITHHOLD),
+        )
     data_url = f"data:{mime};base64,{base64.b64encode(scaled_bytes).decode('ascii')}"
 
     custom_classifier = core.get("_group_image_review_classifier")

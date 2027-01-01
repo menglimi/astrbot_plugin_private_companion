@@ -14,13 +14,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 from heapq import merge
-from io import BytesIO
 import json
 import logging
 from pathlib import Path
 import re
 import sqlite3
-import warnings
 
 from PIL import Image as PILImage, UnidentifiedImageError
 
@@ -28,7 +26,13 @@ from companion_v2.conversation.native_tool_results import PREFIX as NATIVE_TOOL_
 from companion_v2.execution.models import TaskError, encode
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
-from .models import ImageDescriptor, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
+from .models import (
+    ImageDecodeBoundsError,
+    ImageDescriptor,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGE_PIXELS,
+    open_bounded_image,
+)
 
 
 EXTERNAL_ALBUM_PREFIX = "external-generated-album.v1:"
@@ -161,28 +165,32 @@ def validate_external_image_bytes(content: bytes) -> tuple[str, int, int, str, s
     if not isinstance(content, bytes) or not content or len(content) > EXTERNAL_MAX_BYTES:
         raise ValueError("external image bytes must be non-empty and <= 20 MiB")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", PILImage.DecompressionBombWarning)
-            with PILImage.open(BytesIO(content)) as opened:
-                mime_type = PILImage.MIME.get(opened.format, "")
-                if mime_type not in EXTERNAL_ALLOWED_MIMES:
-                    raise ValueError(f"unsupported external image format: {opened.format!r}")
-                is_animated = bool(getattr(opened, "is_animated", False))
-                n_frames = int(getattr(opened, "n_frames", 1) or 1)
-                if is_animated or n_frames != 1:
-                    raise ValueError("animated or multi-frame images are excluded from external album")
-                width, height = opened.size
-                if (
-                    type(width) is not int
-                    or type(height) is not int
-                    or min(width, height) < EXTERNAL_MIN_EDGE
-                    or max(width, height) > EXTERNAL_MAX_EDGE
-                    or width * height > EXTERNAL_MAX_PIXELS
-                ):
-                    raise ValueError(f"external image dimensions out of bounds: {width}x{height}")
-                opened.verify()
-            with PILImage.open(BytesIO(content)) as reloaded:
-                reloaded.load()
+        with open_bounded_image(
+            content,
+            image_module=PILImage,
+            max_edge=EXTERNAL_MAX_EDGE,
+            max_pixels=EXTERNAL_MAX_PIXELS,
+        ) as opened:
+            mime_type = PILImage.MIME.get(opened.format, "")
+            if mime_type not in EXTERNAL_ALLOWED_MIMES:
+                raise ValueError(f"unsupported external image format: {opened.format!r}")
+            is_animated = bool(getattr(opened, "is_animated", False))
+            n_frames = int(getattr(opened, "n_frames", 1) or 1)
+            if is_animated or n_frames != 1:
+                raise ValueError("animated or multi-frame images are excluded from external album")
+            width, height = opened.size
+            if min(width, height) < EXTERNAL_MIN_EDGE:
+                raise ValueError(f"external image dimensions out of bounds: {width}x{height}")
+            opened.verify()
+        with open_bounded_image(
+            content,
+            image_module=PILImage,
+            max_edge=EXTERNAL_MAX_EDGE,
+            max_pixels=EXTERNAL_MAX_PIXELS,
+        ) as reloaded:
+            reloaded.load()
+    except ImageDecodeBoundsError as error:
+        raise ValueError(f"external image dimensions out of bounds: {error}") from error
     except ValueError:
         raise
     except (

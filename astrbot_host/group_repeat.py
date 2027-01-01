@@ -22,6 +22,7 @@ from astrbot.core.message.components import Image, Plain, Reply
 from PIL import Image as PillowImage
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+from companion_v2.conversation.media.models import open_bounded_image
 from companion_v2.conversation.group_interjection import REPEAT_FOLLOW, REPEAT_INTERRUPT
 from companion_v2.conversation.group_timing import clean_group_text, repeat_burst, repeat_signature
 from companion_v2.conversation.native_participation import _speech_record
@@ -910,7 +911,7 @@ def _read_interrupt_image_bytes(path: str, *, application: Any = None, context: 
         if not payload or len(payload) > MAX_IMAGE_BYTES:
             return None
     try:
-        with PillowImage.open(BytesIO(payload)) as image:
+        with open_bounded_image(payload, image_module=PillowImage) as image:
             fmt = str(image.format or "").upper()
             if fmt not in {"PNG", "JPEG", "GIF", "WEBP", "BMP"}:
                 return None
