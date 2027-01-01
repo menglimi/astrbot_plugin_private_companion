@@ -1045,6 +1045,20 @@
         "type": "text",
         "default": ""
       },
+      "daily_voice_probability": {
+        "description": "日常对话语音通过概率(%)",
+        "type": "int",
+        "default": -1,
+        "min": -1,
+        "max": 100,
+        "hint": "独立叠加项。未配置（-1）时不参与判定，完全沿用原逻辑；配置为 0~100 时，在原语音判定通过之后再按该百分数抽一次签（与关系）。"
+      },
+      "gate_prompt": {
+        "description": "语音判定提示词",
+        "type": "text",
+        "default": "",
+        "hint": "独立叠加项。每行一条，格式为“场景名:词1,词2,词3”，用户消息包含该行任一关键词即判定通过（跳过后续概率）。留空不启用。也可直接写一行词表。例如：问候:早安,晚安,早上好"
+      },
       "conversion_scope": {
         "description": "语音转换范围",
         "type": "string",

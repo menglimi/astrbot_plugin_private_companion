@@ -437,6 +437,10 @@ class VoiceReplyPolicy:
     group_ja_provider_id: str = ""
     group_en_provider_id: str = ""
     extra_prompt: str = ""
+    # 独立叠加项：日常对话的语音通过概率（百分数 0~100）；-1 表示未配置（沿用原逻辑，不参与判定）。
+    daily_voice_probability: int = -1
+    # 独立叠加项：语音判定提示词（命中即放行）；空字符串表示未配置。
+    gate_prompt: str = ""
     # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio、Breeze。
     direction_mode: str = "auto"
     # ASMR 沉浸语音适配（默认关闭：关闭时零额外提示词、零开销、零行为改变）。
@@ -510,6 +514,10 @@ class VoiceReplyPolicy:
                       self.primary_mention_probability):
             if type(value) not in (int, float) or not math.isfinite(value) or not -1 <= value <= 1:
                 raise ValueError("voice reply probability must be between zero and one, or -1 for inheritance")
+        if type(self.daily_voice_probability) is not int or not -1 <= self.daily_voice_probability <= 100:
+            raise ValueError("voice reply daily probability must be an integer -1..100")
+        if type(self.gate_prompt) is not str:
+            raise ValueError("voice reply gate prompt must be text")
         if not 0 <= self.probability <= 1 or not 0 <= self.primary_mention_probability <= 1:
             raise ValueError("voice reply probability must be between zero and one")
         for value, low, high in ((self.cooldown_seconds, 0, 86400),
@@ -2234,7 +2242,51 @@ def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow
             if not singing_requested and not any(word in input_text.casefold() for word in keywords):
                 return False
     chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
-    return chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance
+    if not (chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance):
+        return False
+    if _gate_prompt_hit_text(getattr(policy, "gate_prompt", ""), input_text):
+        return True
+    return _daily_voice_roll(policy, batch_id)
+
+
+def _gate_prompt_hit_text(prompt, user_text):
+    """判定提示词命中（与 multimodal_gate 的 gate_prompt 规则一致）。
+
+    每行 ``场景名:词1,词2,词3``（也支持中文冒号），或直接一行词表；
+    用户消息含该行任一关键词即命中。未配置或格式不可解析返回 False。
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        return False
+    text = (user_text or "").casefold()
+    if not text:
+        return False
+    for line in prompt.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.replace("：", ":").split(":", 1)
+        words = parts[1] if len(parts) == 2 else parts[0]
+        for word in words.split(","):
+            word = word.strip().casefold()
+            if word and word in text:
+                return True
+    return False
+
+
+def _daily_voice_roll(policy, batch_id):
+    """独立叠加项：日常对话的语音通过概率。
+
+    daily_voice_probability 未配置（<0）时不参与判定，直接返回 True，保持原逻辑；
+    配置为 0~100 时在原判定通过之后再按该百分数抽一次签（叠加，与关系）。
+    """
+    raw = getattr(policy, "daily_voice_probability", -1)
+    if type(raw) is not int or raw < 0:
+        return True
+    if raw >= 100:
+        return True
+    if raw <= 0:
+        return False
+    return int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < (raw / 100.0)
 
 
 _SLOW_SPEECH_CUES = re.compile(
