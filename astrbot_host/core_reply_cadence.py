@@ -104,31 +104,44 @@ def _elapsed_ms(started: float) -> int:
 
 
 def _merge_adjacent_turns(items: list[dict[str, str]]) -> tuple[tuple[str, ...], tuple[str, ...], list[dict[str, str]]]:
-    """Merge consecutive segmented bubbles from the same speaker/round into logical turns."""
+    """Merge consecutive segmented bubbles from the same speaker/round into logical turns.
+
+    Empty/media-only user turns are preserved as ``text=""`` barriers in ``dialogue_view``
+    so a later assistant reply cannot look adjacent to an older visible user message.
+    """
     merged: list[dict[str, str]] = []
     for entry in items:
         role = entry.get("role")
         text = visible_text(str(entry.get("text") or ""))
         round_key = str(entry.get("round_key") or "")
-        if role not in ("user", "assistant") or not text:
+        if role not in ("user", "assistant"):
+            continue
+        if not text:
+            if role != "user":
+                continue
+            same_round = bool(round_key) and bool(merged) and (
+                merged[-1]["role"] == "user" and merged[-1].get("round_key") == round_key
+            )
+            if not same_round:
+                merged.append({"role": role, "text": "", "round_key": round_key})
             continue
         if (
             merged
             and merged[-1]["role"] == role
             and (
                 (round_key and merged[-1].get("round_key") == round_key)
-                or (not round_key and not merged[-1].get("round_key"))
+                or (not round_key and not merged[-1].get("round_key") and merged[-1]["text"])
                 or role == "assistant"
             )
         ):
-            merged[-1]["text"] = merged[-1]["text"] + "\n" + text
+            merged[-1]["text"] = f"{merged[-1]['text']}\n{text}" if merged[-1]["text"] else text
             if round_key:
                 merged[-1]["round_key"] = round_key
         else:
             merged.append({"role": role, "text": text, "round_key": round_key})
 
-    assistant_turns = tuple(item["text"] for item in merged if item["role"] == "assistant")[-5:]
-    user_turns = tuple(item["text"] for item in merged if item["role"] == "user")[-5:]
+    assistant_turns = tuple(item["text"] for item in merged if item["role"] == "assistant" and item["text"])[-5:]
+    user_turns = tuple(item["text"] for item in merged if item["role"] == "user" and item["text"])[-5:]
     dialogue_view = [{"role": item["role"], "text": item["text"]} for item in merged[-6:]]
     return assistant_turns, user_turns, dialogue_view
 
@@ -176,8 +189,7 @@ def _turns_from_request_contexts(req: Any) -> tuple[tuple[str, ...], tuple[str, 
         if role not in ("user", "assistant"):
             continue
         text = _extract_part_text(raw_content)
-        if text.strip():
-            items.append({"role": role, "text": text, "round_key": ""})
+        items.append({"role": role, "text": text, "round_key": ""})
     return _merge_adjacent_turns(items)
 
 
@@ -277,7 +289,7 @@ def _read_recent_turns_sync(
                 continue
             role = item.get("role")
             text = str(item.get("text") or "")
-            if role not in ("user", "assistant") or not text.strip():
+            if role not in ("user", "assistant"):
                 continue
             turn_key = str(row["turn_id"] or "") if "turn_id" in row.keys() else ""
             items.append({"role": role, "text": text, "round_key": turn_key})

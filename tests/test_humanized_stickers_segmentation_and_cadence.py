@@ -483,6 +483,169 @@ class QuoteEavesdropCadenceAndRetellingTests(unittest.TestCase):
         self.assertIsNotNone(cue)
         self.assertIn("复读对方原话", cue)
 
+    def test_echo_opener_keeps_real_history_matching_current_user_text(self):
+        dialogue_view = (
+            {"role": "user", "text": "今天下雨好冷啊"},
+            {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。"},
+            {"role": "user", "text": "明早要开会"},
+            {"role": "assistant", "text": "明早要开会，记得定闹钟。"},
+        )
+        sig = detect_passive_cadence_streaks(
+            recent_assistant_turns=[
+                "今天下雨好冷啊，记得带伞。",
+                "明早要开会，记得定闹钟。",
+            ],
+            recent_user_turns=["今天下雨好冷啊", "明早要开会"],
+            dialogue_view=dialogue_view,
+            current_user_text="明早要开会",
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 2)
+        self.assertTrue(sig.user_echo_opener_triggered)
+        self.assertIn("user_echo_opener", sig.reasons)
+
+    def test_echo_opener_pairs_dialogue_view_even_when_list_counts_differ(self):
+        dialogue_view = (
+            ("user", "今天下雨好冷啊"),
+            ("assistant", "今天下雨好冷啊，记得带伞。"),
+            ("user", "明早要开会"),
+            ("assistant", "明早要开会，记得定闹钟。"),
+            ("user", "中午吃啥"),
+        )
+        sig = detect_passive_cadence_streaks(
+            recent_assistant_turns=[
+                "今天下雨好冷啊，记得带伞。",
+                "明早要开会，记得定闹钟。",
+                "那待会别出门了，在家喝热茶吧。",
+            ],
+            recent_user_turns=["今天下雨好冷啊", "明早要开会"],
+            dialogue_view=dialogue_view,
+            current_user_text="中午吃啥",
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 2)
+        self.assertTrue(sig.user_echo_opener_triggered)
+
+    def test_echo_opener_does_not_guess_pairs_without_ordered_dialogue_view(self):
+        sig = detect_passive_cadence_streaks(
+            recent_assistant_turns=[
+                "今天下雨好冷啊，记得带伞。",
+                "明早要开会，记得定闹钟。",
+            ],
+            recent_user_turns=["今天下雨好冷啊", "明早要开会", "中午吃啥"],
+            current_user_text="中午吃啥",
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 0)
+        self.assertFalse(sig.user_echo_opener_triggered)
+        self.assertNotIn("user_echo_opener", sig.reasons)
+
+        equal_counts = detect_passive_cadence_streaks(
+            recent_assistant_turns=[
+                "今天下雨好冷啊，记得带伞。",
+                "明早要开会，记得定闹钟。",
+            ],
+            recent_user_turns=["今天下雨好冷啊", "明早要开会"],
+            current_user_text="明早要开会",
+        )
+        self.assertEqual(equal_counts.user_echo_opener_hits, 0)
+        self.assertFalse(equal_counts.user_echo_opener_triggered)
+
+    def test_echo_opener_does_not_bridge_an_empty_media_turn(self):
+        sig = detect_passive_cadence_streaks(
+            recent_assistant_turns=["今天下雨好冷啊，记得带伞。"],
+            recent_user_turns=["今天下雨好冷啊"],
+            dialogue_view=(
+                ("user", "今天下雨好冷啊"),
+                ("user", "[图片]"),
+                ("assistant", "今天下雨好冷啊，记得带伞。"),
+            ),
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 0)
+        self.assertFalse(sig.user_echo_opener_triggered)
+
+    def test_echo_opener_does_not_bridge_a_non_chat_dialogue_entry(self):
+        sig = detect_passive_cadence_streaks(
+            recent_assistant_turns=["今天下雨好冷啊，记得带伞。"],
+            recent_user_turns=["今天下雨好冷啊"],
+            dialogue_view=(
+                {"role": "user", "text": "今天下雨好冷啊"},
+                {"role": "system", "text": "内部提示"},
+                {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。"},
+            ),
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 0)
+        self.assertFalse(sig.user_echo_opener_triggered)
+
+    def test_host_projection_keeps_media_barrier_for_echo_pairing(self):
+        from astrbot_host.core_reply_cadence import _merge_adjacent_turns, _turns_from_request_contexts
+
+        assistant_turns, user_turns, dialogue_view = _merge_adjacent_turns(
+            [
+                {"role": "user", "text": "今天下雨好冷啊", "round_key": "r1"},
+                {"role": "user", "text": "[图片 1]", "round_key": "r2"},
+                {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。", "round_key": "r3"},
+            ]
+        )
+        self.assertEqual(assistant_turns, ("今天下雨好冷啊，记得带伞。",))
+        self.assertEqual(user_turns, ("今天下雨好冷啊",))
+        self.assertEqual(
+            dialogue_view,
+            [
+                {"role": "user", "text": "今天下雨好冷啊"},
+                {"role": "user", "text": ""},
+                {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。"},
+            ],
+        )
+        sig = detect_passive_cadence_streaks(
+            assistant_turns,
+            recent_user_turns=user_turns,
+            dialogue_view=dialogue_view,
+        )
+        self.assertEqual(sig.user_echo_opener_hits, 0)
+        self.assertFalse(sig.user_echo_opener_triggered)
+
+        # A media bubble in the same user round is part of that turn, not a barrier.
+        same_round_assistant, same_round_user, same_round_view = _merge_adjacent_turns(
+            [
+                {"role": "user", "text": "今天下雨好冷啊", "round_key": "r1"},
+                {"role": "user", "text": "[图片 1]", "round_key": "r1"},
+                {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。", "round_key": "r1"},
+            ]
+        )
+        self.assertEqual(same_round_user, ("今天下雨好冷啊",))
+        self.assertEqual(
+            same_round_view,
+            [
+                {"role": "user", "text": "今天下雨好冷啊"},
+                {"role": "assistant", "text": "今天下雨好冷啊，记得带伞。"},
+            ],
+        )
+        same_round_sig = detect_passive_cadence_streaks(
+            same_round_assistant,
+            recent_user_turns=same_round_user,
+            dialogue_view=same_round_view,
+        )
+        self.assertEqual(same_round_sig.user_echo_opener_hits, 1)
+        self.assertFalse(same_round_sig.user_echo_opener_triggered)
+
+        req = NS(
+            contexts=[
+                {"role": "user", "content": "今天下雨好冷啊"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]},
+                {"role": "assistant", "content": "今天下雨好冷啊，记得带伞。"},
+            ]
+        )
+        ctx_assistant, ctx_user, ctx_view = _turns_from_request_contexts(req)
+        self.assertEqual(ctx_assistant, ("今天下雨好冷啊，记得带伞。",))
+        self.assertEqual(ctx_user, ("今天下雨好冷啊",))
+        self.assertEqual([item["role"] for item in ctx_view], ["user", "user", "assistant"])
+        self.assertEqual(ctx_view[1]["text"], "")
+        ctx_sig = detect_passive_cadence_streaks(
+            ctx_assistant,
+            recent_user_turns=ctx_user,
+            dialogue_view=ctx_view,
+        )
+        self.assertEqual(ctx_sig.user_echo_opener_hits, 0)
+        self.assertFalse(ctx_sig.user_echo_opener_triggered)
+
     def test_live_wire_projection_injects_tool_oral_retelling_cue_and_candid_uncertainty(self):
         oral_cue = build_tool_oral_retelling_cue(tool_names=["web_search_tavily"], posture="casual_banter")
         self.assertTrue(oral_cue.startswith(TOOL_ORAL_RETELLING_HEADER))
