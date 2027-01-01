@@ -181,8 +181,10 @@ class ValidationAndPureLogicTests(unittest.TestCase):
         )
         self.assertEqual(decision["action"], "interrupt")
         self.assertEqual(decision["text"], "别刷屏啦")
-        with self.assertRaises(ValueError):
-            RepeatPolicy(interrupt_text="bad\x07line")
+        for bad in ("", "\n", "   \n  ", "bad\x07line"):
+            with self.subTest(interrupt_text=repr(bad)):
+                with self.assertRaises(ValueError):
+                    RepeatPolicy(interrupt_text=bad)
 
     def test_choose_non_repeating_line_never_repeats_consecutive_and_respects_echo_guard(self):
         pool = ("句一", "句二", "句三")
