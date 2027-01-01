@@ -164,30 +164,44 @@ async def load_session_conversation(
 ) -> tuple[Any, list[Any]]:
     """Load the active session conversation and its decoded message contexts.
 
-    Handles both AstrBot <=4.29 ``Conversation`` (JSON string ``.history``) and
-    AstrBot 4.30+ ``ConversationRead`` (structured ``.content`` list converted
-    via ``conversation_manager.to_legacy_conversation`` when available).
+    Structured AstrBot 4.30+ ``ConversationRead.content`` takes precedence when
+    present and is converted via ``conversation_manager.to_legacy_conversation``
+    when available.  Legacy <=4.29 ``Conversation`` records keep their JSON
+    string or list ``.history`` behavior; corrupt legacy JSON is treated as an
+    empty history so a reporting turn can continue.
     """
     loader = get_session_conv
     if not callable(loader):
         _, _, loader = resolve_main_agent_api()
     conversation = await loader(event=event, plugin_context=plugin_context)
-    if hasattr(conversation, "history"):
-        raw_history = getattr(conversation, "history", None)
-        if isinstance(raw_history, str):
-            contexts = json.loads(raw_history) if raw_history else []
-        elif isinstance(raw_history, list):
-            contexts = list(raw_history)
-        else:
-            contexts = []
-        return conversation, contexts
-
     raw_content = getattr(conversation, "content", None)
-    contexts = list(raw_content) if isinstance(raw_content, (list, tuple)) else []
-    conv_mgr = getattr(plugin_context, "conversation_manager", None)
-    to_legacy = getattr(conv_mgr, "to_legacy_conversation", None)
-    legacy = to_legacy(conversation) if callable(to_legacy) else conversation
-    return legacy, contexts
+    if isinstance(raw_content, (list, tuple)):
+        conv_mgr = getattr(plugin_context, "conversation_manager", None)
+        to_legacy = getattr(conv_mgr, "to_legacy_conversation", None)
+        legacy = to_legacy(conversation) if callable(to_legacy) else conversation
+        return legacy, list(raw_content)
+
+    raw_history = getattr(conversation, "history", None)
+    if isinstance(raw_history, list):
+        return conversation, list(raw_history)
+    if isinstance(raw_history, str):
+        if not raw_history:
+            return conversation, []
+        try:
+            parsed_history = json.loads(raw_history)
+        except json.JSONDecodeError as error:
+            logger.warning(
+                "[CompanionV2] 会话历史 JSON 损坏，已按空历史处理 error=%s",
+                error,
+            )
+        else:
+            if isinstance(parsed_history, list):
+                return conversation, list(parsed_history)
+            logger.warning(
+                "[CompanionV2] 会话历史 JSON 不是列表，已按空历史处理 type=%s",
+                type(parsed_history).__name__,
+            )
+    return conversation, []
 
 
 try:

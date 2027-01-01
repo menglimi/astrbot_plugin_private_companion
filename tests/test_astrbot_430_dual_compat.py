@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from tests import astrbot_data_root  # noqa: F401 - isolate AstrBot SDK data root
 
 from astrbot_host import astrbot_compat
+from astrbot_host import core_reply_segmentation  # noqa: F401 - keep patch targets importable under SDK stubs
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_followup_guard import (
     CoreReplyFollowUpGuard,
@@ -1007,6 +1008,151 @@ class Seam4DshReplyDualCompatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["contexts"], [{"role": "user", "content": "old"}])
         self.assertEqual(len(event.sent), 1)
         self.assertEqual(event.sent[0].text, "4.29 汇报已送达。")
+
+
+class SessionConversationHistoryCompatTests(unittest.IsolatedAsyncioTestCase):
+    """ConversationRead.content and legacy Conversation.history decoding."""
+
+    async def test_prefers_430_content_when_history_is_also_present(self):
+        conversation = NS(
+            cid="conv-430",
+            content=[{"role": "user", "content": "new"}],
+            history=json.dumps([{"role": "user", "content": "stale"}]),
+        )
+        legacy = NS(cid="conv-430", legacy=True)
+        plugin_context = NS(
+            conversation_manager=NS(
+                to_legacy_conversation=Mock(return_value=legacy),
+            ),
+        )
+
+        async def loader(*, event, plugin_context):
+            return conversation
+
+        loaded, contexts = await astrbot_compat.load_session_conversation(
+            NS(),
+            plugin_context,
+            get_session_conv=loader,
+        )
+
+        self.assertIs(loaded, legacy)
+        self.assertEqual(contexts, [{"role": "user", "content": "new"}])
+        plugin_context.conversation_manager.to_legacy_conversation.assert_called_once_with(conversation)
+
+    async def test_empty_or_corrupt_430_companion_history_falls_back_to_content(self):
+        content = [{"role": "user", "content": "still here"}]
+        for fallback_history in ("", "{not-json"):
+            with self.subTest(history=fallback_history):
+                conversation = NS(cid="conv-430", content=content, history=fallback_history)
+                plugin_context = NS(conversation_manager=NS())
+
+                async def loader(*, event, plugin_context, conversation=conversation):
+                    return conversation
+
+                loaded, contexts = await astrbot_compat.load_session_conversation(
+                    NS(),
+                    plugin_context,
+                    get_session_conv=loader,
+                )
+
+                self.assertIs(loaded, conversation)
+                self.assertEqual(contexts, content)
+
+    async def test_429_history_string_is_decoded(self):
+        history = [{"role": "user", "content": "old"}]
+        conversation = NS(cid="conv-429", history=json.dumps(history))
+
+        async def loader(*, event, plugin_context):
+            return conversation
+
+        loaded, contexts = await astrbot_compat.load_session_conversation(
+            NS(),
+            NS(),
+            get_session_conv=loader,
+        )
+
+        self.assertIs(loaded, conversation)
+        self.assertEqual(contexts, history)
+
+    async def test_430_none_content_falls_back_to_history_json(self):
+        history = [{"role": "assistant", "content": "fallback"}]
+        conversation = NS(
+            cid="conv-430",
+            content=None,
+            history=json.dumps(history),
+        )
+        plugin_context = NS(
+            conversation_manager=NS(to_legacy_conversation=Mock()),
+        )
+
+        async def loader(*, event, plugin_context):
+            return conversation
+
+        loaded, contexts = await astrbot_compat.load_session_conversation(
+            NS(),
+            plugin_context,
+            get_session_conv=loader,
+        )
+
+        self.assertIs(loaded, conversation)
+        self.assertEqual(contexts, history)
+        plugin_context.conversation_manager.to_legacy_conversation.assert_not_called()
+
+    async def test_429_empty_or_missing_history_returns_empty_contexts_without_warning(self):
+        cases = (
+            ("empty_string", NS(cid="conv-429", history="")),
+            ("empty_list", NS(cid="conv-429", history=[])),
+            ("missing_attribute", NS(cid="conv-429")),
+        )
+        for label, conversation in cases:
+            with self.subTest(case=label):
+                async def loader(*, event, plugin_context, conversation=conversation):
+                    return conversation
+
+                with self.assertNoLogs("astrbot_host.astrbot_compat", level="WARNING"):
+                    loaded, contexts = await astrbot_compat.load_session_conversation(
+                        NS(),
+                        NS(),
+                        get_session_conv=loader,
+                    )
+
+                self.assertIs(loaded, conversation)
+                self.assertEqual(contexts, [])
+
+    async def test_429_corrupt_or_non_list_history_returns_empty_contexts(self):
+        for raw_history in ("{not-json", json.dumps({"role": "user"})):
+            with self.subTest(history=raw_history):
+                conversation = NS(cid="conv-429", history=raw_history)
+
+                async def loader(*, event, plugin_context, conversation=conversation):
+                    return conversation
+
+                with self.assertLogs("astrbot_host.astrbot_compat", level="WARNING"):
+                    loaded, contexts = await astrbot_compat.load_session_conversation(
+                        NS(),
+                        NS(),
+                        get_session_conv=loader,
+                    )
+
+                self.assertIs(loaded, conversation)
+                self.assertEqual(contexts, [])
+
+    async def test_429_history_list_is_preserved(self):
+        history = [{"role": "user", "content": "old"}]
+        conversation = NS(cid="conv-429", history=history)
+
+        async def loader(*, event, plugin_context):
+            return conversation
+
+        loaded, contexts = await astrbot_compat.load_session_conversation(
+            NS(),
+            NS(),
+            get_session_conv=loader,
+        )
+
+        self.assertIs(loaded, conversation)
+        self.assertEqual(contexts, history)
+        self.assertIsNot(contexts, history)
 
 
 class Seam5VoiceSingSingDualCompatTests(unittest.IsolatedAsyncioTestCase):
