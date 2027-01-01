@@ -210,7 +210,8 @@ def _outfit_summary(record):
     return "；".join(part for part in parts if part)[:160]
 
 
-def list_album_candidates(application, context, at, *, limit=12):
+def list_album_candidates(application, context, at, *, limit=12,
+                          exclude_image_ids=(), exclude_content_hashes=()):
     """Return bounded, metadata-only visible role album entries for post selection."""
     from .life_images import KIND as LIFE_IMAGE_KIND
     try:
@@ -224,6 +225,8 @@ def list_album_candidates(application, context, at, *, limit=12):
         hidden = hidden_album_ids(runtime, context)
     except Exception:
         hidden = set()
+    excluded_ids = {str(item).strip() for item in (exclude_image_ids or ()) if str(item or "").strip()}
+    excluded_hashes = {str(item).strip() for item in (exclude_content_hashes or ()) if str(item or "").strip()}
     entries = []
     seen = set()
     generated = getattr(getattr(application, "messages", None), "generated_images", None)
@@ -240,6 +243,12 @@ def list_album_candidates(application, context, at, *, limit=12):
                         continue
                     seen.add(image_id)
                     descriptor = getattr(item, "descriptor", None)
+                    content_hash = str(getattr(descriptor, "content_hash", "") or "").strip()
+                    source_id = str(getattr(item, "source_id", "") or "").strip()
+                    if (image_id in excluded_ids
+                            or (source_id and source_id in excluded_ids)
+                            or (content_hash and content_hash in excluded_hashes)):
+                        continue
                     entries.append({
                         "image_id": image_id,
                         "created_at": str(getattr(item, "created_at", "") or ""),
@@ -263,6 +272,9 @@ def list_album_candidates(application, context, at, *, limit=12):
             if image_id in seen:
                 continue
             seen.add(image_id)
+            content_hash = str(record.get("content_hash") or "").strip()
+            if image_id in excluded_ids or (content_hash and content_hash in excluded_hashes):
+                continue
             item = {
                 "image_id": image_id,
                 "created_at": str(record.get("created_at") or ""),

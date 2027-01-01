@@ -352,6 +352,17 @@ def _recent_posts_block(recent_publish_texts):
     return "\n".join(snippets)
 
 
+def _recent_events_block(recent_publish_events):
+    if not recent_publish_events or isinstance(recent_publish_events, (str, bytes)):
+        return ""
+    snippets = []
+    for item in tuple(recent_publish_events)[-MAX_RECENT_POSTS:]:
+        cleaned = _clean(item, MAX_RECENT_POST_CHARS)
+        if cleaned:
+            snippets.append(f"- {cleaned}")
+    return "\n".join(snippets)
+
+
 def _diary_block(diary):
     if not diary:
         return ""
@@ -747,6 +758,7 @@ def _slot_instruction(slot: LengthSlot, *, can_image: bool) -> str:
 
 
 def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
+                  recent_publish_events=(),
                   activities=(), schedules=(), album_candidates=(), can_generate_image=False,
                   style_preset="natural_feed", slot=None, allow_photo_only=False,
                   timezone_name=None, emotional_spill_hint=""):
@@ -822,8 +834,14 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     recent_block = _recent_posts_block(recent_publish_texts)
     if recent_block:
         fragments.append("最近已经发过的说说（请避开重复的话题、句式和用词，写点新的日常）：\n" + recent_block)
+    recent_events_block = _recent_events_block(recent_publish_events)
+    if recent_events_block:
+        fragments.append(
+            "最近已发说说对应的事件概要（即使当时文案很短、留白或纯图，以下事件都已发过空间，请勿换个角度重复写同一件事）：\n"
+            + recent_events_block
+        )
     if album_block:
-        fragments.append("当前角色相册可用图片（只有和选定事件贴合时才选用，不要硬凑）：\n" + album_block)
+        fragments.append("当前角色相册尚未发过空间的可用图片（只有和选定事件贴合时才选用，不要硬凑）：\n" + album_block)
     local_now = at.astimezone(_resolve_timezone(timezone_name)) if timezone_name else at.astimezone()
     fragments.append("现在是 " + local_now.strftime("%Y-%m-%d %H:%M"))
 

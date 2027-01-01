@@ -29,7 +29,23 @@ SIMILARITY_THRESHOLD = 8
 SIMILARITY_RATIO = 0.30
 SHORT_TEXT_SIMILARITY_CHARS = 16
 RECENT_PUBLISH_TEXTS = 8
+RECENT_PUBLISH_EVENTS = RECENT_PUBLISH_TEXTS
+RECENT_PUBLISH_IMAGE_HASHES = 32
+RECENT_PUBLISH_IMAGE_IDS = 32
+DUPLICATE_IMAGE_REASON = "这张图片最近已经发过空间"
 PUBLISH_KINDS = ("publish",)
+
+
+def _append_recent_unique(existing, incoming, *, limit, max_len=200):
+    items = [str(item).strip()[:max_len] for item in (existing or ()) if str(item or "").strip()]
+    for raw in (incoming or ()):
+        cleaned = str(raw or "").strip()[:max_len]
+        if not cleaned:
+            continue
+        if cleaned in items:
+            items.remove(cleaned)
+        items.append(cleaned)
+    return tuple(items[-limit:])
 
 
 @dataclass(frozen=True)
@@ -48,6 +64,9 @@ class QzoneRuntimeState:
     topic_publish_count: dict = field(default_factory=dict)
     recent_publish_texts: tuple = ()
     recent_publish_media: tuple = ()
+    recent_publish_image_hashes: tuple = ()
+    recent_publish_image_ids: tuple = ()
+    recent_publish_events: tuple = ()
     last_material_fingerprint: str = ""
     life_gate: dict = field(default_factory=dict)
 
@@ -75,6 +94,15 @@ class QzoneRuntimeState:
                                                (value.get("recent_publish_texts") or ()))[-RECENT_PUBLISH_TEXTS:],
                    recent_publish_media=tuple(str(item) for item in
                                               (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
+                   recent_publish_image_hashes=_append_recent_unique(
+                       (), value.get("recent_publish_image_hashes") or (),
+                       limit=RECENT_PUBLISH_IMAGE_HASHES, max_len=128),
+                   recent_publish_image_ids=_append_recent_unique(
+                       (), value.get("recent_publish_image_ids") or (),
+                       limit=RECENT_PUBLISH_IMAGE_IDS, max_len=200),
+                   recent_publish_events=_append_recent_unique(
+                       (), value.get("recent_publish_events") or (),
+                       limit=RECENT_PUBLISH_EVENTS, max_len=120),
                    last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128],
                    life_gate=dict(value["life_gate"]) if isinstance(value.get("life_gate"), dict) else {})
 
@@ -307,7 +335,8 @@ def topic_reason(state, settings, *, topic, scene, confidence, topic_confirmed, 
 
 
 def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
-                   confidence=None, topic_confirmed=True, media_key=""):
+                   confidence=None, topic_confirmed=True, media_key="",
+                   image_hashes=(), reject_duplicate_images=False):
     """Everything that must be true before a post: enablement, cap, spacing, novelty."""
     reason = action_reason(state, settings, kind="publish", at=at, day=day)
     if reason:
@@ -318,6 +347,11 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
                                       at=at, day=day)
         if reason:
             return reason
+    if reject_duplicate_images and image_hashes:
+        seen_hashes = set(state.recent_publish_image_hashes)
+        if any(str(item or "").strip() in seen_hashes
+               for item in image_hashes if str(item or "").strip()):
+            return DUPLICATE_IMAGE_REASON
     compact = "".join(str(text or "").split())
     if media_key:
         if media_key in state.recent_publish_media:
@@ -336,7 +370,8 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
     return ""
 
 
-def note_publish(state, *, text, at, day, topic=None, media_key="", material_fingerprint=None):
+def note_publish(state, *, text, at, day, topic=None, media_key="", material_fingerprint=None,
+                 image_hashes=(), image_ids=(), event_summary=""):
     recent = (tuple([*state.recent_publish_texts, str(text)[:400]])[-RECENT_PUBLISH_TEXTS:]
               if str(text or "").strip() else state.recent_publish_texts)
     count = state.publish_count + 1 if state.publish_day == day else 1
@@ -344,6 +379,22 @@ def note_publish(state, *, text, at, day, topic=None, media_key="", material_fin
                    last_action_at={**state.last_action_at, "publish": stamp(at)})
     if media_key:
         changes["recent_publish_media"] = (*state.recent_publish_media, media_key)[-RECENT_PUBLISH_TEXTS:]
+    if image_hashes:
+        changes["recent_publish_image_hashes"] = _append_recent_unique(
+            state.recent_publish_image_hashes, image_hashes,
+            limit=RECENT_PUBLISH_IMAGE_HASHES, max_len=128,
+        )
+    if image_ids:
+        changes["recent_publish_image_ids"] = _append_recent_unique(
+            state.recent_publish_image_ids, image_ids,
+            limit=RECENT_PUBLISH_IMAGE_IDS, max_len=200,
+        )
+    cleaned_event = " ".join(str(event_summary or "").split())[:120]
+    if cleaned_event:
+        changes["recent_publish_events"] = _append_recent_unique(
+            state.recent_publish_events, (cleaned_event,),
+            limit=RECENT_PUBLISH_EVENTS, max_len=120,
+        )
     if material_fingerprint is not None:
         changes["last_material_fingerprint"] = str(material_fingerprint)[:128]
     if topic is not None:
@@ -417,7 +468,8 @@ class QzoneRuntimeStore:
         return state
 
 
-__all__ = ["COOLDOWN_STEPS", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
+__all__ = ["COOLDOWN_STEPS", "DUPLICATE_IMAGE_REASON", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
+           "RECENT_PUBLISH_EVENTS", "RECENT_PUBLISH_IMAGE_HASHES", "RECENT_PUBLISH_IMAGE_IDS",
            "SHORT_TEXT_SIMILARITY_CHARS", "SIMILARITY_RATIO", "SIMILARITY_THRESHOLD",
            "action_reason", "active_hours_pause_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
            "note_material_fingerprint", "note_publish", "publish_reason", "topic_reason"]
