@@ -541,6 +541,9 @@ def evaluate_voice_turn_gate(
     ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
 
+    if _gate_prompt_hit(policy, user_text):
+        return GateDecision(True, "gate_prompt_hit", "gate_prompt", resolved_engine, elapsed_ms=elapsed())
+
     signals = extract_laya_signals(laya_decision) if resolved_engine != "rules_only" else {}
     reply_form = signals.get("reply_form", "")
     reply_style = signals.get("reply_style", "")
@@ -1381,3 +1384,28 @@ async def evaluate_visual_scene_gate(
     if verdict is True:
         return GateDecision(True, "llm_visual_scene_worthy", "tier2_llm", resolved_engine, elapsed_ms=elapsed())
     return GateDecision(True, "llm_unavailable_tier1_fallback", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
+
+
+def _gate_prompt_hit(policy, user_text):
+    """独立叠加项：判定提示词命中即放行。
+
+    多行文本，每行 ``场景名:词1,词2,词3``（兼容中文冒号），或直接一行词表；
+    用户消息包含该行任一关键词即命中。未配置或格式无法解析返回 False。
+    """
+    prompt = getattr(policy, "gate_prompt", "") or ""
+    if not isinstance(prompt, str) or not prompt.strip():
+        return False
+    text = (user_text or "").casefold()
+    if not text:
+        return False
+    for line in prompt.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.replace("：", ":").split(":", 1)
+        words = parts[1] if len(parts) == 2 else parts[0]
+        for word in words.split(","):
+            word = word.strip().casefold()
+            if word and word in text:
+                return True
+    return False
