@@ -20,7 +20,7 @@ window.CompanionReplyPage = (() => {
      选项必须与后端常量一致，否则保存会被拒绝。 */
   const choices = {
     group_tool_profile: {full: "完整工具", standard: "常用工具", lean: "精简工具"},
-    private_tool_profile: {full: "完整工具", lean: "精简工具", custom: "按组自选", none: "关闭陪伴工具"},
+    private_tool_profile: {full: "完整工具", on_demand: "按需加载", lean: "精简工具", custom: "按组自选", none: "关闭陪伴工具"},
     reply_length_preference: {compact_chat: "碎片短聊", concise: "简短聊天感", balanced: "自然适中", detailed: "细致展开", custom: "自定义"},
     attention_drift_level: {off: "关闭", subtle: "轻微联想", lively: "活泼吐槽", scattered: "跳跃漫游"},
     attention_anchor_policy: {strict: "紧扣原题", balanced: "自然回扣（默认）", loose: "自由展开"},
@@ -487,7 +487,7 @@ window.CompanionReplyPage = (() => {
       group_wakeup_owner_direct_words: "只对上方主要成员账号生效。",
       group_wakeup_interest_probability: "命中兴趣关键词后，按此概率进入模型参与判断；未抽中时不为该线索调用模型。0 表示关闭，1 表示全部进入，进入后仍可旁听。",
       group_tool_profile: "完整保留可用工具；常用只挂群聊常用能力；精简会移除其他插件提供的工具，包括外部记忆与搜索。选择精简可减少工具开销，也会减少模型可调用的能力。",
-      private_tool_profile: "控制私聊中挂载的陪伴工具范围（跟随角色默认，支持单窗口覆盖），始终保留你在 AstrBot 人格卡中配置的其他插件工具。完整保留全部可用陪伴工具；精简仅保留待办、日程、记忆与日常互动；按组自选可自由勾选功能组；关闭陪伴工具将不注入本插件工具。工具清单整轮固定，不影响前缀缓存。",
+      private_tool_profile: "可按角色设置，也可单独覆盖某个私聊窗口。完整工具会发送全部可用陪伴工具的说明。按需加载常驻待办、日程、记忆与日常互动，其他陪伴工具用时检索，可减少每轮输入 Token，使用时可能多一次模型调用。精简工具仅保留常驻组，按组自选可勾选功能组。各档均保留人格卡中的其他插件工具。",
       private_tool_groups: "仅在「按组自选」时生效，勾选本角色私聊需要保留的陪伴工具功能组；当记忆、日程或记录任一组开启时自动附带本轮证据句柄。",
       web_search_max_per_turn: "限制模型在单轮对话里最多主动调用几次网页搜索（1–8，默认 2）；调高适合复杂查证，也会增加单轮耗时。",
       group_wakeup_semantic_review_enabled: "使用已配置的 Laya 复核接近阈值的问句和未抽中的兴趣候选。等待最多 1.5 秒，失败时沿用原规则。",

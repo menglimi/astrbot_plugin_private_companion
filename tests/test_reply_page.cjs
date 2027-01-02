@@ -937,7 +937,7 @@ test('reply expression, perception, and decision settings partition every field 
   assert.deepEqual(plain(decisionState.fields.group_tool_profile.choices),
     {full: '完整工具', standard: '常用工具', lean: '精简工具'});
   assert.deepEqual(plain(decisionState.fields.private_tool_profile.choices),
-    {full: '完整工具', lean: '精简工具', custom: '按组自选', none: '关闭陪伴工具'});
+    {full: '完整工具', on_demand: '按需加载', lean: '精简工具', custom: '按组自选', none: '关闭陪伴工具'});
   assert.equal(decisionState.fields.private_tool_groups.input, 'chips');
   assert.deepEqual(plain(decisionState.fields.private_tool_groups.chipOptions.options),
     ['agenda', 'calendar', 'memory', 'records', 'interaction', 'media', 'diagnostics', 'relay', 'extensions']);

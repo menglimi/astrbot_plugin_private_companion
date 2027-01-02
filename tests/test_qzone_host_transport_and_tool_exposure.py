@@ -77,6 +77,7 @@ from companion_v2.qzone.capability import (
     LIKE_ACTION,
     PUBLISH_ACTION,
     READ_ACTION,
+    TOPIC_SCENE_MENU,
     tool_descriptors,
 )
 from companion_v2.qzone.images import PublishImage
@@ -548,13 +549,13 @@ class QzoneDiagnosticsConsumerAndToolExposureTests(HostFixture, unittest.Isolate
             observed_at=NOW,
         ).unwrap()
 
-    def _inject_tools(self, app, context, *, req=None):
+    def _inject_tools(self, app, context, *, req=None, profile="full"):
         req = req or _FakeReq()
         state = {
             "prepared": {
                 "context": context,
                 "event_id": f"evt-{context.scope.conversation_id}",
-                "private_tool_profile": "full",
+                "private_tool_profile": profile,
             },
             "authorize": lambda: None,
         }
@@ -644,6 +645,18 @@ class QzoneDiagnosticsConsumerAndToolExposureTests(HostFixture, unittest.Isolate
         self.assertNotIn(LIKE_ACTION, actions1)
         self.assertNotIn(COMMENT_ACTION, actions1)
         self.assertIn(QZONE_CONVERSATION_GUIDANCE, req1.system_prompt)
+        publish_name = native_tool_name(PUBLISH_ACTION)
+        publish = req1.func_tool.get_tool(publish_name)
+        self.assertNotIn(TOPIC_SCENE_MENU, publish.description)
+        self.assertIn("images_verified=true", publish.description)
+        lazy, _ = self._inject_tools(app, ctx, profile="on_demand")
+        self.assertNotIn(QZONE_CONVERSATION_GUIDANCE, lazy.system_prompt)
+        self.assertIn(TOPIC_SCENE_MENU, lazy.func_tool.get_tool(publish_name).description)
+        native = _FakeReq()
+        native.tool_schema_mode = "deferred_tool_search"
+        self._inject_tools(app, ctx, req=native, profile="on_demand")
+        self.assertIsNone(native.func_tool.get_tool("companion_tool_search"))
+        self.assertIn(TOPIC_SCENE_MENU, native.func_tool.get_tool(publish_name).description)
         # LocalRoleTools catalog also matches static switches!
         local_actions = {spec.action for spec in app.tools.catalog_for(ctx)}
         self.assertIn(PUBLISH_ACTION, local_actions)

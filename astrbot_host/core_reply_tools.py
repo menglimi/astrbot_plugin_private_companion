@@ -411,16 +411,24 @@ def private_tool_group(owner: str, action: str) -> str:
     return "extensions"
 
 
+_FULL_PRIVATE_CATALOG_PROFILES = ("full", "on_demand")
+_PRIVATE_DISCOVERY_INSTRUCTION = (
+    "需要未列出的陪伴工具（如查记录、生图、转达、诊断或扩展功能）时，先用 companion_tool_search "
+    "传 query 检索工具名或用途，已知名称时传 limit=1。按结果中的参数说明，再用同一工具传 "
+    "invoke_name 和 invoke_arguments 执行。检索结果只是说明，以执行回执为准。"
+)
+
+
 def private_tool_manifest(offered, profile: str, groups=PRIVATE_TOOL_GROUPS):
     """Return the fixed private-chat Companion tool manifest for one profile.
 
-    ``full`` preserves the complete catalogue.  ``lean`` keeps core companion
+    ``full`` and ``on_demand`` authorize the complete catalogue.  ``lean`` keeps core companion
     groups (agenda, calendar, memory, interaction).  ``custom`` keeps only the
     configured functional groups.  ``none`` removes all Companion tools while
     leaving host/persona-card tools intact.  The output is sorted canonically by
     native tool name so ``tools_hash`` stays invariant across turns.
     """
-    if profile not in PRIVATE_TOOL_PROFILES or profile == "full":
+    if profile not in PRIVATE_TOOL_PROFILES or profile in _FULL_PRIVATE_CATALOG_PROFILES:
         return tuple(offered)
     if profile == "none":
         return ()
@@ -1785,7 +1793,7 @@ class CoreReplyToolSession:
             offered.extend(_OfferedTool(spec, "bookshelf") for spec in bookshelf_catalog(app, context))
             offered = self._prune_disabled_private_relay(offered)
             offered = self._prune_disabled_private_qzone(offered)
-            if self.private_tool_profile != "full":
+            if self.private_tool_profile not in _FULL_PRIVATE_CATALOG_PROFILES:
                 offered = list(private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups))
             if not include_folded_capabilities and bool(_field(self.prepared, "consolidate_low_freq_tools", False)):
                 offered, _ = consolidate_low_freq_private_tools(offered, wrap_offered=_OfferedTool)
@@ -3174,6 +3182,26 @@ class PrefetchedCoreReplyTools:
     unfolded_offered: tuple[Any, ...] | None = None
 
 
+def _host_uses_tool_search(session, req, event):
+    """Avoid nesting our proxy inside AstrBot's own deferred tool search."""
+    if (_field(session.prepared, "tool_schema_mode") == "deferred_tool_search"
+            or getattr(req, "tool_schema_mode", None) == "deferred_tool_search"):
+        return True
+    mounted = getattr(getattr(req, "func_tool", None), "tools", ())
+    if any(getattr(tool, "name", "") == "astrbot_tool_search" for tool in mounted):
+        return True
+    get_config = getattr(getattr(session, "native_context", None), "get_config", None)
+    if not callable(get_config):
+        return False
+    try:
+        origin = getattr(event, "unified_msg_origin", None)
+        config = get_config(origin) if origin else get_config()
+        settings = config.get("provider_settings") if isinstance(config, Mapping) else None
+        return isinstance(settings, Mapping) and settings.get("tool_schema_mode") == "deferred_tool_search"
+    except Exception:
+        return False
+
+
 def inject_core_reply_tools(event, req, *, application, provision_image_access: bool = True,
                             provision_extension_access: bool = True, precomputed_catalog=None,
                             precomputed_image_tools=_UNSET,
@@ -3216,13 +3244,13 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         profile = session.private_tool_profile
         custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
         if (provision_extension_access and private_chat
-                and (profile == "full" or "extensions" in custom_groups)):
+                and (profile in _FULL_PRIVATE_CATALOG_PROFILES or "extensions" in custom_groups)):
             from .content_access import ensure_content_access
             ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
             from .qzone_access import ensure_qzone_access
             ensure_qzone_access(application, session.context, observed_at=application.tasks.now())
         media_enabled = (
-            not private_chat or profile == "full" or "media" in custom_groups
+            not private_chat or profile in _FULL_PRIVATE_CATALOG_PROFILES or "media" in custom_groups
         )
         if precomputed_image_tools is not _UNSET:
             offered, image_values = precomputed_image_tools
@@ -3248,7 +3276,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     session._image_tool_values = image_values
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
-            not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)):
+            not private_chat or profile in _FULL_PRIVATE_CATALOG_PROFILES or any(item.owner == "semantic" for item in offered)):
         from .core_reply_reaction_delivery import inject_core_reaction_instruction
         if precomputed_reaction_inputs is not _UNSET:
             inject_core_reaction_instruction(
@@ -3257,7 +3285,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         else:
             inject_core_reaction_instruction(event, req, semantic, session.turn_id)
     existing = list(getattr(getattr(req, "func_tool", None), "tools", ()))
-    existing = [tool for tool in existing if not isinstance(tool, CoreReplyFunctionTool)]
+    existing = [tool for tool in existing if not isinstance(tool, (CoreReplyFunctionTool, CompanionToolSearchTool))]
     if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
         # The lean manifest owns the group tool surface.  Host shell, file and
         # python schemas are pruned, while KB search, external memory tools
@@ -3268,6 +3296,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     from .core_reply_background_research import BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY
     state[BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY] = tuple(existing)
     names = {tool.name for tool in existing}
+    state.pop("_deferred_tool_registry", None)
     appended = [CoreReplyFunctionTool.bind_cached(session, item, image_values=image_values) for item in offered
                 if native_tool_name(item.spec.action) not in names]
     if appended:
@@ -3275,7 +3304,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
         combined_tools = sorted([*existing, *appended], key=lambda tool: tool.name)
-        discovery_enabled = (
+        group_discovery = (
             session.context.scope.kind is ScopeKind.GROUP
             and isinstance(session.prepared, Mapping)
             and bool(
@@ -3283,20 +3312,35 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 or session.prepared.get("deferred_tool_discovery_enabled")
             )
         )
-        if discovery_enabled:
+        private_discovery = (
+            private_chat and profile == "on_demand" and TOOL_SEARCH_NAME not in names
+            and not _host_uses_tool_search(session, req, event)
+        )
+        if group_discovery or private_discovery:
+            core_names = None
+            if private_discovery:
+                # Keep persona tools directly callable. Only defer Companion
+                # tools already authorised for this event and this window.
+                core_names = names | {
+                    native_tool_name(item.spec.action) for item in private_tool_manifest(offered, "lean")
+                }
             wire_toolset, deferred_registry = apply_kv_safe_tool_discovery(
                 combined_tools,
                 event=event,
                 enabled=True,
+                core_names=core_names,
             )
             req.func_tool = wire_toolset
-            state["_deferred_tool_registry"] = deferred_registry
+            if deferred_registry.deferred_tools:
+                state["_deferred_tool_registry"] = deferred_registry
         else:
             req.func_tool = build_fast_toolset(combined_tools)
-            state.pop("_deferred_tool_registry", None)
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
+        if (private_discovery and "_deferred_tool_registry" in state
+                and _PRIVATE_DISCOVERY_INSTRUCTION not in req.system_prompt):
+            req.system_prompt += "\n" + _PRIVATE_DISCOVERY_INSTRUCTION
         if (any(tool._action == DELEGATE_RESEARCH_ACTION for tool in appended)
                 and SUBAGENT_TOOL_LINE not in req.system_prompt):
             req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + SUBAGENT_TOOL_LINE).lstrip()
@@ -3367,31 +3411,23 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE,
                 DEFERRED_CONVERSATION_GUIDANCE as QZONE_DEFERRED_GUIDANCE,
             )
-            _mounted_for_qzone = getattr(getattr(req, "func_tool", None), "tools", ())
-            _deferred_mode = (
-                _field(session.prepared, "tool_schema_mode", None) == "deferred_tool_search"
-                or getattr(req, "tool_schema_mode", None) == "deferred_tool_search"
-                or any(getattr(tool, "name", "") == "astrbot_tool_search" for tool in _mounted_for_qzone)
-            )
-            if not _deferred_mode:
-                _ctx_cfg_fn = getattr(getattr(session, "native_context", None), "get_config", None)
-                if callable(_ctx_cfg_fn):
-                    try:
-                        _umo = getattr(event, "unified_msg_origin", None)
-                        _host_cfg = _ctx_cfg_fn(_umo) if _umo else _ctx_cfg_fn()
-                        _ps = _host_cfg.get("provider_settings") if isinstance(_host_cfg, Mapping) else None
-                        if isinstance(_ps, Mapping) and _ps.get("tool_schema_mode") == "deferred_tool_search":
-                            _deferred_mode = True
-                    except Exception:
-                        pass
-            if _deferred_mode:
+            if private_discovery or _host_uses_tool_search(session, req, event):
                 if (
                     QZONE_DEFERRED_GUIDANCE not in req.system_prompt
                     and QZONE_CONVERSATION_GUIDANCE not in req.system_prompt
                 ):
                     req.system_prompt += "\n\n" + QZONE_DEFERRED_GUIDANCE
-            elif QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
-                req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
+            else:
+                from companion_v2.qzone.capability import PUBLISH_ACTION, TOPIC_SCENE_MENU
+                if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
+                    req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
+                # The system already includes the complete topic/scene table.
+                # Only shorten the bound copy, never the searchable catalogue.
+                for tool in appended:
+                    if tool._action == PUBLISH_ACTION:
+                        tool.description = tool.description.replace(
+                            TOPIC_SCENE_MENU, "详见系统提示中的【QQ 空间发布：主题与场景目录】。",
+                        )
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
@@ -3426,8 +3462,8 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         private_chat = session.context.scope.kind is ScopeKind.PRIVATE
         profile = session.private_tool_profile
         custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
-        media_enabled = not private_chat or profile == "full" or "media" in custom_groups
-        ext_enabled = private_chat and (profile == "full" or "extensions" in custom_groups)
+        media_enabled = not private_chat or profile in _FULL_PRIVATE_CATALOG_PROFILES or "media" in custom_groups
+        ext_enabled = private_chat and (profile in _FULL_PRIVATE_CATALOG_PROFILES or "extensions" in custom_groups)
         now = application.tasks.now()
         if ext_enabled:
             from .content_access import ensure_content_access
@@ -3463,7 +3499,7 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         semantic = getattr(application.tools, "semantic", None)
         reaction_inputs = _UNSET
         if semantic is not None and (
-            not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)
+            not private_chat or profile in _FULL_PRIVATE_CATALOG_PROFILES or any(item.owner == "semantic" for item in offered)
         ):
             from .core_reply_reaction_delivery import prefetch_core_reaction_inputs
             reaction_inputs = prefetch_core_reaction_inputs(session.prepared, semantic, session.turn_id)

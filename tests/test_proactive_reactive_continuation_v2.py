@@ -324,6 +324,28 @@ class ReactiveContinuationWireAndProviderTests(NativeFixture, unittest.IsolatedA
         self.assertEqual(draft.text, "刚才窗外起风了<<PRIVATE_COMPANION_SPLIT>>你那边凉快点了吗")
         self.assertEqual(tool_calls, ())
 
+    async def test_cross_provider_prose_omits_cache_only_tools_for_budget_and_dispatch(self):
+        tools = ({"name": "notes", "description": "Search notes " * 100,
+                  "parameters": {"type": "object", "properties": {}}},)
+        env = await self._proactive_prose_envelope(tools=tools, cache_provider_id="other-provider")
+        without_tools = replace(env, original=replace(env.original, prefix_tool_definitions=()))
+        expected = build_wire(without_tools)
+        model = self.native_model
+        self.assertEqual(model._build_wire(env), expected)
+        self.assertLess(expected.input_estimate(), build_wire(env).input_estimate())
+        self.assertEqual(model.reserve(env), model.reserve(without_tools))
+
+        async def respond(payload, req_tools):
+            return completion("看见晚霞了吗？")
+
+        self.native.provider.client.state.behavior = respond
+        self.assertEqual((await model.generate(env)).status, "generated")
+        [(payload, sent_tools)] = self.native.provider.client.state.calls
+        self.assertIsNone(sent_tools)
+        self.assertNotIn("tool_choice", payload)
+        self.assertEqual(payload["messages"], expected.messages)
+        self.assertEqual(env.original.prefix_tool_definitions, tools)
+
     async def test_provider_temperature_cache_key_and_tool_choice_fallback(self):
         err_400 = RuntimeError("invalid tool_choice: none is not supported")
         err_400.status_code = 400
@@ -897,9 +919,16 @@ class ReactiveContinuationEndToEndTests(ContactFixture, unittest.IsolatedAsyncio
         app = await self.enabled()
         ctx = self.contact_context()
         store = app.reactive_prefix_store
+        system = "\n角色本体\r\n\r\n【角色稳定档案】\n爱好：摄影\n"
+        tools = ({
+            "name": "camera",
+            "description": "镜头说明" * 300,
+            "parameters": {"type": "object", "properties": {"zoom": {"type": "integer"}, "af": {"type": "boolean"}}},
+        },)
         snap = store.record(
             ctx,
-            system_prompt="角色本体\n\n【角色稳定档案】\n爱好：摄影",
+            system_prompt=system,
+            tool_definitions=tools,
             role_instruction="角色本体",
             begin_dialogs=(("user", "你好"), ("assistant", "你好呀")),
             history_turns=(("user", "刚拍了夕阳"), ("assistant", "颜色一定很漂亮")),
@@ -913,6 +942,10 @@ class ReactiveContinuationEndToEndTests(ContactFixture, unittest.IsolatedAsyncio
         reloaded_store = ReactivePrefixStore(app.runtime)
         loaded = reloaded_store.get(ctx, role_instruction="角色本体")
         self.assertIsNotNone(loaded)
+        for snapshot in (snap, loaded):
+            self.assertEqual(snapshot.system_prompt, system)
+            # dict equality alone would miss a change in the wire order.
+            self.assertEqual(json.dumps(snapshot.tool_definitions), json.dumps(tools))
         self.assertEqual(loaded.static_fingerprint, snap.static_fingerprint)
         self.assertEqual(loaded.history_turns, ())
         self.assertEqual(loaded.begin_dialogs, (("user", "你好"), ("assistant", "你好呀")))
@@ -934,6 +967,14 @@ class ReactiveContinuationEndToEndTests(ContactFixture, unittest.IsolatedAsyncio
         )
         self.assertNotIn(("user", "刚拍了夕阳"), cold_resolved.history_turns)
 
+        reordered = json.loads(json.dumps(tools, sort_keys=True))
+        update = reloaded_store.record(
+            ctx, system_prompt=system, tool_definitions=reordered, role_instruction="角色本体",
+            begin_dialogs=loaded.begin_dialogs, persist=False,
+        )
+        self.assertNotEqual(update.static_fingerprint, loaded.static_fingerprint)
+        self.assertNotEqual(update.prefix_fingerprint, loaded.prefix_fingerprint)
+
         # Persona mismatch invalidates hit
         self.assertIsNone(reloaded_store.get(ctx, role_instruction="完全换了另一个人设"))
 
@@ -943,7 +984,8 @@ class ReactiveContinuationEndToEndTests(ContactFixture, unittest.IsolatedAsyncio
         self.assertIsNone(reloaded_store.get(ctx, role_instruction="角色本体"))
         snap_after_reset = reloaded_store.record(
             ctx,
-            system_prompt="角色本体\n\n【角色稳定档案】\n爱好：摄影",
+            system_prompt=system,
+            tool_definitions=tools,
             role_instruction="角色本体",
             begin_dialogs=(("user", "你好"), ("assistant", "你好呀")),
             history_turns=(("user", "重新开始"), ("assistant", "好呀")),
@@ -1915,7 +1957,7 @@ class ReactiveContinuationEndToEndTests(ContactFixture, unittest.IsolatedAsyncio
 
         snap = app.proactive.reactive_prefix_store.get_cached(ctx, role_instruction="你是角色本体。")
         self.assertIsNotNone(snap)
-        self.assertEqual(snap.system_prompt, req_live.system_prompt.strip())
+        self.assertEqual(snap.system_prompt, req_live.system_prompt)
         self.assertNotIn(TRAILING_META_BOUNDARY_FIELD_CLAUSE, snap.system_prompt)
         self.assertNotIn("harassment", snap.system_prompt)
         self.assertIn("<companion_reply_presentation>", snap.system_prompt)

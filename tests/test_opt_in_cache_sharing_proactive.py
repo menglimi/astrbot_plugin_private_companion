@@ -182,6 +182,25 @@ class SanitizationAndHistoryUnitTests(unittest.TestCase):
         )
         self.assertEqual(sanitize_foreground_prefix(only_dirty), "")
 
+    def test_foreground_catalogues_do_not_follow_the_persona_into_private_writing(self):
+        persona = "<safety_instructions>规则</safety_instructions>\n\n<persona_instructions>你是阿七。</persona_instructions>"
+        profile = "【角色稳定档案】\n- 爱好：养花"
+        expected = persona + "\n\n" + profile
+        for turn in ("上午", "下午"):
+            prompt = "\n\n".join((
+                persona,
+                f"<skills_instructions>技能清单 {turn}</skills_instructions>",
+                '<execution_environment runtime="sandbox">环境说明</execution_environment>',
+                "<deferred_tool_instructions>查找工具</deferred_tool_instructions>",
+                "【陪伴感知与自然表达】\n聊天规则\n【陪伴静态规则】\n工具约定",
+                f"【今日定锚背景】\n临时行程 {turn}",
+                profile,
+                "<!-- companion_v2_native_image_output:start -->\n【图片能力索引】\n"
+                "生图说明\n<!-- companion_v2_native_image_output:end -->",
+            ))
+            self.assertEqual(sanitize_foreground_prefix(prompt), expected)
+        self.assertEqual(sanitize_foreground_prefix(expected), expected)
+
     def test_extract_multi_turn_history_deduplicates_and_enforces_strict_alternation(self):
         dialogue = [
             {"role": "user", "text": "刚下班", "received_at": "2026-12-06T10:00:00+00:00"},

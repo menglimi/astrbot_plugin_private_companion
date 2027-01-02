@@ -96,12 +96,18 @@ _DIALOG_PC_INSTR_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Foreground-only XML blocks (context injections, tool catalogs, voice tags).
+# Structured proactive writing has no foreground tools. Remove complete host
+# blocks before line filtering so their contents cannot leave orphan rules.
 _XML_STRIP_BLOCKS_RE = re.compile(
-    r"<(?:companion_v2_context|tools|tool_definitions|available_tools|function_declarations)\b[^>]*>"
-    r"[\s\S]*?"
-    r"</(?:companion_v2_context|tools|tool_definitions|available_tools|function_declarations)>",
-    re.IGNORECASE,
+    r"<(?P<tag>companion_v2_context|tools|tool_definitions|available_tools|function_declarations|"
+    r"skills_instructions|deferred_tool_instructions|execution_environment)\b[^>]*>"
+    r".*?</(?P=tag)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_NATIVE_INSTRUCTION_BLOCK_RE = re.compile(
+    r"<!-- companion_v2_native_(?P<name>image_output|live2d|soullink):start -->"
+    r".*?<!-- companion_v2_native_(?P=name):end -->",
+    re.DOTALL,
 )
 
 # Bracketed foreground-only or volatile sections. Pure stable persona headers
@@ -109,7 +115,7 @@ _XML_STRIP_BLOCKS_RE = re.compile(
 _DIRTY_SECTION_RE = re.compile(
     r"(?:\n+|^)(?:【(?:"
     r"陪伴感知与自然表达|"
-    r"陪伴上下文静态规则|"
+    r"陪伴上下文静态规则|陪伴静态规则|今日定锚背景|今日静态日历与重要日期|"
     r"QQ\s*消息贴表情|"
     r"群聊精简工具|"
     r"回复表达|"
@@ -532,8 +538,9 @@ def sanitize_foreground_prefix(raw_system_prompt: str | None) -> str:
     """
     if not isinstance(raw_system_prompt, str) or not raw_system_prompt.strip():
         return ""
-    text, _ = extract_begin_dialogs(raw_system_prompt)
+    text = _NATIVE_INSTRUCTION_BLOCK_RE.sub("", raw_system_prompt)
     text = _XML_STRIP_BLOCKS_RE.sub("", text)
+    text, _ = extract_begin_dialogs(text)
     text = _DIRTY_SECTION_RE.sub("", text)
 
     kept_paragraphs: list[str] = []

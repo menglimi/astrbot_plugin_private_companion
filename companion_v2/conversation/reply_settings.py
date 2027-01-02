@@ -148,12 +148,13 @@ RICH_SEND_DEFAULTS = {
 }
 
 # Role-level (with optional window override) private-chat tool manifest.
-# ``full`` preserves existing behavior; ``lean`` keeps core companion tools
+# ``on_demand`` uses the full authorised catalogue with lean declarations
+# plus a search proxy. ``lean`` keeps only core companion tools
 # (agenda, calendar, memory, interaction); ``custom`` filters by the selected
 # functional groups; ``none`` disables Companion tools in private chat while
 # preserving tools configured on the host persona card.  Because the resolved
 # set depends only on configuration, ``tools_hash`` stays invariant across turns.
-PRIVATE_TOOL_PROFILES = frozenset(("full", "lean", "custom", "none"))
+PRIVATE_TOOL_PROFILES = frozenset(("full", "on_demand", "lean", "custom", "none"))
 PRIVATE_TOOL_GROUP_ORDER = (
     "agenda",
     "calendar",
