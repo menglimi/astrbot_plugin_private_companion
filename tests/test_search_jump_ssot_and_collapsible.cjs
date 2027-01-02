@@ -181,10 +181,7 @@ test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section
   // Inject a synthetic voice_future_demo section into reply-page.js ONLY (never touching app.js!)
   const baseReplySrc = readPage("reply-page.js");
   const patchedReplySrc = baseReplySrc
-    .replace(
-      `"voice_primary", "voice_extra", "voice_asmr"`,
-      `"voice_primary", "voice_extra", "voice_asmr", "voice_future_demo"`
-    )
+    .replace(/"expression-voice"\s*:\s*\[/, '$&"voice_future_demo", ')
     .replace(
       `{id: "voice_asmr", title:`,
       `{id: "voice_future_demo", title: "未来语音实验室", collapsible: true, openWhenField: "voice_asmr_enabled", fields: ["voice_asmr_enabled"]},\n      {id: "voice_asmr", title:`
@@ -207,6 +204,8 @@ test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section
     root: "#replyWorkspace",
     expressionModule: "expression-voice",
   });
+  const dailyRoute = h.win.CompanionReplyPage.sectionRouteFor("voice_daily_gate");
+  assert.deepEqual({ ...dailyRoute }, { ...demoRoute });
   const resolved = h.run(`resolveSettingTarget({ group: "conversation.presentation", section: "voice_future_demo", field: "voice_asmr_enabled" })`);
   assert.equal(resolved.tab, "expression");
   assert.equal(resolved.subtab, "voice");
