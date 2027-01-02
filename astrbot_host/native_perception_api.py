@@ -1889,6 +1889,8 @@ class NativePerceptionWebAPI:
         else:
             contexts, unavailable = self._trace_contexts(controller, session)
         reader = getattr(getattr(app, "proactive", None), "external_memory_reader", None)
+        memory = getattr(app, "memory", None)
+        delegated = getattr(getattr(memory, "context", None), "delegated", None)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.5, float(overall_budget_seconds))
@@ -1897,7 +1899,8 @@ class NativePerceptionWebAPI:
         async def _collect_one(entry):
             ctx, target_label, role_label = entry
             ext_raw = None
-            if callable(reader) and getattr(getattr(ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+            private = getattr(getattr(ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE
+            if callable(reader) and private:
                 remaining = deadline - loop.time()
                 if remaining > 0.05:
                     async with sem:
@@ -1931,23 +1934,39 @@ class NativePerceptionWebAPI:
                     timezone_name=tz_name,
                     max_intentions=8,
                     max_idioms=12,
-                    memory=getattr(app, "memory", None),
+                    memory=memory,
                 )
-                return project_drawer_items(
+                cards = project_drawer_items(
                     bundle,
                     target_label=target_label,
                     role_label=role_label,
                     context_key=ctx.key,
-                ), False
+                )
             except Exception as err:
                 logger.debug("[CompanionV2] 前瞻抽屉窗口读取跳过 error_type=%s", type(err).__name__)
-                return [], True
+                return [], True, None
+            try:
+                owns_memory = private and callable(delegated) and await asyncio.to_thread(delegated, ctx)
+            except Exception as error:
+                logger.debug("[CompanionV2] 无法确认前瞻抽屉记忆来源 error_type=%s", type(error).__name__)
+                owns_memory = False
+            label = (ext_raw or {}).get("provider_label")
+            return cards, False, {
+                "delegated": bool(owns_memory),
+                "label": label.strip()[:48] if isinstance(label, str) else "",
+                "received": bundle.external_prospective_received,
+                "unavailable": ext_raw is None,
+            }
 
         per_ctx_results = await asyncio.gather(*(_collect_one(entry) for entry in contexts))
-        unavailable += sum(1 for _, failed in per_ctx_results if failed)
+        unavailable += sum(1 for _, failed, _ in per_ctx_results if failed)
+        diagnostics = [info for _, _, info in per_ctx_results if info is not None]
+        delegated_windows = [info for info in diagnostics if info["delegated"]]
+        labels = {info["label"] for info in delegated_windows}
+        missing = sum(not info["received"] and not info["unavailable"] for info in delegated_windows)
         all_cards = []
         seen_card_keys = set()
-        for cards, failed in per_ctx_results:
+        for cards, failed, _ in per_ctx_results:
             if failed:
                 continue
             for card in cards:
@@ -1972,6 +1991,12 @@ class NativePerceptionWebAPI:
             "count": len(all_cards),
             "context_count": len(contexts),
             "context_unavailable": unavailable,
+            "memory_delegated": bool(delegated_windows),
+            "memory_delegated_count": len(delegated_windows),
+            "external_provider_label": next(iter(labels)) if len(labels) == 1 else "",
+            "external_prospective_received": any(info["received"] for info in diagnostics),
+            "external_prospective_missing_count": missing,
+            "external_read_unavailable": sum(info["unavailable"] for info in delegated_windows),
             "items": all_cards,
         }
 

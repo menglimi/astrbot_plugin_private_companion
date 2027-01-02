@@ -94,6 +94,7 @@ const DEFAULTS = {
   voice_conversion_scope: 'full',
   voice_delivery_mode: 'voice_and_text', voice_position: 'after_media', voice_language: 'zh',
   voice_foreign_text_mode: 'original', voice_probability: 1, voice_cooldown_seconds: 0,
+  voice_daily_voice_probability: -1, voice_gate_prompt: '',
   voice_max_speech_chars: 1800, voice_timeout_seconds: 30, voice_trigger_keywords: '',
   voice_primary_mention_keywords: '', voice_primary_mention_probability: 0.8,
   voice_primary_mention_prompt: '',
@@ -473,7 +474,7 @@ test('the card is split into labelled groups but keeps one save', async () => {
   /* vm 上下文里的数组与宿主 realm 不同，比较前先过 plain()。 */
   const ids = plain(instance.state.container.groups.map(group => group.id));
   assert.deepEqual(ids, ['segment', 'style', 'cleanup', 'voice', 'voice_render',
-    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'voice_prosody', 'components', 'checks']);
+    'voice_limits', 'voice_primary', 'voice_extra', 'voice_daily_gate', 'voice_asmr', 'voice_prosody', 'components', 'checks']);
   /* 方案 A 单一编辑中心：声线/引擎绑定与渠道覆盖集中在「模型与连接 -> 语音模型」，
      表达页不再重复渲染 voice_engine / voice_channels 可编辑表单。 */
   assert.ok(!ids.includes('voice_engine'));
@@ -2490,6 +2491,24 @@ test('private text debounce order validation warning is suppressed when private_
   h.page.unmount();
 });
 
+test('daily voice percent and scene words are searchable and save as integer and text', async () => {
+  const h = await loaded(harness());
+  h.page.setExpressionModule('expression-voice');
+  const changes = {voice_daily_voice_probability: 25, voice_gate_prompt: '问候：早安，晚安'};
+  for (const [wbField, value] of Object.entries(changes)) {
+    assert.equal(h.page.searchEntries().find(item => item.field === wbField).section, 'voice_daily_gate');
+    const target = typeof value === 'number'
+      ? {tagName: 'INPUT', type: 'number', value: String(value), valueAsNumber: value}
+      : {tagName: 'TEXTAREA', value};
+    h.listeners['settings:input']({target: {...target, dataset: {wbField}, closest: () => null}});
+  }
+  const saving = live(h).save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), changes);
+  h.requests[1].resolve({result: {operation_id: 'voice-daily-op'}, status: status(changes, 'd'.repeat(64))});
+  await saving;
+  h.page.unmount();
+});
 test('voice prosody can be found, enabled and saved with pitch above 1', async () => {
   const h = await loaded(harness());
   h.page.setExpressionModule('expression-voice');

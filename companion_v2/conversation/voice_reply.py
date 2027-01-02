@@ -469,6 +469,8 @@ class VoiceReplyPolicy:
     prosody_extension_id: str = ""
     # QQ 语音条规格对齐，默认关闭。
     qq_voice_normalize: bool = False
+    daily_voice_probability: int = -1
+    gate_prompt: str = ""
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
@@ -510,6 +512,10 @@ class VoiceReplyPolicy:
                       self.primary_mention_probability):
             if type(value) not in (int, float) or not math.isfinite(value) or not -1 <= value <= 1:
                 raise ValueError("voice reply probability must be between zero and one, or -1 for inheritance")
+        if type(self.daily_voice_probability) is not int or not -1 <= self.daily_voice_probability <= 100:
+            raise ValueError("voice reply daily probability must be an integer -1..100")
+        if type(self.gate_prompt) is not str:
+            raise ValueError("voice reply gate prompt must be text")
         if not 0 <= self.probability <= 1 or not 0 <= self.primary_mention_probability <= 1:
             raise ValueError("voice reply probability must be between zero and one")
         for value, low, high in ((self.cooldown_seconds, 0, 86400),
@@ -775,6 +781,29 @@ class VoiceReplyPolicy:
         return tuple(word.strip().casefold() for word in re.split(r"[,，;；\n]+", self.trigger_keywords)
                      if word.strip())
 
+    def matches_voice_scene(self, text):
+        """Match configured keyword lists, ignoring optional scene names and comments."""
+        if not self.gate_prompt or not text:
+            return False
+        lowered = text.casefold()
+        for line in self.gate_prompt.splitlines():
+            words = re.split(r"[:：]", line.partition("#")[0], maxsplit=1)[-1]
+            if any(word and word.casefold() in lowered for word in re.split(r"[,，;；、\s]+", words)):
+                return True
+        return False
+
+    def passes_voice_probability(self, kind, batch_id, *, primary_trigger=False):
+        chance = self.chance(kind)
+        if primary_trigger:
+            chance = max(chance, self.primary_mention_probability)
+        if chance <= 0 or (chance < 1 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF >= chance):
+            return False
+        percent = self.daily_voice_probability
+        if percent in (-1, 100):
+            return True
+        # The second draw must be independent of the first and stable across retries.
+        draw = int(digest(["daily_voice", batch_id])[:12], 16)
+        return draw * 100 < percent * (1 << 48)
     def primary_mention_words(self):
         return tuple(word.strip().casefold() for word in re.split(r"[,，;；\n]+", self.primary_mention_keywords)
                      if word.strip())
@@ -2202,7 +2231,7 @@ def planned_speech(visible, parts, spans, policy):
 def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False,
              turn_intent_bundle=None, prototype_router=None, query_vector=None):
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if (bundle is not None and bundle.is_laya_bundle
+    if (bundle is not None and bundle.is_authoritative
             and bundle.has_head("media_request") and bundle.media_request == "text_only"):
         return False
     primary_trigger = (primary_mention and policy.primary_mention_probability > 0
@@ -2233,8 +2262,9 @@ def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow
             keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
             if not singing_requested and not any(word in input_text.casefold() for word in keywords):
                 return False
-    chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
-    return chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance
+    if policy.matches_voice_scene(input_text):
+        return True
+    return policy.passes_voice_probability(kind, batch_id, primary_trigger=primary_trigger)
 
 
 _SLOW_SPEECH_CUES = re.compile(

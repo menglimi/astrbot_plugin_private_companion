@@ -308,6 +308,8 @@
       voice_enabled: "core",
       voice_trigger_mode: "core",
       voice_probability: "core",
+      voice_daily_voice_probability: "advanced",
+      voice_gate_prompt: "advanced",
       voice_language: "core",
       voice_provider_id: "core",
       voice_delivery_mode: "core",

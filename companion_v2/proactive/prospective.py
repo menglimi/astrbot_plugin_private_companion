@@ -364,6 +364,7 @@ class ProspectiveCueBundle:
 
     intentions: tuple[ProspectiveIntentionView, ...] = ()
     idioms: tuple[SharedIdiomItem, ...] = ()
+    external_prospective_received: bool = False
 
     @property
     def is_empty(self) -> bool:
@@ -1253,7 +1254,7 @@ def _extract_gloss_pairs_from_text(text: str) -> list[tuple[str, str, str, str]]
     if not isinstance(text, str) or not text.strip():
         return []
     found: list[tuple[str, str, str, str]] = []
-    for raw_line in text.splitlines():
+    for raw_line in re.split(r"\n|</?core_memory>", text, flags=re.IGNORECASE):
         line = raw_line.strip()
         if not line or len(line) > 220 or line.startswith("<"):
             continue
@@ -2063,7 +2064,17 @@ def build_stage1_prospective_bundle(
         if len(filtered_idioms) >= max(0, int(max_idioms)):
             break
 
-    return ProspectiveCueBundle(intentions=tuple(filtered_intents), idioms=tuple(filtered_idioms))
+    # Check before filtering: a dismissed entry still confirms provider support.
+    received = bool(ext_intents or ext_idioms) or (
+        isinstance(external_payload, Mapping) and any(
+            isinstance(external_payload.get(key), (tuple, list))
+            for key in ("open_loops", "shared_idioms", "relational_glossary")
+        )
+    )
+    return ProspectiveCueBundle(
+        intentions=tuple(filtered_intents), idioms=tuple(filtered_idioms),
+        external_prospective_received=received,
+    )
 
 
 def format_stage1_prospective_contribution(bundle: ProspectiveCueBundle | None) -> ContextContribution | None:

@@ -498,6 +498,7 @@ def apply_multimodal_voice_gate(prepared):
         engine=engine,
         random_flip=random_flip,
         channel=channel,
+        batch_id=prepared.get("turn_id") or prepared.get("event_ref") or "",
     )
     prepared["_voice_multimodal_gate_marker"] = marker
     prepared["voice_multimodal_gate"] = gate.to_dict()
@@ -594,12 +595,13 @@ def reconcile_multitarget_voice_policy(event, prepared):
             engine=engine,
             random_flip=random_flip,
             channel=channel,
+            batch_id=slot.get("turn_id") or prepared.get("turn_id") or prepared.get("event_ref") or "",
         )
         slot_eligible = bool(gate.allow)
         if slot_eligible and not isinstance(slot_policy, VoiceReplyPolicy):
             if policy_for_slot.trigger_mode == "request":
                 slot_eligible = gate.tier == "explicit_override"
-            elif policy_for_slot.chance(channel) <= 0 and gate.tier != "explicit_override":
+            elif policy_for_slot.chance(channel) <= 0 and gate.tier not in {"explicit_override", "gate_prompt"}:
                 slot_eligible = False
         slot["voice_gate"] = gate.to_dict()
         slot["voice_allowed"] = slot_eligible

@@ -2977,6 +2977,8 @@
     "voice_reply.group_ja_provider_id": "",
     "voice_reply.group_en_provider_id": "",
     "voice_reply.extra_prompt": "",
+    "voice_reply.daily_voice_probability": -1,
+    "voice_reply.gate_prompt": "",
     "voice_reply.conversion_scope": "full",
     "voice_reply.private_cooldown_seconds": -1,
     "voice_reply.group_cooldown_seconds": -1,

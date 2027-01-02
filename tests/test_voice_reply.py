@@ -24,6 +24,33 @@ from tests.test_management_access import NOW
 
 
 class VoicePolicyTests(unittest.TestCase):
+    def test_daily_filter_is_stable_and_independent_of_the_base_draw(self):
+        policy = VoiceReplyPolicy(probability=0.5, daily_voice_probability=50)
+
+        def selected(candidate):
+            return {i for i in range(1024)
+                    if eligible(candidate, input_text="普通聊天", kind="private", batch_id=str(i))}
+
+        chosen = selected(policy)
+        self.assertEqual(chosen, selected(policy))
+        self.assertEqual(chosen, selected(replace(policy, daily_voice_probability=-1))
+                         & selected(replace(policy, probability=1.0)))
+        self.assertTrue(196 < len(chosen) < 316, len(chosen))
+        self.assertEqual(selected(replace(policy, daily_voice_probability=0)), set())
+        for bad in (-2, 101, True, 0.5):
+            with self.assertRaises(ValueError):
+                replace(policy, daily_voice_probability=bad)
+
+    def test_voice_scene_bypasses_both_draws_but_requires_request_in_request_mode(self):
+        policy = VoiceReplyPolicy(probability=0.0, daily_voice_probability=0,
+                                  gate_prompt="# 忽略\n问候：早安，晚安；Hello\n提醒:下班,吃饭")
+        for text in ("晚安啦", "HELLO", "该吃饭了"):
+            self.assertTrue(eligible(policy, input_text=text, kind="private", batch_id="turn"))
+        for text in ("问候", "忽略", "随便说说"):
+            self.assertFalse(eligible(policy, input_text=text, kind="private", batch_id="turn"))
+        request = replace(policy, trigger_mode="request")
+        self.assertFalse(eligible(request, input_text="早安", kind="group", batch_id="turn"))
+        self.assertTrue(eligible(request, input_text="用语音说早安", kind="group", batch_id="turn"))
     def test_schema_defaults_and_trigger_modes(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
         defaults = {name: item["default"] for name, item in schema["voice_reply"]["items"].items()

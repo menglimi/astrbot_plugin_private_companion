@@ -1045,6 +1045,20 @@
         "type": "text",
         "default": ""
       },
+      "daily_voice_probability": {
+        "description": "日常对话语音通过概率(%)",
+        "type": "int",
+        "default": -1,
+        "min": -1,
+        "max": 100,
+        "hint": "填 -1 关闭额外抽签，或填 0–100 的整数。触发概率和日常通过率都设为 50% 时，普通对话约有 25% 通过。"
+      },
+      "gate_prompt": {
+        "description": "语音场景关键词",
+        "type": "text",
+        "default": "",
+        "hint": "每行写一组关键词，如「问候：早安，晚安」。命中任一词可跳过两次抽签。仅响应请求模式仍需收到语音请求，留空关闭。"
+      },
       "conversion_scope": {
         "description": "语音转换范围",
         "type": "string",

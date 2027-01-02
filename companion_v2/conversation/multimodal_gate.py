@@ -516,6 +516,7 @@ def evaluate_voice_turn_gate(
     engine: str = DEFAULT_MULTIMODAL_GATE_ENGINE,
     random_flip: bool = False,
     channel: str | None = None,
+    batch_id: str | None = None,
 ) -> GateDecision:
     """Evaluate whether voice should be enabled for this turn before reply generation."""
     started = perf_counter()
@@ -540,6 +541,17 @@ def evaluate_voice_turn_gate(
         query_vector=query_vector,
     ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
+
+    from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+
+    if isinstance(policy, VoiceReplyPolicy) and policy.trigger_mode != "request":
+        if policy.matches_voice_scene(user_text):
+            return GateDecision(True, "gate_prompt_hit", "gate_prompt", resolved_engine, elapsed_ms=elapsed())
+        # Laya can promote a previously inactive turn. Reuse both original draws
+        # when the extra filter is configured, including for other group speakers.
+        if (batch_id is not None and policy.daily_voice_probability >= 0
+                and not policy.passes_voice_probability(channel, batch_id)):
+            return GateDecision(False, "daily_voice_probability", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
     signals = extract_laya_signals(laya_decision) if resolved_engine != "rules_only" else {}
     reply_form = signals.get("reply_form", "")

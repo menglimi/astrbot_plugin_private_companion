@@ -121,6 +121,17 @@ class PrivateMemberTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["settings"]["voice_prosody_zh_pitch"], reply["settings"]["voice_prosody_zh_pitch"])
         self.assertFalse(restored["provenance"]["voice_prosody_zh_pitch"]["explicit"])
 
+    async def test_member_voice_scene_and_daily_filter_save_and_reset_together(self):
+        await self.ready()
+        fields = {"voice_daily_voice_probability": 25, "voice_gate_prompt": "问候：早安，晚安"}
+        saved = await self.configure({"reply": fields})
+        self.assertEqual(saved["status"], "ok", saved)
+        current = (await self.settings())["reply"]
+        self.assertEqual({key: current["settings"][key] for key in fields}, fields)
+        reset = await self.configure({}, key="voice-scene-reset", resets={"reply": list(fields)})
+        restored = reset["data"]["sections"]["reply"]["settings"]
+        self.assertEqual(restored["voice_daily_voice_probability"], -1)
+        self.assertEqual(restored["voice_gate_prompt"], "")
     async def test_member_stream_idle_timeout_can_be_disabled_and_reset(self):
         from companion_v2.conversation.reply_settings import voice_policy
 

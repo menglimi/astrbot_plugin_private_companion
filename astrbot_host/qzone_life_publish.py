@@ -35,7 +35,12 @@ from companion_v2.qzone.hybrid_gate import (
     normalize_gate_engine,
     resolve_routed_light_provider,
 )
-from companion_v2.qzone.policy import life_publish_pause_reason, local_day, note_material_fingerprint
+from companion_v2.qzone.policy import (
+    DUPLICATE_IMAGE_REASON,
+    life_publish_pause_reason,
+    local_day,
+    note_material_fingerprint,
+)
 from companion_v2.qzone.service import owner_key
 
 logger = logging.getLogger(__name__)
@@ -53,7 +58,12 @@ _UNKNOWN_DELIVERY_CODES = frozenset({
 _SHORT_RETRY_PUBLISH_CODES = frozenset({
     "qzone_operation_failed", "qzone_credential_missing", "qzone_credential_timeout", "qzone_publish_failed",
 })
-_DUPLICATE_PUBLISH_REASONS = frozenset({"这条说说和刚发过的重复", "这条说说和刚发过的太像"})
+_DUPLICATE_PUBLISH_REASONS = frozenset({
+    "这条说说和刚发过的重复",
+    "这条说说和刚发过的太像",
+    "这条说说和刚发过的图文重复",
+    DUPLICATE_IMAGE_REASON,
+})
 _REASON_PRIORITY = {
     "published": 0,
     "publish_failed": 1,
@@ -221,8 +231,9 @@ class QzoneLifePublisher:
         )
         if cached and not review_due:
             return {"reason": "not_post_worthy"}
-        facts = dict(diaries=diaries, activities=activities, schedules=schedules,
-                     recent_publish_texts=state.recent_publish_texts, at=at)
+        facts = dict(diaries=diaries, activities=activities, schedules=schedules, at=at,
+                     recent_publish_texts=state.recent_publish_texts,
+                     recent_publish_events=state.recent_publish_events)
         worthy = None if cached else await gate.check_post_worthy(context, settings, **facts)
         if review_due and (cached or (worthy.tier == "jev" and worthy.choice == "skip")):
             if reason := await self._review_pause(session, service, context, at):
@@ -267,6 +278,9 @@ class QzoneLifePublisher:
         try:
             plan = await self._draft_plan(
                 session, application, context, settings, at,
+                recent_publish_events=state.recent_publish_events,
+                exclude_image_ids=state.recent_publish_image_ids,
+                exclude_content_hashes=state.recent_publish_image_hashes,
                 recent_publish_texts=state.recent_publish_texts,
                 timezone_name=role_timezone,
                 diaries=diaries, activities=activities, schedules=schedules,
@@ -347,12 +361,9 @@ class QzoneLifePublisher:
         op_key = life_publish.operation_key(owner, decision.day, at)
         preferred_image_route = str(current_settings.get("life_publish_image_route") or "").strip()
         images, source_refs = await self._prepare_images(
-            application,
-            context,
-            plan,
-            at=at,
-            operation_key=op_key,
+            application, context, plan, at=at, operation_key=op_key,
             preferred_route=preferred_image_route,
+            exclude_content_hashes=current_state.recent_publish_image_hashes,
         )
         publish_text = plan.text
         if not publish_text and not images:
@@ -392,11 +403,16 @@ class QzoneLifePublisher:
         if authorization_reason:
             return {"reason": authorization_reason}
         try:
+            # Only a successfully resolved album image has source refs. A fallback
+            # must not consume the original album selection.
+            album_ids = (plan.album_image_id,) if source_refs and plan.image_source == "album" else ()
             result = await service.publish(
-                context, text=publish_text, topic=life_publish.TOPIC.value,
+                context, event_summary=plan.event_summary, album_image_ids=album_ids,
+                text=publish_text, topic=life_publish.TOPIC.value,
                 scene=life_publish.SCENE.value, confidence=life_publish.TOPIC_CONFIDENCE, topic_confirmed=True,
                 source_refs=source_refs, images=images, operation_key=op_key,
-                automatic_life=True, timezone_name=tz_now)
+                automatic_life=True, timezone_name=tz_now,
+            )
         except Exception as error:  # noqa: BLE001 - publish reports its own codes; log and space the retry
             code = getattr(error, "code", "qzone_publish_failed")
             reason_text = str(error) if isinstance(error, TaskError) and code == "qzone_action_blocked" else ""
@@ -708,7 +724,9 @@ class QzoneLifePublisher:
         return plan.text
 
     async def _draft_plan(self, session, application, context, settings, at, *,
-                          recent_publish_texts=(), timezone_name=None,
+                          recent_publish_texts=(), recent_publish_events=(),
+                          exclude_image_ids=(), exclude_content_hashes=(),
+                          timezone_name=None,
                           diaries=None, activities=None, schedules=None, profile=None,
                           emotional_spill_hint=None):
         from companion_v2.role_work.journal.models import JournalKind
@@ -730,7 +748,10 @@ class QzoneLifePublisher:
             )
             draft_activities = self._recent_activities(session, context, at) if activities is None else activities
             draft_schedules = self._recent_schedules(session, context, at) if schedules is None else schedules
-            candidates = self._album_candidates(session, context, at)
+            candidates = self._album_candidates(
+                session, context, at, exclude_image_ids=exclude_image_ids,
+                exclude_content_hashes=exclude_content_hashes,
+            )
             life_images = getattr(application, "qzone_life_images", None)
             preferred_image_route = str(settings.get("life_publish_image_route") or "").strip()
             can_generate = self._life_images_available(
@@ -758,6 +779,7 @@ class QzoneLifePublisher:
             profile, diaries, now=at,
             style=settings.get("life_publish_style_prompt", ""),
             recent_publish_texts=recent_publish_texts,
+            recent_publish_events=recent_publish_events,
             activities=activities,
             schedules=schedules,
             album_candidates=album_candidates,
@@ -827,29 +849,32 @@ class QzoneLifePublisher:
             return bool(life_images.available(context, at, **kwargs))
 
     @classmethod
-    async def _prepare_images(cls, application, context, plan, *, at, operation_key, preferred_route=""):
+    async def _prepare_images(cls, application, context, plan, *, at, operation_key, preferred_route="",
+                              exclude_content_hashes=()):
         life_images = getattr(application, "qzone_life_images", None)
         cleaned_route = str(preferred_route or "").strip()
+        excluded_hashes = {str(item).strip() for item in (exclude_content_hashes or ()) if str(item or "").strip()}
         if plan.image_source == "album" and plan.album_image_id:
             try:
                 from companion_v2.qzone.images import album_images
                 images, _ = await asyncio.to_thread(
                     album_images, application, context, at, [plan.album_image_id],
                 )
-                refs = tuple(image.source_id for image in images if image.source_id)
-                return images, refs
+                if excluded_hashes and any(
+                        getattr(image, "content_hash", "") in excluded_hashes for image in images):
+                    logger.info("[CompanionV2] 生活说说相册配图近期已发过空间，跳过重复配图")
+                else:
+                    refs = tuple(image.source_id for image in images if image.source_id)
+                    return images, refs
             except Exception as error:  # noqa: BLE001 - fall back to generation or text-only
                 logger.warning("[CompanionV2] 生活说说相册配图读取失败 error_type=%s", type(error).__name__)
-                if not (plan.image_prompt and life_images is not None
-                        and await asyncio.to_thread(
-                            cls._life_images_available,
-                            life_images,
-                            context,
-                            at,
-                            include_character=plan.include_character,
-                            preferred_route=cleaned_route,
-                        )):
-                    return (), ()
+            if not plan.image_prompt or life_images is None:
+                return (), ()
+            if not await asyncio.to_thread(
+                cls._life_images_available, life_images, context, at,
+                include_character=plan.include_character, preferred_route=cleaned_route,
+            ):
+                return (), ()
         if plan.image_source in ("generate", "album") and plan.image_prompt and life_images is not None:
             try:
                 gen_kwargs = {
@@ -863,7 +888,7 @@ class QzoneLifePublisher:
                     plan.image_prompt,
                     **gen_kwargs,
                 )
-                if generated is not None:
+                if generated is not None and getattr(generated, "content_hash", "") not in excluded_hashes:
                     return (generated,), ()
             except Exception as error:  # noqa: BLE001 - image failure never aborts text post
                 logger.warning("[CompanionV2] 生活说说生图失败 error_type=%s", type(error).__name__)
@@ -1005,10 +1030,15 @@ class QzoneLifePublisher:
             return ()
 
     @staticmethod
-    def _album_candidates(session, context, at, *, limit=8):
+    def _album_candidates(session, context, at, *, limit=8,
+                          exclude_image_ids=(), exclude_content_hashes=()):
         try:
             from companion_v2.qzone.images import list_album_candidates
-            return tuple(list_album_candidates(session.application, context, at, limit=limit))
+            return tuple(list_album_candidates(
+                session.application, context, at, limit=limit,
+                exclude_image_ids=exclude_image_ids,
+                exclude_content_hashes=exclude_content_hashes,
+            ))
         except Exception:  # noqa: BLE001 - optional album listing
             return ()
 

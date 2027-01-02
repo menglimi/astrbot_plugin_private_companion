@@ -321,6 +321,23 @@ class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
 
 
 class VoiceLayaReplyFormAndDeliveryGateTests(unittest.IsolatedAsyncioTestCase):
+    def test_daily_voice_filter_and_text_only_survive_laya_promotion(self):
+        configured = VoiceReplyPolicy(daily_voice_probability=0, gate_prompt="问候：晚安")
+        prepared = {
+            "turn_id": "turn",
+            "text": "普通聊天",
+            "voice_reply_policy": None,
+            "configured_voice_reply_policy": configured,
+            "multimodal_gate_engine": "auto_jev",
+            "laya_decision": {"status": "ok", "applied_decision": {"reply_form": "text_voice"}},
+        }
+        self.assertEqual(apply_multimodal_voice_gate(prepared)["reason"], "daily_voice_probability")
+        self.assertIsNone(prepared["voice_reply_policy"])
+        prepared.update(text="晚安，只用文字", voice_reply_policy=configured,
+                        laya_turn_bundle=parse_turn_intent_bundle({"media_request": "text_only"}))
+        self.assertEqual(apply_multimodal_voice_gate(prepared)["reason"], "user_text_only_request")
+        self.assertIsNone(prepared["voice_reply_policy"])
+        self.assertEqual(evaluate_voice_turn_gate(policy=configured, user_text="晚安").tier, "gate_prompt")
     def test_laya_reply_form_wires_into_voice_policy_without_mutating_static_prefix(self):
         configured = VoiceReplyPolicy(
             trigger_mode="adaptive",

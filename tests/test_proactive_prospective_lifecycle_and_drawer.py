@@ -759,6 +759,7 @@ class ReloadSafeMultiHostProspectiveRouteTests(_MultiFixtureBase, unittest.Isola
         self.assertEqual(res["status"], "ok", res)
         self.assertTrue(read_calls)
         self.assertEqual(read_calls[-1]["purpose"], "recall")
+        self.assertTrue(res["data"]["external_prospective_received"])
         items = res["data"]["items"]
         ext_card = next((item for item in items if item.get("id") == "ext-loop-linked-1"), None)
         self.assertIsNotNone(ext_card, f"real linked_memory_read=True external loop missing from GET /prospective: {items}")
@@ -954,6 +955,33 @@ class ProspectiveWebAPIEndToEndTests(unittest.IsolatedAsyncioTestCase):
         with bind_request_context(PluginRequest(native_req, username=username)):
             return await self.routes[(route, method)]()
 
+    async def test_delegated_drawer_distinguishes_missing_fields_from_empty_and_failed_reads(self):
+        (await self.controller.initialize_profile()).unwrap()
+        app = self.controller.session.application
+        reader = AsyncMock()
+        app.proactive.external_memory_reader = reader
+        with patch.object(app.memory.context, "delegated", return_value=True):
+            reader.return_value = {"provider_label": "示例记忆", "items": []}
+            response = (await self._call(NATIVE_PREFIX + "/prospective"))["data"]
+            self.assertTrue(response["memory_delegated"])
+            self.assertEqual(response["external_provider_label"], "示例记忆")
+            self.assertEqual(response["external_prospective_missing_count"], 1)
+            self.assertFalse(response["external_prospective_received"])
+            self.assertEqual(reader.await_count, 1)
+
+            reader.return_value = {"items": [], "open_loops": []}
+            empty = (await self._call(NATIVE_PREFIX + "/prospective"))["data"]
+            self.assertTrue(empty["external_prospective_received"])
+            self.assertEqual(empty["external_prospective_missing_count"], 0)
+
+            reader.return_value = {"items": [{"content": "<core_memory>暗号「补给」↔「采购」</core_memory>"}]}
+            core = (await self._call(NATIVE_PREFIX + "/prospective"))["data"]
+            self.assertTrue(core["external_prospective_received"])
+
+            reader.side_effect = TimeoutError()
+            timed_out = (await self._call(NATIVE_PREFIX + "/prospective"))["data"]
+            self.assertEqual(timed_out["external_read_unavailable"], 1)
+            self.assertEqual(timed_out["external_prospective_missing_count"], 0)
     async def test_prospective_get_and_dismiss_unifies_external_and_local_cards(self):
         (await self.controller.initialize_profile()).unwrap()
         session = self.controller.session

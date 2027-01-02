@@ -318,6 +318,8 @@ window.CompanionReplyPage = (() => {
       voice_primary_mention_keywords: "核心用户提及语音词",
       voice_primary_mention_probability: "核心用户提及概率",
       voice_primary_mention_prompt: "核心用户提及提示",
+      voice_daily_voice_probability: "日常对话语音通过概率(%)",
+      voice_gate_prompt: "语音场景关键词",
       voice_asmr_enabled: "启用 ASMR 语音适配",
       voice_asmr_mode: "ASMR 触发方式",
       voice_asmr_reference_id: "ASMR 专属轻声音色 ID",
@@ -430,6 +432,8 @@ window.CompanionReplyPage = (() => {
       voice_probability: "按百分比编辑，后端按 0–1 的小数保存。",
       voice_trigger_keywords: "留空使用默认关键词。",
       voice_extra_prompt: "只补充朗读语气，不改变朗读内容。",
+      voice_daily_voice_probability: "填 -1 关闭额外抽签，或填 0–100 的整数。触发概率和日常通过率都设为 50% 时，普通对话约有 25% 通过。",
+      voice_gate_prompt: "每行写一组关键词，如「问候：早安，晚安」。命中任一词可跳过两次抽签。仅响应请求模式仍需收到语音请求，留空关闭。",
       voice_direction_mode: "自动识别只在引擎支持时生效；不匹配时不发指令。",
       voice_primary_mention_keywords: "仅核心用户的 @ 且正文命中时触发。",
       voice_primary_mention_probability: "命中的本轮提高到此概率。",
@@ -704,6 +708,8 @@ window.CompanionReplyPage = (() => {
                 "voice_primary_mention_prompt"]},
       {id: "voice_extra", title: "关键词与语气", help: "触发关键词留空使用默认值；语音表达偏好只补充朗读语气，不改变朗读内容。",
        fields: ["voice_trigger_keywords", "voice_extra_prompt"]},
+      {id: "voice_daily_gate", title: "日常语音与场景关键词", help: "用额外抽签降低日常语音频率，指定场景可跳过抽签。",
+       fields: ["voice_daily_voice_probability", "voice_gate_prompt"]},
       {id: "voice_asmr", title: "ASMR 沉浸语音适配", collapsible: true, openWhenField: "voice_asmr_enabled",
        help: "按语境自动切换轻柔贴耳气声与渠道感知声学处理；留空专属音色 ID 时无缝复用主音色，关闭时零开销。",
        fields: ["voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
@@ -856,12 +862,15 @@ window.CompanionReplyPage = (() => {
     rows: {prompt: 4, style_prompt: 5, humanized_expression_prompt: 6,
       rule_regex: 3, content_cleanup_rule: 3, content_replacements: 4, component_order: 3,
       voice_trigger_keywords: 2, voice_extra_prompt: 3, voice_primary_mention_keywords: 2,
+      voice_gate_prompt: 4,
       voice_primary_mention_prompt: 3,
       private_image_self_recognition_hint: 3, video_self_recognition_hint: 3,
       framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
       reply_length_preference: ["回复长短", "说话太长", "简短回复", "碎片短聊", "compact_chat", "短气泡", "单字回复", "小作文", "篇幅控制"],
       voice_min_speech_chars: ["极短纯文字免配音字数阈值", "极短回复免配音", "短回复不发语音", "免配音字数", "min_speech_chars", "voice_min_speech_chars"],
+      voice_daily_voice_probability: ["日常语音通过概率", "日常对话语音概率", "daily_voice_probability", "voice_daily_voice_probability"],
+      voice_gate_prompt: ["语音判定提示词", "判定提示词", "gate_prompt", "voice_gate_prompt"],
       voice_fallback_provider_ids: [
         "语音备用模型顺序", "语音备用链", "多TTS故障转移", "TTS故障转移", "语音失败备用",
         "TTS容灾", "备用语音切换", "voice_fallback_provider_ids", "voice_reply.fallback_provider_ids", "fallback_provider_ids",
@@ -1111,7 +1120,7 @@ window.CompanionReplyPage = (() => {
   const expressionModuleSections = {
     "expression-text": ["segment", "style", "cleanup"],
     "expression-voice": ["voice", "voice_render", "voice_limits",
-      "voice_primary", "voice_extra", "voice_asmr", "voice_prosody"],
+      "voice_primary", "voice_extra", "voice_daily_gate", "voice_asmr", "voice_prosody"],
     "expression-platform": ["components", "checks"],
   };
   const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)

@@ -196,7 +196,8 @@ def resolve_routed_light_provider(
     return fallback_provider
 
 
-def _compact_materials_summary(*, diaries=(), activities=(), schedules=(), recent_publish_texts=()) -> dict:
+def _compact_materials_summary(*, diaries=(), activities=(), schedules=(),
+                               recent_publish_texts=(), recent_publish_events=()) -> dict:
     diary_items = []
     for item in (diaries or ())[:3]:
         if isinstance(item, dict):
@@ -248,12 +249,20 @@ def _compact_materials_summary(*, diaries=(), activities=(), schedules=(), recen
         for item in tuple(recent_publish_texts or ())[-life_publish.MAX_RECENT_POSTS:]
         if str(item or "").strip()
     ]
-    return {
+    recent_event_items = [
+        " ".join(str(item or "").split())[:120]
+        for item in tuple(recent_publish_events or ())[-life_publish.MAX_RECENT_POSTS:]
+        if str(item or "").strip()
+    ]
+    result = {
         "diaries": diary_items,
         "activities": list(dict.fromkeys(activity_items)),
         "schedules": schedule_items,
         "recent_posts": recent_items,
     }
+    if recent_event_items:
+        result["recent_events"] = list(dict.fromkeys(recent_event_items))
+    return result
 
 
 def _build_llm_gate_prompt(kind: str, facts: dict) -> tuple[str, str]:
@@ -271,7 +280,7 @@ def _build_llm_gate_prompt(kind: str, facts: dict) -> tuple[str, str]:
         prompt = (
             "从 diaries 和 activities 找一个已经发生或正在进行、可公开的具体瞬间。"
             "随手做的小事、感官细节和同一话题的新进展都可以，找到一个就选 post。"
-            "recent_posts 只用于查重，schedules 是计划，例行睡眠记录、私聊原话和身份信息不能充当经历。"
+            "recent_posts 和 recent_events 只用于查重，schedules 是计划，例行睡眠记录、私聊原话和身份信息不能充当经历。"
             + rejection + '\n格式 {"decision":"选项"}\n素材：' + payload
         )
         return system, prompt
@@ -564,6 +573,7 @@ class QzoneHybridGate:
         activities=(),
         schedules=(),
         recent_publish_texts=(),
+        recent_publish_events=(),
         images=None,
         at=None,
         fallback_provider=None,
@@ -578,6 +588,7 @@ class QzoneHybridGate:
             activities=activities,
             schedules=schedules,
             recent_publish_texts=recent_publish_texts,
+            recent_publish_events=recent_publish_events,
         )
         if review:
             choice = await self._classify_with_llm(

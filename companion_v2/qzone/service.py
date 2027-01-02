@@ -986,7 +986,7 @@ class QzoneService:
 
     async def publish(self, context, *, text, topic, scene, confidence, topic_confirmed, operation_key,
                       source_refs=(), agenda_proposal=None, images=(), automatic_life=False,
-                      timezone_name=None):
+                      timezone_name=None, event_summary="", album_image_ids=()):
         """Publish only after a source-guided topic decision has been attached.
 
         Classification is deliberately a contract boundary rather than a local
@@ -1008,8 +1008,11 @@ class QzoneService:
         body = "" if images and isinstance(text, str) and not text.strip() else P.clean_text(
             text, limit=P.MAX_PUBLISH_CHARS, field="说说正文", allow_newlines=True)
         self._guard_public_text(context, body, allow_empty=bool(images))
-        media_key = digest([body, [image.content_hash for image in images]]) if images else ""
+        image_hashes = tuple(image.content_hash for image in images if getattr(image, "content_hash", ""))
+        media_key = digest([body, list(image_hashes)]) if images else ""
         refs = _source_refs(source_refs)
+        album_ids = album_image_ids if images and isinstance(album_image_ids, (tuple, list)) else ()
+        recorded_image_ids = (*album_ids, *(image.source_id for image in images if image.source_id))
         try:
             normalized_topic = normalize_topic(topic)
         except ValueError:
@@ -1040,7 +1043,8 @@ class QzoneService:
             raise TaskError(code, message)
         reason = publish_reason(state, settings, text=body, media_key=media_key, at=at, day=day,
                                 topic=normalized_topic, scene=normalized_scene,
-                                confidence=normalized_confidence, topic_confirmed=topic_confirmed)
+                                confidence=normalized_confidence, topic_confirmed=topic_confirmed,
+                                image_hashes=image_hashes, reject_duplicate_images=bool(automatic_life))
         if reason:
             raise TaskError("qzone_action_blocked", reason)
         credential = await self._credential(context, at)
@@ -1113,7 +1117,8 @@ class QzoneService:
                     pause = "daily_limit"
                 elif publish_reason(state, settings, text=body, media_key=media_key, at=at, day=day,
                                     topic=normalized_topic, scene=normalized_scene,
-                                    confidence=normalized_confidence, topic_confirmed=topic_confirmed):
+                                    confidence=normalized_confidence, topic_confirmed=topic_confirmed,
+                                    image_hashes=image_hashes, reject_duplicate_images=True):
                     pause = "qzone_action_blocked"
             if pause:
                 result = {"status": "skipped", "verified": False, "reason": pause,
@@ -1163,7 +1168,8 @@ class QzoneService:
             self.store.write(
                 owner_key(context),
                 note_publish(updated, text=body, media_key=media_key, at=at, day=day,
-                             topic=normalized_topic),
+                             topic=normalized_topic, image_hashes=image_hashes,
+                             image_ids=recorded_image_ids, event_summary=event_summary),
                 at=at,
             )
             self._save_publish_receipt(connection, operation, result, at)
