@@ -837,7 +837,8 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     recent_events_block = _recent_events_block(recent_publish_events)
     if recent_events_block:
         fragments.append(
-            "最近已发说说对应的事件概要（即使当时文案很短、留白或纯图，以下事件都已发过空间，请勿换个角度重复写同一件事）：\n"
+            "最近已发说说对应的事件概要（仅用于查重，含留白和纯图）：同一件事只写实质新进展，"
+            "次日日记回顾、换说法或换张图都不算新事件。\n"
             + recent_events_block
         )
     if album_block:
@@ -877,7 +878,7 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
             "围绕这【同一个事件】决定是否配图（" + "、".join(sources) + "），确保文案与配图画面互补一致。\n"
             + slot_note + "\n"
             "只输出一个 JSON 对象，不要 Markdown 代码块或额外解释，字段固定为：\n"
-            '{"event_summary":"不超过60字的事件概要","text":"' + text_field_hint + '",'
+            '{"event_summary":"60字内写清这次发生的具体事情或新进展，纯图也填写","text":"' + text_field_hint + '",'
             '"fallback_text":"当 text 留空发纯图时，填一句5到18字的极短备用文案，以防配图失败；否则留空",'
             '"image_source":"' + ("generate|album|none" if (can_generate_image and album_block)
                                   else "generate|none" if can_generate_image else "album|none") + '",'
@@ -889,7 +890,8 @@ def build_request(profile, diary, *, now, style="", recent_publish_texts=(),
     else:
         fragments.append(
             slot_note + "\n"
-            "第一人称，具体、自然。只输出正文本身，不要标题、引号、Markdown、话题标签或解释。"
+            '第一人称，具体、自然。只输出一个 JSON 对象，不要 Markdown 或解释。\n'
+            '{"event_summary":"60字内写清这次发生的具体事情或新进展","text":"说说正文，不带标题或话题标签"}'
         )
 
     # User custom life_publish_style_prompt is placed LAST so it holds highest style priority.
@@ -984,6 +986,8 @@ def parse_plan(raw, *, allowed_album_ids=(), allow_generate=False, allow_photo_o
             include_character=include_character if resolved_source != "none" else False,
             fallback_text=fallback_text,
         )
+    if stripped.startswith("{"):
+        raise ValueError("incomplete structured life draft")
     return LifeDraft(text=parse_draft(raw))
 
 

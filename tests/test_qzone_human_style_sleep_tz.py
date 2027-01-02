@@ -496,7 +496,8 @@ class QzoneSleepTimezoneAndPhotoFallbackAsyncTests(unittest.IsolatedAsyncioTestC
         pub._draft_plan = AsyncMock(return_value=life_publish.LifeDraft(
             text="",
             fallback_text="窗外又起风了",
-            image_source="generate",
+            image_source="album",
+            album_image_id="unavailable-album-item",
             image_prompt="海港城傍晚街景",
         ))
         pub._prepare_images = AsyncMock(return_value=((), ()))
@@ -512,6 +513,7 @@ class QzoneSleepTimezoneAndPhotoFallbackAsyncTests(unittest.IsolatedAsyncioTestC
         self.assertEqual(res["reason"], "published")
         kwargs = service.publish.await_args.kwargs
         self.assertEqual(kwargs["text"], "窗外又起风了")
+        self.assertEqual(kwargs["album_image_ids"], ())
         self.assertEqual(kwargs["timezone_name"], "Europe/Berlin")
 
     async def test_qzone_tool_port_allows_empty_or_omitted_text_with_image_ids(self):

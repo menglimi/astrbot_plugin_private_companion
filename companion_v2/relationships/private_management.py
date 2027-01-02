@@ -46,6 +46,7 @@ PRIVATE_REPLY_FIELDS = frozenset((
     "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode",
     "voice_provider_id", "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
     "voice_probability", "voice_cooldown_seconds", "voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds",
+    "voice_daily_voice_probability", "voice_gate_prompt",
     "voice_trigger_keywords", "voice_extra_prompt",
     "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
     "voice_asmr_dsp_profile", "voice_asmr_ear_motion",

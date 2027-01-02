@@ -422,7 +422,18 @@ flowchart LR
 
 #### 模型路由与治理统计口径
 
-- **Laya 本地兼容范围**  本地模式使用 Classic 0.4.0 和 multilingual 文本检查点。Vega 0.5+ 的 Reader、多模态输入与弃权结果需要单独适配。试用 Vega 时建议使用独立 Python 环境，保留 AstrBot 内的 Classic 作为回退。插件的远程入口要求服务兼容 SystemOne 请求和分类结果。
+- **Laya 本地兼容范围**  陪伴插件的本地模式使用 Classic 0.4.0 和 multilingual 文本检查点。要试用 Vega 的中文短文本判断，可以单独启动 [Laya 0.7.2](https://pypi.org/project/laya/0.7.2/) 的 SystemOne 服务（#1698）。
+  1. 在独立 Python 环境的 PowerShell 里运行 `python -m pip install "laya[serve]==0.7.2"`。依次执行下面几行，首次启动需要准备模型权重。
+
+     ```powershell
+     $env:LAYA_HOST = "localhost"
+     $env:LAYA_PORT = "8000"
+     $env:LAYA_VEGA_DEFAULT = "1"
+     python -m laya.serve
+     ```
+
+  2. 在「模型与连接 → Laya 判断」选「远程 HTTP 服务（SystemOne）」，地址填 `http://localhost:8000/v1/systemone`，判断模型名填 `convaiinnovations/laya`，让服务端选择 Vega。模型名留空会指定 `multilingual`。关闭图片输入，用中文短句测试。要回退时切回本地 Classic。
+  3. 已用 0.7.2 的 HTTP 接口、实际路由和模拟分类结果验证文本协议。该版本的 HTTP 接口会拒绝图片、音频和视频。Reader 的实机效果、8 GB 显存占用和弃权回退仍待验证。
 - **共享启动与细分路由**：「模型与连接」明确区分共享启动模型、后台细分任务模型、**向量模型（Embedding）**、**候选重排（Rerank）**与**视觉理解模型**；Laya 判断提供本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关与 Cloudflare Workers AI 四种接入方式，共用同一套决策分类与置信阈值；TypeSafe 官方 Jev 使用远程 SystemOne，OpenAI 兼容网关仅用于第三方 `chat/completions` 中转。本地模式会自动检测 PyTorch 版本与 CUDA 可用性，并提供保留 CUDA 的安装指引。远程判断还可在模型页填写仅作用于 Laya 请求的代理地址，不影响 AstrBot 主模型与其他插件的网络设置。
 - **真实观测，不造假数据**：「治理与维护」分别展示核心普通回复与插件后台任务的 Token 用量、Provider 实报的 Prompt Cache 命中率、缓存前缀结构签名检测，以及单次回复的 **TTFT（首字耗时）、工具执行耗时、首次/末次发送返回耗时**。宿主或上游未提供的费用或回执字段保持明确的「未知」状态，绝不伪装成 0 或已送达。
 

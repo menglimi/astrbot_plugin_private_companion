@@ -161,8 +161,16 @@ class ReplyUpgradeCompatibilityTests(unittest.TestCase):
         values = {**asdict(SegmentationPolicy()), "streaming": False, "part_gap_ms": 0,
                   **voice_settings(VoiceReplyPolicy())}
         values.pop("voice_conversion_scope")
+        values.pop("voice_daily_voice_probability")
+        values.pop("voice_gate_prompt")
         validate(values)
         self.assertEqual(voice_policy(values).conversion_scope, "full")
+        self.assertEqual(voice_policy(values).daily_voice_probability, -1)
+        self.assertEqual(voice_policy(values).gate_prompt, "")
+        values.update(voice_daily_voice_probability=35, voice_gate_prompt="问候：早安")
+        validate(values)
+        self.assertEqual(voice_policy(values).daily_voice_probability, 35)
+        self.assertEqual(voice_policy(values).gate_prompt, "问候：早安")
 
     def test_role_and_window_voice_preferences_survive_reopen_and_reset(self):
         policy = VoiceReplyPolicy(cooldown_seconds=90, private_cooldown_seconds=0,

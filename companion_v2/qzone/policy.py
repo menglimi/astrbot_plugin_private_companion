@@ -37,15 +37,16 @@ PUBLISH_KINDS = ("publish",)
 
 
 def _append_recent_unique(existing, incoming, *, limit, max_len=200):
-    items = [str(item).strip()[:max_len] for item in (existing or ()) if str(item or "").strip()]
-    for raw in (incoming or ()):
-        cleaned = str(raw or "").strip()[:max_len]
-        if not cleaned:
+    items = {}
+    for values in (existing, incoming):
+        if not isinstance(values, (tuple, list)):
             continue
-        if cleaned in items:
-            items.remove(cleaned)
-        items.append(cleaned)
-    return tuple(items[-limit:])
+        for raw in values:
+            cleaned = raw.strip()[:max_len] if isinstance(raw, str) else ""
+            if cleaned:
+                items.pop(cleaned, None)
+                items[cleaned] = None
+    return tuple(items)[-limit:]
 
 
 @dataclass(frozen=True)

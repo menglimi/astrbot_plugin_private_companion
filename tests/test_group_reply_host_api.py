@@ -341,7 +341,7 @@ class GroupReplyHostAPITests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         fields = learning_configuration_fields()
         settings.owner.write(target, fields, changes={
             "person.learning.group_public_profile": "老搭档",
-            "person.learning.group_recall_notes": "旅行计划：周六出发\n其他：旅店房号",
+            "person.learning.group_recall_notes": "旅行计划：周六出发\n集合时间:上午 8：30\n其他：旅店房号",
         }, reset=(), expected_revision=settings.owner.read(target, fields).revision, observed_at=self.clock.now())
         updated = await self.save({"group_relationship_mode": "public", "group_private_recall_enabled": True})
         self.assertEqual(updated["status"], "ok", updated)
@@ -361,6 +361,10 @@ class GroupReplyHostAPITests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         result = await session._private_group_context(group, received)
         self.assertEqual((result.profile, result.answer), ("老搭档", "周六出发"))
         self.assertNotIn("旅店房号", result.instruction())
+        received.text = "你还记得我在私聊里提过的 「集合时间」吗？"
+        self.assertEqual((await session._private_group_context(group, received)).answer, "上午 8：30")
+        received.quotes = ("转述",)
+        self.assertFalse((await session._private_group_context(group, received)).answer)
 
     async def test_group_override_can_be_reset_to_role_inheritance(self):
         await self.start_host()

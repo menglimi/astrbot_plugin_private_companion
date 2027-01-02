@@ -1011,11 +1011,8 @@ class QzoneService:
         image_hashes = tuple(image.content_hash for image in images if getattr(image, "content_hash", ""))
         media_key = digest([body, list(image_hashes)]) if images else ""
         refs = _source_refs(source_refs)
-        recorded_image_ids = tuple(dict.fromkeys(
-            str(item).strip()
-            for item in (*(album_image_ids or ()), *(getattr(image, "source_id", "") for image in images))
-            if str(item or "").strip()
-        ))
+        album_ids = album_image_ids if images and isinstance(album_image_ids, (tuple, list)) else ()
+        recorded_image_ids = (*album_ids, *(image.source_id for image in images if image.source_id))
         try:
             normalized_topic = normalize_topic(topic)
         except ValueError:

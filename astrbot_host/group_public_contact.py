@@ -31,7 +31,7 @@ def _requested_topic(captured):
         return ""
     text = (captured.group_message_text or captured.text).strip()
     question = re.fullmatch(
-        r"(?:你还记得|还记得|你记得|记得)我(?:在)?私聊(?:里|中)?(?:跟你|和你)?(?:说|提|聊)(?:过)?的"
+        r"(?:你还记得|还记得|你记得|记得)我(?:在)?私聊(?:里|中)?(?:跟你|和你)?(?:说|提|聊)(?:过)?的\s*"
         r"[「《“]?([^，。！？?、@：:\s」》”]{2,32}?)[」》”]?(?:吗|么|是什么|是什么吗)?[？?]?", text)
     return question.group(1) if question else ""
 
@@ -39,9 +39,9 @@ def _requested_topic(captured):
 def _answer(notes, topic):
     answers = []
     for line in notes.splitlines():
-        key, _, summary = line.partition("：" if "：" in line else ":")
-        if key.strip() == topic and 0 < len(summary.strip()) <= 160:
-            answers.append(summary.strip())
+        parts = re.split("[:：]", line, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip() == topic and 0 < len(parts[1].strip()) <= 160:
+            answers.append(parts[1].strip())
     return redact_public_text(answers[0]) if len(answers) == 1 else ""
 
 

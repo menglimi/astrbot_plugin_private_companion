@@ -545,7 +545,7 @@ window.CompanionContactPage = (() => {
       materialsTraceState:"not_checked", materialsTraceContexts:0, materialsTraceUnavailable:0,
       prospectiveOpen:false, prospectiveLoaded:false, prospectiveLoading:false,
       prospectiveState:"ready", prospectiveError:"", prospectiveItems:[], prospectiveCheckedAt:"", prospectiveBusyKey:"",
-      prospectivePartialCount:0,
+      prospectivePartialCount:0, prospectiveMemory:null,
        editToken:"", configToken:"", configScope:"", configurationLoaded:false,
       /* 晨间唤醒页右边的「现实触及 · 音响叫醒」摘要：现实触及的早晨照料按用户保存，
          这里只负责读状态、扳开关和跳到详细配置，不在本页维护第二份闹钟配置。 */
@@ -784,6 +784,27 @@ window.CompanionContactPage = (() => {
       }
     }
   }
+  function updateProspectiveMemory(payload) {
+    data.prospectiveMemory = payload.memory_delegated === true ? {
+      label: typeof payload.external_provider_label === "string" ? payload.external_provider_label.trim() : "",
+      missing: Number(payload.external_prospective_missing_count) || 0,
+      unavailable: Number(payload.external_read_unavailable) || 0,
+    } : null;
+  }
+  function prospectiveMemoryHint() {
+    const source = data.prospectiveMemory;
+    if (!source) return "";
+    const provider = source.label ? "「" + e(source.label) + "」" : "外部记忆插件";
+    const hints = [];
+    if (source.missing > 0) {
+      hints.push(`<p data-prospective-delegated>${e(String(source.missing))} 个私聊窗口由${provider}接管长期记忆，本次未收到默契或未完话头字段。请确认外部插件已支持前瞻联动。</p>
+        <p>这里也会显示今天已接受的共同约定、私聊里的未完话头备忘录，以及外部核心记忆中按「暗号」↔ 含义或小习惯：「…」记录的条目。</p>`);
+    }
+    if (source.unavailable > 0) {
+      hints.push(`<p>${e(String(source.unavailable))} 个私聊窗口暂时无法读取${provider}的记忆，请稍后刷新。</p>`);
+    }
+    return hints.join("");
+  }
   async function loadProspectiveItems() {
     if (!data.nativePath || data.prospectiveLoading || data.prospectiveBusyKey) return;
     const ticket = version;
@@ -795,6 +816,7 @@ window.CompanionContactPage = (() => {
       const payload = await api("GET", data.nativePath + "/prospective");
       if (!live(ticket) || seq !== prospectiveSeq) return;
       if (!Array.isArray(payload?.items)) throw problem("invalid_response");
+      updateProspectiveMemory(payload);
       data.prospectiveItems = payload.items.filter(item => item && typeof item === "object"
         && typeof item.item_key === "string" && typeof item.title === "string");
       data.prospectiveCheckedAt = typeof payload.checked_at === "string" ? payload.checked_at : "";
@@ -842,6 +864,7 @@ window.CompanionContactPage = (() => {
       });
       if (!live(ticket) || seq !== prospectiveSeq) return;
       if (Array.isArray(payload?.items)) {
+        updateProspectiveMemory(payload);
         data.prospectiveItems = payload.items.filter(entry => entry && typeof entry === "object"
           && typeof entry.item_key === "string" && typeof entry.title === "string");
       } else {
@@ -1466,7 +1489,7 @@ window.CompanionContactPage = (() => {
       } else if (!count) {
         bodyMarkup = `${data.prospectiveError ? `<p class="ct-prosp-inline-error" role="alert">${e(data.prospectiveError)}</p>` : ""}${partialHint}<div class="ct-prosp-empty">
           <strong>还没有沉淀中的双人默契或前瞻小约定</strong>
-          <p>在私聊里自然聊出共同暗号、温暖小习惯或「下次之约」后，会轻轻浮现在这里；想放下时随时点一下「淡忘」。</p>
+          ${prospectiveMemoryHint() || "<p>在私聊里自然聊出共同暗号、温暖小习惯或「下次之约」后，会轻轻浮现在这里；想放下时随时点一下「淡忘」。</p>"}
         </div>`;
       } else {
         const cards = items.map(item => {

@@ -2555,9 +2555,16 @@ test('双人默契抽屉在加载或淡忘途中切换页面后重新挂载，�
   );
 
   const manualRefreshGet = h.requests.filter(r => r.method === 'GET' && r.route === 'perception-native/prospective').at(-1);
-  manualRefreshGet.resolve({status: 'ok', data: {state: 'ready', checked_at: '2026-12-28T06:02:00+00:00', count: 0, items: []}});
+  manualRefreshGet.resolve({status: 'ok', data: {
+    state: 'ready', checked_at: '2026-12-28T06:02:00+00:00', count: 0, items: [],
+    memory_delegated: true, external_provider_label: '<记忆助手>', external_prospective_missing_count: 1,
+  }});
   await settle();
   assert.equal(h.page.state.data.prospectiveLoading, false);
+  assert.match(h.element.innerHTML, /&lt;记忆助手&gt;/);
+  assert.doesNotMatch(h.element.innerHTML, /<记忆助手>/);
+  assert.match(h.element.innerHTML, /前瞻联动/);
+  assert.match(h.element.innerHTML, /未完话头备忘录/);
 
   // 已加载空态下手动刷新失败时，必须在空态上方展示内联错误提示
   h.element.dispatch('click', {

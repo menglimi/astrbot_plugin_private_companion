@@ -181,8 +181,9 @@ def _extract_external_prospective_fields(raw_result):
             sanitized = _sanitize_prospective_entry(entry)
             if sanitized is not None:
                 cleaned.append(sanitized)
-        if cleaned:
-            extras[top_key] = cleaned
+        # Empty lists distinguish a participating provider with no entries from
+        # one that did not return this optional field.
+        extras[top_key] = cleaned
     # Also promote prospective items embedded inside raw_result["items"] (e.g. meta.is_open_loop=True
     # or explicit surface_phrase+true_meaning) into prospective extras so foreground ``items`` stays
     # strictly limited to documented core fields without losing prospective metadata.
@@ -343,7 +344,7 @@ async def _read_external_memory(native_context, application, context, *, query="
             items.append(item)
             remaining -= size
         prospective_extras = {} if respect_model_memory_owner else _extract_external_prospective_fields(result)
-        if not items and not prospective_extras:
+        if respect_model_memory_owner and not items:
             return None
         display_label = str(getattr(entry, "display_name", "") or "").strip()
         return {"provider_id": entry.provider_id,
@@ -429,14 +430,14 @@ async def _read_memory_owner_fallback(native_context, application, context, *, q
             items.append(item)
             remaining -= size
         prospective_extras = _extract_external_prospective_fields(raw)
-        if not items and not prospective_extras:
-            return None
         provider_id = str(
             getattr(owner_handle.ownership, "provider", None)
             or getattr(owner_handle.ownership, "plugin_id", None)
             or "memory_companion"
         )
-        return {"provider_id": provider_id, "items": items, **prospective_extras}
+        label = str(getattr(owner_handle.ownership, "display_name", "") or "").strip()
+        return {"provider_id": provider_id, "items": items, **prospective_extras,
+                **({"provider_label": label} if label and label != provider_id else {})}
     except Exception as error:
         logger.warning("[CompanionV2] 外部记忆桥回退召回未注入 error_type=%s", type(error).__name__)
         return None
@@ -479,18 +480,15 @@ def background_external_memory_reader(native_context, application):
             limit=limit,
             max_chars=max_chars,
         )
-        if not material or (
-            not material.get("items")
-            and not material.get("open_loops")
-            and not material.get("shared_idioms")
-            and not material.get("relational_glossary")
-        ):
+        # A successful, empty read still identifies the provider to the drawer.
+        # The proactive service only injects nonempty items into model context.
+        if not material:
             return None
         result = {"provider_id": material["provider_id"], "items": material.get("items") or []}
         if isinstance(material.get("provider_label"), str) and material["provider_label"].strip():
             result["provider_label"] = material["provider_label"].strip()
         for extra_key in ("open_loops", "shared_idioms", "relational_glossary"):
-            if material.get(extra_key):
+            if extra_key in material:
                 result[extra_key] = material[extra_key]
         return result
 

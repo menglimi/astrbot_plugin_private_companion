@@ -437,10 +437,6 @@ class VoiceReplyPolicy:
     group_ja_provider_id: str = ""
     group_en_provider_id: str = ""
     extra_prompt: str = ""
-    # 独立叠加项：日常对话的语音通过概率（百分数 0~100）；-1 表示未配置（沿用原逻辑，不参与判定）。
-    daily_voice_probability: int = -1
-    # 独立叠加项：语音判定提示词（命中即放行）；空字符串表示未配置。
-    gate_prompt: str = ""
     # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio、Breeze。
     direction_mode: str = "auto"
     # ASMR 沉浸语音适配（默认关闭：关闭时零额外提示词、零开销、零行为改变）。
@@ -473,6 +469,8 @@ class VoiceReplyPolicy:
     prosody_extension_id: str = ""
     # QQ 语音条规格对齐，默认关闭。
     qq_voice_normalize: bool = False
+    daily_voice_probability: int = -1
+    gate_prompt: str = ""
 
     def __post_init__(self):
         if type(self.asmr_enabled) is not bool:
@@ -783,6 +781,29 @@ class VoiceReplyPolicy:
         return tuple(word.strip().casefold() for word in re.split(r"[,，;；\n]+", self.trigger_keywords)
                      if word.strip())
 
+    def matches_voice_scene(self, text):
+        """Match configured keyword lists, ignoring optional scene names and comments."""
+        if not self.gate_prompt or not text:
+            return False
+        lowered = text.casefold()
+        for line in self.gate_prompt.splitlines():
+            words = re.split(r"[:：]", line.partition("#")[0], maxsplit=1)[-1]
+            if any(word and word.casefold() in lowered for word in re.split(r"[,，;；、\s]+", words)):
+                return True
+        return False
+
+    def passes_voice_probability(self, kind, batch_id, *, primary_trigger=False):
+        chance = self.chance(kind)
+        if primary_trigger:
+            chance = max(chance, self.primary_mention_probability)
+        if chance <= 0 or (chance < 1 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF >= chance):
+            return False
+        percent = self.daily_voice_probability
+        if percent in (-1, 100):
+            return True
+        # The second draw must be independent of the first and stable across retries.
+        draw = int(digest(["daily_voice", batch_id])[:12], 16)
+        return draw * 100 < percent * (1 << 48)
     def primary_mention_words(self):
         return tuple(word.strip().casefold() for word in re.split(r"[,，;；\n]+", self.primary_mention_keywords)
                      if word.strip())
@@ -2210,7 +2231,7 @@ def planned_speech(visible, parts, spans, policy):
 def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False,
              turn_intent_bundle=None, prototype_router=None, query_vector=None):
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if (bundle is not None and bundle.is_laya_bundle
+    if (bundle is not None and bundle.is_authoritative
             and bundle.has_head("media_request") and bundle.media_request == "text_only"):
         return False
     primary_trigger = (primary_mention and policy.primary_mention_probability > 0
@@ -2241,52 +2262,9 @@ def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow
             keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
             if not singing_requested and not any(word in input_text.casefold() for word in keywords):
                 return False
-    chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
-    if not (chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance):
-        return False
-    if _gate_prompt_hit_text(getattr(policy, "gate_prompt", ""), input_text):
+    if policy.matches_voice_scene(input_text):
         return True
-    return _daily_voice_roll(policy, batch_id)
-
-
-def _gate_prompt_hit_text(prompt, user_text):
-    """判定提示词命中（与 multimodal_gate 的 gate_prompt 规则一致）。
-
-    每行 ``场景名:词1,词2,词3``（也支持中文冒号），或直接一行词表；
-    用户消息含该行任一关键词即命中。未配置或格式不可解析返回 False。
-    """
-    if not isinstance(prompt, str) or not prompt.strip():
-        return False
-    text = (user_text or "").casefold()
-    if not text:
-        return False
-    for line in prompt.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.replace("：", ":").split(":", 1)
-        words = parts[1] if len(parts) == 2 else parts[0]
-        for word in words.split(","):
-            word = word.strip().casefold()
-            if word and word in text:
-                return True
-    return False
-
-
-def _daily_voice_roll(policy, batch_id):
-    """独立叠加项：日常对话的语音通过概率。
-
-    daily_voice_probability 未配置（<0）时不参与判定，直接返回 True，保持原逻辑；
-    配置为 0~100 时在原判定通过之后再按该百分数抽一次签（叠加，与关系）。
-    """
-    raw = getattr(policy, "daily_voice_probability", -1)
-    if type(raw) is not int or raw < 0:
-        return True
-    if raw >= 100:
-        return True
-    if raw <= 0:
-        return False
-    return int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < (raw / 100.0)
+    return policy.passes_voice_probability(kind, batch_id, primary_trigger=primary_trigger)
 
 
 _SLOW_SPEECH_CUES = re.compile(
