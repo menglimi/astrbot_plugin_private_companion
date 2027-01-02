@@ -225,7 +225,8 @@ def build_wire(envelope, *, model_name=""):
             {
                 "name": str(tool["name"]),
                 "description": str(tool.get("description") or ""),
-                "parameters": dict(tool.get("parameters") or {"type": "object", "properties": {}}),
+                "parameters": (dict(tool["parameters"]) if tool.get("parameters") is not None
+                               else {"type": "object", "properties": {}}),
             }
             for tool in getattr(request, "prefix_tool_definitions", ()) or ()
             if isinstance(tool, dict) and isinstance(tool.get("name"), str) and tool["name"].strip()

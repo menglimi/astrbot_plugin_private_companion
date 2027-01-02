@@ -11,6 +11,8 @@ from typing import Any
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
+from companion_v2.conversation.tool_discovery import TOOL_SEARCH_NAME
+
 
 def clone_json_value(value: Any) -> Any:
     """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
@@ -29,6 +31,13 @@ def clone_json_value(value: Any) -> Any:
 def build_fast_toolset(tools: Iterable[Any]) -> ToolSet:
     """Build a fresh ToolSet without re-running Pydantic validation on validated FunctionTools."""
     items = list(tools)
+    # Send and reaction hooks rebuild the list after discovery. Preserve the
+    # event-bound lookup only while our own search tool is still present.
+    for tool in items:
+        if getattr(tool, "name", None) == TOOL_SEARCH_NAME:
+            from .core_reply_tools import CompanionToolSearchTool, _build_deferred_toolset
+            if isinstance(tool, CompanionToolSearchTool):
+                return _build_deferred_toolset(items, tool._registry)
     if all(isinstance(tool, FunctionTool) for tool in items):
         toolset = object.__new__(ToolSet)
         object.__setattr__(toolset, "tools", items)

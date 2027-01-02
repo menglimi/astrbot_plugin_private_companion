@@ -8,16 +8,19 @@ import json
 from types import SimpleNamespace as NS
 import unittest
 
+from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_cleanup import clean_reply_text
 from astrbot_host.core_reply_perception import _compact_private_reply_context
+from astrbot_host.fast_toolset import build_fast_toolset
 from astrbot_host.core_reply_tools import (
     CoreReplyToolSession,
     TOOL_INSTRUCTION,
     _OfferedTool,
     inject_core_reply_tools,
+    prefetch_core_reply_tools_io,
     private_tool_group,
     private_tool_manifest,
 )
@@ -125,6 +128,7 @@ class PrivateToolProfileSettingsTests(unittest.TestCase):
 
         full = private_tool_manifest(offered, "full")
         self.assertEqual(len(full), len(offered))
+        self.assertEqual(private_tool_manifest(offered, "on_demand", "media"), full)
 
         lean_actions = {item.spec.action for item in private_tool_manifest(offered, "lean")}
         self.assertEqual(
@@ -142,7 +146,7 @@ class PrivateToolProfileSettingsTests(unittest.TestCase):
 
         self.assertEqual(private_tool_manifest(offered, "none"), ())
         self.assertEqual(set(PRIVATE_TOOL_GROUP_ORDER), PRIVATE_TOOL_GROUPS)
-        self.assertEqual(PRIVATE_TOOL_PROFILES, frozenset(("full", "lean", "custom", "none")))
+        self.assertEqual(PRIVATE_TOOL_PROFILES, frozenset(("full", "on_demand", "lean", "custom", "none")))
 
 
 class PrivateToolProfileHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
@@ -262,6 +266,51 @@ class PrivateToolProfileHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual(req_none.system_prompt, "原人格")
         self.assertEqual([tool.name for tool in req_none.func_tool.tools],
                          ["persona_mcp_notes", "persona_web_search"])
+
+    async def test_on_demand_keeps_private_tools_callable_with_a_stable_smaller_prefix(self):
+        event, seed = await self._prepare("在吗", "private-full")
+        host = _HostPersonaTool("persona_notes")
+        full = NS(system_prompt="人格", func_tool=ToolSet(tools=[host]))
+        all_actions = inject_core_reply_tools(event, full, application=self.app)
+        self._set_role_reply_settings(seed["context"], {"private_tool_profile": "on_demand"})
+        signatures = []
+        for idx, text in enumerate(("在呢", "解释一下你的能力")):
+            self.clock.advance(timedelta(seconds=30))
+            event, prepared = await self._prepare(text, f"private-search-{idx}")
+            self.assertEqual(prepared["private_tool_profile"], "on_demand")
+            req = NS(system_prompt="人格", func_tool=ToolSet(tools=[host]))
+            prefetched = await prefetch_core_reply_tools_io(event, application=self.app) if idx else None
+            actions = inject_core_reply_tools(event, req, application=self.app, prefetched=prefetched)
+            self.assertEqual(set(actions), set(all_actions))
+            names = {tool.name for tool in req.func_tool.tools}
+            self.assertIn("persona_notes", names)
+            self.assertIn("companion_v2_turn_evidence", names)
+            self.assertNotIn("companion_v2_diagnostics_explain", names)
+            signatures.append(signature_for_payload(
+                "model", [{"role": "system", "content": req.system_prompt}], _tools_wire_list(req.func_tool),
+            ))
+        self.assertEqual(signatures[0].tools_hash, signatures[1].tools_hash)
+        self.assertEqual(signatures[0].system_hash, signatures[1].system_hash)
+        full_signature = signature_for_payload("model", [], _tools_wire_list(full.func_tool))
+        self.assertLess(signatures[0].tool_bytes, full_signature.tool_bytes)
+
+        req.func_tool = build_fast_toolset(req.func_tool.tools)
+        search = req.func_tool.get_tool("companion_tool_search")
+        wrapper = NS(context=NS(event=event), messages=[])
+        found = json.loads(await search.call(wrapper, query="diagnostics.explain", limit=1))
+        name = found["matches"][0]["name"]
+        self.assertEqual(name, "companion_v2_diagnostics_explain")
+        self.assertIsNotNone(req.func_tool.get_tool(name))
+        args = {"invoke_name": name, "invoke_arguments": {"topic": "capability"}}
+        call = ToolCall(id="search-call", function=ToolCall.FunctionBody(
+            name=search.name, arguments=json.dumps(args)))
+        wrapper.messages.append(Message(role="assistant", tool_calls=[call]))
+        result = json.loads(await search.call(wrapper, **args))
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(result["report"]["mode"], "explain")
+        self.assertEqual({tool.name for tool in req.func_tool.tools}, names)
+        denied = json.loads(await search.call(wrapper, invoke_name="persona_notes"))
+        self.assertEqual(denied["code"], "deferred_tool_not_found")
 
     async def test_private_tools_hash_stays_byte_stable_across_turns(self):
         _, seed = await self._prepare("初始化", "priv-hash-seed")

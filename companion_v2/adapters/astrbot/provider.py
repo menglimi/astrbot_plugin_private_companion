@@ -1060,6 +1060,18 @@ class AstrBotTextProvider:
             if _is_concrete_limit(resolved) and _is_auto_value(self.config[key]):
                 self._auto_resolved[key] = resolved
 
+    def _build_wire(self, envelope):
+        """Use the same provider-specific prompt for reservation and dispatch."""
+        wire = build_wire(envelope, model_name=envelope.model_override or self.model)
+        if not wire.disable_tool_choice:
+            return wire
+        # These declarations only warm the foreground cache. A different
+        # provider cannot reuse it, and Gemini/compat omit them on the wire.
+        foreground = envelope.original.prefix_cache_provider_id.strip()
+        if self.kind in ("gemini", "compat") or (foreground and foreground != self.provider_id):
+            return replace(wire, tools=(), disable_tool_choice=False)
+        return wire
+
     def _estimate(self, envelope, wire):
         estimated = wire.input_estimate()
         structured = response_format(envelope.original)
@@ -1095,7 +1107,7 @@ class AstrBotTextProvider:
 
     def reserve(self, envelope):
         model_name = envelope.model_override or self.model
-        estimate = self._estimate(envelope, build_wire(envelope, model_name=model_name))
+        estimate = self._estimate(envelope, self._build_wire(envelope))
         # No assumed cache hit; reserve using the largest input rate.
         return self._active_tariff(model_name).reserve_amount(estimate, envelope.max_output_tokens)
 
@@ -1549,7 +1561,7 @@ class AstrBotTextProvider:
                 return True
             return False
         try:
-            wire = build_wire(envelope, model_name=envelope.model_override or self.model)
+            wire = self._build_wire(envelope)
             anthropic_native = self.kind == "native" and self.is_anthropic
             if logger.isEnabledFor(DEBUG):
                 if self.kind == "compat":
@@ -1694,18 +1706,15 @@ class AstrBotTextProvider:
                 if (callable(getattr(native, "_query_stream", None))
                         or callable(getattr(native, "text_chat_stream", None))):
                     native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
-            disable_prefix_tools = bool(getattr(wire, "disable_tool_choice", False))
-            # Gemini native wrapper does not guarantee tools + tool_choice="none"; omit
-            # prefix-only tools cleanly on Gemini while preserving full system+history prefix.
-            effective_wire_tools = () if (disable_prefix_tools and self.kind == "gemini") else wire.tools
-            outbound_tools = _anthropic_tools(wire) if (anthropic_native and effective_wire_tools) else effective_wire_tools
+            disable_prefix_tools = wire.disable_tool_choice
+            outbound_tools = _anthropic_tools(wire) if (anthropic_native and wire.tools) else wire.tools
             signature_tools = list(outbound_tools)
             tool_specs = [self.function_tool_type(**t, handler=None) for t in outbound_tools]
             structured_tool = None
             if (self.is_anthropic
                     and (envelope.original.response_format != "text" or bool(envelope.original.response_schema_json))
                     and wire.output_format not in ("conversation", "memory_reflection", "proactive_prose")
-                    and not effective_wire_tools):
+                    and not wire.tools):
                 structured_entry = {
                     "name": STRUCTURED_TOOL,
                     "description": "Return the final structured result for the current task.",

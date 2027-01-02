@@ -54,7 +54,7 @@ from companion_v2.conversation.voice_reply import (
     separate_spoken,
     strip_voice_markup,
 )
-from companion_v2.execution.models import digest, encode, stamp
+from companion_v2.execution.models import digest, stamp
 from companion_v2.role_profile.task_reference import merge_role_profile_into_prefix
 
 from .cache_sharing import (
@@ -91,6 +91,8 @@ REACTIVE_PREFIX_METADATA_NS = "reactive_prefix:v1:"
 MAX_REACTIVE_HISTORY_TURNS = 64
 MAX_REACTIVE_HISTORY_CHARS = 48_000
 MAX_REACTIVE_TOOLS = 128
+# Keep the previous total description budget, shared across the whole prefix.
+MAX_REACTIVE_DESCRIPTION_CHARS = MAX_REACTIVE_TOOLS * 1024
 MAX_PROACTIVE_MOMENT_CHARS = 350
 SKIP_SENTINEL_TOKEN = "[[PC_SKIP]]"
 
@@ -182,9 +184,8 @@ def sanitize_tool_definitions(raw_tools: Any) -> tuple[dict[str, Any], ...]:
         return ()
     cleaned: list[dict[str, Any]] = []
     seen: set[str] = set()
+    remaining_chars = MAX_REACTIVE_DESCRIPTION_CHARS
     for item in raw_tools:
-        if len(cleaned) >= MAX_REACTIVE_TOOLS:
-            break
         if not isinstance(item, Mapping):
             continue
         source = item.get("function") if isinstance(item.get("function"), Mapping) and not item.get("name") else item
@@ -197,6 +198,11 @@ def sanitize_tool_definitions(raw_tools: Any) -> tuple[dict[str, Any], ...]:
         description = source.get("description", "")
         if not isinstance(description, str):
             description = str(description or "")
+        # Even one truncated description changes the prefix for every later
+        # declaration. If the complete set cannot fit, omit the cache-only tools.
+        remaining_chars -= len(description)
+        if len(cleaned) >= MAX_REACTIVE_TOOLS or remaining_chars < 0:
+            return ()
         params = source.get("parameters")
         if not isinstance(params, Mapping):
             params = {"type": "object", "properties": {}}
@@ -210,7 +216,7 @@ def sanitize_tool_definitions(raw_tools: Any) -> tuple[dict[str, Any], ...]:
         seen.add(norm_name)
         cleaned.append({
             "name": norm_name,
-            "description": description[:1024],
+            "description": description,
             "parameters": serialized_params,
         })
     return tuple(cleaned)
@@ -230,7 +236,6 @@ def compute_reactive_static_fingerprint(
             "begin_dialogs": [[r, t] for r, t in begin_dialogs],
         },
         ensure_ascii=False,
-        sort_keys=True,
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -252,7 +257,6 @@ def compute_reactive_prefix_fingerprint(
             "history": [[r, t] for r, t in history_turns],
         },
         ensure_ascii=False,
-        sort_keys=True,
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -419,12 +423,11 @@ class ReactivePrefixStore:
         persist: bool = True,
     ) -> ReactivePrefixSnapshot | None:
         """Capture a read-only foreground reactive prefix snapshot."""
-        if not isinstance(system_prompt, str) or not system_prompt.strip():
+        if not isinstance(system_prompt, str):
             return None
-        clean_sys = system_prompt.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if len(clean_sys) > MAX_SHARED_SYSTEM_PREFIX_CHARS:
-            clean_sys = clean_sys[:MAX_SHARED_SYSTEM_PREFIX_CHARS].rstrip()
-        if not clean_sys:
+        # AstrBot sends the original whitespace, including leading newlines.
+        clean_sys = system_prompt[:MAX_SHARED_SYSTEM_PREFIX_CHARS]
+        if not clean_sys.strip():
             return None
         scope_key = scope_key_for(context)
         role_id = role_id_for(context)
@@ -571,7 +574,9 @@ class ReactivePrefixStore:
         # Persist ONLY the static foreground prefix (system_prompt, begin_dialogs,
         # tool_definitions, prompt_cache_key). Rolling history_turns stays strictly
         # in-memory so restarts never splice stale Turn-1 history before fresh dialogue.
-        payload = encode({
+        # Nested parameter order is part of the prompt. Preserve it just as
+        # the two fingerprints above do, including across a plugin reload.
+        payload = json.dumps({
             "version": 1,
             "system_prompt": snapshot.system_prompt,
             "begin_dialogs": [[r, t] for r, t in snapshot.begin_dialogs],
@@ -594,7 +599,7 @@ class ReactivePrefixStore:
             "prompt_cache_key": snapshot.prompt_cache_key,
             "prompt_cache_key_explicit": bool(snapshot.prompt_cache_key_explicit),
             "provider_id": str(snapshot.provider_id or ""),
-        })
+        }, separators=(",", ":"), allow_nan=False)
         try:
             with self.runtime.transaction() as connection:
                 connection.execute(
@@ -718,11 +723,11 @@ class ReactivePrefixStore:
             data = json.loads(row["value"])
             if not isinstance(data, dict):
                 return None
-            sys_prompt = str(data.get("system_prompt") or "").strip()
+            sys_prompt = str(data.get("system_prompt") or "")
             role_id = str(data.get("role_id") or "").strip()
             p_hash = str(data.get("persona_sha256") or "").strip()
             stored_scope = str(data.get("scope_key") or "").strip()
-            if not sys_prompt or not role_id or not p_hash or stored_scope != scope_key:
+            if not sys_prompt.strip() or not role_id or not p_hash or stored_scope != scope_key:
                 return None
             dialogs = normalize_multi_turn_messages(
                 data.get("begin_dialogs") or (), max_turns=MAX_PERSONA_EXAMPLE_TURNS,
@@ -731,7 +736,7 @@ class ReactivePrefixStore:
             # so process restarts populate fresh stored dialogue instead of stale Turn-1 turns.
             history: tuple[tuple[str, str], ...] = ()
             tools = sanitize_tool_definitions(data.get("tool_definitions") or ())
-            static_fp = str(data.get("static_fingerprint") or "") or compute_reactive_static_fingerprint(
+            static_fp = compute_reactive_static_fingerprint(
                 system_prompt=sys_prompt,
                 begin_dialogs=dialogs,
                 tool_definitions=tools,
